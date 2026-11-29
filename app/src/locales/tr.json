@@ -591,6 +591,7 @@
       "photos": "Fotoğraflar klasörü ({size})",
       "media": "Medya klasörü ({size})",
       "folders_merge": "Dosyalar klasörlerinize eklenir. Orada zaten olan hiçbir şey silinmez.",
+      "replace_title": "{apps} yedektekiyle değiştirilsin",
       "replace": "Bu uygulamalar zaten kurulu: {apps}. Onları ve şu anki verilerini yedektekilerle değiştir. Şu anki verileri geri yükleme başarılı olunca silinir; bu geri alınamaz.",
       "start": "Geri yükle",
       "done": "Geri yükleme tamamlandı.",

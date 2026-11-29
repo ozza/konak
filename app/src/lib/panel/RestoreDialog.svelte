@@ -159,6 +159,7 @@
       <label class="flex items-start gap-2.5 rounded-lg border border-error-border bg-error-bg p-3 text-sm">
         <input type="checkbox" checked={replace} onchange={(e) => (replaceFor = e.currentTarget.checked ? [...clashes] : null)} disabled={running} class="mt-0.5 size-4 shrink-0 accent-error" />
         <span class="flex flex-col gap-1">
+          <span class="font-semibold">{t("panel.restore.replace_title", { apps: clashes.map(appName).join(", ") })}</span>
           {#if installedClashes.length}<span>{t("panel.restore.replace", { apps: installedClashes.map(appName).join(", ") })}</span>{/if}
           {#if dataClashes.length}<span>{t("panel.restore.replace_data_left", { apps: dataClashes.map(appName).join(", ") })}</span>{/if}
         </span>

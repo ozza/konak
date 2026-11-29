@@ -591,6 +591,7 @@
       "photos": "Photos folder ({size})",
       "media": "Media folder ({size})",
       "folders_merge": "Files are added to your folders. Nothing already there is deleted.",
+      "replace_title": "Replace {apps} with the backup",
       "replace": "These apps are already installed: {apps}. Replace them and their current data with the backup. Their current data is deleted once the restore succeeds; this cannot be undone.",
       "start": "Restore",
       "done": "Restore finished.",
