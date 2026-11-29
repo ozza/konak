@@ -3,6 +3,7 @@
   "default_name": "vaultwarden",
   "port": 17104,
   "https": true,
+  "claim_at_install": true,
   "health_path": "/alive",
   "secrets": [],
   "mounts": {},

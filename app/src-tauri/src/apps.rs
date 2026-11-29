@@ -478,7 +478,16 @@ pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
             }
         };
     })?;
-    result.ok_or_else(|| "not_installed".into())
+    let app = result.ok_or_else(|| "not_installed".to_string())?;
+    if !repair && m.claim_at_install {
+        // The same claim as the panel's, with its LAN name check; when it fails the app stays
+        // unclaimed and the panel offers the claim again.
+        match claim(paths, id) {
+            Ok(()) => return installed(paths, id),
+            Err(e) => crate::log(paths, &format!("install {id}: claim at install failed, left unclaimed: {e}")),
+        }
+    }
+    Ok(app)
 }
 
 /// Removes the app's containers; `delete_data` also deletes its data in the distro. Windows folders

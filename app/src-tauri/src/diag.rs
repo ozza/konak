@@ -273,7 +273,9 @@ impl Adapter {
     /// Virtual adapters (Hyper-V/WSL vEthernet, VMware, VirtualBox, VPN taps) are never the LAN.
     pub fn is_virtual(&self) -> bool {
         let s = format!("{} {}", self.alias, self.description).to_lowercase();
-        ["vethernet", "vmware", "virtualbox", "hyper-v", "virtual", "wsl", "tap-", "loopback"].iter().any(|w| s.contains(w))
+        // Not "hyper-v" alone: inside a Hyper-V VM the only, real NIC is "Microsoft Hyper-V Network
+        // Adapter"; the host's switch adapters are "vEthernet (...)", "Hyper-V Virtual Ethernet Adapter".
+        ["vethernet", "vmware", "virtualbox", "virtual", "wsl", "tap-", "loopback"].iter().any(|w| s.contains(w))
     }
 }
 
@@ -1026,6 +1028,9 @@ mod tests {
         assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.drop", "stale_netavark.table_missing", "keepalive.not_running", "port80_owner.taken", "lan_adapter.virtual", "wsl_networking.nat"]);
         assert_eq!(checks[3].args["owner"], "httpd.exe (pid 4)");
         assert_eq!(checks[4].args["adapter"], "vEthernet (WSL)");
+        let nic = |alias: &str, description: &str| Adapter { alias: alias.into(), description: description.into(), index: 1, category: "Private".into() };
+        assert!(!nic("Ethernet", "Microsoft Hyper-V Network Adapter").is_virtual(), "a VM's own NIC is its real adapter");
+        assert!(nic("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter").is_virtual());
 
         // Only a closed port while the table exists: a warning (container may still be starting).
         let mut f = facts();

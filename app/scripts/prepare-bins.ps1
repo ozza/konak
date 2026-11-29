@@ -22,8 +22,15 @@ Copy-Item "$tmp\caddy.exe" $bin -Force
 $crate = Join-Path $root 'mdns-responder'
 # cargo reports progress on stderr, which Windows PowerShell 5.1 turns into errors under 'Stop'.
 $ErrorActionPreference = 'Continue'
+# The C runtime is linked in: a clean Windows has no VCRUNTIME140.dll (konak.exe gets the same from
+# tauri-build). Only for this build, so other cargo runs in this shell are not affected.
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release --quiet --manifest-path "$crate\Cargo.toml"
-if ($LASTEXITCODE -ne 0) { throw "mdns-responder build failed" }
+$built = $LASTEXITCODE
+Remove-Item Env:RUSTFLAGS
+if ($built -ne 0) { throw "mdns-responder build failed" }
 $ErrorActionPreference = 'Stop'
-Copy-Item "$crate\target\release\mdns-responder.exe" $bin -Force
+$exe = "$crate\target\release\mdns-responder.exe"
+if ([IO.File]::ReadAllText($exe, [Text.Encoding]::ASCII) -match '(?i)vcruntime140\.dll') { throw "mdns-responder.exe still needs VCRUNTIME140.dll" }
+Copy-Item $exe $bin -Force
 Get-ChildItem $bin | Select-Object Name, Length
