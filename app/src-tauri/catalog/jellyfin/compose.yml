@@ -4,6 +4,8 @@ services:
   jellyfin:
     image: docker.io/jellyfin/jellyfin@sha256:7da5184caa38c553f219f6772476540081f392a68049e2b68c923f6daf877f8e
     container_name: jellyfin
+    # Konak: the setup wizard proposes the hostname as the server name; without this it is the container id.
+    hostname: jellyfin
     ports:
       - 127.0.0.1:${KONAK_PORT}:8096/tcp
     volumes:
