@@ -8,7 +8,7 @@
     "button": "Set up Konak",
     "retry": "Try again",
     "running": "Installing… you can keep using your PC.",
-    "admin_note": "Windows will ask once for administrator permission."
+    "admin_note": "Windows will ask once for administrator permission. If WSL is missing, Konak installs it and Windows may need a restart; Konak continues on its own after you sign in again."
   },
   "network": {
     "public_title": "This network is set to Public",

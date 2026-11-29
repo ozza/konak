@@ -520,6 +520,30 @@ pub fn repair_network(paths: &Paths) -> Result<(), String> {
     elevate(paths, false, 0).map(|_| ())
 }
 
+/// The WSL service opens its "Welcome to WSL" window when a user's first distribution is installed,
+/// unless `OOBEComplete` is set in that user's Lxss key (WSL source, as quoted in microsoft/WSL
+/// discussion #12598; not documented). Konak's distro is hidden, so the window would only confuse:
+/// set the flag before the install, and never change a value the user already has.
+fn skip_wsl_welcome(paths: &Paths) {
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss";
+    if shell::run("reg.exe", &["query", KEY, "/v", "OOBEComplete"]).ok {
+        return;
+    }
+    let out = shell::run("reg.exe", &["add", KEY, "/v", "OOBEComplete", "/t", "REG_DWORD", "/d", "1", "/f"]);
+    crate::log(paths, &format!("WSL welcome window: OOBEComplete set ({})", if out.ok { "ok" } else { "failed" }));
+}
+
+/// Whether the LAN answers an mDNS query for konak.local (`mdns-responder --check-only` exits 1 when
+/// someone answers, 0 when nobody does).
+fn mdns_answered(paths: &Paths, ip: &str) -> Result<bool, String> {
+    let out = shell::run(&paths.mdns().to_string_lossy(), &[ip, "1", HOME_NAME, "--check-only"]);
+    match out.code {
+        Some(1) => Ok(true),
+        Some(0) => Ok(false),
+        other => Err(format!("mdns-responder --check-only failed ({other:?}): {}", tail(&out.text, 2))),
+    }
+}
+
 fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
     let addr = format!("{ip}:{port}").parse().ok()?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
@@ -573,6 +597,7 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             if !distro_exists(distro)? {
                 let dir = paths.distro_dir();
                 let _ = std::fs::create_dir_all(&dir);
+                skip_wsl_welcome(paths);
                 let out = shell::run("wsl.exe", &["--install", "Debian", "--name", distro, "--location", &dir.to_string_lossy(), "--no-launch"]);
                 crate::log(paths, &format!("wsl --install Debian: {}", tail(&out.text, 3)));
                 if !distro_exists(distro).unwrap_or(false) {
@@ -621,6 +646,18 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
                 }
             };
             crate::log(paths, &format!("reachable: {} via {ip}:{}", ports.url(false, HOME_NAME), ports.http));
+            // The check above asks the IP with a Host header; the name itself must be answered over
+            // mDNS too (a responder that cannot start, e.g. a missing DLL, left it silent).
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match mdns_answered(paths, &ip) {
+                    Ok(true) => break,
+                    Ok(false) if Instant::now() > deadline => return Err(format!("{host} is not answered on the network (mDNS); see logs\\mdns.log")),
+                    Err(e) if Instant::now() > deadline => return Err(e),
+                    _ => std::thread::sleep(Duration::from_secs(2)),
+                }
+            }
+            crate::log(paths, &format!("mDNS: {host} answered on the network"));
         }
         _ => return Err(format!("unknown step {step}")),
     }
