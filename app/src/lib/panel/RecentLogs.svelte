@@ -10,16 +10,21 @@
   let text = $state<string | null>(null);
   let error = $state<string | null>(null);
 
+  // The parent passes `app.id` from a list that is rebuilt on every poll; a derived value changes only
+  // when the id or the version really does, so the preview is not reloaded (and blanked) every 5 s.
+  const currentId = $derived(id);
+  const currentVersion = $derived(version);
+
   $effect(() => {
-    const current = id;
-    void version;
+    const current = currentId;
+    void currentVersion;
     text = null;
     error = null;
     // Already redacted by the backend (apps::logs).
     invoke<string>("app_logs", { id: current, lines: LINES }).then(
-      (s) => current === id && (text = s.trim()),
+      (s) => current === currentId && (text = s.trim()),
       (e) => {
-        if (current !== id) return;
+        if (current !== currentId) return;
         const f = errorText(e);
         error = f.message ?? f.details;
       },
