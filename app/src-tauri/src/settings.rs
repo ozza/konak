@@ -75,10 +75,10 @@ impl Default for Schedule {
 }
 
 impl Default for Include {
-    /// Photos are in by default because Immich's database refers to them; media is often large and
-    /// replaceable.
+    /// Both shared folders are out until the user picks them: no app owns them, and which apps use them
+    /// (the catalog's `mounts`) is shown next to each choice.
     fn default() -> Self {
-        Include { apps: vec![], photos: true, media: false }
+        Include { apps: vec![], photos: false, media: false }
     }
 }
 
@@ -430,7 +430,7 @@ pub(crate) mod tests {
         let b = &s.backup;
         assert_eq!((b.location.as_deref(), b.keep, b.password_set), (None, 7, false));
         assert_eq!(b.schedule, Schedule { kind: "daily".into(), time: "03:00".into(), weekday: 0 });
-        assert_eq!(b.include, Include { apps: vec![], photos: true, media: false });
+        assert_eq!(b.include, Include { apps: vec![], photos: false, media: false });
         // Fields missing from an older file take their defaults.
         let partial: Settings = serde_json::from_str(r#"{"language":"tr","backup":{"keep":3}}"#).unwrap();
         assert_eq!((partial.language.as_str(), partial.autostart, partial.backup.keep), ("tr", true, 3));

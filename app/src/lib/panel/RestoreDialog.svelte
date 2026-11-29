@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { has, locale, t } from "$lib/i18n";
-  import { appName, errorText, formatBytes, type AppInfo, type BackupManifest, type BackupProgress } from "./api";
+  import { appName, errorText, folderUsers, formatBytes, type AppInfo, type BackupManifest, type BackupProgress, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
 
@@ -25,6 +25,10 @@
   let starting = $state(false);
   let progress = $state<BackupProgress | null>(null);
   const id = $props.id();
+  let catalog = $state<Manifest[]>([]);
+  $effect(() => {
+    invoke<Manifest[]>("list_catalog").then((c) => (catalog = c), () => {});
+  });
 
   // Apps with data a "keep data" removal left here: the backend refused them (restore_app_data_left);
   // they need the same Replace consent as installed apps.
@@ -137,10 +141,13 @@
         <label class="flex items-center gap-2.5 text-sm"><input type="checkbox" bind:checked={media} class="size-4 accent-accent" />{t("panel.restore.media", { size: formatBytes(manifest.media_bytes) })}</label>
       {/if}
       {#if photos || media}<p class="text-xs text-muted">{t("panel.restore.folders_merge")}</p>{/if}
-      <!-- Immich keeps its photos in the Photos folder; its database expects them on start. -->
-      {#if chosen.includes("immich") && manifest.photos_bytes !== null && !photos}
-        <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.restore.immich_needs_photos")}</p>
-      {/if}
+      <!-- Apps that mount a shared folder keep files there their data refers to (Immich will not even start without its Photos). -->
+      {#each [["photos", photos, manifest.photos_bytes], ["media", media, manifest.media_bytes]] as [kind, picked, bytes] (kind)}
+        {@const needing = folderUsers(kind as FolderKind, chosen, catalog)}
+        {#if needing.length && bytes !== null && !picked}
+          <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.needs_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
+        {/if}
+      {/each}
       {#if caOffered}
         <label class="flex items-start gap-2.5 text-sm">
           <input type="checkbox" bind:checked={ca} disabled={!caAllowed} aria-describedby="{id}-ca-hint" class="mt-0.5 size-4 shrink-0 accent-accent" />

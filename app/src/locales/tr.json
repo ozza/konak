@@ -523,9 +523,9 @@
       "include_all": "Tüm kurulu uygulamalar",
       "include_some": "Yalnızca şu uygulamalar",
       "include_photos": "Fotoğraflar klasörü",
-      "include_photos_hint": "Immich fotoğraflarınızı burada tutar. Bu olmadan geri yüklenen Immich'te fotoğraf olmaz.",
+      "include_photos_hint": "Konak'ın ortak Fotoğraflar klasörü.",
       "include_media": "Medya klasörü",
-      "include_media_hint": "Jellyfin için filmler ve müzikler. Genelde büyüktür; başka yerde kopyası varsa dahil etmeyin.",
+      "include_media_hint": "Konak'ın ortak Medya klasörü; genelde büyüktür, başka bir yerde kopyası varsa dışarıda bırakın.",
       "weekday_0": "Pazar",
       "weekday_1": "Pazartesi",
       "weekday_2": "Salı",
@@ -538,7 +538,9 @@
       "language_apply": "Uygula ve yeniden yükle",
       "location_clear": "Kaldır",
       "schedule_not_ready": "Zamanlanmış yedekler, bir klasör ve parola belirlendiğinde başlar.",
-      "password_change_note": "Bu değişiklikten önce alınan yedekler yalnızca eski parolayla açılır. Konak onları kendiliğinden silmez."
+      "password_change_note": "Bu değişiklikten önce alınan yedekler yalnızca eski parolayla açılır. Konak onları kendiliğinden silmez.",
+      "folder_used_by": "Kullanan: {apps}.",
+      "folder_unused": "Şu an kurulu hiçbir uygulama kullanmıyor."
     },
     "backup": {
       "now": "Şimdi yedekle",
@@ -613,7 +615,6 @@
         "restore_volume_missing": "Yedekte, uygulamanın bu sürümünün eklediği bir bölümün verisi yok; o bölüm buradaki verisini korur, yoksa boş başlar."
       },
       "log_saved": "Uygulamanın kaydı şuraya kaydedildi:",
-      "immich_needs_photos": "Immich fotoğraflarını Fotoğraflar klasöründe tutar. Fotoğraflarınız zaten orada değilse Fotoğraflar klasörünü de geri yükleyin; yoksa Immich başlamaz.",
       "password_needed": "Bu yedeğin alındığı parolayı girin.",
       "opening": "Yedek açılıyor…",
       "starting": "Geri yükleme başlıyor…",
@@ -623,7 +624,9 @@
       "ca_fingerprint": "Parmak izi (SHA-256): {fp}",
       "replace_data_left": "Önceki bir kaldırmada saklanan veriler hâlâ burada: {apps}. Onları yedektekilerle değiştir; bu veriler geri yükleme başarılı olunca silinir ve geri getirilemez.",
       "ca_windows": "Bu bilgisayar mevcut Konak sertifikasına güveniyorsa, Windows önce onu kaldırmayı onaylamanızı ister.",
-      "running_elsewhere": "Bir geri yükleme çalışıyor. İlerlemesi geri yükleme penceresinde."
+      "running_elsewhere": "Bir geri yükleme çalışıyor. İlerlemesi geri yükleme penceresinde.",
+      "needs_photos": "{apps} dosyaları Fotoğraflar klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz ya da başlamayabilir.",
+      "needs_media": "{apps} dosyaları Medya klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz."
     },
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",

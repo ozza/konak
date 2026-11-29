@@ -1,7 +1,8 @@
 <script lang="ts">
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { t } from "$lib/i18n";
-  import { appName, type AppInfo, type Schedule, type Settings } from "./api";
+  import { invoke } from "@tauri-apps/api/core";
+  import { appName, folderUsers, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings } from "./api";
   import BackupPassword from "./BackupPassword.svelte";
   import BackupRun from "./BackupRun.svelte";
 
@@ -20,6 +21,15 @@
   } = $props();
 
   let b = $derived(settings.backup);
+  // Which installed apps use each shared folder, from the catalog (no app owns a folder).
+  let catalog = $state<Manifest[]>([]);
+  $effect(() => {
+    invoke<Manifest[]>("list_catalog").then((c) => (catalog = c), () => {});
+  });
+  const users = (kind: FolderKind) => {
+    const ids = folderUsers(kind, apps.map((a) => a.id), catalog);
+    return ids.length ? t("panel.settings.folder_used_by", { apps: ids.map(appName).join(", ") }) : t("panel.settings.folder_unused");
+  };
   let chosenApps = $derived(b.include.apps.length > 0);
   let ready = $derived(!!b.location && b.password_set);
   const id = $props.id();
@@ -190,11 +200,11 @@
     {/if}
     <label class="mt-1 flex items-start gap-2.5 text-sm">
       <input type="checkbox" checked={b.include.photos} onchange={(e) => setFolder("photos", e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 accent-accent" />
-      <span>{t("panel.settings.include_photos")}<span class="block text-xs text-muted">{t("panel.settings.include_photos_hint")}</span></span>
+      <span>{t("panel.settings.include_photos")}<span class="block text-xs text-muted">{t("panel.settings.include_photos_hint")} {users("photos")}</span></span>
     </label>
     <label class="flex items-start gap-2.5 text-sm">
       <input type="checkbox" checked={b.include.media} onchange={(e) => setFolder("media", e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 accent-accent" />
-      <span>{t("panel.settings.include_media")}<span class="block text-xs text-muted">{t("panel.settings.include_media_hint")}</span></span>
+      <span>{t("panel.settings.include_media")}<span class="block text-xs text-muted">{t("panel.settings.include_media_hint")} {users("media")}</span></span>
     </label>
     {#if includeError}<p class="text-xs text-error" role="alert">{includeError}</p>{/if}
   </fieldset>

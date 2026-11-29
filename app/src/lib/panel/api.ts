@@ -18,7 +18,15 @@ export type AppInfo = {
   status: AppStatus;
   containers: { name: string; state: string; health: string | null }[];
 };
-export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number };
+export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; mounts?: Record<string, string> };
+
+/** Konak's shared Windows folders (`catalog::MOUNT_KINDS`); apps mount them by kind, none owns them. */
+export type FolderKind = "photos" | "media";
+
+/** The apps among `ids` whose catalog entry mounts the `kind` folder, in catalog order. */
+export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
+  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.mounts ?? {}).includes(kind)).map((m) => m.id);
+}
 export type CaInfo = { path: string; fingerprint: string };
 export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore";
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };

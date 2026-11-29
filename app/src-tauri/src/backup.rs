@@ -1713,6 +1713,7 @@ pub(crate) mod tests {
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
         s.backup.schedule.kind = "off".into();
+        s.backup.include.photos = true;
         settings::save(&paths, &s).unwrap();
         settings::set_password(&paths, None, "a long enough secret").unwrap();
         // A partial left by an earlier run is cleared.
@@ -1784,6 +1785,8 @@ pub(crate) mod tests {
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
         s.backup.schedule.kind = "off".into();
+        // These runs cover the Photos folder; it is no longer in by default.
+        s.backup.include.photos = true;
         settings::save(&paths, &s).unwrap();
         settings::set_password(&paths, None, PW).unwrap();
         (paths, out)

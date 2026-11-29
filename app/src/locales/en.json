@@ -523,9 +523,9 @@
       "include_all": "All installed apps",
       "include_some": "Only these apps",
       "include_photos": "Photos folder",
-      "include_photos_hint": "Immich keeps your photos here. Without it, a restored Immich has no photos.",
+      "include_photos_hint": "Konak's shared Photos folder.",
       "include_media": "Media folder",
-      "include_media_hint": "Movies and music for Jellyfin. Often large; leave it out if you have them elsewhere.",
+      "include_media_hint": "Konak's shared Media folder; often large, leave it out if you have a copy elsewhere.",
       "weekday_0": "Sunday",
       "weekday_1": "Monday",
       "weekday_2": "Tuesday",
@@ -538,7 +538,9 @@
       "language_apply": "Apply and reload",
       "location_clear": "Remove",
       "schedule_not_ready": "Scheduled backups start once a folder and a password are set.",
-      "password_change_note": "Backups made before this change still open only with the old password. Konak does not delete them automatically."
+      "password_change_note": "Backups made before this change still open only with the old password. Konak does not delete them automatically.",
+      "folder_used_by": "Used by {apps}.",
+      "folder_unused": "No installed app uses it now."
     },
     "backup": {
       "now": "Back up now",
@@ -613,7 +615,6 @@
         "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty."
       },
       "log_saved": "The app's log was saved to:",
-      "immich_needs_photos": "Immich keeps its photos in the Photos folder. Restore the Photos folder too, unless your photos are already there; otherwise Immich will not start.",
       "password_needed": "Enter the password this backup was made with.",
       "opening": "Opening the backup…",
       "starting": "Starting the restore…",
@@ -623,7 +624,9 @@
       "ca_fingerprint": "Fingerprint (SHA-256): {fp}",
       "replace_data_left": "Data an earlier removal kept is still here for: {apps}. Replace it with the backup; that data is deleted once the restore succeeds and cannot be brought back.",
       "ca_windows": "If this PC trusts its current Konak certificate, Windows asks you to confirm removing it first.",
-      "running_elsewhere": "A restore is running. Its progress is in the restore window."
+      "running_elsewhere": "A restore is running. Its progress is in the restore window.",
+      "needs_photos": "Files of {apps} are in the Photos folder. Restore that folder too, unless the files are already there; otherwise the app may miss them or not start.",
+      "needs_media": "Files of {apps} are in the Media folder. Restore that folder too, unless the files are already there; otherwise the app may miss them."
     },
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",
