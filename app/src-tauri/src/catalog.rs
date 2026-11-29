@@ -34,6 +34,11 @@ pub struct Manifest {
     pub port: u16,
     #[serde(default)]
     pub https: bool,
+    /// Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):
+    /// for apps whose first visitor gets no special rights and whose web app works only over HTTPS
+    /// (Vaultwarden refuses to create an account over http, even on localhost).
+    #[serde(default)]
+    pub claim_at_install: bool,
     pub health_path: String,
     #[serde(default)]
     pub secrets: Vec<String>,
@@ -171,6 +176,13 @@ mod tests {
     const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"health_path":"/","min_ram_mb":256,
         "secrets":["DB_PASSWORD"],"mounts":{"MEDIA_DIR":"media"},"env":{"URL":"${KONAK_URL}"}}"#;
     const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:abc\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
+
+    #[test]
+    fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
+        let skipping: Vec<&str> = all().iter().filter(|m| m.claim_at_install).map(|m| m.id.as_str()).collect();
+        // Nextcloud, Forgejo, Jellyfin and Immich give the first visitor the admin account.
+        assert_eq!(skipping, ["vaultwarden"]);
+    }
 
     #[test]
     fn parses_a_valid_manifest() {

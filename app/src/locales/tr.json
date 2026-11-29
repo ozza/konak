@@ -8,7 +8,7 @@
     "button": "Konak'ı kur",
     "retry": "Tekrar dene",
     "running": "Kuruluyor… bilgisayarınızı kullanmaya devam edebilirsiniz.",
-    "admin_note": "Windows bir kez yönetici izni isteyecek."
+    "admin_note": "Windows bir kez yönetici izni isteyecek. WSL kurulu değilse Konak onu kurar ve Windows yeniden başlatma isteyebilir; oturum açtığınızda Konak kaldığı yerden devam eder."
   },
   "network": {
     "public_title": "Bu ağ Ortak olarak ayarlı",
