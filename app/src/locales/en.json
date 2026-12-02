@@ -540,7 +540,8 @@
       "schedule_not_ready": "Scheduled backups start once a folder and a password are set.",
       "password_change_note": "Backups made before this change still open only with the old password. Konak does not delete them automatically.",
       "folder_used_by": "Used by {apps}.",
-      "folder_unused": "No installed app uses it now."
+      "folder_unused": "No installed app uses it now.",
+      "photos_left_out": "The photos of {apps} are not in your backups. Tick Photos folder to back them up."
     },
     "backup": {
       "now": "Back up now",

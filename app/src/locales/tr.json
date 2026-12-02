@@ -540,7 +540,8 @@
       "schedule_not_ready": "Zamanlanmış yedekler, bir klasör ve parola belirlendiğinde başlar.",
       "password_change_note": "Bu değişiklikten önce alınan yedekler yalnızca eski parolayla açılır. Konak onları kendiliğinden silmez.",
       "folder_used_by": "Kullanan: {apps}.",
-      "folder_unused": "Şu an kurulu hiçbir uygulama kullanmıyor."
+      "folder_unused": "Şu an kurulu hiçbir uygulama kullanmıyor.",
+      "photos_left_out": "{apps} fotoğrafları yedeklerinizde yok. Yedeklemek için Fotoğraflar klasörünü işaretleyin."
     },
     "backup": {
       "now": "Şimdi yedekle",

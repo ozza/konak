@@ -31,6 +31,8 @@
     return ids.length ? t("panel.settings.folder_used_by", { apps: ids.map(appName).join(", ") }) : t("panel.settings.folder_unused");
   };
   let chosenApps = $derived(b.include.apps.length > 0);
+  // Apps in the backup whose photos are not: media can be had again, photos usually cannot.
+  let withoutPhotos = $derived(b.include.photos ? [] : folderUsers("photos", apps.map((a) => a.id).filter((a) => !chosenApps || b.include.apps.includes(a)), catalog));
   let ready = $derived(!!b.location && b.password_set);
   const id = $props.id();
   const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0];
@@ -202,6 +204,9 @@
       <input type="checkbox" checked={b.include.photos} onchange={(e) => setFolder("photos", e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 accent-accent" />
       <span>{t("panel.settings.include_photos")}<span class="block text-xs text-muted">{t("panel.settings.include_photos_hint")} {users("photos")}</span></span>
     </label>
+    {#if withoutPhotos.length}
+      <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.settings.photos_left_out", { apps: withoutPhotos.map(appName).join(", ") })}</p>
+    {/if}
     <label class="flex items-start gap-2.5 text-sm">
       <input type="checkbox" checked={b.include.media} onchange={(e) => setFolder("media", e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 accent-accent" />
       <span>{t("panel.settings.include_media")}<span class="block text-xs text-muted">{t("panel.settings.include_media_hint")} {users("media")}</span></span>
