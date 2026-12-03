@@ -2,17 +2,18 @@
 
 **Turn your Windows PC into a home server, without touching a terminal.**
 
-Konak (Turkish for *mansion*) installs and runs self-hosted apps such as Jellyfin, Immich, Nextcloud,
-Vaultwarden and Forgejo on your own PC. Every device at home can reach them by name, like
-`http://movies.local`. Konak sets up the Linux environment, the containers, the network names, the
-firewall and the certificates, and it backs everything up.
+Konak (Turkish for *mansion*) installs and runs self-hosted apps on your own PC. Every device at home
+can reach them by name, like `http://movies.local`. Konak sets up the Linux environment, the
+containers, the network names, the firewall and the certificates, and it can back up your apps.
 
 > [!WARNING]
 > **Konak is in active development.** It is not released yet. Features, file formats and the install
 > layout can still change between versions, and there is no published installer. Do not keep data in it
 > that you have no other copy of.
 
-![Konak's app page: Jellyfin running, with its address, containers and recent logs](docs/screenshots/app-detail.png)
+![An app's page in Konak, with its address, containers and recent logs](docs/screenshots/app-detail.png)
+
+*The apps in the screenshots are only for testing. The app catalog is not decided yet.*
 
 ## What it does
 
@@ -20,20 +21,20 @@ firewall and the certificates, and it backs everything up.
   missing, along with its own hidden Linux environment (Debian with Podman), the firewall rules and
   a local certificate authority. It does not need Docker Desktop, and it runs side by side with it
   and with your other WSL distributions.
-- **An app catalog.** Jellyfin, Immich, Nextcloud, Vaultwarden and Forgejo, each from its upstream
-  compose file with images pinned by digest. Konak checks memory and network before an install. You
-  finish each app's own setup on this PC before other devices can reach it.
+- **An app catalog.** The catalog is not decided yet; the apps in it today are there for testing. Each
+  app is a compose file with images pinned by digest. Konak checks memory and network before an
+  install. You finish most apps' own setup on this PC before other devices can reach them.
 - **Names instead of ports.** Every app gets a `.local` name announced over mDNS (`movies.local`,
   `photos.local`, …), and you can rename it. `http://konak.local` is a home page that lists your apps.
-- **HTTPS where it matters.** Apps that need a secure connection, such as Vaultwarden, get certificates
-  from Konak's own certificate authority. That authority can only issue certificates for `.local` names.
-  Each device installs its root certificate once, with guides for iPhone, Android, Windows and macOS.
+- **HTTPS where it matters.** Apps that need a secure connection get certificates from Konak's own
+  certificate authority. That authority can only issue certificates for `.local` names. Each device installs its root certificate once, with guides for iPhone, Android, Windows and macOS.
 - **Home network only.** Apps are reachable on private networks and blocked on public ones. During
   setup, Konak offers to switch a home network that Windows marks as Public to Private, and later it
-  warns when the network is Public. It also never triggers Windows' "allow access" prompt. Before
-  any administrator prompt, it shows exactly which firewall rules it will add.
-- **Backup and restore.** Konak backs up your apps, their data and your Photos and Media folders into one
-  encrypted file, on a schedule or on demand, and keeps the newest copies. You can restore everything,
+  warns when the network is Public. Konak adds its own firewall rules, so Windows does
+  not ask to "allow access". If the rules go missing, Konak lists exactly what it will add before
+  repairing them.
+- **Backup and restore.** Konak backs up your apps and their data, and the Photos and Media folders if you
+  choose them, into one encrypted file, on a schedule or on demand. It keeps the newest copies. You can restore everything,
   or only some apps, on the same PC or on a new one. A restore that fails part-way puts back what was
   there before.
 - **Built-in diagnostics.** Konak checks its environment, the network, port 80, the firewall and WSL's
@@ -46,7 +47,7 @@ firewall and the certificates, and it backs everything up.
 
 | Add an app | Backups |
 |---|---|
-| ![The app catalog with Jellyfin, Immich, Vaultwarden, Nextcloud and Forgejo, and the install panel for Vaultwarden](docs/screenshots/add-app.png) | ![Backup settings: folder, password, daily schedule, what to back up, and the list of backups](docs/screenshots/backup.png) |
+| ![The app catalog and the install panel of a test app](docs/screenshots/add-app.png) | ![Backup settings: folder, password, daily schedule, what to back up, and the list of backups](docs/screenshots/backup.png) |
 
 ## Platforms
 
@@ -93,7 +94,7 @@ and uninstalling.
 - Linux and macOS versions
 - Remote access from outside the home through a guided Tailscale setup
 - Your own domain (for example `home.arpa`) as an alternative to `.local` names
-- More apps in the catalog
+- Deciding the app catalog
 
 ## Status of this repository
 
