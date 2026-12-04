@@ -320,13 +320,19 @@ pub fn definition_hash(m: &Manifest) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(m).expect("a manifest serializes")))
 }
 
-/// Image references of a compose file without their digest, e.g. `docker.io/library/postgres:16.4`.
-fn compose_images(compose: &str) -> Vec<String> {
+/// Full image references of a compose file, digest included (`image: "x/y:1@sha256:..." # note` ->
+/// `x/y:1@sha256:...`): quotes and trailing comments stripped.
+fn compose_image_refs(compose: &str) -> Vec<String> {
     compose
         .lines()
         .filter_map(|l| l.trim().strip_prefix("image:"))
-        .map(|i| i.trim().split('@').next().unwrap_or_default().trim_matches(|c| c == '"' || c == '\'').to_string())
+        .map(|i| i.split(" #").next().unwrap_or_default().trim().trim_matches(|c| c == '"' || c == '\'').to_string())
         .collect()
+}
+
+/// Image references of a compose file without their digest, e.g. `docker.io/library/postgres:16.4`.
+fn compose_images(compose: &str) -> Vec<String> {
+    compose_image_refs(compose).into_iter().map(|i| i.split('@').next().unwrap_or_default().to_string()).collect()
 }
 
 /// An image reference without tag and digest: `ghcr.io/x/postgres:14-v0` -> `ghcr.io/x/postgres`.
@@ -356,7 +362,7 @@ fn published_ports(compose: &str) -> Vec<String> {
         }
         let indent = line.len() - line.trim_start().len();
         if let Some(parent) = block_indent {
-            if indent > parent && t.starts_with("- ") {
+            if indent >= parent && t.starts_with("- ") {
                 out.push(clean(t[2..].split(" #").next().unwrap_or_default()));
                 continue;
             }
@@ -715,14 +721,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[ignore]
     fn print_catalog_images() {
         for m in every_definition() {
-            for line in m.compose.lines().map(str::trim) {
-                if let Some(image) = line.strip_prefix("image:") {
-                    let image = image.trim();
-                    let repo = image.split('@').next().unwrap_or_default();
-                    let repo = repo.rsplit_once(':').filter(|(_, t)| !t.contains('/')).map_or(repo, |(r, _)| r);
-                    let version = m.images.get(repo).map_or("-", String::as_str);
-                    println!("KONAK-IMAGE {} {} {} {}", m.id, m.revision, image, version);
-                }
+            for image in compose_image_refs(&m.compose) {
+                let version = m.images.get(image_repository(&image)).map_or("-", String::as_str);
+                println!("KONAK-IMAGE {} {} {} {}", m.id, m.revision, image, version);
             }
         }
     }
@@ -834,6 +835,22 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let r = diff_requires_breaking(&old, &port);
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].contains("port"), "{r:?}");
+        // The dash may sit at the same indent as its key.
+        let mut flat = new.clone();
+        flat.compose = "services:
+  web:
+    image: x/y:1@sha256:aa
+    ports:
+    - 127.0.0.1:${KONAK_PORT}:80
+".into();
+        assert_eq!(published_ports(&flat.compose), ["127.0.0.1:${KONAK_PORT}:80"]);
+        let mut flat2 = flat.clone();
+        flat2.compose = flat2.compose.replace(":80
+", ":80
+    - 9000:9000
+");
+        let r = diff_requires_breaking(&flat, &flat2);
+        assert_eq!(r.len(), 1, "{r:?}");
         let mut port2 = new.clone();
         port2.compose = port2.compose.replace("      - 127.0.0.1:${KONAK_PORT}:80\n", "      - 127.0.0.1:${KONAK_PORT}:80\n      - 127.0.0.1:9000:9000\n");
         assert_eq!(diff_requires_breaking(&old, &port2).len(), 1);

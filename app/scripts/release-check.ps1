@@ -7,6 +7,8 @@ Exit code 1 on a missing digest or a version mismatch. Makes network calls to pu
 (Docker Hub, GHCR, Codeberg) with anonymous tokens; touches no distro.
 The definitions come from the Rust side (the ignored test `print_catalog_images`), so the catalog and this
 script cannot drift.
+It checks ALL embedded definitions; an old definition removed from every update path should be deleted
+from the catalog, not skipped here.
 #>
 $ErrorActionPreference = 'Stop'
 $crate = Join-Path $PSScriptRoot '..\src-tauri'
@@ -116,6 +118,15 @@ foreach ($row in $rows) {
         $img = Split-Image $row.RepoRef
         $uri = "https://$($img.Registry)/v2/$($img.Repo)/manifests/$($row.Digest)"
         $head = Invoke-Registry 'HEAD' $uri $accept $null
+        if ($head.Status -ge 500) {
+            Start-Sleep -Seconds 3
+            $head = Invoke-Registry 'HEAD' $uri $accept $null
+        }
+        if ($head.Status -ge 500) {
+            Write-Host "FAIL  $name : registry error (HTTP $($head.Status))"
+            $failed++
+            continue
+        }
         if ($head.Status -ne 200) {
             Write-Host "FAIL  $name : digest missing (HTTP $($head.Status))"
             $failed++
