@@ -57,6 +57,8 @@
     "name_reserved": "This name is reserved for Konak's home page.",
     "name_in_use": "Another app already uses this name.",
     "name_taken_on_lan": "Another device on your network already uses this name.",
+    "record_newer": "This app was set up by a newer Konak. Update Konak to change its settings.",
+    "record_unreadable": "Konak cannot read this app's install record. The app keeps running; see the log.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",
@@ -109,7 +111,8 @@
     "backup_cancelled": "The backup was cancelled. No file was kept.",
     "backup_not_running": "No backup is running.",
     "restore_app_data_left": "Data from an earlier copy of this app is still on this PC. To restore over it, tick the box above that names it and start the restore again; that data is then deleted.",
-    "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it."
+    "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it.",
+    "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app."
   },
   "tray": {
     "open": "Open Konak",
@@ -613,7 +616,8 @@
         "restore_settings_kept": "Your settings on this PC were kept; settings in the backup were not applied.",
         "restore_volume_ignored": "The backup had app data this version of the app does not use; it was left out.",
         "restore_app_older": "An app was restored from a backup made with an older database version. If it does not start, restore it with the Konak version that made the backup.",
-        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty."
+        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty.",
+        "restore_definition_from_catalog": "The backup came from another Konak and its app settings were not used; the app was set up from this Konak's catalog."
       },
       "log_saved": "The app's log was saved to:",
       "password_needed": "Enter the password this backup was made with.",

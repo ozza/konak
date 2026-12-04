@@ -8,6 +8,7 @@
 use crate::catalog::{self, Manifest};
 use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
+use crate::records::{self, Loaded, Serve};
 use crate::redact::Redactor;
 use crate::services::{active_ports, lan_ip, render_ports, WebPorts, HOME_NAME};
 use crate::shell::{self, tail};
@@ -229,7 +230,7 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
         .apps
         .iter()
         .filter_map(|a| {
-            let m = catalog::get(&a.id)?;
+            let m = serve(paths, &a.id)?;
             let containers = ps.as_ref().map(|p| p.get(&a.id).cloned().unwrap_or_default());
             // A user-stopped app has no containers (`stop`), which would otherwise read as missing.
             let status = match containers.as_deref() {
@@ -240,7 +241,7 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
             Some(AppInfo {
                 id: a.id.clone(),
                 name: a.name.clone(),
-                url: url(m, &a.name, ports),
+                url: ports.url(m.https, &a.name),
                 local_url: format!("http://127.0.0.1:{}", m.port),
                 https: m.https,
                 port: m.port,
@@ -379,7 +380,7 @@ fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opt
     let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
     let mode = if up { "up" } else { "render" };
-    let args = [&m.id, port.as_str(), &m.health_path, &b64(m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&mounts), &b64(hook), mode];
+    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&mounts), &b64(hook), mode];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
     crate::log(paths, &format!("install {} as {name}: {}", m.id, redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
@@ -396,8 +397,7 @@ fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opt
 /// serves on now, so the settings that embed the app's own address follow this PC. With `up` it is
 /// started with the install's health checks and the `post_rename` hook, which points settings the
 /// app stored itself (Nextcloud's trusted domain) at `name`; without, only the files are written.
-pub(crate) fn render_restored(paths: &Paths, id: &str, name: &str, claimed: bool, up: bool) -> Result<(), String> {
-    let m = manifest(id)?;
+pub(crate) fn render_restored(paths: &Paths, m: &Manifest, name: &str, claimed: bool, up: bool) -> Result<(), String> {
     run_install(paths, m, name, claimed, m.post_rename.as_deref(), render_ports(paths)?, up)
 }
 
@@ -434,14 +434,84 @@ fn manifest(id: &str) -> Result<&'static Manifest, String> {
     catalog::get(id).ok_or_else(|| "unknown_app".into())
 }
 
+/// The definition an installed app is rendered from: its install record, or the catalog's entry
+/// when it has no record. A newer or unreadable record is never replaced by the catalog's entry.
+///
+/// An installed app without a record (a repair or web-port re-render that runs before the start's
+/// `records::backfill_all` reached it) is first frozen from the compose file it runs, so it is
+/// never re-rendered from a newer catalog entry; the catalog's entry only when that read fails.
+pub fn definition(paths: &Paths, id: &str) -> Result<Manifest, String> {
+    definition_with(paths, id, &|i| records::read_installed_compose(paths, i))
+}
+
+/// `definition` with the reader of the installed compose file passed in, so it is tested without a distro.
+fn definition_with(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<String, String>) -> Result<Manifest, String> {
+    match records::load(paths, id)? {
+        Loaded::Known(r) => Ok(r.definition),
+        Loaded::Newer { .. } => Err("record_newer".into()),
+        Loaded::Missing => match backfill_now(paths, id, read_compose)? {
+            Some(m) => Ok(m),
+            None => manifest(id).cloned(),
+        },
+    }
+}
+
+/// The record of an installed app without one, made now from its compose file (`records::backfill`).
+/// `None` when the app is not installed, the read fails or the catalog lacks the app.
+fn backfill_now(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<String, String>) -> Result<Option<Manifest>, String> {
+    if !State::try_load(paths).is_ok_and(|s| s.apps.iter().any(|a| a.id == id)) {
+        return Ok(None);
+    }
+    let compose = match read_compose(id) {
+        Ok(c) if !c.trim().is_empty() => c,
+        Ok(_) => {
+            crate::log(paths, &format!("record backfill {id}: read failed: empty compose; using the catalog's entry"));
+            return Ok(None);
+        }
+        Err(e) => {
+            crate::log(paths, &format!("record backfill {id}: read failed: {e}; using the catalog's entry"));
+            return Ok(None);
+        }
+    };
+    let Some(rec) = records::backfill(catalog::get(id), &compose) else { return Ok(None) };
+    match records::save_new(paths, &rec) {
+        Ok(true) => {
+            crate::log(paths, &format!("record backfill {id}: record written {}", rec.revision.map_or("unknown".to_string(), |n| format!("revision {n}"))));
+            Ok(Some(rec.definition))
+        }
+        // Written meanwhile (the start's backfill): that one counts.
+        Ok(false) => match records::load(paths, id)? {
+            Loaded::Known(r) => Ok(Some(r.definition)),
+            Loaded::Newer { .. } => Err("record_newer".into()),
+            Loaded::Missing => Ok(Some(rec.definition)),
+        },
+        Err(e) => {
+            crate::log(paths, &format!("record backfill {id}: save failed: {e}"));
+            Ok(Some(rec.definition))
+        }
+    }
+}
+
+/// What routing and health checks need of an installed app. A newer record still serves; a missing
+/// or unreadable one falls back to the catalog's entry (`None` when the catalog lacks it too).
+pub fn serve(paths: &Paths, id: &str) -> Option<Serve> {
+    match records::load(paths, id) {
+        Ok(Loaded::Known(r)) => Some(Serve::from(&r.definition)),
+        Ok(Loaded::Newer { serve, .. }) => Some(serve),
+        Ok(Loaded::Missing) | Err(_) => catalog::get(id).map(Serve::from),
+    }
+}
+
 fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
     State::try_load(paths)?.apps.into_iter().find(|a| a.id == id).ok_or_else(|| "not_installed".into())
 }
 
 /// Installs an app, or re-renders and restarts an installed one under its current name (repair).
 pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
-    let m = manifest(id)?;
     let state = State::try_load(paths)?;
+    // A repair renders from the install record; a new install from the catalog.
+    let m = if state.apps.iter().any(|a| a.id == id) { definition(paths, id)? } else { manifest(id)?.clone() };
+    let m = &m;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
         None => {
@@ -450,7 +520,15 @@ pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
         }
     };
     let repair = reservation.is_none();
-    if let Err(e) = run_install(paths, m, &name, claimed, None, render_ports(paths)?, true) {
+    let rendered = run_install(paths, m, &name, claimed, None, render_ports(paths)?, true).and_then(|()| {
+        // Freeze the definition once the app is up, before it is listed as installed.
+        if repair {
+            Ok(())
+        } else {
+            records::save(paths, &records::from_catalog(m))
+        }
+    });
+    if let Err(e) = rendered {
         if !repair {
             // The containers may already run, holding the port and RAM, while the panel shows the app
             // as not installed. Stop them; the data stays, so a retry reuses its secrets.
@@ -493,7 +571,9 @@ pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
 /// Removes the app's containers; `delete_data` also deletes its data in the distro. Windows folders
 /// (media, photos) are never deleted.
 pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> {
-    manifest(id)?;
+    if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
+        return Err("unknown_app".into());
+    }
     let mode = if delete_data { "--delete-data" } else { "keep" };
     let out = shell::distro_script(&paths.distro, REMOVE_SH, &[id, mode]);
     crate::log(paths, &format!("remove {id} ({mode}): {}", redacted(paths, &tail(&out.text, 2))));
@@ -504,13 +584,18 @@ pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> 
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
     })?;
+    // The containers and the state are gone: a record file that cannot be deleted is only logged,
+    // so the app does not stay half removed in the panel's eyes.
+    if let Err(e) = records::remove(paths, id) {
+        crate::log(paths, &format!("remove {id}: the install record was not deleted: {e}"));
+    }
     Ok(())
 }
 
 /// Renames an installed app: local checks, LAN conflict check, then re-renders its env (and runs the
 /// manifest's `post_rename` hook). On failure the old name is rendered back.
 pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
-    let m = manifest(id)?;
+    let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     validate_name(&State::try_load(paths)?, id, new_name)?;
     if app.name == new_name {
@@ -552,7 +637,7 @@ pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
 /// A web-port switch during the render (which can take minutes) re-renders only claimed apps, so it
 /// skips this one; the claim then renders it again for the ports Caddy serves on by now.
 pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
-    let m = manifest(id)?;
+    let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     // The first render runs no hook; a follow-up for new ports is a re-render like a port switch's.
     claim_with(paths, id, &|ports, again| run_install(paths, m, &app.name, true, if again { m.post_rename.as_deref() } else { None }, ports, true))
@@ -600,14 +685,45 @@ fn claim_follow_up_failed(paths: &Paths, id: &str, rendered_for: WebPorts, e: &s
 /// recorded only once every app succeeded, so a failure is retried as a whole. Unclaimed apps are
 /// left alone; `claim` renders them for the ports of that moment. `on_app` hears each app's result.
 pub fn rerender_for_ports(paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)) -> Result<(), String> {
+    rerender_for_ports_with(
+        paths,
+        ports,
+        on_app,
+        &|i| records::read_installed_compose(paths, i),
+        &|m, a, ports| run_install(paths, m, &a.name, true, m.post_rename.as_deref(), ports, !a.stopped),
+    )
+}
+
+/// `rerender_for_ports` with the reader of an installed compose file and the render of one app passed
+/// in, so it is tested without a distro.
+fn rerender_for_ports_with(
+    paths: &Paths,
+    ports: WebPorts,
+    on_app: &dyn Fn(&str, &Result<(), String>),
+    read_compose: &dyn Fn(&str) -> Result<String, String>,
+    render: &dyn Fn(&Manifest, &InstalledApp, WebPorts) -> Result<(), String>,
+) -> Result<(), String> {
     let state = State::try_load(paths)?;
     if state.rendered_ports == ports {
         return Ok(());
     }
     let mut failed = vec![];
     for a in state.apps.iter().filter(|a| a.claimed) {
-        let Some(m) = catalog::get(&a.id) else { continue };
-        let result = run_install(paths, m, &a.name, true, m.post_rename.as_deref(), ports, !a.stopped);
+        let m = match definition_with(paths, &a.id, read_compose) {
+            Ok(m) => m,
+            // A record that cannot be read may be a passing fault: the supervisor retries it.
+            Err(e) if e == "record_unreadable" => {
+                crate::log(paths, &format!("re-render of {} failed: {e}", a.id));
+                failed.push(format!("re-render of {} failed: {e}", a.id));
+                continue;
+            }
+            // A newer record is left to a newer Konak; there is nothing to retry.
+            Err(e) => {
+                crate::log(paths, &format!("re-render of {} skipped: {e}", a.id));
+                continue;
+            }
+        };
+        let result = render(&m, a, ports);
         on_app(&a.id, &result);
         if let Err(e) = result {
             failed.push(e);
@@ -727,6 +843,75 @@ mod tests {
         let mut s = State::default();
         s.apps = apps.iter().map(|(id, name)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 0, claimed: true, stopped: false }).collect();
         s
+    }
+
+    fn write_record(paths: &Paths, id: &str, json: &str) {
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(paths.records_dir().join(format!("{id}.json")), json).unwrap();
+    }
+
+    fn write_newer_record(paths: &Paths, id: &str) {
+        let json = format!(r#"{{"format":{},"definition":{{"port":17150,"health_path":"/h"}}}}"#, records::FORMAT + 1);
+        write_record(paths, id, &json);
+    }
+
+    #[test]
+    fn definition_prefers_the_record() {
+        let paths = crate::settings::tests::temp_paths("def-record");
+        let mut rec = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        rec.definition.compose = "services: {frozen: {}}".into();
+        crate::records::save(&paths, &rec).unwrap();
+        assert_eq!(definition(&paths, "jellyfin").unwrap().compose, "services: {frozen: {}}");
+    }
+
+    #[test]
+    fn definition_without_record_is_the_catalog() {
+        let paths = crate::settings::tests::temp_paths("def-catalog");
+        assert_eq!(definition(&paths, "jellyfin").unwrap(), catalog::get("jellyfin").unwrap().clone());
+        assert_eq!(definition(&paths, "no-such-app"), Err("unknown_app".to_string()));
+    }
+
+    #[test]
+    fn definition_of_an_installed_app_without_record_freezes_the_compose_it_runs() {
+        let paths = crate::settings::tests::temp_paths("def-backfill");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let installed = "services: {installed: {}}\n".to_string();
+        let def = definition_with(&paths, "jellyfin", &|_| Ok(installed.clone()));
+        let rec = crate::records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(def.map(|m| m.compose), Ok(installed.clone()));
+        let Ok(Loaded::Known(rec)) = rec else { panic!("no record: {rec:?}") };
+        assert_eq!((rec.revision, rec.definition.compose), (None, installed));
+    }
+
+    #[test]
+    fn definition_of_an_installed_app_falls_back_to_the_catalog_when_the_read_fails() {
+        let paths = crate::settings::tests::temp_paths("def-backfill-fail");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let def = definition_with(&paths, "jellyfin", &|_| Err("distro down".into()));
+        let rec = crate::records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(def, Ok(catalog::get("jellyfin").unwrap().clone()));
+        assert_eq!(rec, Ok(Loaded::Missing));
+    }
+
+    #[test]
+    fn definition_refuses_newer_and_unreadable() {
+        let paths = crate::settings::tests::temp_paths("def-refuse");
+        write_newer_record(&paths, "jellyfin");
+        write_record(&paths, "forgejo", "{oops");
+        assert_eq!(definition(&paths, "jellyfin"), Err("record_newer".to_string()));
+        assert_eq!(definition(&paths, "forgejo"), Err("record_unreadable".to_string()));
+    }
+
+    #[test]
+    fn serve_survives_newer_and_unreadable() {
+        let paths = crate::settings::tests::temp_paths("serve-survive");
+        write_newer_record(&paths, "jellyfin");
+        write_record(&paths, "forgejo", "{oops");
+        assert_eq!(serve(&paths, "jellyfin").unwrap().port, 17150);
+        assert_eq!(serve(&paths, "forgejo").unwrap().port, catalog::get("forgejo").unwrap().port);
+        assert_eq!(serve(&paths, "no-such-app"), None);
     }
 
     #[test]
@@ -1057,6 +1242,9 @@ time="2026-11-24" level=warning msg="something""#;
     fn rerender_for_ports_is_a_no_op_when_already_rendered_and_records_only_on_success() {
         let home = std::env::temp_dir().join(format!("konak-rerender-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let read = |_: &str| -> Result<String, String> { Err("no distro in a unit test".into()) };
+        let render = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Err("render failed".into()) };
+        let rerender_for_ports = |paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)| rerender_for_ports_with(paths, ports, on_app, &read, &render);
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false });
         s.save(&paths);
@@ -1084,6 +1272,61 @@ time="2026-11-24" level=warning msg="something""#;
     }
 
     #[test]
+    fn rerender_for_ports_counts_an_unreadable_record_as_a_failure_and_skips_a_newer_one() {
+        let ok = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Ok(()) };
+        let read = |_: &str| -> Result<String, String> { Err("no distro in a unit test".into()) };
+        let none = |_: &str, _: &Result<(), String>| {};
+        let setup = |name: &str, record: Option<&str>| {
+            let paths = crate::settings::tests::temp_paths(name);
+            state_with(&[("forgejo", "git")]).save(&paths);
+            match record {
+                Some("newer") => write_newer_record(&paths, "forgejo"),
+                Some(raw) => write_record(&paths, "forgejo", raw),
+                None => {}
+            }
+            paths
+        };
+        let paths = setup("rerender-unreadable", Some("{oops"));
+        let before = State::load(&paths).rendered_ports;
+        let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
+        let res = rerender_for_ports_with(&paths, target, &none, &read, &ok);
+        assert!(res.as_ref().is_err_and(|e| e.contains("record_unreadable")), "{res:?}");
+        assert_eq!(State::load(&paths).rendered_ports, before, "retried by the supervisor");
+        assert_eq!(crate::records::load(&paths, "forgejo"), Err("record_unreadable".to_string()));
+
+        let paths = setup("rerender-newer", Some("newer"));
+        let before = State::load(&paths).rendered_ports;
+        let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
+        assert_eq!(rerender_for_ports_with(&paths, target, &none, &read, &ok), Ok(()));
+        assert_eq!(State::load(&paths).rendered_ports, target, "a newer record is a logged skip");
+    }
+
+    #[test]
+    fn backfill_now_uses_a_record_that_appeared_meanwhile() {
+        let paths = crate::settings::tests::temp_paths("backfill-race");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let mut other = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        other.definition.compose = "services: {written-meanwhile: {}}".into();
+        // The reader plays the other thread: its record lands before this one's save_new.
+        let known = {
+            let read = |_: &str| -> Result<String, String> {
+                crate::records::save(&paths, &other).unwrap();
+                Ok("services: {mine: {}}\n".to_string())
+            };
+            backfill_now(&paths, "jellyfin", &read)
+        };
+        assert_eq!(known.map(|m| m.map(|m| m.compose)), Ok(Some("services: {written-meanwhile: {}}".to_string())));
+
+        let paths = crate::settings::tests::temp_paths("backfill-race-newer");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let read = |_: &str| -> Result<String, String> {
+            write_newer_record(&paths, "jellyfin");
+            Ok("services: {mine: {}}\n".to_string())
+        };
+        assert_eq!(backfill_now(&paths, "jellyfin", &read).map(|m| m.map(|m| m.id)), Err("record_newer".to_string()));
+    }
+
+    #[test]
     fn apps_trust_only_the_proxy_net() {
         let env = |id: &str| env_lines(catalog::get(id).unwrap(), id, true, WebPorts::STANDARD);
         assert!(env("nextcloud").lines().any(|l| l == "TRUSTED_PROXIES=10.234.0.0/16"));
@@ -1091,7 +1334,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(env("immich").lines().any(|l| l == "IMMICH_TRUSTED_PROXIES=10.234.0.0/16"));
         // The trusted range is the subnet pool engine.sh gives Konak's Podman.
         assert!(include_str!("../scripts/engine.sh").contains(&format!("{{\"base\" = \"{PROXY_NET}\", \"size\" = 24}}")));
-        let compose = |id: &str| catalog::get(id).unwrap().compose;
+        let compose = |id: &str| catalog::get(id).unwrap().compose.as_str();
         assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=${KONAK_PROXY_NET}"));
         assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_LIMIT=1"));
         assert!(compose("vaultwarden").contains("IP_HEADER: X-Forwarded-For"));

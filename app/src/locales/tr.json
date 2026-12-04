@@ -57,6 +57,8 @@
     "name_reserved": "Bu ad Konak ana sayfasına ayrılmıştır.",
     "name_in_use": "Bu adı başka bir uygulama kullanıyor.",
     "name_taken_on_lan": "Ağınızdaki başka bir cihaz bu adı kullanıyor.",
+    "record_newer": "Bu uygulama Konak'ın daha yeni bir sürümüyle kurulmuş. Ayarlarını değiştirmek için Konak'ı güncelleyin.",
+    "record_unreadable": "Konak bu uygulamanın kurulum kaydını okuyamıyor. Uygulama çalışmaya devam ediyor; ayrıntılar günlükte.",
     "no_lan_ip": "Bu bilgisayar bir ağa bağlı değil.",
     "busy": "Bu uygulamada başka bir işlem sürüyor. Bittiğinde tekrar deneyin.",
     "unknown_app": "Bu uygulama katalogda yok.",
@@ -109,7 +111,8 @@
     "backup_cancelled": "Yedekleme iptal edildi. Dosya tutulmadı.",
     "backup_not_running": "Çalışan bir yedekleme yok.",
     "restore_app_data_left": "Bu uygulamanın önceki bir kopyasının verileri hâlâ bu bilgisayarda. Üzerine geri yüklemek için yukarıda adının geçtiği kutuyu işaretleyip geri yüklemeyi yeniden başlatın; o veriler o zaman silinir.",
-    "restore_app_newer": "Bu yedek, uygulamanın bu Konak'takinden daha yeni bir sürümüyle alınmış. Konak'ı güncelleyin, sonra geri yükleyin."
+    "restore_app_newer": "Bu yedek, uygulamanın bu Konak'takinden daha yeni bir sürümüyle alınmış. Konak'ı güncelleyin, sonra geri yükleyin.",
+    "restore_record_newer": "Bu yedek Konak'ın daha yeni bir sürümüyle alınmış. Bu uygulamayı geri yüklemek için Konak'ı güncelleyin."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -613,7 +616,8 @@
         "restore_settings_kept": "Bu bilgisayardaki ayarlarınız korundu; yedekteki ayarlar uygulanmadı.",
         "restore_volume_ignored": "Yedekte, uygulamanın bu sürümünün kullanmadığı veriler vardı; bunlar dışarıda bırakıldı.",
         "restore_app_older": "Bir uygulama, daha eski bir veritabanı sürümüyle alınmış bir yedekten geri yüklendi. Başlamazsa, yedeği alan Konak sürümüyle geri yükleyin.",
-        "restore_volume_missing": "Yedekte, uygulamanın bu sürümünün eklediği bir bölümün verisi yok; o bölüm buradaki verisini korur, yoksa boş başlar."
+        "restore_volume_missing": "Yedekte, uygulamanın bu sürümünün eklediği bir bölümün verisi yok; o bölüm buradaki verisini korur, yoksa boş başlar.",
+        "restore_definition_from_catalog": "Yedek başka bir Konak'tan geldiği için uygulama ayarları kullanılmadı; uygulama bu Konak'ın kataloğundan kuruldu."
       },
       "log_saved": "Uygulamanın kaydı şuraya kaydedildi:",
       "password_needed": "Bu yedeğin alındığı parolayı girin.",

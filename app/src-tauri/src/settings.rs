@@ -183,7 +183,7 @@ pub fn check_location(paths: &Paths, location: &str) -> Result<(), String> {
 
 /// Validation of what the panel sends. Each error is a locale key under `errors.`.
 pub fn validate(paths: &Paths, s: &Settings) -> Result<(), String> {
-    validate_fields(s)?;
+    validate_fields(paths, s)?;
     if let Some(loc) = &s.backup.location {
         check_location(paths, loc)?;
     }
@@ -191,7 +191,7 @@ pub fn validate(paths: &Paths, s: &Settings) -> Result<(), String> {
 }
 
 /// `validate` without the location check.
-fn validate_fields(s: &Settings) -> Result<(), String> {
+fn validate_fields(paths: &Paths, s: &Settings) -> Result<(), String> {
     if !["system", "tr", "en"].contains(&s.language.as_str()) {
         return Err("settings_language".into());
     }
@@ -208,7 +208,9 @@ fn validate_fields(s: &Settings) -> Result<(), String> {
     if !(1..=MAX_KEEP).contains(&b.keep) {
         return Err("settings_keep".into());
     }
-    if b.include.apps.iter().any(|id| crate::catalog::get(id).is_none()) {
+    // An app the catalog no longer has is still backed up while it is installed (its record serves it).
+    let installed = |id: &str| crate::installer::State::try_load(paths).is_ok_and(|st| st.apps.iter().any(|a| a.id == id)) && crate::apps::serve(paths, id).is_some();
+    if b.include.apps.iter().any(|id| crate::catalog::get(id).is_none() && !installed(id)) {
         return Err("settings_unknown_app".into());
     }
     Ok(())
@@ -227,7 +229,7 @@ pub fn save(paths: &Paths, new: &Settings) -> Result<Settings, String> {
     new.backup.location = new.backup.location.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
     new.backup.include.apps.sort();
     new.backup.include.apps.dedup();
-    validate_fields(&new)?;
+    validate_fields(paths, &new)?;
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let old = load(paths);
     if let Some(loc) = new.backup.location.as_deref().filter(|l| old.backup.location.as_deref() != Some(*l)) {
@@ -438,6 +440,27 @@ pub(crate) mod tests {
         // password_set from the panel is ignored.
         let sent: Settings = serde_json::from_str(r#"{"backup":{"password_set":true}}"#).unwrap();
         assert!(!sent.backup.password_set);
+    }
+
+    #[test]
+    fn an_installed_app_the_catalog_lacks_can_be_in_the_backup_choice() {
+        let paths = temp_paths("validate-installed");
+        let mut rec = crate::records::from_catalog(&crate::catalog::all()[0]);
+        rec.definition.id = "gone-app".into();
+        crate::records::save(&paths, &rec).unwrap();
+        let mut s = Settings::default();
+        s.backup.include.apps = vec!["gone-app".into()];
+        let not_installed = validate(&paths, &s).err();
+        let mut st = crate::installer::State::default();
+        st.apps = vec![serde_json::from_value(serde_json::json!({"id": "gone-app", "name": "gone", "installed_unix": 1})).unwrap()];
+        st.save(&paths);
+        let installed = validate(&paths, &s).err();
+        s.backup.include.apps = vec!["gone-app".into(), "nosuch".into()];
+        let unknown = validate(&paths, &s).err();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(not_installed.as_deref(), Some("settings_unknown_app"));
+        assert_eq!(installed, None);
+        assert_eq!(unknown.as_deref(), Some("settings_unknown_app"));
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod installer;
 pub mod mcp;
 pub mod paths;
 pub mod pipe;
+pub mod records;
 pub mod redact;
 pub mod restore;
 pub mod services;
@@ -445,7 +446,10 @@ async fn app_stats(app: AppHandle) -> Result<Vec<apps::AppStats>, String> {
 
 #[tauri::command]
 fn install_app(app: AppHandle, id: String) -> Result<(), String> {
-    catalog::get(&id).ok_or("unknown_app")?;
+    // A repair of an installed app works from its install record, so the catalog need not have it.
+    if catalog::get(&id).is_none() && !State::load(&app.state::<Konak>().paths).apps.iter().any(|a| a.id == id) {
+        return Err("unknown_app".into());
+    }
     let id2 = id.clone();
     spawn_op(app, id, "install", move |p| apps::install(p, &id2).map(|_| ()))
 }
@@ -1073,6 +1077,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 restore::recover(&paths, &restore::DistroTarget(&paths));
             },
         );
+        // Apps installed before install records existed get one from the compose file they run.
+        records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "done", error: None });

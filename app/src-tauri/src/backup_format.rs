@@ -80,10 +80,16 @@ pub struct AppManifest {
     pub size_bytes: u64,
     #[serde(default)]
     pub volumes: Vec<VolumeManifest>,
-    /// The catalog's image references the app ran with (`compose_images`), so a restore can tell
+    /// The image references of the app's definition (its record's compose, else the catalog's) at
+    /// backup time (`compose_images`), so a restore can tell
     /// data from newer or much older images. Empty in files made before it was recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// The app's frozen install record, as the app was installed. A `Value` so a record of a newer
+    /// format never stops this Konak from reading the manifest; a restore decides what it can use.
+    /// `None` in files made before records, or when the app's record could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<serde_json::Value>,
 }
 
 /// The `image:` references of a compose file, in order.
@@ -528,6 +534,7 @@ pub(crate) mod tests {
                 size_bytes: 10,
                 volumes: vec![VolumeManifest { name: "db".into(), podman_name: "nextcloud_db".into() }],
                 images: vec![],
+                record: None,
             }],
             photos_bytes: Some(3),
             media_bytes: None,

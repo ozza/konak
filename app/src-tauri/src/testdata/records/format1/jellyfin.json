@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "revision": null,
+  "definition": {
+    "id": "jellyfin",
+    "default_name": "jellyfin",
+    "revision": 1,
+    "port": 17101,
+    "https": false,
+    "claim_at_install": false,
+    "health_path": "/health",
+    "secrets": [],
+    "mounts": {
+      "MEDIA_DIR": "media"
+    },
+    "min_ram_mb": 2048,
+    "env": {},
+    "compose": "# From the Jellyfin docs compose example; image pinned by digest. Konak fills KONAK_PORT and\n# MEDIA_DIR in .env and binds the port to 127.0.0.1 so the LAN reaches Jellyfin only through Caddy.\nservices:\n  jellyfin:\n    image: docker.io/jellyfin/jellyfin@sha256:7da5184caa38c553f219f6772476540081f392a68049e2b68c923f6daf877f8e\n    container_name: jellyfin\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:8096/tcp\n    volumes:\n      - ./config:/config\n      - ./cache:/cache\n      - type: bind\n        source: ${MEDIA_DIR}\n        target: /media\n    restart: unless-stopped\n"
+  }
+}

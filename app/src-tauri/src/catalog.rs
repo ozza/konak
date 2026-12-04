@@ -26,11 +26,13 @@ pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 /// Windows folders an app may mount. Keys are what manifests write in `mounts`.
 pub const MOUNT_KINDS: [&str; 2] = ["media", "photos"];
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
     pub default_name: String,
+    /// Bumped whenever this definition changes in a way an installed app must be able to tell.
+    pub revision: u32,
     pub port: u16,
     #[serde(default)]
     pub https: bool,
@@ -57,8 +59,9 @@ pub struct Manifest {
     /// Bash run in the app directory (with `.env` loaded) after a rename has recreated the containers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_rename: Option<String>,
-    #[serde(skip)]
-    pub compose: &'static str,
+    /// Comes from `compose.yml`, never from `app.json`; serialized so an install record can keep it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub compose: String,
 }
 
 /// `.local` name rule, also used for app ids: a DNS label in lower case.
@@ -73,12 +76,27 @@ fn valid_env_name(s: &str) -> bool {
     !b.is_empty() && b[0].is_ascii_uppercase() && b.iter().all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
-pub fn parse(id: &str, json: &str, compose: &'static str) -> Result<Manifest, String> {
+pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
     let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
-    m.compose = compose;
     let err = |msg: &str| Err(format!("{id}: {msg}"));
-    if m.id != id || !valid_label(&m.id) {
-        return err("id must match its folder and be a DNS label");
+    if !m.compose.is_empty() {
+        return err("compose comes from compose.yml, not app.json");
+    }
+    m.compose = compose.to_string();
+    if m.id != id {
+        return err("id must match its folder");
+    }
+    validate(&m).map_err(|e| format!("{id}: {e}"))?;
+    Ok(m)
+}
+
+/// Everything a definition must satisfy, whether it comes from the embedded catalog or from a
+/// backup's record: ids and names that are safe in paths and scripts, ports, env names, images
+/// pinned by digest, the app port on 127.0.0.1.
+pub fn validate(m: &Manifest) -> Result<(), String> {
+    let err = |msg: &str| Err(msg.to_string());
+    if !valid_label(&m.id) {
+        return err("id must be a DNS label");
     }
     if !valid_label(&m.default_name) || m.default_name == "konak" {
         return err("default_name must be a DNS label other than konak");
@@ -109,7 +127,7 @@ pub fn parse(id: &str, json: &str, compose: &'static str) -> Result<Manifest, St
     if m.env.values().chain(m.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
-    for line in compose.lines().map(str::trim) {
+    for line in m.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
             if !image.contains("@sha256:") {
                 return err(&format!("image not pinned by digest: {}", image.trim()));
@@ -119,7 +137,7 @@ pub fn parse(id: &str, json: &str, compose: &'static str) -> Result<Manifest, St
             return err("the app port must bind 127.0.0.1");
         }
     }
-    Ok(m)
+    Ok(())
 }
 
 pub fn all() -> &'static [Manifest] {
@@ -173,7 +191,7 @@ impl Manifest {
 mod tests {
     use super::*;
 
-    const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"health_path":"/","min_ram_mb":256,
+    const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,
         "secrets":["DB_PASSWORD"],"mounts":{"MEDIA_DIR":"media"},"env":{"URL":"${KONAK_URL}"}}"#;
     const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:abc\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
 
@@ -182,6 +200,49 @@ mod tests {
         let skipping: Vec<&str> = all().iter().filter(|m| m.claim_at_install).map(|m| m.id.as_str()).collect();
         // Nextcloud, Forgejo, Jellyfin and Immich give the first visitor the admin account.
         assert_eq!(skipping, ["vaultwarden"]);
+    }
+
+    #[test]
+    fn every_app_has_a_revision() {
+        for m in all() {
+            assert!(m.revision >= 1, "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn app_json_may_not_carry_compose() {
+        let json = GOOD.replace(r#""min_ram_mb""#, r#""compose":"services: {}","min_ram_mb""#);
+        let e = parse("demo", &json, COMPOSE).unwrap_err();
+        assert!(e.contains("compose comes from compose.yml"), "{e}");
+    }
+
+    #[test]
+    fn validate_is_what_parse_checks_after_reading() {
+        let ok = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!(validate(&ok), Ok(()));
+        let bad = |f: &dyn Fn(&mut Manifest)| {
+            let mut m = ok.clone();
+            f(&mut m);
+            validate(&m).unwrap_err()
+        };
+        assert!(bad(&|m| m.id = "../x".into()).contains("DNS label"));
+        assert!(bad(&|m| m.default_name = "a/b".into()).contains("default_name"));
+        assert!(bad(&|m| m.port = 80).contains("17100-17199"));
+        assert!(bad(&|m| m.compose = m.compose.replace("@sha256:", "@x:")).contains("not pinned"));
+        assert!(bad(&|m| m.env.insert("A".into(), "x
+y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
+        assert!(bad(&|m| m.compose.push_str("    ports: [\"${KONAK_PORT}:80\"]
+")).contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn manifest_round_trips_with_compose() {
+        for m in all() {
+            let back: Manifest = serde_json::from_str(&serde_json::to_string(m).unwrap()).unwrap();
+            assert_eq!(&back, m);
+            assert_eq!(back.compose, get(&m.id).unwrap().compose);
+            assert!(!back.compose.is_empty());
+        }
     }
 
     #[test]
