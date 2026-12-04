@@ -353,6 +353,8 @@ pub mod dpapi {
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
     const ENTROPY: &[u8] = b"konak-backup-password-v1";
+    /// The install key's own entropy, so a key blob never unprotects as the backup password or back.
+    pub const KEY_ENTROPY: &[u8] = b"konak-install-key-v1";
 
     fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
         CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
@@ -371,7 +373,12 @@ pub mod dpapi {
     }
 
     pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
-        let (input, entropy) = (blob(data), blob(ENTROPY));
+        protect_with(data, ENTROPY)
+    }
+
+    /// `protect` with another entropy value (`KEY_ENTROPY`).
+    pub fn protect_with(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+        let (input, entropy) = (blob(data), blob(entropy));
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
         // SAFETY: the input blobs point at live slices for the call; `out` receives a LocalAlloc buffer.
         let ok = unsafe { CryptProtectData(&input, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };
@@ -382,12 +389,12 @@ pub mod dpapi {
     }
 
     pub fn unprotect(data: &[u8]) -> Result<String, String> {
-        String::from_utf8(unprotect_bytes(data)?).map_err(|_| "not text".to_string())
+        String::from_utf8(unprotect_bytes(data, ENTROPY)?).map_err(|_| "not text".to_string())
     }
 
-    /// `unprotect` for binary secrets (a key); the caller wipes the bytes when done.
-    pub fn unprotect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
-        let (input, entropy) = (blob(data), blob(ENTROPY));
+    /// `unprotect` for binary secrets (a key) protected with `entropy`; the caller wipes the bytes when done.
+    pub fn unprotect_bytes(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+        let (input, entropy) = (blob(data), blob(entropy));
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
         // SAFETY: as in `protect`.
         let ok = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };

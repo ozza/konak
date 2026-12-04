@@ -1553,6 +1553,14 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     if format > u64::from(records::FORMAT) {
         return Err("restore_record_newer".into());
     }
+    // Made with a newer catalog than this Konak's: this Konak cannot tell what it runs, nor judge
+    // the record's definition (a newer revision may use what this Konak's checks refuse). Read
+    // before the record is decoded or validated.
+    if let (Some(r), Some(n)) = (value.get("revision").and_then(|r| r.as_u64()), newest) {
+        if r > u64::from(n.revision) {
+            return Err("restore_update_konak_first".into());
+        }
+    }
     // A record of an older backup (format 1) is converted like a local one.
     let rec: InstallRecord = records::decode(value.clone())
         .map_err(|e| if e.starts_with("unknown format") { damaged("has an unknown format") } else { damaged(&format!("cannot be read: {e}")) })?;
@@ -1561,12 +1569,6 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     }
     // The record comes from a file: it must pass what a catalog entry passes.
     catalog::validate(&rec.definition).map_err(|e| damaged(&format!("is not valid: {e}")))?;
-    // Made with a newer catalog than this Konak's: this Konak cannot tell what it runs.
-    if let (Some(r), Some(n)) = (rec.revision, newest) {
-        if r > n.revision {
-            return Err("restore_update_konak_first".into());
-        }
-    }
     if own {
         return Ok((rec.definition.clone(), rec, false));
     }
@@ -1597,13 +1599,10 @@ fn local_record_blocks(paths: &Paths, id: &str) -> Option<String> {
 }
 
 /// Whether the backup was made by this Konak install: its `own_proof` verifies with this PC's
-/// install key (`backup::proves_own`). The install id alone is not enough (it is copied with the
-/// Konak home), so backups made before proofs are not own.
+/// install key over its install id, time and apps' records (`backup::proves_own`). The install
+/// id alone is not enough (it is copied with the Konak home), so backups made before proofs are not own.
 fn own_backup(paths: &Paths, m: &Manifest) -> bool {
-    match (&m.install_id, &m.own_proof) {
-        (Some(id), Some(proof)) => crate::backup::proves_own(paths, id, m.created_unix, proof),
-        _ => false,
-    }
+    crate::backup::proves_own(paths, m)
 }
 
 /// Sets the app's volumes to those the definition's compose declares for it (less `SKIP_VOLUMES`),
@@ -1967,25 +1966,26 @@ mod tests {
 
     /// A backup made by this PC's Konak (its install id and its proof made with this PC's key).
     fn write_own_backup(paths: &Paths, path: &Path, apps: &[AppManifest]) {
-        let id = crate::backup::install_id(paths);
-        let proof = crate::backup::own_proof(paths, &id, 1);
-        write_backup_from(path, apps, None, &[], false, Some(id), proof);
+        write_backup_from(path, apps, None, &[], false, Some(crate::backup::install_id(paths)), Some(paths));
     }
 
     /// `install_id`: the Konak install that made the backup (`None`: unknown, never this PC's);
-    /// `own_proof`: its proof (`backup::own_proof`), for a backup made on this PC.
-    fn write_backup_from(path: &Path, apps: &[AppManifest], ca: Option<(&str, &str)>, photos: &[(&str, &[u8])], photos_first: bool, install_id: Option<String>, own_proof: Option<String>) {
-        let m = Manifest {
+    /// `proven_by`: the Konak home whose key signs the manifest (`backup::own_proof`), for a backup made on this PC.
+    fn write_backup_from(path: &Path, apps: &[AppManifest], ca: Option<(&str, &str)>, photos: &[(&str, &[u8])], photos_first: bool, install_id: Option<String>, proven_by: Option<&Paths>) {
+        let mut m = Manifest {
             format: fmt::FORMAT,
             konak_version: "0.1.0".into(),
             install_id,
-            own_proof,
+            own_proof: None,
             created_unix: 1,
             apps: apps.to_vec(),
             photos_bytes: (!photos.is_empty()).then_some(photos.iter().map(|p| p.1.len() as u64).sum()),
             media_bytes: None,
             konak_files: ca.iter().flat_map(|_| ["ca/root.crt".to_string(), "ca/root.key".to_string()]).chain(["state.json".into(), "settings.json".into()]).collect(),
         };
+        if let Some(p) = proven_by {
+            m.own_proof = crate::backup::own_proof(p, &m);
+        }
         let file = io::BufWriter::new(std::fs::File::create(path).unwrap());
         let mut w = fmt::Writer::new(file, &pw("the backup password"), &m, TEST_LOG_N).unwrap();
         let add_photos = |w: &mut fmt::Writer<io::BufWriter<std::fs::File>>| {
@@ -3124,26 +3124,67 @@ mod tests {
     fn own_proof_verifies_only_with_this_pcs_key() {
         let paths = crate::settings::tests::temp_paths("own-proof");
         let id = crate::backup::install_id(&paths);
-        let base = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: Some(id.clone()), own_proof: None, created_unix: 42, apps: vec![], photos_bytes: None, media_bytes: None, konak_files: vec![] };
-        let proof = crate::backup::own_proof(&paths, &id, 42);
+        let with_record = |id: &str| {
+            let mut a = app(id, id, false, &[]);
+            a.record = Some(serde_json::to_value(crate::records::from_catalog(catalog::get(id).unwrap())).unwrap());
+            a
+        };
+        let base = Manifest {
+            format: fmt::FORMAT,
+            konak_version: "0.1.0".into(),
+            install_id: Some(id.clone()),
+            own_proof: None,
+            created_unix: 42,
+            apps: vec![with_record("vaultwarden"), app("forgejo", "git", false, &[])],
+            photos_bytes: None,
+            media_bytes: None,
+            konak_files: vec![],
+        };
+        let proof = crate::backup::own_proof(&paths, &base);
         let key_file = paths.home.join("install-key.dpapi");
         let blob = std::fs::read(&key_file).ok();
-        let again = crate::backup::own_proof(&paths, &id, 42);
+        let again = crate::backup::own_proof(&paths, &base);
         let mine = Manifest { own_proof: proof.clone(), ..base.clone() };
+        // The genuine proof replayed onto altered manifests.
+        let mut altered_record = mine.clone();
+        altered_record.apps[0].record.as_mut().unwrap()["definition"]["post_rename"] = "touch /root/x".into();
+        let mut record_added = mine.clone();
+        record_added.apps[1] = with_record("forgejo");
+        let mut record_removed = mine.clone();
+        record_removed.apps[0].record = None;
+        let mut app_added = mine.clone();
+        app_added.apps.push(app("jellyfin", "media", false, &[]));
+        let mut app_removed = mine.clone();
+        app_removed.apps.pop();
+        let mut reordered = mine.clone();
+        reordered.apps.reverse();
         let cases = [
             ("this PC's proof", own_backup(&paths, &mine)),
             // A backup made before proofs: the install id alone no longer counts.
             ("same install id, no proof", own_backup(&paths, &base)),
             // Another PC that copied this install id, with a key of its own.
-            ("same install id, another key", own_backup(&paths, &Manifest { own_proof: Some(crate::backup::proof_with(&[7u8; 32], &id, 42)), ..base.clone() })),
+            ("same install id, another key", own_backup(&paths, &Manifest { own_proof: Some(crate::backup::proof_with(&[7u8; 32], &id, 42, &base.apps)), ..base.clone() })),
             ("another time", own_backup(&paths, &Manifest { created_unix: 43, ..mine.clone() })),
             ("another install id", own_backup(&paths, &Manifest { install_id: Some("0".repeat(32)), ..mine.clone() })),
             ("no install id", own_backup(&paths, &Manifest { install_id: None, ..mine.clone() })),
             ("not hex", own_backup(&paths, &Manifest { own_proof: Some("zz".into()), ..base.clone() })),
+            ("a record altered", own_backup(&paths, &altered_record)),
+            ("a record added", own_backup(&paths, &record_added)),
+            ("a record removed", own_backup(&paths, &record_removed)),
+            ("an app added", own_backup(&paths, &app_added)),
+            ("an app removed", own_backup(&paths, &app_removed)),
+            ("apps reordered", own_backup(&paths, &reordered)),
         ];
+        // Through the file: a proven backup read back is still own.
+        let file = paths.home.join("proven.konakbackup");
+        write_own_backup(&paths, &file, &[with_record("vaultwarden")]);
+        let read_back = fmt::open(&file, &pw("the backup password")).unwrap().manifest;
+        let read_back_own = own_backup(&paths, &read_back);
+        // The key's blob is not the backup password's: it does not unprotect with that entropy.
+        let password_entropy = blob.as_deref().map(crate::settings::dpapi::unprotect);
         // A key file that cannot be unprotected is kept as it is; nothing is own, no proof is made.
         std::fs::write(&key_file, b"not a DPAPI blob").unwrap();
-        let (broken_proof, broken_own) = (crate::backup::own_proof(&paths, &id, 42), own_backup(&paths, &mine));
+        let (broken_proof, broken_own) = (crate::backup::own_proof(&paths, &base), own_backup(&paths, &mine));
         let kept = std::fs::read(&key_file).unwrap();
         // No key file at all: verifying does not create one.
         std::fs::remove_file(&key_file).unwrap();
@@ -3155,9 +3196,23 @@ mod tests {
         assert_eq!(again.as_deref(), Some(proof.as_str()), "the key is made once and kept");
         let blob = blob.expect("the key file");
         assert!(blob.len() > 32, "DPAPI-protected, not the raw key");
-        assert_eq!(cases.iter().map(|(t, own)| (*t, *own)).filter(|(_, own)| *own).collect::<Vec<_>>(), [("this PC's proof", true)]);
+        assert!(password_entropy.is_some_and(|r| r.is_err()), "its own entropy");
+        assert_eq!(cases.iter().filter(|(_, own)| *own).map(|(t, _)| *t).collect::<Vec<_>>(), ["this PC's proof"]);
+        assert!(read_back_own, "own after the file round trip");
         assert_eq!((broken_proof, broken_own, kept.as_slice()), (None, false, &b"not a DPAPI blob"[..]));
         assert!(!without_key && !created);
+    }
+
+    #[test]
+    fn inspect_leaves_the_proof_out() {
+        let (paths, file) = setup("inspect-no-proof", &[]);
+        write_own_backup(&paths, &file, &[app("forgejo", "git-np", false, &[])]);
+        let proven = fmt::open(&file, &pw("the backup password")).unwrap().manifest.own_proof.is_some();
+        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(proven, "the file has a proof");
+        assert_eq!(inspected.manifest.own_proof, None);
+        assert!(serde_json::to_value(&inspected).unwrap().get("own_proof").is_none());
     }
 
     fn demo_catalog() -> catalog::Catalog {
@@ -3204,8 +3259,13 @@ mod tests {
         let defs = cat.definitions("demo");
         let mut rec = records::from_catalog(cat.get("demo").unwrap());
         rec.revision = Some(3);
+        // A definition this Konak's checks refuse (unpinned image, unknown port): still "update Konak first".
+        let mut odd = rec.clone();
+        odd.definition.port = 80;
+        odd.definition.compose = odd.definition.compose.replace("@sha256:", "@sha000:");
         for own in [false, true] {
             assert_eq!(restore_definition_with(&demo_app(&rec), own, &defs).unwrap_err(), "restore_update_konak_first", "own {own}");
+            assert_eq!(restore_definition_with(&demo_app(&odd), own, &defs).unwrap_err(), "restore_update_konak_first", "own {own}, not valid");
         }
         // Through a restore: that app fails before anything of it is touched; the others are restored.
         let (paths, file) = setup("record-above-newest", &[]);

@@ -20,7 +20,7 @@ use crate::shell;
 use age::secrecy::zeroize::Zeroize;
 use age::secrecy::{ExposeSecret, SecretBox, SecretString};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::io::{BufWriter, Write};
@@ -634,6 +634,8 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
         e.code.to_string()
     })?;
     let mut manifest = b.manifest.clone();
+    // The proof stays in the file: nothing shown to the panel or an agent needs it.
+    manifest.own_proof = None;
     // The manifest is written before the apps: one this PC left out of the file (busy, could not be
     // stopped) is in it too. The history knows which apps the file holds.
     let history = load_history(paths);
@@ -751,7 +753,7 @@ fn read_install_key(paths: &Paths) -> Result<Option<InstallKey>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read the key file: {e}")),
     };
-    let mut plain = settings::dpapi::unprotect_bytes(&blob).map_err(|e| format!("cannot unprotect the key file: {e}"))?;
+    let mut plain = settings::dpapi::unprotect_bytes(&blob, settings::dpapi::KEY_ENTROPY).map_err(|e| format!("cannot unprotect the key file: {e}"))?;
     let key = <[u8; 32]>::try_from(plain.as_slice()).ok().map(|k| SecretBox::new(Box::new(k)));
     plain.zeroize();
     key.map(Some).ok_or_else(|| "the key file does not hold a key".into())
@@ -777,7 +779,7 @@ fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
         return None;
     }
     let key = SecretBox::new(bytes);
-    let blob = match settings::dpapi::protect(key.expose_secret()) {
+    let blob = match settings::dpapi::protect_with(key.expose_secret(), settings::dpapi::KEY_ENTROPY) {
         Ok(b) => b,
         Err(e) => {
             key_problem(paths, &format!("cannot protect a new key ({e})"));
@@ -810,30 +812,42 @@ fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
 
 type HmacSha256 = Hmac<Sha256>;
 
-fn proof_mac(key: &[u8; 32], install_id: &str, created: u64) -> HmacSha256 {
+/// Hex SHA-256 of the canonical JSON of the manifest's ordered `[app id, record]` pairs (a missing
+/// record is `null`; the record as the file holds it), so the proof vouches for exactly the records
+/// a restore may run.
+fn apps_digest(apps: &[AppManifest]) -> String {
+    let pairs: Vec<(&str, &Option<serde_json::Value>)> = apps.iter().map(|a| (a.id.as_str(), &a.record)).collect();
+    let json = serde_json::to_vec(&pairs).expect("JSON values serialize");
+    Sha256::digest(&json).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn proof_mac(key: &[u8; 32], install_id: &str, created: u64, apps: &[AppManifest]) -> HmacSha256 {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC takes a key of any length");
-    mac.update(format!("{install_id}:{created}").as_bytes());
+    mac.update(format!("{install_id}:{created}:{}", apps_digest(apps)).as_bytes());
     mac
 }
 
-/// Hex HMAC-SHA256 over `install_id:created` with `key`.
-pub(crate) fn proof_with(key: &[u8; 32], install_id: &str, created: u64) -> String {
-    proof_mac(key, install_id, created).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+/// Hex HMAC-SHA256 with `key` over `install_id:created:<apps_digest>`.
+pub(crate) fn proof_with(key: &[u8; 32], install_id: &str, created: u64, apps: &[AppManifest]) -> String {
+    proof_mac(key, install_id, created, apps).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The manifest's `own_proof` for a backup this install writes (the key is made on first need);
-/// `None` when no key is available.
-pub fn own_proof(paths: &Paths, install_id: &str, created: u64) -> Option<String> {
+/// The `own_proof` of a manifest this install writes, over its install id, time and apps' records
+/// (the key is made on first need); `None` when no key is available or the manifest has no install id.
+pub fn own_proof(paths: &Paths, m: &Manifest) -> Option<String> {
+    let id = m.install_id.as_deref()?;
     let key = install_key(paths, true)?;
-    Some(proof_with(key.expose_secret(), install_id, created))
+    Some(proof_with(key.expose_secret(), id, m.created_unix, &m.apps))
 }
 
-/// Whether `proof` was made with this PC's key over `install_id:created` (constant-time compare).
-/// Without a key file none is made: nothing can be proven with a key made now.
-pub fn proves_own(paths: &Paths, install_id: &str, created: u64, proof: &str) -> bool {
+/// Whether the manifest's `own_proof` was made with this PC's key over its install id, time and
+/// apps' records (constant-time compare). Without a key file none is made: nothing can be proven
+/// with a key made now.
+pub fn proves_own(paths: &Paths, m: &Manifest) -> bool {
+    let (Some(id), Some(proof)) = (m.install_id.as_deref(), m.own_proof.as_deref()) else { return false };
     let Some(bytes) = unhex32(proof) else { return false };
     let Some(key) = install_key(paths, false) else { return false };
-    proof_mac(key.expose_secret(), install_id, created).verify_slice(&bytes).is_ok()
+    proof_mac(key.expose_secret(), id, m.created_unix, &m.apps).verify_slice(&bytes).is_ok()
 }
 
 fn unhex32(s: &str) -> Option<[u8; 32]> {
@@ -1281,12 +1295,11 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     let ca = [("ca/root.crt", paths.ca_cert()), ("ca/root.key", paths.ca_key())];
     let mut konak_files: Vec<String> = ca.iter().filter(|(_, p)| p.is_file()).map(|(n, _)| n.to_string()).collect();
     konak_files.extend(["state.json".to_string(), "settings.json".to_string()]);
-    let id = install_id(paths);
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         format: fmt::FORMAT,
         konak_version: env!("CARGO_PKG_VERSION").into(),
-        install_id: Some(id.clone()),
-        own_proof: own_proof(paths, &id, created),
+        install_id: Some(install_id(paths)),
+        own_proof: None,
         created_unix: created,
         apps: selected
             .iter()
@@ -1310,6 +1323,8 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
         media_bytes: media,
         konak_files,
     };
+    // Over the manifest as written: its install id, time and every app's record.
+    manifest.own_proof = own_proof(paths, &manifest);
     crate::log(paths, &format!("backup started: {} ({} apps, about {total} bytes)", partial.display(), manifest.apps.len()));
     let mut w = Writer::new(BufWriter::with_capacity(1 << 20, file), &pw, &manifest, log_n).map_err(|e| fail("prepare", write_error(e)))?;
 
@@ -1935,7 +1950,9 @@ pub(crate) mod tests {
         assert!(m.apps.is_empty() && m.media_bytes.is_none());
         let paths_in: Vec<&str> = sums.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths_in, ["manifest.json", "konak/state.json", "konak/settings.json", "photos/b.png", "photos/2026/a.jpg"]);
-        assert_eq!(inspected.manifest, m);
+        // The file is proven this PC's; inspect shows everything else of the manifest, not the proof.
+        assert!(m.own_proof.is_some());
+        assert_eq!(inspected.manifest, Manifest { own_proof: None, ..m.clone() });
         assert_eq!((inspected.ca_fingerprint, inspected.ca_valid), (None, false));
         assert_eq!(wrong.unwrap_err(), "backup_wrong_password");
         assert_eq!(listed.len(), 1);

@@ -529,18 +529,29 @@ fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifes
 
 /// Installs an app, or re-renders and restarts an installed one under its current name (repair).
 pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
+    install_with(paths, id, &|state, base| pick_name(paths, state, id, base), &|m, name, claimed, ports| run_install(paths, m, name, claimed, None, ports, true))
+}
+
+/// Picks and reserves a name from a base (`pick_name`, which asks the LAN).
+type PickName<'a> = dyn Fn(&State, &str) -> Result<(String, Reservation), String> + 'a;
+/// Renders and starts an app: definition, name, claimed, web ports (`run_install`).
+type Render<'a> = dyn Fn(&Manifest, &str, bool, WebPorts) -> Result<(), String> + 'a;
+
+/// `install` with the name pick (a LAN check) and the render passed in, so it is tested without a
+/// network or a distro.
+fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render) -> Result<InstalledApp, String> {
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id)?;
     let m = &m;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
         None => {
-            let (name, r) = pick_name(paths, &state, id, &m.default_name)?;
+            let (name, r) = pick(&state, &m.default_name)?;
             (name, false, Some(r))
         }
     };
     let repair = reservation.is_none();
-    let rendered = run_install(paths, m, &name, claimed, None, render_ports(paths)?, true).and_then(|()| {
+    let rendered = render(m, &name, claimed, render_ports(paths)?).and_then(|()| {
         // Freeze the definition once the app is up, before it is listed as installed.
         match &new_record {
             Some(rec) if !repair => records::save(paths, rec),
@@ -939,6 +950,32 @@ mod tests {
         assert_eq!(fresh, Ok((cat.clone(), Some(crate::records::from_catalog(cat)))));
         assert_eq!(newer, Err("record_newer".to_string()));
         assert_eq!(unreadable, Err("record_unreadable".to_string()));
+    }
+
+    #[test]
+    fn install_over_a_kept_record_does_not_save_it_again() {
+        let paths = crate::settings::tests::temp_paths("reinstall-not-resaved");
+        let mut st = state_with(&[]);
+        st.done = true;
+        st.save(&paths);
+        let mut kept = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        kept.definition.compose.push_str("\n# kept\n");
+        crate::records::save(&paths, &kept).unwrap();
+        let file = paths.records_dir().join("jellyfin.json");
+        let before = std::fs::read(&file).unwrap();
+        let rendered = std::cell::RefCell::new(vec![]);
+        let r = install_with(&paths, "jellyfin", &|_, base| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &|m, name, _, _| {
+            rendered.borrow_mut().push((m.compose.clone(), name.to_string()));
+            Ok(())
+        });
+        let after = std::fs::read(&file).unwrap();
+        let prev = paths.records_dir().join("jellyfin.json.prev").exists();
+        let listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(*rendered.borrow(), [(kept.definition.compose.clone(), "jellyfin".to_string())]);
+        assert_eq!(after, before, "the kept record is not written again");
+        assert!(!prev && listed);
     }
 
     #[test]
