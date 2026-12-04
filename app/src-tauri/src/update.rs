@@ -4,8 +4,9 @@
 //!
 //! Order of a run (one chain = one copy):
 //! 1. check: the request against `updates::path` (every breaking step accepted), the copy's key;
-//! 2. preflight: room for the copy on Windows and for the new images in the distro;
-//! 3. pull: every image of every definition in the chain, while the app keeps running;
+//! 2. preflight: room for the copy, for the restore of it a rollback needs, and for the new images;
+//! 3. pull: every image of every definition in the chain, while the app keeps running; then the
+//!    room is checked again with the images in;
 //! 4. the app's route is paused, the app stopped, and copied (`backup::write`, one app);
 //! 5. each step: rendered from its definition, started, health-checked and its migration probe
 //!    passed (app-install.sh, within `health_timeout_s`);

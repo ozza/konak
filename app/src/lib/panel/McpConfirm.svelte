@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appName, formatBytes } from "./api";
+  import { appName, formatBytes, releaseNotes, UNDO_DAYS } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
 
@@ -122,8 +122,10 @@
       <!-- Every step the update takes, each breaking and security one named in words. -->
       <ul class="space-y-1 text-sm">
         {#each update.steps as step (step.to)}
+          {@const notes = pending ? releaseNotes(pending.app, step.to) : null}
           <li>
             <span class="font-medium">{t("panel.mcp.update.step", { from: revision(step.from), to: String(step.to) })}</span>
+            <span class="block text-[13px] {notes ? '' : 'text-muted'}">{notes ?? t("panel.update.notes_none")}</span>
             {#if step.breaking}
               <span class="block text-error">⚠ {t("panel.mcp.update.breaking")}</span>
               <label class="mt-1 flex items-center gap-2">
@@ -140,6 +142,7 @@
           </li>
         {/each}
       </ul>
+      <p class="text-sm">{t("panel.update.dialog.undo", { days: UNDO_DAYS })}</p>
       <p class="text-sm text-muted">
         {t("panel.mcp.update.downtime", { minutes: String(Math.max(1, Math.ceil(update.downtime_s / 60))) })}
         {pending.disk_bytes === null ? t("panel.mcp.update.disk_unknown") : t("panel.mcp.update.disk", { size: formatBytes(pending.disk_bytes) })}

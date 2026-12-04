@@ -1220,12 +1220,17 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone(), guard));
             },
         );
+        // Under the run guard, so an update (or a restore) started in the first seconds never has
+        // its committed record overwritten by these. Without a recovery the guard is taken only
+        // now, and waited for when an operation already holds it.
+        let records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
         // Records an older Konak wrote move to the current format, keeping the original as `.prev`.
         records::migrate_all(&paths);
         // Apps installed before install records existed get one from the compose file they run.
         records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
         // Copies kept for Undo expire after `update::UNDO_DAYS`.
         update::prune_copies(&paths, installer::now());
+        drop(records_guard);
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "done", error: None });
@@ -1235,6 +1240,17 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
             k.sup.tick();
         }
     });
+}
+
+/// The run guard, waiting while a backup, restore or update holds it (for work off the panel's
+/// threads only).
+fn acquire_guard_waiting(op: &str) -> backup::Guard {
+    loop {
+        match backup::Guard::acquire(op) {
+            Ok(g) => return g,
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
 }
 
 extern "system" {
