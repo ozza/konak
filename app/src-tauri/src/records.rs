@@ -85,8 +85,22 @@ pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
     Ok(Loaded::Known(rec))
 }
 
+/// Logs why a record is unreadable once per process and record; the supervisor tick, the app list
+/// and the redactor load records again and again, and the log has no rotation.
 fn unreadable(paths: &Paths, id: &str, why: &str) -> String {
-    crate::log(paths, &format!("record {id}: unreadable: {why}"));
+    static LOGGED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+    let key = (paths.home.clone(), id.to_string());
+    let first = {
+        let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !seen.contains(&key);
+        if first {
+            seen.push(key);
+        }
+        first
+    };
+    if first {
+        crate::log(paths, &format!("record {id}: unreadable: {why}"));
+    }
     "record_unreadable".into()
 }
 
@@ -195,6 +209,18 @@ mod tests {
         assert_eq!(load(&paths, &id()), Err("record_unreadable".to_string()));
         assert_eq!(save(&paths, &rec(1)), Err("record_unreadable".to_string()));
         assert_eq!(std::fs::read(path(&paths)).unwrap(), b"{oops");
+    }
+
+    #[test]
+    fn an_unreadable_record_is_logged_once_per_process() {
+        let paths = temp_paths("rec-log-once");
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(path(&paths), "{oops").unwrap();
+        for _ in 0..5 {
+            assert_eq!(load(&paths, &id()), Err("record_unreadable".to_string()));
+        }
+        let log = std::fs::read_to_string(paths.install_log()).unwrap();
+        assert_eq!(log.matches("unreadable").count(), 1, "{log}");
     }
 
     #[test]
