@@ -457,6 +457,9 @@ fn record_last_update(paths: &Paths, id: &str, from: Option<u32>, to: u32, copy:
     let mut previous = None;
     let saved = crate::apps::update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
+            if a.skipped_revision.is_some_and(|r| r <= to) {
+                a.skipped_revision = None;
+            }
             previous = a.last_update.replace(LastUpdate { from, to, unix: now(), copy: name.clone() }).map(|l| l.copy);
         }
     });
@@ -475,6 +478,12 @@ fn copy_time(name: &str) -> Option<u64> {
     name.strip_suffix(".konakbackup")?.rsplit_once('-')?.1.parse().ok()
 }
 
+/// The file name of the copy the operation record names, if there is one.
+fn pending_copy_name(paths: &Paths) -> Option<String> {
+    let m = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok())?;
+    m.copy?.file_name().map(|n| n.to_string_lossy().to_string())
+}
+
 /// Deletes the copies older than `UNDO_DAYS` and clears their apps' `last_update`; run at start
 /// and after each update. A copy an unfinished operation still names stays.
 pub fn prune_copies(paths: &Paths, now: u64) {
@@ -482,11 +491,14 @@ pub fn prune_copies(paths: &Paths, now: u64) {
         Ok(s) => s,
         Err(e) => return crate::log(paths, &format!("update: copies not pruned, state.json unreadable: {e}")),
     };
-    let old: Vec<String> = state.apps.iter().filter_map(|a| a.last_update.as_ref()).filter(|l| expired(l, now)).map(|l| l.copy.clone()).collect();
+    // The copy a pending operation (an Undo to retry) names is never pruned, nor its `last_update`.
+    let pending = pending_copy_name(paths);
+    let prunable = |l: &LastUpdate| expired(l, now) && pending.as_deref() != Some(l.copy.as_str());
+    let old: Vec<String> = state.apps.iter().filter_map(|a| a.last_update.as_ref()).filter(|l| prunable(l)).map(|l| l.copy.clone()).collect();
     if !old.is_empty() {
         let cleared = crate::apps::update_state(paths, |s| {
             for a in &mut s.apps {
-                if a.last_update.as_ref().is_some_and(|l| expired(l, now)) {
+                if a.last_update.as_ref().is_some_and(prunable) {
                     a.last_update = None;
                 }
             }
@@ -499,7 +511,6 @@ pub fn prune_copies(paths: &Paths, now: u64) {
     // Copies no app names any more (a failed bookkeeping, a removed app) age out by their file name.
     let state = State::load(paths);
     let kept: Vec<&str> = state.apps.iter().filter_map(|a| a.last_update.as_ref()).map(|l| l.copy.as_str()).collect();
-    let pending = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).and_then(|m| m.copy).and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_string()));
     let Ok(rd) = std::fs::read_dir(copies_dir(paths)) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
@@ -524,20 +535,22 @@ pub fn skipped(app: &InstalledApp, latest: u32) -> bool {
 fn finish_undo(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight) -> Result<(), String> {
     let id = m.id.as_str();
     let copy = m.copy.as_deref().ok_or("an Undo without a copy")?;
-    // A copy deleted after the bookkeeping, before the record was removed: already restored.
-    if copy.is_file() {
+    // Only a record at `undone` says the copy was restored; a missing copy at `undoing` is a broken app.
+    if m.phase != "undone" {
+        if !copy.is_file() {
+            return Err(format!("the copy {} is missing and the app was not restored", copy.display()));
+        }
         t.restore_copy(id, copy)?;
         put_back_record(paths, id, &m.old_record);
+        mark(paths, &Inflight { phase: "undone".into(), ..m.clone() })?;
     }
-    let marked = crate::apps::update_state(paths, |s| {
+    crate::apps::update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
             a.skipped_revision = Some(m.to);
             a.last_update = None;
         }
-    });
-    if let Err(e) = marked {
-        crate::log(paths, &format!("update {id}: the Undo could not be recorded in state.json: {e}"));
-    }
+    })
+    .map_err(|e| format!("the Undo could not be recorded in state.json: {e}"))?;
     if let Some(name) = copy.file_name() {
         remove_copy(paths, &name.to_string_lossy());
     }
@@ -580,9 +593,16 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
         crate::log(paths, &format!("undo {id}: the copy cannot be read: {e}"));
         unavailable()
     })?;
-    if !matches!(t.images_present(&old.definition), Ok(true)) {
-        crate::log(paths, &format!("undo {id}: the images of revision {:?} are not all in the distro", old.revision));
-        return Err(unavailable());
+    match t.images_present(&old.definition) {
+        Ok(true) => {}
+        Ok(false) => {
+            crate::log(paths, &format!("undo {id}: the images of revision {:?} are not all in the distro", old.revision));
+            return Err(unavailable());
+        }
+        Err(e) => {
+            crate::log(paths, &format!("undo {id}: the images of revision {:?} could not be checked: {e}", old.revision));
+            return Err(unavailable());
+        }
     }
     // `from` is the revision Undo returns to, `to` the one it leaves.
     let m = Inflight { id: id.to_string(), from: last.from, to: last.to, steps_done: vec![], phase: "undoing".into(), copy: Some(copy), old_record: serde_json::to_value(&old).expect("a record serializes") };
@@ -658,12 +678,18 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
         }
         // An Undo that did not finish: its copy goes back again (or, when the copy is already gone,
         // only the bookkeeping is finished).
-        ("undoing", Some(_)) => {
+        ("undoing" | "undone", Some(_)) => {
             t.pause_route(&id);
             match finish_undo(paths, t, &m) {
                 Ok(()) => crate::log(paths, &format!("update {id}: an unfinished Undo was finished")),
                 Err(e) => crate::log(paths, &format!("update {id}: AN UNFINISHED UNDO FAILED; its route stays closed and the next start tries again: {e}")),
             }
+        }
+        // No copy to restore from: the app may be half restored, so the route stays closed and the
+        // record stays for a person to look at.
+        ("undoing" | "undone", None) => {
+            t.pause_route(&id);
+            crate::log(paths, &format!("update {id}: an unfinished Undo names no copy; its route stays closed"));
         }
         ("copied" | "rendered", Some(copy)) => {
             t.pause_route(&id);
@@ -925,6 +951,7 @@ mod tests {
             Ok(self.app_bytes)
         }
         fn images_present(&self, _def: &Manifest) -> Result<bool, String> {
+            self.calls.borrow_mut().push("images".into());
             Ok(!self.images_missing)
         }
     }
@@ -1401,7 +1428,7 @@ mod tests {
         let (app, rec, inflight, copy_left) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists(), copy.exists());
         let _ = std::fs::remove_dir_all(&paths.home);
         r.unwrap();
-        assert_eq!(&t.calls()[..], s(&["pause jellyfin", "restore", "resume jellyfin"]));
+        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "restore", "resume jellyfin"]));
         assert_eq!(rec, Loaded::Known(old_record()), "the record from before the update");
         assert_eq!((app.skipped_revision, app.last_update), (Some(3), None));
         assert!(!copy_left && !inflight);
@@ -1433,7 +1460,9 @@ mod tests {
             let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"), "{what}");
-            assert_eq!(t.calls().len(), before, "{what}: nothing touched");
+            let touched: Vec<String> = t.calls()[before..].iter().filter(|c| *c != "images").cloned().collect();
+            assert!(touched.is_empty(), "{what}: nothing touched, {touched:?}");
+            assert_eq!(t.calls().len() - before, usize::from(what == "images missing"), "{what}: the images are checked only after the copy opens");
             assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight, "{what}");
             assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)), "{what}");
         }
@@ -1501,7 +1530,7 @@ mod tests {
         let copy_left = copies_dir(&paths).join(app.last_update.as_ref().unwrap().copy.as_str()).is_file();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err().step, "undo");
-        assert_eq!(&t.calls()[..], s(&["pause jellyfin", "restore"]));
+        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "restore"]));
         assert_eq!(phase.as_deref(), Some("undoing"), "the next start retries");
         assert!(copy_left && app.skipped_revision.is_none());
     }
@@ -1521,12 +1550,96 @@ mod tests {
         assert_eq!(rec, Loaded::Known(old_record()));
         assert_eq!((app.skipped_revision, app.last_update, left), (Some(3), None, false));
         // After the copy was deleted but before the record was removed: nothing is restored again.
-        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+        let undone = Inflight { phase: "undone".into(), ..m.clone() };
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&undone).unwrap()).unwrap();
         let t = Fake::new();
         recover_with(&paths, &Quiet, &t, &|_, _| None);
         let left = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(&t.calls()[..], s(&["pause jellyfin", "resume jellyfin"]));
         assert!(!left);
+    }
+
+    #[test]
+    fn a_failed_undo_survives_the_window_and_never_reopens_the_route() {
+        let (paths, unix) = updated("undo-window");
+        let name = app_state(&paths).last_update.unwrap().copy;
+        let copy = copies_dir(&paths).join(&name);
+        let t = Fake::failing(&["restore"]);
+        undo_go(&paths, &t, unix + 1, &|_| Ok(old_record())).unwrap_err();
+        // The window ends while the retry keeps failing: nothing is pruned.
+        let late = unix + UNDO_DAYS * DAY + 10;
+        prune_copies(&paths, late);
+        let t2 = Fake::failing(&["restore"]);
+        recover_with(&paths, &Quiet, &t2, &|_, _| None);
+        prune_copies(&paths, late + 1);
+        let (app, left, copy_left) = (app_state(&paths), inflight_file(&paths).exists(), copy.is_file());
+        let t3 = Fake::new();
+        recover_with(&paths, &Quiet, &t3, &|_, _| None);
+        let done = (inflight_file(&paths).exists(), app_state(&paths).skipped_revision);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(left && copy_left && app.last_update.is_some(), "the pending Undo keeps its copy and record");
+        assert_eq!(t2.calls(), s(&["pause jellyfin", "restore"]), "route stays closed");
+        assert_eq!(t3.calls(), s(&["pause jellyfin", "restore", "resume jellyfin"]));
+        assert_eq!(done, (false, Some(3)));
+    }
+
+    #[test]
+    fn a_missing_copy_is_not_read_as_restored() {
+        let (paths, _) = updated("undo-nocopy");
+        let last = app_state(&paths).last_update.unwrap();
+        let path = copies_dir(&paths).join(&last.copy);
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), copy: Some(path.clone()), old_record: serde_json::to_value(old_record()).unwrap() };
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let (left, app) = (inflight_file(&paths).exists(), app_state(&paths));
+        // A record without any copy keeps the route closed too.
+        let bare = Inflight { copy: None, ..m.clone() };
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&bare).unwrap()).unwrap();
+        let t2 = Fake::new();
+        recover_with(&paths, &Quiet, &t2, &|_, _| None);
+        let left2 = inflight_file(&paths).exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.calls(), s(&["pause jellyfin"]));
+        assert!(left && app.skipped_revision.is_none() && app.last_update.is_some());
+        assert_eq!(t2.calls(), s(&["pause jellyfin"]));
+        assert!(left2);
+    }
+
+    #[test]
+    fn a_failed_state_save_keeps_the_undo_record() {
+        let (paths, _) = updated("undo-state");
+        let last = app_state(&paths).last_update.unwrap();
+        let path = copies_dir(&paths).join(&last.copy);
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undone".into(), copy: Some(path.clone()), old_record: serde_json::to_value(old_record()).unwrap() };
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+        // A state.json that cannot be read makes the bookkeeping fail.
+        let state_file = paths.home.join("state.json");
+        let good = std::fs::read(&state_file).unwrap();
+        std::fs::write(&state_file, b"not json").unwrap();
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let (left, copy_left) = (inflight_file(&paths).exists(), path.is_file());
+        std::fs::write(&state_file, good).unwrap();
+        let t2 = Fake::new();
+        recover_with(&paths, &Quiet, &t2, &|_, _| None);
+        let (left2, app) = (inflight_file(&paths).exists(), app_state(&paths));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(left && copy_left, "kept for a retry");
+        assert_eq!(t.calls(), s(&["pause jellyfin"]));
+        assert_eq!(t2.calls(), s(&["pause jellyfin", "resume jellyfin"]), "undone: no second restore");
+        assert!(!left2 && app.skipped_revision == Some(3));
+    }
+
+    #[test]
+    fn an_update_clears_an_older_skip() {
+        let paths = konak("skip-clear");
+        crate::apps::update_state(&paths, |s| s.apps[0].skipped_revision = Some(2)).unwrap();
+        go(&paths, &Fake::new(), &req(3, &[3])).unwrap();
+        let skip = app_state(&paths).skipped_revision;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(skip, None);
     }
 }
