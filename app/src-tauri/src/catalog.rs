@@ -312,6 +312,111 @@ impl Manifest {
     }
 }
 
+/// The sha256 (hex) of a definition's canonical JSON, compose included. The JSON is deterministic:
+/// fields come in struct order and the maps are sorted. `catalog/revisions.lock` freezes it per
+/// published definition.
+pub fn definition_hash(m: &Manifest) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(serde_json::to_vec(m).expect("a manifest serializes")))
+}
+
+/// Image references of a compose file without their digest, e.g. `docker.io/library/postgres:16.4`.
+fn compose_images(compose: &str) -> Vec<String> {
+    compose
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("image:"))
+        .map(|i| i.trim().split('@').next().unwrap_or_default().trim_matches(|c| c == '"' || c == '\'').to_string())
+        .collect()
+}
+
+/// An image reference without tag and digest: `ghcr.io/x/postgres:14-v0` -> `ghcr.io/x/postgres`.
+fn image_repository(image: &str) -> &str {
+    let image = image.split('@').next().unwrap_or_default();
+    match image.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => image,
+    }
+}
+
+fn is_db_image(repo: &str) -> bool {
+    DB_IMAGES.iter().any(|db| repo.contains(db))
+}
+
+/// The entries of every `ports:` list in a compose file (`- 127.0.0.1:${KONAK_PORT}:80`, quotes
+/// stripped). A line-based reading, like `Manifest::named_volumes`: it understands block lists and
+/// one-line `[a, b]` lists, not anchors, merges or long-form port mappings.
+fn published_ports(compose: &str) -> Vec<String> {
+    let clean = |s: &str| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+    let mut out = vec![];
+    let mut block_indent: Option<usize> = None;
+    for line in compose.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(parent) = block_indent {
+            if indent > parent && t.starts_with("- ") {
+                out.push(clean(t[2..].split(" #").next().unwrap_or_default()));
+                continue;
+            }
+            block_indent = None;
+        }
+        if let Some(rest) = t.strip_prefix("ports:") {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                block_indent = Some(indent);
+            } else if let Some(list) = rest.strip_prefix('[').and_then(|r| r.split(']').next()) {
+                out.extend(list.split(',').map(clean).filter(|p| !p.is_empty()));
+            }
+        }
+    }
+    out
+}
+
+/// Reasons an update from `from` to `to` must be declared `breaking`; empty means none found. A
+/// floor, not a guarantee: it sees an image's authored major version changing, a database image
+/// added, removed or switched to another repository, a new named volume, a new or changed published
+/// port and a new secret. Compose is read line by line (see `published_ports`, `named_volumes`).
+pub fn diff_requires_breaking(from: &Manifest, to: &Manifest) -> Vec<String> {
+    let mut reasons = vec![];
+    let major = |v: &str| v.split('.').next().unwrap_or(v).to_string();
+    // Only repositories both definitions author a version for: with no version on the `from` side
+    // (revision 1 authors none) the major cannot be compared, so nothing is claimed.
+    for (repo, new) in &to.images {
+        if let Some(old) = from.images.get(repo) {
+            if major(old) != major(new) {
+                reasons.push(format!("image {repo} moves from major version {old} to {new}"));
+            }
+        }
+    }
+    let db_repos = |m: &Manifest| -> Vec<String> {
+        let mut r: Vec<String> = compose_images(&m.compose).iter().map(|i| image_repository(i).to_string()).filter(|r| is_db_image(r)).collect();
+        r.sort();
+        r.dedup();
+        r
+    };
+    let (old_db, new_db) = (db_repos(from), db_repos(to));
+    for repo in new_db.iter().filter(|r| !old_db.contains(r)) {
+        reasons.push(format!("database image {repo} is added or replaces another repository"));
+    }
+    for repo in old_db.iter().filter(|r| !new_db.contains(r)) {
+        reasons.push(format!("database image {repo} is removed or replaced"));
+    }
+    let old_vols = from.named_volumes();
+    for v in to.named_volumes().iter().filter(|v| !old_vols.contains(v)) {
+        reasons.push(format!("new named volume {v}"));
+    }
+    let old_ports = published_ports(&from.compose);
+    for p in published_ports(&to.compose).iter().filter(|p| !old_ports.contains(p)) {
+        reasons.push(format!("new or changed published port {p}"));
+    }
+    for s in to.secrets.iter().filter(|s| !from.secrets.contains(s)) {
+        reasons.push(format!("new secret {s}"));
+    }
+    reasons
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +678,193 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:abc\n".into();
         assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
+    }
+
+    const LOCK: &str = include_str!("../catalog/revisions.lock");
+
+    /// `(id, revision, hash)` of every lock line; `#` lines and blank lines are comments.
+    fn lock_lines() -> Vec<(String, u32, String)> {
+        LOCK.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                assert_eq!(f.len(), 3, "bad lock line: {l}");
+                (f[0].to_string(), f[1].parse().unwrap(), f[2].to_string())
+            })
+            .collect()
+    }
+
+    fn every_definition() -> Vec<&'static Manifest> {
+        all().iter().flat_map(|m| definitions(&m.id)).collect()
+    }
+
+    /// Prints the lock lines for the catalog; paste new ones into `catalog/revisions.lock`.
+    #[test]
+    #[ignore]
+    fn print_lock_lines() {
+        let mut lines: Vec<String> = every_definition().iter().map(|m| format!("{} {} {}", m.id, m.revision, definition_hash(m))).collect();
+        lines.sort();
+        println!("{}", lines.join("\n"));
+    }
+
+    /// Prints `id rev image@digest version` for every image of every definition; `scripts/release-check.ps1`
+    /// reads this so the script and the catalog never drift. `version` is `-` when the definition does
+    /// not author one for that image.
+    #[test]
+    #[ignore]
+    fn print_catalog_images() {
+        for m in every_definition() {
+            for line in m.compose.lines().map(str::trim) {
+                if let Some(image) = line.strip_prefix("image:") {
+                    let image = image.trim();
+                    let repo = image.split('@').next().unwrap_or_default();
+                    let repo = repo.rsplit_once(':').filter(|(_, t)| !t.contains('/')).map_or(repo, |(r, _)| r);
+                    let version = m.images.get(repo).map_or("-", String::as_str);
+                    println!("KONAK-IMAGE {} {} {} {}", m.id, m.revision, image, version);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn published_definitions_match_the_lock() {
+        let lock = lock_lines();
+        for m in every_definition() {
+            let line = lock.iter().find(|(id, rev, _)| *id == m.id && *rev == m.revision);
+            if let Some((_, _, hash)) = line {
+                assert_eq!(*hash, definition_hash(m), "{} revision {} changed after it was published: add a new revision instead", m.id, m.revision);
+            }
+        }
+        for (id, rev, _) in &lock {
+            assert!(definition(id, *rev).is_some(), "lock line for {id} {rev} has no definition: published definitions are never removed");
+        }
+        let mut sorted = lock.clone();
+        sorted.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        assert_eq!(lock, sorted, "lock lines are sorted by id, then revision");
+    }
+
+    #[test]
+    fn new_definition_needs_a_lock_line() {
+        let lock = lock_lines();
+        for m in every_definition() {
+            assert!(
+                lock.iter().any(|(id, rev, _)| *id == m.id && *rev == m.revision),
+                "{} {} has no line in catalog/revisions.lock (cargo test --lib print_lock_lines -- --ignored --nocapture)",
+                m.id,
+                m.revision
+            );
+        }
+        let h = definition_hash(all().first().unwrap());
+        assert_eq!(h.len(), 64);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    fn demo_pair() -> (Manifest, Manifest) {
+        let cat = testdata_catalog();
+        (cat.definition("demo", 1).unwrap().clone(), cat.get("demo").unwrap().clone())
+    }
+
+    fn with_images(m: &Manifest, images: &[(&str, &str)]) -> Manifest {
+        let mut m = m.clone();
+        m.images = images.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        m
+    }
+
+    #[test]
+    fn diff_flags_major_image_bump() {
+        let (_, base) = demo_pair();
+        let from = with_images(&base, &[("example.test/demo", "2.0"), ("docker.io/library/postgres", "16.4")]);
+        let minor = with_images(&base, &[("example.test/demo", "2.1"), ("docker.io/library/postgres", "16.9")]);
+        assert!(diff_requires_breaking(&from, &minor).is_empty());
+        let major = with_images(&base, &[("example.test/demo", "3.0"), ("docker.io/library/postgres", "16.4")]);
+        let r = diff_requires_breaking(&from, &major);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("example.test/demo") && r[0].contains("2.0") && r[0].contains("3.0"), "{r:?}");
+    }
+
+    #[test]
+    fn diff_allows_minor_bump() {
+        let (_, base) = demo_pair();
+        let from = with_images(&base, &[("example.test/demo", "2.0.1")]);
+        let to = with_images(&base, &[("example.test/demo", "2.3.0")]);
+        assert_eq!(diff_requires_breaking(&from, &to), Vec::<String>::new());
+        // Revision 1 has no authored versions: the compose files differ only in the web tag, nothing to flag.
+        let (old, new) = demo_pair();
+        assert_eq!(diff_requires_breaking(&old, &new), Vec::<String>::new());
+    }
+
+    #[test]
+    fn diff_flags_db_image_change() {
+        let (old, new) = demo_pair();
+        let swap = |m: &Manifest, a: &str, b: &str| {
+            let mut m = m.clone();
+            m.compose = m.compose.replace(a, b);
+            m
+        };
+        let other_repo = swap(&new, "docker.io/library/postgres:", "ghcr.io/immich-app/postgres:");
+        let r = diff_requires_breaking(&old, &other_repo);
+        assert_eq!(r.len(), 2, "one reason for the added repository, one for the removed one: {r:?}");
+        assert!(r.iter().all(|x| x.contains("database")), "{r:?}");
+        let removed = swap(&new, "docker.io/library/postgres:", "docker.io/library/nginx:");
+        assert_eq!(diff_requires_breaking(&old, &removed).len(), 1);
+        let mut added = old.clone();
+        added.compose.push_str("  cache:\n    image: docker.io/library/mariadb:11@sha256:aa\n");
+        let r = diff_requires_breaking(&old, &added);
+        assert_eq!(r.len(), 1, "{r:?}");
+        // A non-database image changing repository is not knowable and not flagged.
+        let web = swap(&new, "example.test/demo:", "example.test/other:");
+        assert!(diff_requires_breaking(&old, &web).is_empty());
+    }
+
+    #[test]
+    fn diff_flags_new_volume_port_secret() {
+        let (old, new) = demo_pair();
+        let mut vol = new.clone();
+        vol.compose.push_str("volumes:\n  data:\n");
+        let r = diff_requires_breaking(&old, &vol);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("volume") && r[0].contains("data"), "{r:?}");
+        let mut again = vol.clone();
+        again.revision += 1;
+        assert!(diff_requires_breaking(&vol, &again).is_empty(), "an existing volume is not new");
+
+        let mut port = new.clone();
+        port.compose = port.compose.replace("80\n", "8080\n");
+        let r = diff_requires_breaking(&old, &port);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("port"), "{r:?}");
+        let mut port2 = new.clone();
+        port2.compose = port2.compose.replace("      - 127.0.0.1:${KONAK_PORT}:80\n", "      - 127.0.0.1:${KONAK_PORT}:80\n      - 127.0.0.1:9000:9000\n");
+        assert_eq!(diff_requires_breaking(&old, &port2).len(), 1);
+
+        let mut secret = new.clone();
+        secret.secrets.push("API_KEY".into());
+        let r = diff_requires_breaking(&old, &secret);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("API_KEY"), "{r:?}");
+    }
+
+    #[test]
+    fn authored_breaking_not_weaker_than_diff() {
+        // The test catalog's demo 1 -> 2 changes nothing the floor knows, and is declared breaking anyway.
+        let (old, new) = demo_pair();
+        assert!(new.breaking && diff_requires_breaking(&old, &new).is_empty());
+        for m in all() {
+            let defs = definitions(&m.id);
+            for to in defs.iter().filter(|d| d.revision > 1) {
+                for from in defs.iter().filter(|s| s.revision >= to.from.unwrap_or(1) && s.revision < to.revision) {
+                    let reasons = diff_requires_breaking(from, to);
+                    assert!(
+                        reasons.is_empty() || to.breaking,
+                        "{} {} -> {} must be breaking: {reasons:?}",
+                        m.id,
+                        from.revision,
+                        to.revision
+                    );
+                }
+            }
+        }
     }
 
     #[test]
