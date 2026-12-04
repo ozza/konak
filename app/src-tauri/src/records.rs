@@ -2,7 +2,7 @@
 //! catalog changes never silently change a running app. A record file is never overwritten by a
 //! Konak that does not understand its format, and never replaced when it cannot be read.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -253,14 +253,8 @@ pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
 /// bytes). Records of the current or a newer format and unreadable ones are left as they are; a
 /// failure leaves the format-1 file, which `load` still reads, and the next start tries again.
 pub fn migrate_all(paths: &Paths) {
-    let Ok(dir) = std::fs::read_dir(paths.records_dir()) else { return };
-    for path in dir.filter_map(|e| e.ok()).map(|e| e.path()) {
-        let Some(id) = path.extension().filter(|e| *e == "json").and(path.file_stem()).and_then(|s| s.to_str()) else { continue };
-        let format = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v.get("format")?.as_u64());
-        if format != Some(1) {
-            continue;
-        }
-        let line = match load(paths, id) {
+    for id in format_1_ids(paths) {
+        let line = match load(paths, &id) {
             Ok(Loaded::Known(rec)) => match save(paths, &rec) {
                 Ok(()) => format!("format 1 -> {FORMAT}"),
                 Err(e) => format!("save failed: {e}"),
@@ -270,6 +264,24 @@ pub fn migrate_all(paths: &Paths) {
         };
         crate::log(paths, &format!("record migrate {id}: {line}"));
     }
+}
+
+/// The ids whose record file is of format 1 (what `migrate_all` rewrites).
+fn format_1_ids(paths: &Paths) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(paths.records_dir()) else { return vec![] };
+    let format = |path: &Path| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v.get("format")?.as_u64());
+    dir.filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json") && format(path) == Some(1))
+        .filter_map(|path| path.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .collect()
+}
+
+/// Whether `migrate_all` or `backfill_all` has anything to do: a format-1 record, or an installed
+/// app without a record. Reads files only (no distro call), so the start can skip the run guard
+/// when nothing needs it.
+pub fn migrate_or_backfill_due(paths: &Paths) -> bool {
+    !format_1_ids(paths).is_empty() || crate::installer::State::load(paths).apps.iter().any(|a| matches!(load(paths, &a.id), Ok(Loaded::Missing)))
 }
 
 /// Logs why a record is unreadable once per process and record; the supervisor tick, the app list
@@ -631,6 +643,23 @@ mod tests {
     #[test]
     fn backfill_unknown_app_is_none() {
         assert_eq!(backfill(None, "x"), None);
+    }
+
+    /// The start takes the run guard for the record upkeep only when this says there is some.
+    #[test]
+    fn migrate_or_backfill_due_sees_a_format_1_record_or_an_app_without_one() {
+        let paths = temp_paths("rec-due");
+        let id = id();
+        let nothing = migrate_or_backfill_due(&paths);
+        installed(&paths, &[&id]);
+        let missing = migrate_or_backfill_due(&paths);
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(path(&paths), FORMAT1.iter().find(|(i, _)| *i == id).map_or(FORMAT1[0].1, |f| f.1)).unwrap();
+        let format_1 = migrate_or_backfill_due(&paths);
+        migrate_all(&paths);
+        let done = migrate_or_backfill_due(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((nothing, missing, format_1, done), (false, true, true, false));
     }
 
     #[test]

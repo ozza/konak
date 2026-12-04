@@ -1181,7 +1181,8 @@ fn startup_sequence(stop_leftovers: impl FnOnce(), start_services: impl FnOnce()
 fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
     let k = app.state::<Konak>();
     let paths = k.paths.clone();
-    // Only with something to recover: otherwise Quit and "Back up now" would be refused meanwhile.
+    // Only with something to recover: otherwise Quit and "Back up now" would be refused meanwhile
+    // (the same for the record and copy upkeep below).
     let guard = if has_unfinished_run(&paths) { backup::Guard::acquire("recover").ok() } else { None };
     let held = if guard.is_some() { hold_busy(&k.busy, &recovery_apps(&paths)) } else { vec![] };
     std::thread::spawn(move || {
@@ -1222,15 +1223,17 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         );
         // Under the run guard, so an update (or a restore) started in the first seconds never has
         // its committed record overwritten by these. Without a recovery the guard is taken only
-        // now, and waited for when an operation already holds it.
-        let records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
-        // Records an older Konak wrote move to the current format, keeping the original as `.prev`.
-        records::migrate_all(&paths);
-        // Apps installed before install records existed get one from the compose file they run.
-        records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
-        // Copies kept for Undo expire after `update::UNDO_DAYS`.
-        update::prune_copies(&paths, installer::now());
-        drop(records_guard);
+        // now, and only when they have something to do (a cheap look at the files, no distro call),
+        // and waited for when an operation already holds it.
+        if guard.is_some() || records::migrate_or_backfill_due(&paths) || update::copies_to_prune(&paths, installer::now()) {
+            let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
+            // Records an older Konak wrote move to the current format, keeping the original as `.prev`.
+            records::migrate_all(&paths);
+            // Apps installed before install records existed get one from the compose file they run.
+            records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
+            // Copies kept for Undo expire after `update::UNDO_DAYS`.
+            update::prune_copies(&paths, installer::now());
+        }
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "done", error: None });

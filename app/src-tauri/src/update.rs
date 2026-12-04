@@ -514,6 +514,22 @@ fn pending_copy_name(paths: &Paths) -> Option<String> {
     m.copy?.file_name().map(|n| n.to_string_lossy().to_string())
 }
 
+/// Whether `prune_copies` has anything to do: a copy older than `UNDO_DAYS` that no unfinished
+/// operation names, by its `last_update` or by its file name. Reads `state.json` and lists the
+/// copies folder only; an unreadable `state.json` counts (the prune logs it).
+pub fn copies_to_prune(paths: &Paths, now: u64) -> bool {
+    let Ok(state) = State::try_load(paths) else { return true };
+    let pending = pending_copy_name(paths);
+    let lasts: Vec<&LastUpdate> = state.apps.iter().filter_map(|a| a.last_update.as_ref()).collect();
+    if lasts.iter().any(|l| expired(l, now) && pending.as_deref() != Some(l.copy.as_str())) {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(copies_dir(paths)) else { return false };
+    rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).any(|name| {
+        copy_time(&name).is_some_and(|t| now.saturating_sub(t) > UNDO_DAYS * DAY) && !lasts.iter().any(|l| l.copy == name) && pending.as_deref() != Some(name.as_str())
+    })
+}
+
 /// Deletes the copies older than `UNDO_DAYS` and clears their apps' `last_update`; run at start
 /// and after each update. A copy an unfinished operation still names stays.
 pub fn prune_copies(paths: &Paths, now: u64) {
@@ -1701,12 +1717,16 @@ mod tests {
         // An unfinished operation's copy stays, however old.
         let m = Inflight { id: "nextcloud".into(), from: None, to: 2, steps_done: vec![], phase: "rendered".into(), copy: Some(dir.join(&pending_old)), old_record: serde_json::Value::Null };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+        let due = copies_to_prune(&paths, now);
         prune_copies(&paths, now);
+        // What is left is recent, or named by the unfinished operation: nothing more to do.
+        let due_after = copies_to_prune(&paths, now);
         let st = State::load(&paths);
         let exists = |n: &str| dir.join(n).exists();
         let got = (exists(&tracked_old), exists(&tracked_new), exists(&orphan_old), exists(&orphan_new), exists(&pending_old), exists("notes.txt"));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(got, (false, true, false, true, true, true));
+        assert_eq!((due, due_after), (true, false));
         assert!(st.apps[0].last_update.is_none(), "cleared with its copy");
         assert!(st.apps[1].last_update.is_some(), "the recent one stays");
     }
