@@ -133,6 +133,10 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if !m.health_path.starts_with('/') || !m.health_path.chars().all(path_char) {
         return err("health_path must be an absolute path of A-Z a-z 0-9 / . _ -");
     }
+    // app-install.sh's deadline for the health check and the migration probe.
+    if !(1..=86400).contains(&m.health_timeout_s) {
+        return err("health_timeout_s must be 1-86400");
+    }
     // KONAK_* names are set by Konak itself.
     let mut names: Vec<&String> = m.secrets.iter().chain(m.mounts.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
     if let Some(bad) = names.iter().find(|n| !valid_env_name(n) || n.starts_with("KONAK_")) {
@@ -684,6 +688,16 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:abc\n".into();
         assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
+    }
+
+    #[test]
+    fn validate_bounds_the_health_timeout() {
+        let demo = testdata_catalog().get("demo").unwrap().clone();
+        for (t, ok) in [(0, false), (1, true), (86400, true), (86401, false)] {
+            let mut m = demo.clone();
+            m.health_timeout_s = t;
+            assert_eq!(validate(&m).is_ok(), ok, "{t}: {:?}", validate(&m));
+        }
     }
 
     const LOCK: &str = include_str!("../catalog/revisions.lock");

@@ -104,7 +104,9 @@ fi
 if [ -n "$probe" ]; then
   migrated=0 perr=""
   while :; do
-    if perr=$(bash -euo pipefail -c "$probe" 2>&1 </dev/null); then migrated=1; break; fi
+    # Each try ends at the deadline too: a probe that hangs never outlives it.
+    left=$((deadline - SECONDS)); [ "$left" -ge 1 ] || left=1
+    if perr=$(timeout -k 5 "$left" bash -euo pipefail -c "$probe" 2>&1 </dev/null); then migrated=1; break; fi
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 5
   done

@@ -82,8 +82,10 @@ pub fn running_op() -> Option<String> {
 }
 
 /// While a backup or restore runs, `op-running.json` in the Konak home names this process, so an
-/// uninstall (another process) waits for it instead of stopping Konak in the middle of it.
-pub struct RunMarker(PathBuf);
+/// uninstall (another process) waits for it instead of stopping Konak in the middle of it. Markers
+/// nest: one made while another is held (an update's rollback is a restore) puts the outer one's
+/// content back when it is dropped.
+pub struct RunMarker(PathBuf, Option<Vec<u8>>);
 
 fn run_marker_file(paths: &Paths) -> PathBuf {
     paths.home.join("op-running.json")
@@ -92,16 +94,25 @@ fn run_marker_file(paths: &Paths) -> PathBuf {
 impl RunMarker {
     pub fn new(paths: &Paths, op: &str) -> RunMarker {
         let file = run_marker_file(paths);
+        // Only a marker of this process nests; one a gone process left is stale.
+        let outer = std::fs::read(&file).ok().filter(|b| serde_json::from_slice::<serde_json::Value>(b).ok().and_then(|v| v["pid"].as_u64()) == Some(u64::from(std::process::id())));
         if let Err(e) = settings::write_atomic(&file, serde_json::json!({ "pid": std::process::id(), "op": op }).to_string().as_bytes()) {
             crate::log(paths, &format!("{op}: cannot write {}: {e}", file.display()));
         }
-        RunMarker(file)
+        RunMarker(file, outer)
     }
 }
 
 impl Drop for RunMarker {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        match &self.1 {
+            Some(outer) => {
+                let _ = settings::write_atomic(&self.0, outer);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
     }
 }
 
@@ -2220,6 +2231,28 @@ pub(crate) mod tests {
         assert_eq!(names, ["konak-20260101-000000.konakbackup", "nextcloud-7.konakbackup"], "nothing pruned, no partial left");
         assert!(ghost.is_err(), "an app the copy cannot hold fails it");
         assert!(sums.skipped.is_empty());
+    }
+
+    #[test]
+    fn run_markers_nest() {
+        let paths = crate::settings::tests::temp_paths("marker-nest");
+        let op = || std::fs::read(run_marker_file(&paths)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map(|v| v["op"].as_str().unwrap_or_default().to_string());
+        // A stale marker of another process is not nested into.
+        std::fs::write(run_marker_file(&paths), r#"{"pid":4294967295,"op":"restore"}"#).unwrap();
+        drop(RunMarker::new(&paths, "backup"));
+        let stale_gone = !run_marker_file(&paths).exists();
+        let outer = RunMarker::new(&paths, "update");
+        let inner = RunMarker::new(&paths, "restore");
+        let during = op();
+        drop(inner);
+        let after_inner = op();
+        drop(outer);
+        let after_outer = op();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(during.as_deref(), Some("restore"));
+        assert_eq!(after_inner.as_deref(), Some("update"), "the outer marker survives the inner one");
+        assert_eq!(after_outer, None);
+        assert!(stale_gone);
     }
 
     #[test]

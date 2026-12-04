@@ -570,6 +570,9 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     let (passed, passed_text) = with("300", probe);
     let tries = std::fs::read_to_string(apps_dir.join("forgejo").join(".tries")).unwrap_or_default();
     let (never, never_text) = with("1", "echo still migrating; exit 3");
+    let t0 = std::time::Instant::now();
+    let (hung, hung_text) = with("2", "sleep 60");
+    let hung_for = t0.elapsed();
     let (bad, _) = with("soon", "-");
     let (no_probe, no_probe_text) = with("60", "-");
     let _ = std::fs::remove_dir_all(&base);
@@ -580,6 +583,9 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     assert_eq!(never, 1, "{never_text}");
     assert!(never_text.contains("forgejo migration probe did not pass within 1 seconds"), "{never_text}");
     assert!(never_text.contains("still migrating"), "the probe's last words: {never_text}");
+    assert_eq!(hung, 1, "{hung_text}");
+    assert!(hung_text.contains("migration probe did not pass within 2 seconds"), "{hung_text}");
+    assert!(hung_for < std::time::Duration::from_secs(30), "a hanging probe is cut at the deadline: {hung_for:?}");
     assert_eq!(bad, 2, "a timeout that is not a number is refused");
     assert_eq!(no_probe, 0, "{no_probe_text}");
 }

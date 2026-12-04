@@ -1064,6 +1064,10 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 // Without Konak's firewall rules (a reinstall that kept the data, a moved install),
                 // Caddy and mDNS wait for Repair instead of triggering Windows' firewall prompt.
                 sup.set_lan_blocked(State::load(&paths).done && installer::firewall_missing(&paths));
+                // An app an update left half done gets no route until `update::recover` has it back.
+                if let Some(id) = update::inflight_app(&paths) {
+                    sup.pause_route(&id);
+                }
                 sup.start()
             },
             || {
