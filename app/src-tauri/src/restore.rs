@@ -463,7 +463,8 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
             }
         }
         // A new app has no set-aside copy to delete.
-        match if m.had_old { target.commit(&id) } else { Ok(()) } {
+        let res = if m.had_old { target.commit(&id) } else { Ok(()) };
+        match res {
             Ok(()) => {
                 log(paths, &format!("restore {id}: an unfinished restore had been recorded; its set-aside copy is deleted now"));
                 unmark(paths);
@@ -1440,7 +1441,13 @@ impl Walk<'_> {
                 // carries the record, so a crash from here on still ends with it (`recover`). A save
                 // that fails is logged and noted: the app runs and falls back to the catalog's entry
                 // (or keeps the record already here).
-                let record = serde_json::to_value(&t.record).ok();
+                let record = match serde_json::to_value(&t.record) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        log(paths, &format!("restore {id}: the install record cannot be put in the restore's mark: {e}"));
+                        None
+                    }
+                };
                 let mut saved = false;
                 // From here a crash redoes the commit instead of rolling back.
                 match mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }) {
@@ -1450,6 +1457,9 @@ impl Walk<'_> {
                     },
                     Err(e) => log(paths, &format!("restore {id}: {e}; the install record is not saved")),
                 }
+                // A failed save is final for this run: the mark (and the record in it) is dropped below
+                // instead of kept for `recover`. A refusal (a newer or unreadable record file) would
+                // repeat at every start, and a mark that stays blocks every later restore.
                 if !saved && !self.summary.notes.contains(&"restore_record_not_saved") {
                     self.summary.notes.push("restore_record_not_saved");
                 }
@@ -2352,6 +2362,21 @@ mod tests {
         let marker_after = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        assert!(summary.notes.contains(&"restore_record_not_saved"), "{:?}", summary.notes);
+        assert!(!marker_after);
+    }
+
+    #[test]
+    fn failed_record_save_for_a_replaced_app_still_commits_and_notes_it() {
+        let (paths, file) = setup("record-note-old", &[("vaultwarden", "vault-ro", false)]);
+        write_backup(&file, &[app("vaultwarden", "vault-ro", false, &[])], None, &[]);
+        let target = FakeTarget { block_record: Some(paths.records_dir().join("vaultwarden.json")), ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], true, false)).unwrap();
+        let marker_after = inflight_file(&paths).exists();
+        let calls = target.calls.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        assert!(calls.contains(&"commit vaultwarden".to_string()), "{calls:?}");
         assert!(summary.notes.contains(&"restore_record_not_saved"), "{:?}", summary.notes);
         assert!(!marker_after);
     }
