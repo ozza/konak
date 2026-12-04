@@ -2163,4 +2163,84 @@ pub(crate) mod tests {
         assert_eq!(ids, ["ghost", "jellyfin"], "an app with neither record nor catalog entry is left out");
         assert_eq!(only, ["ghost"]);
     }
+
+    // The floor over real install records captured on the clean-PC VM (see testdata/records/format1).
+    const FIXTURES: [(&str, &str); 4] = [
+        ("jellyfin", include_str!("testdata/records/format1/jellyfin.json")),
+        ("nextcloud", include_str!("testdata/records/format1/nextcloud.json")),
+        ("immich", include_str!("testdata/records/format1/immich.json")),
+        ("forgejo", include_str!("testdata/records/format1/forgejo.json")),
+    ];
+
+    fn app(id: &str) -> InstalledApp {
+        InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false }
+    }
+
+    fn state_of(ids: &[&str]) -> State {
+        let mut st = State::default();
+        st.apps = ids.iter().map(|id| app(id)).collect();
+        st
+    }
+
+    fn put(paths: &Paths, id: &str, text: &str) {
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(paths.records_dir().join(format!("{id}.json")), text).unwrap();
+    }
+
+    fn routed_port(state: &State, paths: &Paths, id: &str) -> Option<u16> {
+        let (routes, skipped) = crate::services::routes_checked(state, &|i| crate::apps::serve(paths, i));
+        assert!(skipped.is_empty());
+        routes.iter().find(|r| r.id == id).map(|r| r.port)
+    }
+
+    #[test]
+    fn floor_holds_for_every_captured_record() {
+        use crate::records::{self, Loaded};
+        for (id, text) in FIXTURES {
+            let paths = crate::settings::tests::temp_paths(&format!("floor-{id}"));
+            put(&paths, id, text);
+            let on_disk = std::fs::read(paths.records_dir().join(format!("{id}.json"))).unwrap();
+            assert_eq!(on_disk, text.as_bytes());
+
+            let Ok(Loaded::Known(rec)) = records::load(&paths, id) else { panic!("{id}: not Known") };
+            assert_eq!(rec.definition.id, id);
+            assert_eq!(crate::apps::serve(&paths, id).map(|s| s.port), Some(rec.definition.port), "{id}: serve");
+            let state = state_of(&[id]);
+            assert_eq!(routed_port(&state, &paths, id), Some(rec.definition.port), "{id}: route");
+            assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: backup");
+            assert_eq!(crate::apps::definition(&paths, id), Ok(rec.definition.clone()), "{id}: definition");
+
+            // The same record under an id the catalog lacks: the record alone keeps it.
+            let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+            v["definition"]["id"] = "gone-app".into();
+            put(&paths, "gone-app", &v.to_string());
+            assert!(crate::catalog::get("gone-app").is_none());
+            let state = state_of(&["gone-app"]);
+            assert_eq!(crate::apps::serve(&paths, "gone-app").map(|s| s.port), Some(rec.definition.port), "{id}: gone serve");
+            assert_eq!(routed_port(&state, &paths, "gone-app"), Some(rec.definition.port), "{id}: gone route");
+            assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: gone backup");
+            let _ = std::fs::remove_dir_all(&paths.home);
+        }
+    }
+
+    #[test]
+    fn floor_holds_for_a_newer_record() {
+        use crate::records::FORMAT;
+        for (id, text) in FIXTURES {
+            let paths = crate::settings::tests::temp_paths(&format!("floor-newer-{id}"));
+            let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+            let port = v["definition"]["port"].as_u64().unwrap() as u16;
+            v["format"] = (FORMAT + 1).into();
+            v["future_field"] = true.into();
+            v["definition"]["future_field"] = "x".into();
+            put(&paths, id, &v.to_string());
+
+            let state = state_of(&[id]);
+            assert_eq!(crate::apps::serve(&paths, id).map(|s| s.port), Some(port), "{id}: serve");
+            assert_eq!(routed_port(&state, &paths, id), Some(port), "{id}: route");
+            assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: backup");
+            assert_eq!(crate::apps::definition(&paths, id), Err("record_newer".to_string()), "{id}: definition");
+            let _ = std::fs::remove_dir_all(&paths.home);
+        }
+    }
 }
