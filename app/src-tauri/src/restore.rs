@@ -140,9 +140,7 @@ pub struct Summary {
     /// over by itself; the app may not start), `restore_ca_restored`, `restore_ca_kept` (chosen, but
     /// this Konak has apps), `restore_ca_invalid` (not a root as Konak makes it), `restore_ca_failed`
     /// (also: this PC still trusts the current root), `restore_settings_kept`,
-    /// `restore_definition_from_catalog` (another Konak's backup: its record was not used, the app
-    /// was rendered from this catalog's entry), `restore_record_not_saved` (the app was restored, but
-    /// its install record could not be written).
+    /// `restore_record_not_saved` (the app was restored, but its install record could not be written).
     pub notes: Vec<&'static str>,
 }
 
@@ -160,6 +158,8 @@ pub struct AppFailure {
     /// A locale code: `restore_app_exists`, `restore_app_data_left` (not installed, but data a
     /// removal kept is in the distro: `replace` restores over it), `restore_app_newer` (made with
     /// newer images than this Konak's), `restore_app_not_in_backup`, `unknown_app`,
+    /// `restore_record_not_trusted` (a record not proven this install's that equals none of this
+    /// catalog's definitions of the app),
     /// `restore_aside_exists`, `restore_no_free_name`, `busy`, `backup_damaged`,
     /// `restore_path_refused`, `restore_app_unhealthy` (started, but it did not pass its health
     /// checks), `restore_app_failed` (anything else).
@@ -953,7 +953,8 @@ fn narrowed(req: &Request, m: &Manifest) -> Request {
 /// definition's (`restore_app_newer`), or installed here
 /// (`restore_app_exists`) or data of it left in the distro (`restore_app_data_left`, after a
 /// removal that kept the data) without `replace`. A record of a newer format
-/// (`restore_record_newer`) or of a revision above this catalog's (`restore_update_konak_first`),
+/// (`restore_record_newer`), of a revision above this catalog's (`restore_update_konak_first`) or
+/// that cannot be trusted (`restore_record_not_trusted`),
 /// and a replaced app whose record here is newer or unreadable
 /// (`record_newer`, `record_unreadable`), are left to the app's own turn, so the
 /// other apps are still restored. Each app's turn checks again later (`Walk::begin`).
@@ -970,7 +971,7 @@ fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request, own
         // of the request are still restored.
         let cm = match restore_definition(&am, own) {
             Ok((def, ..)) => def,
-            Err(e) if e == "restore_record_newer" || e == "restore_update_konak_first" => return None,
+            Err(e) if ["restore_record_newer", "restore_update_konak_first", "restore_record_not_trusted"].contains(&e.as_str()) => return None,
             Err(e) => return Some(e),
         };
         if let Some(newer) = image_versions(&cm, &am).newer.first() {
@@ -1330,7 +1331,7 @@ impl Walk<'_> {
             self.record_failure(id, "backup_damaged: the app is not in the manifest".into());
             return skip;
         };
-        let (def, record, from_catalog) = match restore_definition(&am, own_backup(self.ctx.paths, self.manifest)) {
+        let (def, record) = match restore_definition(&am, own_backup(self.ctx.paths, self.manifest)) {
             Ok(d) => d,
             Err(e) => {
                 self.record_failure(id, e);
@@ -1340,12 +1341,6 @@ impl Walk<'_> {
         if let Some(e) = local_record_blocks(self.ctx.paths, id) {
             self.record_failure(id, e);
             return skip;
-        }
-        if from_catalog {
-            log(self.ctx.paths, &format!("restore {id}: the backup came from another Konak and its record differs from this catalog's; rendered from the catalog"));
-            if !self.summary.notes.contains(&"restore_definition_from_catalog") {
-                self.summary.notes.push("restore_definition_from_catalog");
-            }
         }
         let (ignored_volumes, missing_volumes) = catalog_volumes(&def, &mut am);
         if !ignored_volumes.is_empty() {
@@ -1587,16 +1582,17 @@ fn stage_name(s: &Stage) -> String {
 /// (`restore_update_konak_first`) is refused; one that does not hold together is damage.
 ///
 /// A record runs as root on this PC (its compose, its `post_rename`), so it is used only when the
-/// backup was made by this Konak install (`own`), or when it equals this catalog's definition of
-/// its revision (any revision this Konak embeds; then the record saved is made from that
-/// definition). Any other record is replaced by the catalog's newest entry, told by the third
-/// value (`true`), or refused (`unknown_app`) when the catalog lacks the app.
-fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRecord, bool), String> {
+/// backup was made by this Konak install (`own`), or when it equals one of this catalog's
+/// definitions of the app (any revision this Konak embeds, whatever revision the record names;
+/// then the record saved is made from that definition). Any other record is refused
+/// (`restore_record_not_trusted`, or `unknown_app` when the catalog lacks the app): rendering
+/// another definition over its data would be an update nobody asked for.
+fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRecord), String> {
     restore_definition_with(am, own, &catalog::definitions(&am.id))
 }
 
 /// `restore_definition` over `defs`, the app's definitions in ascending revision (the last is the newest).
-fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Result<(AppDef, InstallRecord, bool), String> {
+fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Result<(AppDef, InstallRecord), String> {
     // The id names files and is an argument of scripts: checked before anything else uses it.
     if !catalog::valid_label(&am.id) {
         return Err(format!("backup_damaged: {:?} is not an app id", am.id));
@@ -1604,7 +1600,7 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     let newest = defs.last().copied();
     let Some(value) = &am.record else {
         let m = newest.ok_or("unknown_app")?;
-        return Ok((m.clone(), records::from_catalog(m), false));
+        return Ok((m.clone(), records::from_catalog(m)));
     };
     let damaged = |why: &str| format!("backup_damaged: the record of {} {why}", am.id);
     let format = value.get("format").and_then(|f| f.as_u64()).ok_or_else(|| damaged("has no format"))?;
@@ -1628,19 +1624,14 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     // The record comes from a file: it must pass what a catalog entry passes.
     catalog::validate(&rec.definition).map_err(|e| damaged(&format!("is not valid: {e}")))?;
     if own {
-        return Ok((rec.definition.clone(), rec, false));
+        return Ok((rec.definition.clone(), rec));
     }
-    // Equal to this catalog's definition of the record's revision (the newest for a record without
-    // one), `images` aside (`catalog::same_definition`): that definition, and a record made from it.
-    let known = match rec.revision {
-        Some(r) => defs.iter().copied().find(|d| d.revision == r),
-        None => newest,
-    };
-    if let Some(d) = known.filter(|d| catalog::same_definition(d, &rec.definition)) {
-        return Ok((d.clone(), records::from_catalog(d), false));
-    }
-    let m = newest.ok_or("unknown_app")?;
-    Ok((m.clone(), records::from_catalog(m), true))
+    // Equal to one of this catalog's definitions, `images` aside (`catalog::same_definition`):
+    // that definition (the highest revision if several), and a record made from it. A record
+    // without a revision (backfilled before records had one) is matched the same way.
+    newest.ok_or("unknown_app")?;
+    let d = defs.iter().copied().filter(|d| catalog::same_definition(d, &rec.definition)).max_by_key(|d| d.revision).ok_or("restore_record_not_trusted")?;
+    Ok((d.clone(), records::from_catalog(d)))
 }
 
 /// An app whose local record a newer Konak wrote (`record_newer`) or that cannot be read
@@ -2118,7 +2109,6 @@ mod tests {
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
         assert_ne!(rec.definition.compose, catalog::get("vaultwarden").unwrap().compose);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)), "the record is written after the restore");
-        assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
     }
 
     /// While an update of the app did not finish, a restore refuses it before anything changes (its
@@ -2148,23 +2138,39 @@ mod tests {
         rec
     }
 
+    /// A record not proven this install's that equals none of the catalog's definitions is never
+    /// run, and no other definition is rendered over its data: that app is refused before anything
+    /// of it is touched; the other apps are restored.
     #[test]
-    fn a_foreign_backups_record_is_not_used_and_the_catalog_renders_the_app() {
+    fn a_foreign_backups_differing_record_is_refused_for_that_app() {
         for (tag, install_id) in [("foreign-other", Some("0".repeat(32))), ("foreign-none", None)] {
             let (paths, file) = setup(&format!("record-{tag}"), &[]);
             let mut a = app("vaultwarden", "vault-f", false, &[]);
             a.record = Some(serde_json::to_value(foreign_record()).unwrap());
-            write_backup_from(&file, &[a], None, &[], false, install_id, None);
+            write_backup_from(&file, &[a, app("forgejo", "git-f", false, &[])], None, &[], false, install_id, None);
             let (host, target) = (FakeHost::default(), FakeTarget::default());
-            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], false, false)).unwrap();
             let saved = crate::records::load(&paths, "vaultwarden");
             let _ = std::fs::remove_dir_all(&paths.home);
-            let cat = catalog::get("vaultwarden").unwrap();
-            assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
-            assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose.clone())], "{tag}");
-            assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))), "{tag}");
-            assert!(summary.notes.contains(&"restore_definition_from_catalog"), "{tag}: {:?}", summary.notes);
+            let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
+            assert_eq!(failed, [("vaultwarden", "restore_record_not_trusted")], "{tag}");
+            assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"], "{tag}");
+            assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden")), "{tag}: {:?}", target.calls.borrow());
+            assert_eq!(saved, Ok(crate::records::Loaded::Missing), "{tag}: no record written");
         }
+    }
+
+    /// A backup's record without a revision (backfilled before records had one) equal to an older
+    /// embedded definition is restored on that definition, never on the newest.
+    #[test]
+    fn a_record_without_a_revision_equal_to_an_older_definition_is_restored_on_it() {
+        let r1 = catalog::definition("jellyfin", 1).unwrap();
+        assert!(catalog::get("jellyfin").unwrap().revision > 1, "jellyfin has a newer revision than 1");
+        let mut rec = records::from_catalog(r1);
+        rec.revision = None;
+        let mut am = app("jellyfin", "films", false, &[]);
+        am.record = Some(serde_json::to_value(&rec).unwrap());
+        assert_eq!(restore_definition(&am, false), Ok((r1.clone(), records::from_catalog(r1))));
     }
 
     #[test]
@@ -2180,7 +2186,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)));
-        assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
     }
 
     #[test]
@@ -2199,7 +2204,6 @@ mod tests {
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         // Equal to the catalog's definition: the record saved is made from that definition.
         assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(catalog::get("vaultwarden").unwrap()))));
-        assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
     }
 
     #[test]
@@ -2358,8 +2362,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(include_str!("testdata/records/format1/forgejo.json")).unwrap();
         let mut am = app("forgejo", "git", false, &[]);
         am.record = Some(v.clone());
-        let (def, rec, from_catalog) = restore_definition(&am, true).unwrap();
-        assert!(!from_catalog);
+        let (def, rec) = restore_definition(&am, true).unwrap();
         assert_eq!(rec.format, records::FORMAT);
         assert_eq!(def.compose, v["definition"]["compose"].as_str().unwrap());
         assert_eq!(def.health_timeout_s, 300);
@@ -2383,9 +2386,8 @@ mod tests {
             matched += 1;
             let mut am = app(id, id, false, &[]);
             am.record = Some(v);
-            let (def, rec, from_catalog) = restore_definition(&am, false).unwrap();
-            assert!(!from_catalog, "{id}: trusted by equality");
-            assert_eq!((&def, rec), (r1, records::from_catalog(r1)), "{id}");
+            let (def, rec) = restore_definition(&am, false).unwrap();
+            assert_eq!((&def, rec), (r1, records::from_catalog(r1)), "{id}: trusted by equality");
         }
         assert!(matched > 0, "a fixture equal to its revision-1 definition apart from images");
         // A record that differs elsewhere still is not trusted.
@@ -2395,7 +2397,7 @@ mod tests {
         other.definition.post_rename = Some("touch /root/x".into());
         let mut am = app("jellyfin", "films", false, &[]);
         am.record = Some(serde_json::to_value(&other).unwrap());
-        assert!(restore_definition(&am, false).unwrap().2);
+        assert_eq!(restore_definition(&am, false).unwrap_err(), "restore_record_not_trusted");
     }
 
     #[test]
@@ -3403,25 +3405,24 @@ mod tests {
         let (old, newest) = (cat.definition("demo", 1).unwrap(), cat.get("demo").unwrap());
         // A foreign backup's record of revision 1, equal to that definition: rendered from it, and
         // the record saved is the catalog's.
-        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&records::from_catalog(old)), false, &defs).unwrap();
-        assert_eq!((&def, &saved, from_catalog), (old, &records::from_catalog(old), false));
+        let trusted_as = |rec: &InstallRecord, d: &AppDef| assert_eq!(restore_definition_with(&demo_app(rec), false, &defs), Ok((d.clone(), records::from_catalog(d))), "{:?}", rec.revision);
+        trusted_as(&records::from_catalog(old), old);
         // Equal to the newest definition: the same.
-        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&records::from_catalog(newest)), false, &defs).unwrap();
-        assert_eq!((&def, &saved, from_catalog), (newest, &records::from_catalog(newest), false));
-        // Revision 1, but changed: not trusted, the newest definition renders it.
+        trusted_as(&records::from_catalog(newest), newest);
+        // Without a revision (backfilled before records had one), or labelled with another revision:
+        // matched by what it runs, so revision 1's definition, never the newest.
+        for label in [None, Some(2)] {
+            trusted_as(&InstallRecord { revision: label, ..records::from_catalog(old) }, old);
+        }
+        // Revision 1, but changed: not trusted, and no other definition is rendered in its place.
         let mut changed = records::from_catalog(old);
         changed.definition.post_rename = Some("touch /root/x".into());
-        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&changed), false, &defs).unwrap();
-        assert_eq!((&def, &saved, from_catalog), (newest, &records::from_catalog(newest), true));
-        // Revision 2 claimed for revision 1's definition: not equal to definition 2, not trusted.
-        let mut relabelled = records::from_catalog(old);
-        relabelled.revision = Some(2);
-        let (def, _, from_catalog) = restore_definition_with(&demo_app(&relabelled), false, &defs).unwrap();
-        assert_eq!((def.revision, from_catalog), (2, true));
-        assert_eq!(def, *newest);
+        for label in [Some(1), None] {
+            let rec = InstallRecord { revision: label, ..changed.clone() };
+            assert_eq!(restore_definition_with(&demo_app(&rec), false, &defs).unwrap_err(), "restore_record_not_trusted", "{label:?}");
+        }
         // Own: the record as it is.
-        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&changed), true, &defs).unwrap();
-        assert_eq!((def, saved, from_catalog), (changed.definition.clone(), changed, false));
+        assert_eq!(restore_definition_with(&demo_app(&changed), true, &defs), Ok((changed.definition.clone(), changed)));
     }
 
     #[test]

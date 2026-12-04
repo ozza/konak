@@ -857,12 +857,12 @@ echo present
 
 /// Per-app codes a restore gives an app it refused before touching it (`restore::refusals`,
 /// `Walk::begin`); `backup_damaged` is not one (it is also a failure part-way).
-const REFUSED_APP: [&str; 7] = ["restore_app_not_in_backup", "restore_app_newer", "restore_record_newer", "restore_update_konak_first", "record_newer", "record_unreadable", "unknown_app"];
+const REFUSED_APP: [&str; 8] = ["restore_app_not_in_backup", "restore_app_newer", "restore_record_newer", "restore_update_konak_first", "restore_record_not_trusted", "record_newer", "record_unreadable", "unknown_app"];
 
 /// What a restore of the copy of `id` came to. Refused: failed at its check step (except
 /// `restore_aside_exists`, an earlier restore's turn that could not be put right), or the app
-/// listed as refused. A copy restored with the catalog's newest definition instead of its own
-/// (`restore_definition_from_catalog`) did not bring the app back as it was: a failure.
+/// listed as refused (among them a copy whose record cannot be trusted, `restore_record_not_trusted`:
+/// no other definition is rendered over the app in its place).
 fn copy_restored(id: &str, result: Result<crate::restore::Summary, crate::restore::Failed>) -> Result<(), NotRestored> {
     match result {
         Err(f) if f.step == crate::restore::CHECK && f.error != "restore_aside_exists" => Err(NotRestored::Refused(f.error)),
@@ -870,9 +870,6 @@ fn copy_restored(id: &str, result: Result<crate::restore::Summary, crate::restor
         Ok(s) => {
             if let Some(f) = s.failed.iter().find(|f| f.id == id && REFUSED_APP.contains(&f.error.as_str())) {
                 return Err(NotRestored::Refused(f.error.clone()));
-            }
-            if s.notes.contains(&"restore_definition_from_catalog") {
-                return Err(NotRestored::Failed("the copy's install record was not trusted: the app was rendered from the catalog's newest definition, not as it was".into()));
             }
             if s.failed.is_empty() && s.restored.iter().any(|r| r.id == id) {
                 Ok(())
@@ -1435,8 +1432,8 @@ mod tests {
         assert_eq!(copy_restored(ID, s(vec![refused("record_unreadable")], vec![], vec![])), Err(NotRestored::Refused("record_unreadable".into())));
         assert!(matches!(copy_restored(ID, s(vec![refused("restore_app_unhealthy")], vec![], vec![])), Err(NotRestored::Failed(_))));
         assert!(matches!(copy_restored(ID, s(vec![refused("backup_damaged")], vec![], vec![])), Err(NotRestored::Failed(_))));
-        // Rendered from the catalog's newest definition, not the copy's: not as it was.
-        assert!(matches!(copy_restored(ID, s(vec![], vec![restored.clone()], vec!["restore_definition_from_catalog"])), Err(NotRestored::Failed(_))));
+        // A copy whose record cannot be trusted is refused before the app is touched.
+        assert_eq!(copy_restored(ID, s(vec![refused("restore_record_not_trusted")], vec![], vec![])), Err(NotRestored::Refused("restore_record_not_trusted".into())));
         assert_eq!(copy_restored(ID, s(vec![], vec![restored], vec!["restore_volume_missing"])), Ok(()));
     }
 

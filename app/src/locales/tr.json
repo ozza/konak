@@ -114,6 +114,7 @@
     "restore_app_newer": "Bu yedek, uygulamanın bu Konak'takinden daha yeni bir sürümüyle alınmış. Konak'ı güncelleyin, sonra geri yükleyin.",
     "restore_record_newer": "Bu yedek Konak'ın daha yeni bir sürümüyle alınmış. Bu uygulamayı geri yüklemek için Konak'ı güncelleyin.",
     "restore_update_konak_first": "Bu yedek uygulamanın daha yeni bir sürümüyle alınmış. Önce Konak'ı güncelleyin.",
+    "restore_record_not_trusted": "Konak, yedeğin bu uygulamanın hangi sürümüyle alındığını doğrulayamıyor, bu yüzden uygulama geri yüklenmedi. Yedeği alan bilgisayarda ya da o uygulama sürümünü içeren bir Konak ile geri yükleyin.",
     "update_running": "Zaten bir uygulama güncellemesi sürüyor.",
     "update_app_stopped": "Bu uygulama durdurulmuş. Önce başlatın: güncelleme, çalıştığını denetlemek için uygulamayı başlatır.",
     "update_breaking_not_accepted": "Bu güncellemede onayınızı gerektiren adımlar var. Her birini işaretleyip tekrar deneyin.",
@@ -655,8 +656,7 @@
         "restore_record_not_saved": "Uygulama geri yüklendi ama Konak kurulum kaydını kaydedemedi. Ayrıntılar günlükte.",
         "restore_volume_ignored": "Yedekte, uygulamanın bu sürümünün kullanmadığı veriler vardı; bunlar dışarıda bırakıldı.",
         "restore_app_older": "Bir uygulama, daha eski bir veritabanı sürümüyle alınmış bir yedekten geri yüklendi. Başlamazsa, yedeği alan Konak sürümüyle geri yükleyin.",
-        "restore_volume_missing": "Yedekte, uygulamanın bu sürümünün eklediği bir bölümün verisi yok; o bölüm buradaki verisini korur, yoksa boş başlar.",
-        "restore_definition_from_catalog": "Yedek başka bir Konak'tan geldiği için uygulama ayarları kullanılmadı; uygulama bu Konak'ın kataloğundan kuruldu."
+        "restore_volume_missing": "Yedekte, uygulamanın bu sürümünün eklediği bir bölümün verisi yok; o bölüm buradaki verisini korur, yoksa boş başlar."
       },
       "log_saved": "Uygulamanın kaydı şuraya kaydedildi:",
       "password_needed": "Bu yedeğin alındığı parolayı girin.",

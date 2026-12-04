@@ -114,6 +114,7 @@
     "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it.",
     "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app.",
     "restore_update_konak_first": "This backup was made with a newer version of this app. Update Konak first.",
+    "restore_record_not_trusted": "Konak cannot confirm which version of this app the backup was made with, so this app was not restored. Restore it on the PC that made the backup, or with a Konak that has that app version.",
     "update_running": "An app update is already running.",
     "update_app_stopped": "This app is stopped. Start it first: an update starts it to check that it works.",
     "update_breaking_not_accepted": "This update has steps that need your agreement. Tick each one, then try again.",
@@ -655,8 +656,7 @@
         "restore_record_not_saved": "The app was restored, but Konak could not save its install record. See the log.",
         "restore_volume_ignored": "The backup had app data this version of the app does not use; it was left out.",
         "restore_app_older": "An app was restored from a backup made with an older database version. If it does not start, restore it with the Konak version that made the backup.",
-        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty.",
-        "restore_definition_from_catalog": "The backup came from another Konak and its app settings were not used; the app was set up from this Konak's catalog."
+        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty."
       },
       "log_saved": "The app's log was saved to:",
       "password_needed": "Enter the password this backup was made with.",
