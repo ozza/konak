@@ -888,7 +888,7 @@ mod tests {
     #[test]
     fn routes_use_serve() {
         use crate::installer::InstalledApp;
-        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false };
+        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
         let mut s = State::default();
         s.apps = vec![app("gone-from-catalog", "old"), app("other", "other")];
         let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![] });
@@ -915,7 +915,7 @@ mod tests {
     #[test]
     fn unclaimed_apps_get_no_route() {
         use crate::installer::InstalledApp;
-        let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false };
+        let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false, last_update: None, skipped_revision: None };
         let mut s = State::default();
         s.apps = vec![app("jellyfin", "movies", true), app("forgejo", "git", false)];
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
@@ -926,7 +926,7 @@ mod tests {
     #[test]
     fn a_duplicate_name_drops_only_the_later_route() {
         use crate::installer::InstalledApp;
-        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false };
+        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
         let mut s = State::default();
         s.apps = vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")];
         let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));

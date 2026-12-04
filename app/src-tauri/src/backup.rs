@@ -1911,7 +1911,7 @@ pub(crate) mod tests {
         st.done = true;
         for id in ["vaultwarden", "nextcloud"] {
             if !st.apps.iter().any(|a| a.id == id) {
-                st.apps.push(InstalledApp { id: id.into(), name: id.into(), installed_unix: now(), claimed: false, stopped: false });
+                st.apps.push(InstalledApp { id: id.into(), name: id.into(), installed_unix: now(), claimed: false, stopped: false, last_update: None, skipped_revision: None });
             }
         }
         st.save(&paths);
@@ -2057,7 +2057,7 @@ pub(crate) mod tests {
         std::fs::write(paths.photos.join("p.jpg"), b"jpeg").unwrap();
         let mut st = State::default();
         st.done = true;
-        st.apps = ids.iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false }).collect();
+        st.apps = ids.iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
         st.save(&paths);
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
@@ -2312,8 +2312,8 @@ pub(crate) mod tests {
         let mut st = State::default();
         st.done = true;
         st.apps = vec![
-            InstalledApp { id: "jellyfin".into(), name: "jellyfin".into(), installed_unix: 1, claimed: true, stopped: true },
-            InstalledApp { id: "immich".into(), name: "immich".into(), installed_unix: 1, claimed: true, stopped: false },
+            InstalledApp { id: "jellyfin".into(), name: "jellyfin".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None },
+            InstalledApp { id: "immich".into(), name: "immich".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None },
         ];
         st.save(&paths);
         let apps = FakeApps::new(false);
@@ -2506,7 +2506,7 @@ pub(crate) mod tests {
         rec.definition.id = "ghost".into();
         crate::records::save(&paths, &rec).unwrap();
         let mut st = State::default();
-        st.apps = ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false }).collect();
+        st.apps = ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
         let ids: Vec<&str> = included(&paths, &st, &[]).iter().map(|a| a.id.as_str()).collect();
         let only: Vec<&str> = included(&paths, &st, &["ghost".to_string()]).iter().map(|a| a.id.as_str()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2523,7 +2523,7 @@ pub(crate) mod tests {
     ];
 
     fn app(id: &str) -> InstalledApp {
-        InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false }
+        InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }
     }
 
     fn state_of(ids: &[&str]) -> State {

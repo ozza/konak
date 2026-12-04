@@ -1725,7 +1725,7 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<(), String> 
                 a.claimed = claimed;
                 a.stopped = stopped;
             }
-            None => s.apps.push(InstalledApp { id: id.clone(), name, installed_unix: now(), claimed, stopped }),
+            None => s.apps.push(InstalledApp { id: id.clone(), name, installed_unix: now(), claimed, stopped, last_update: None, skipped_revision: None }),
         }
     })
 }
@@ -2044,7 +2044,7 @@ mod tests {
         let paths = crate::settings::tests::temp_paths(&format!("restore-{tag}"));
         let mut st = State::default();
         st.done = true;
-        st.apps = installed.iter().map(|(id, name, stopped)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 7, claimed: true, stopped: *stopped }).collect();
+        st.apps = installed.iter().map(|(id, name, stopped)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 7, claimed: true, stopped: *stopped, last_update: None, skipped_revision: None }).collect();
         st.save(&paths);
         let file = paths.home.join("b.konakbackup");
         (paths, file)
@@ -2247,7 +2247,7 @@ mod tests {
         std::fs::remove_file(paths.home.join("state.json")).ok();
         let mut st = State::default();
         st.done = true;
-        st.apps = vec![InstalledApp { id: "vaultwarden".into(), name: "vault-o".into(), installed_unix: 7, claimed: true, stopped: false }];
+        st.apps = vec![InstalledApp { id: "vaultwarden".into(), name: "vault-o".into(), installed_unix: 7, claimed: true, stopped: false, last_update: None, skipped_revision: None }];
         st.save(&paths);
         let target = FakeTarget { commit_view: Some((inflight_file(&paths), paths.records_dir().join("vaultwarden.json"))), ..Default::default() };
         let host = FakeHost::default();
@@ -2325,7 +2325,7 @@ mod tests {
         for had_old in [true, false] {
             let (paths, _) = setup(&format!("crash-record-{had_old}"), &[("vaultwarden", "vault-cr", false)]);
             let rec = frozen_record("vaultwarden");
-            let old = had_old.then(|| InstalledApp { id: "vaultwarden".into(), name: "vault-old".into(), installed_unix: 3, claimed: true, stopped: false });
+            let old = had_old.then(|| InstalledApp { id: "vaultwarden".into(), name: "vault-old".into(), installed_unix: 3, claimed: true, stopped: false, last_update: None, skipped_revision: None });
             mark(&paths, &Inflight { app: "vaultwarden".into(), had_old, old, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
             let target = FakeTarget::default();
             let recovered = recover(&paths, &target);
@@ -2648,7 +2648,7 @@ mod tests {
     #[test]
     fn recovery_puts_the_state_entry_back_commits_a_recorded_commit_and_keeps_a_failed_rollback() {
         let (paths, _) = setup("recover", &[("forgejo", "git-restored", true), ("nextcloud", "cloud-restored", false)]);
-        let old = InstalledApp { id: "forgejo".into(), name: "git-old".into(), installed_unix: 3, claimed: true, stopped: true };
+        let old = InstalledApp { id: "forgejo".into(), name: "git-old".into(), installed_unix: 3, claimed: true, stopped: true, last_update: None, skipped_revision: None };
         // A new app (no old data): its entry, which a crash left behind, is removed again.
         mark(&paths, &Inflight { app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into(), record: None }).unwrap();
         let t = FakeTarget::default();

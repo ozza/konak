@@ -1089,6 +1089,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         records::migrate_all(&paths);
         // Apps installed before install records existed get one from the compose file they run.
         records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
+        // Copies kept for Undo expire after `update::UNDO_DAYS`.
+        update::prune_copies(&paths, installer::now());
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "done", error: None });
