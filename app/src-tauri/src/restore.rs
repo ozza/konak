@@ -1544,10 +1544,9 @@ fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRec
     if format > u64::from(records::FORMAT) {
         return Err("restore_record_newer".into());
     }
-    if format < u64::from(records::FORMAT) {
-        return Err(damaged("has an unknown format"));
-    }
-    let rec: InstallRecord = serde_json::from_value(value.clone()).map_err(|e| damaged(&format!("cannot be read: {e}")))?;
+    // A record of an older backup (format 1) is converted like a local one.
+    let rec: InstallRecord = records::decode(value.clone())
+        .map_err(|e| if e.starts_with("unknown format") { damaged("has an unknown format") } else { damaged(&format!("cannot be read: {e}")) })?;
     if rec.definition.id != am.id {
         return Err(damaged("is of another app"));
     }
@@ -2240,6 +2239,19 @@ mod tests {
         assert!(other.starts_with("backup_damaged") && other.contains("another app"), "{other}");
         let low = own_record(&|v| v["format"] = 0.into()).unwrap_err();
         assert!(low.starts_with("backup_damaged") && low.contains("unknown format"), "{low}");
+    }
+
+    #[test]
+    fn a_format_1_record_from_an_older_backup_is_converted() {
+        // A real format-1 record (testdata/records/format1), as a backup made before format 2 holds it.
+        let v: serde_json::Value = serde_json::from_str(include_str!("testdata/records/format1/forgejo.json")).unwrap();
+        let mut am = app("forgejo", "git", false, &[]);
+        am.record = Some(v.clone());
+        let (def, rec, from_catalog) = restore_definition(&am, true).unwrap();
+        assert!(!from_catalog);
+        assert_eq!(rec.format, records::FORMAT);
+        assert_eq!(def.compose, v["definition"]["compose"].as_str().unwrap());
+        assert_eq!(def.health_timeout_s, 300);
     }
 
     #[test]

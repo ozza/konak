@@ -1077,6 +1077,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 restore::recover(&paths, &restore::DistroTarget(&paths));
             },
         );
+        // Records an older Konak wrote move to the current format, keeping the original as `.prev`.
+        records::migrate_all(&paths);
         // Apps installed before install records existed get one from the compose file they run.
         records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
         for (id, op) in &held {

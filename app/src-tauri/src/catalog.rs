@@ -6,14 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-macro_rules! entry {
-    ($id:literal) => {
-        ($id, include_str!(concat!("../catalog/", $id, "/app.json")), include_str!(concat!("../catalog/", $id, "/compose.yml")))
-    };
-}
+/// Every definition under `catalog/` as an `Entry`, written by `build.rs`. Adding an app: create
+/// `catalog/<id>/` (and add it to `build.rs`'s `ORDER`). Changing one: move its files to
+/// `catalog/<id>/old/<rev>/` first.
+const ENTRIES: &[Entry] = include!(concat!(env!("OUT_DIR"), "/catalog_entries.rs"));
 
-/// Adding an app: create `catalog/<id>/` and add one line here.
-const ENTRIES: &[(&str, &str, &str)] = &[entry!("jellyfin"), entry!("immich"), entry!("nextcloud"), entry!("vaultwarden"), entry!("forgejo")];
+/// One embedded definition: app id, `None` for the current one or `Some(rev)` for `old/<rev>/`,
+/// app.json, compose.yml.
+pub type Entry<'a> = (&'a str, Option<u32>, &'a str, &'a str);
 
 /// Host ports for apps come from this block, chosen like the fallback web ports
 /// (`WebPorts::FALLBACKS`): below 32768, where Linux's default ephemeral range starts, so outside it
@@ -62,7 +62,31 @@ pub struct Manifest {
     /// Comes from `compose.yml`, never from `app.json`; serialized so an install record can keep it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compose: String,
+    /// The lowest revision this definition can be reached from directly; `None` for revision 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u32>,
+    #[serde(default)]
+    pub breaking: bool,
+    #[serde(default)]
+    pub security: bool,
+    /// Image reference without digest -> authored version (`docker.io/library/postgres` -> `16.4`);
+    /// required for revision > 1.
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+    /// Bash run in the app directory with `.env` exported; exit 0 means the data migration is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_probe: Option<String>,
+    #[serde(default = "default_health_timeout_s")]
+    pub health_timeout_s: u32,
 }
+
+fn default_health_timeout_s() -> u32 {
+    300
+}
+
+/// Images whose data an update may have to migrate: a definition above revision 1 that runs one
+/// needs a `migration_probe`.
+const DB_IMAGES: [&str; 4] = ["postgres", "mariadb", "mysql", "mongo"];
 
 /// `.local` name rule, also used for app ids: a DNS label in lower case.
 pub fn valid_label(s: &str) -> bool {
@@ -127,10 +151,21 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if m.env.values().chain(m.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
+    match (m.revision, m.from) {
+        (1, Some(_)) => return err("from must be empty for revision 1"),
+        (r, Some(f)) if f == 0 || f >= r => return err("from must be a revision below this one"),
+        _ => {}
+    }
+    if m.revision > 1 && m.images.is_empty() {
+        return err("images must list the image versions above revision 1");
+    }
     for line in m.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
             if !image.contains("@sha256:") {
                 return err(&format!("image not pinned by digest: {}", image.trim()));
+            }
+            if m.revision > 1 && m.migration_probe.is_none() && DB_IMAGES.iter().any(|db| image.contains(db)) {
+                return err(&format!("a database image above revision 1 needs a migration_probe: {}", image.trim()));
             }
         }
         if line.contains("${KONAK_PORT}") && !line.contains("127.0.0.1:${KONAK_PORT}") {
@@ -140,14 +175,104 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-pub fn all() -> &'static [Manifest] {
-    static CATALOG: OnceLock<Vec<Manifest>> = OnceLock::new();
-    // Embedded files are validated by the unit tests, so a failure here is a build mistake.
-    CATALOG.get_or_init(|| ENTRIES.iter().map(|(id, json, compose)| parse(id, json, compose).expect("invalid catalog entry")).collect())
+/// Every definition of every app: the current ones in panel order, and the older ones kept so an
+/// installed app can be told which revision it runs and how to get from there to the newest.
+#[derive(Debug)]
+pub struct Catalog {
+    current: Vec<Manifest>,
+    old: Vec<Manifest>,
 }
 
+impl Catalog {
+    pub fn all(&self) -> &[Manifest] {
+        &self.current
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Manifest> {
+        self.current.iter().find(|m| m.id == id)
+    }
+
+    /// Ascending revision; the last is the newest (`get`). Empty for an unknown app.
+    pub fn definitions(&self, id: &str) -> Vec<&Manifest> {
+        let mut out: Vec<&Manifest> = self.old.iter().filter(|m| m.id == id).collect();
+        out.sort_by_key(|m| m.revision);
+        out.extend(self.get(id));
+        out
+    }
+
+    pub fn definition(&self, id: &str, revision: u32) -> Option<&Manifest> {
+        self.definitions(id).into_iter().find(|m| m.revision == revision)
+    }
+}
+
+/// Parses every definition (`parse`), and checks that each `old/<rev>/` holds that revision, below
+/// its app's current one, and only once.
+pub fn parse_entries(entries: &[Entry]) -> Result<Catalog, String> {
+    let mut cat = Catalog { current: vec![], old: vec![] };
+    for (id, rev, json, compose) in entries {
+        let m = parse(id, json, compose)?;
+        match rev {
+            None => cat.current.push(m),
+            Some(r) if *r != m.revision => return Err(format!("{id}: old/{r} holds revision {}", m.revision)),
+            Some(_) => cat.old.push(m),
+        }
+    }
+    for m in &cat.old {
+        let current = cat.get(&m.id).ok_or_else(|| format!("{}: old definitions but no current definition", m.id))?;
+        if m.revision >= current.revision {
+            return Err(format!("{}: old/{} must be below the current revision {}", m.id, m.revision, current.revision));
+        }
+        if cat.old.iter().filter(|o| o.id == m.id && o.revision == m.revision).count() > 1 {
+            return Err(format!("{}: revision {} defined twice", m.id, m.revision));
+        }
+    }
+    Ok(cat)
+}
+
+/// Reads a catalog directory laid out like `catalog/` and parses it with `parse_entries`, the
+/// function the embedded catalog goes through; for tests over catalogs other than the embedded one.
+#[cfg(test)]
+pub fn parse_dir(root: &std::path::Path) -> Result<Catalog, String> {
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
+    let subdirs = |p: std::path::PathBuf| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(p).map(|r| r.map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
+    };
+    let mut owned: Vec<(String, Option<u32>, String, String)> = vec![];
+    for dir in subdirs(root.to_path_buf()) {
+        let id = dir.file_name().unwrap().to_string_lossy().to_string();
+        owned.push((id.clone(), None, read(dir.join("app.json"))?, read(dir.join("compose.yml"))?));
+        for old in subdirs(dir.join("old")) {
+            let rev = old.file_name().unwrap().to_string_lossy().parse().map_err(|_| format!("{}: not a revision", old.display()))?;
+            owned.push((id.clone(), Some(rev), read(old.join("app.json"))?, read(old.join("compose.yml"))?));
+        }
+    }
+    let entries: Vec<Entry> = owned.iter().map(|(id, rev, json, compose)| (id.as_str(), *rev, json.as_str(), compose.as_str())).collect();
+    parse_entries(&entries)
+}
+
+fn embedded() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    // Embedded files are validated by the unit tests, so a failure here is a build mistake.
+    CATALOG.get_or_init(|| parse_entries(ENTRIES).expect("invalid catalog entry"))
+}
+
+/// The newest definition of every app, in panel order.
+pub fn all() -> &'static [Manifest] {
+    embedded().all()
+}
+
+/// The newest definition of an app.
 pub fn get(id: &str) -> Option<&'static Manifest> {
-    all().iter().find(|m| m.id == id)
+    embedded().get(id)
+}
+
+/// Every definition of an app, ascending revision; the last is `get`'s.
+pub fn definitions(id: &str) -> Vec<&'static Manifest> {
+    embedded().definitions(id)
+}
+
+pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
+    embedded().definition(id, revision)
 }
 
 impl Manifest {
@@ -326,6 +451,128 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert_eq!(binds("vaultwarden"), ["vw-data"]);
         assert_eq!(binds("immich"), ["postgres"]);
         assert!(binds("nextcloud").is_empty());
+    }
+
+    fn testdata_catalog() -> Catalog {
+        parse_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/catalog")).unwrap()
+    }
+
+    fn locale(lang: &str) -> serde_json::Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../src/locales/{lang}.json"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// The release notes keys (`apps.<id>.notes.<rev>`) a locale lacks for definitions above
+    /// revision 1. `validate` cannot read the locale files, so the tests enforce these keys.
+    fn missing_notes_keys(defs: &[&Manifest], locale: &serde_json::Value) -> Vec<String> {
+        defs.iter()
+            .filter(|m| m.revision > 1)
+            .filter(|m| !locale["apps"][&m.id]["notes"][m.revision.to_string()].as_str().is_some_and(|s| !s.trim().is_empty()))
+            .map(|m| format!("apps.{}.notes.{}", m.id, m.revision))
+            .collect()
+    }
+
+    #[test]
+    fn definitions_are_ascending_and_newest_is_get() {
+        let ids: Vec<&str> = all().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["jellyfin", "immich", "nextcloud", "vaultwarden", "forgejo"], "the order the panel shows");
+        for m in all() {
+            let defs = definitions(&m.id);
+            assert!(defs.windows(2).all(|w| w[0].revision < w[1].revision), "{}", m.id);
+            assert_eq!(defs.last().copied(), get(&m.id), "{}", m.id);
+            for d in &defs {
+                assert_eq!(definition(&m.id, d.revision), Some(*d));
+            }
+        }
+        assert!(definitions("nope").is_empty());
+        assert_eq!(definition("jellyfin", 999), None);
+    }
+
+    #[test]
+    fn old_definition_dir_loads() {
+        let cat = testdata_catalog();
+        let defs = cat.definitions("demo");
+        assert_eq!(defs.iter().map(|m| m.revision).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(cat.get("demo"), Some(defs[1]));
+        assert_eq!(cat.all().len(), 1, "an old definition is not a separate app");
+        let (old, new) = (defs[0], defs[1]);
+        assert!(old.compose.contains("demo:1.0") && new.compose.contains("demo:2.0"));
+        assert_eq!((old.from, old.breaking, old.security, old.health_timeout_s), (None, false, false, 300));
+        assert!(old.images.is_empty() && old.migration_probe.is_none());
+        assert_eq!((new.from, new.breaking, new.security, new.health_timeout_s), (Some(1), true, false, 600));
+        assert_eq!(new.images["docker.io/library/postgres"], "16.4");
+        assert_eq!(new.migration_probe.as_deref(), Some("test -f ./migrated"));
+        assert_eq!(cat.definition("demo", 1), Some(old));
+        assert_eq!(cat.definition("demo", 3), None);
+    }
+
+    #[test]
+    fn old_definitions_must_sit_in_their_revision_dir_below_the_current_one() {
+        let cat = testdata_catalog();
+        let (old, new) = (cat.definition("demo", 1).unwrap(), cat.get("demo").unwrap());
+        let json = |m: &Manifest| {
+            let mut v = serde_json::to_value(m).unwrap();
+            v.as_object_mut().unwrap().remove("compose");
+            v.to_string()
+        };
+        let (old_json, new_json) = (json(old), json(new));
+        let ok = [("demo", None, new_json.as_str(), new.compose.as_str()), ("demo", Some(1), old_json.as_str(), old.compose.as_str())];
+        assert!(parse_entries(&ok).is_ok());
+        let e = parse_entries(&[ok[0], ("demo", Some(3), old_json.as_str(), old.compose.as_str())]).unwrap_err();
+        assert!(e.contains("revision"), "{e}");
+        let e = parse_entries(&[ok[0], ok[1], ok[1]]).unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+        let e = parse_entries(&[ok[1]]).unwrap_err();
+        assert!(e.contains("no current definition"), "{e}");
+        let newer_old = new_json.replace("\"revision\":2", "\"revision\":3");
+        let e = parse_entries(&[ok[0], ("demo", Some(3), &newer_old, new.compose.as_str())]).unwrap_err();
+        assert!(e.contains("below"), "{e}");
+    }
+
+    #[test]
+    fn validate_rejects_revision_gt1_without_images_or_notes_key() {
+        let cat = testdata_catalog();
+        let demo = cat.get("demo").unwrap().clone();
+        assert_eq!(validate(&demo), Ok(()));
+        let mut m = demo.clone();
+        m.images.clear();
+        assert!(validate(&m).unwrap_err().contains("images"));
+        assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no images");
+        let mut m = demo.clone();
+        m.from = Some(2);
+        assert!(validate(&m).unwrap_err().contains("from"));
+        let mut m = cat.definition("demo", 1).unwrap().clone();
+        m.from = Some(1);
+        assert!(validate(&m).unwrap_err().contains("from"));
+
+        // Release notes keys live in the locale files, which validate cannot read.
+        assert_eq!(missing_notes_keys(&[&demo], &locale("en")), ["apps.demo.notes.2"]);
+        let with = serde_json::json!({"apps": {"demo": {"notes": {"2": "Notes."}}}});
+        assert!(missing_notes_keys(&[&demo], &with).is_empty());
+        let every: Vec<&Manifest> = all().iter().flat_map(|m| definitions(&m.id)).collect();
+        for lang in ["en", "tr"] {
+            assert_eq!(missing_notes_keys(&every, &locale(lang)), Vec::<String>::new(), "{lang}");
+        }
+    }
+
+    #[test]
+    fn validate_requires_migration_probe_for_db_images_above_revision_1() {
+        let cat = testdata_catalog();
+        let demo = cat.get("demo").unwrap();
+        let mut m = demo.clone();
+        m.migration_probe = None;
+        assert!(validate(&m).unwrap_err().contains("migration_probe"));
+        for db in ["postgres", "mariadb", "mysql", "mongo"] {
+            let mut m = demo.clone();
+            m.migration_probe = None;
+            m.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:abc\n");
+            assert!(validate(&m).unwrap_err().contains("migration_probe"), "{db}");
+        }
+        let mut m = demo.clone();
+        m.migration_probe = None;
+        m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:abc\n".into();
+        assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
+        assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
     }
 
     #[test]
