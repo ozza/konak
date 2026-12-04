@@ -21,7 +21,7 @@
   // What runs now, from the backend: survives leaving this page and a reload of the window.
   let other = $state<BackupStatus["running"]>(null);
   let running = $derived(progress?.state === "running" || other === "backup");
-  let blocked = $derived(running || other === "restore" || other === "recover");
+  let blocked = $derived(running || other === "restore" || other === "update" || other === "recover");
   let cancelling = $state(false);
   let pct = $derived(progress?.total_bytes ? Math.min(100, Math.round(((progress.done_bytes ?? 0) / progress.total_bytes) * 100)) : null);
 
@@ -80,6 +80,7 @@
     <button type="button" class="btn" disabled={blocked} onclick={onrestore}>{t("panel.backup.restore")}</button>
   </div>
   {#if other === "restore"}<p class="text-xs text-muted">{t("panel.backup.busy_restore")}</p>
+  {:else if other === "update"}<p class="text-xs text-muted">{t("panel.backup.busy_update")}</p>
   {:else if other === "recover"}<p class="text-xs text-muted">{t("panel.backup.busy_recover")}</p>{/if}
   {#if !ready}<p class="text-xs text-muted">{t("panel.backup.not_ready")}</p>{/if}
   {#if startError}<p class="text-sm text-error" role="alert">{startError}</p>{/if}

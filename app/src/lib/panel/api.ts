@@ -28,7 +28,7 @@ export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]
   return catalog.filter((m) => ids.includes(m.id) && Object.values(m.mounts ?? {}).includes(kind)).map((m) => m.id);
 }
 export type CaInfo = { path: string; fingerprint: string };
-export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore";
+export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 export type HostInfo = {
@@ -84,7 +84,7 @@ export type ScheduledRun = {
   skipped: number;
 };
 /** What runs now (`backup_status`): "recover" is the startup recovery of an interrupted run. */
-export type BackupStatus = { running: "backup" | "restore" | "recover" | null };
+export type BackupStatus = { running: "backup" | "restore" | "update" | "recover" | null };
 export type BackupManifest = {
   format: number;
   konak_version: string;

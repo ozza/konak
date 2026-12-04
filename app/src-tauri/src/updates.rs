@@ -2,8 +2,9 @@
 
 use serde::Serialize;
 
+use crate::backup::AppSize;
 use crate::catalog::{self, Manifest};
-use crate::installer::State;
+use crate::installer::{LastUpdate, State};
 use crate::paths::Paths;
 use crate::records::{self, Loaded};
 
@@ -62,6 +63,89 @@ pub fn path(installed: Option<u32>, defs: &[&Manifest]) -> Pending {
         return Pending::NoPath { installed: start };
     }
     Pending::Steps { steps }
+}
+
+/// The steps of the update from `installed` to `to` (which may stop part-way along the chain),
+/// refused with `update::run`'s codes unless every breaking step up to `to` is in `accepted`. Pure.
+pub fn chain(installed: Option<u32>, defs: &[&Manifest], to: u32, accepted: &[u32]) -> Result<Vec<Step>, &'static str> {
+    let steps = match path(installed, defs) {
+        Pending::Steps { steps } | Pending::UnknownVersion { steps } => steps,
+        Pending::UpToDate => return Err("update_up_to_date"),
+        Pending::NoPath { .. } => return Err("update_no_path"),
+        Pending::NotInCatalog => return Err("update_not_in_catalog"),
+        Pending::RecordNewer => return Err("record_newer"),
+    };
+    let n = steps.iter().position(|s| s.to == to).ok_or("update_target_unknown")?;
+    let steps = steps[..=n].to_vec();
+    if steps.iter().any(|s| s.breaking && !accepted.contains(&s.to)) {
+        return Err("update_breaking_not_accepted");
+    }
+    Ok(steps)
+}
+
+/// An upper bound of how long the app is down: the health timeout of every step's definition.
+pub fn downtime_s(steps: &[Step], defs: &[&Manifest]) -> u64 {
+    steps.iter().filter_map(|s| defs.iter().find(|d| d.revision == s.to)).map(|d| u64::from(d.health_timeout_s)).sum()
+}
+
+/// What an update would cost; null when there is nothing to update or it could not be measured.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Estimate {
+    pub downtime_s: Option<u64>,
+    /// Two copies of the app's folder and volumes: the copy kept for Undo, and room for one more.
+    pub disk_bytes: Option<u64>,
+}
+
+/// One installed app's update state, for the panel and the MCP `pending_updates` tool.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PendingApp {
+    pub id: String,
+    pub pending: Pending,
+    pub last_update: Option<LastUpdate>,
+    pub skipped_revision: Option<u32>,
+    pub estimate: Estimate,
+}
+
+/// Measures the given apps' folders and volumes (`backup::Apps::sizes`).
+pub type Sizes<'a> = dyn Fn(&[&str]) -> Result<Vec<AppSize>, String> + 'a;
+
+/// The disk space an update of `id` needs: two copies of its folder and volumes, as `measured`.
+pub fn disk_need(measured: &[AppSize], id: &str) -> Option<u64> {
+    let a = measured.iter().find(|a| a.id == id)?;
+    Some(a.folder.saturating_add(a.volumes.iter().map(|v| v.bytes).sum::<u64>()).saturating_mul(2))
+}
+
+/// The apps' sizes in Konak's distro, only while it runs: an estimate never starts it.
+pub fn distro_sizes(paths: &Paths, running: bool, ids: &[&str]) -> Result<Vec<AppSize>, String> {
+    if !running {
+        return Err("distro not running".into());
+    }
+    crate::backup::Apps::sizes(&crate::backup::DistroApps(paths), ids)
+}
+
+/// `pending` with each app's Undo and skip state and the estimate of its whole chain. `sizes` measures
+/// the apps that have steps, all at once; when it fails the disk estimates are null, never an error.
+pub fn pending_apps(paths: &Paths, sizes: &Sizes) -> Vec<PendingApp> {
+    let state = State::load(paths);
+    let verdicts = pending(paths);
+    let steps_of = |p: &Pending| match p {
+        Pending::Steps { steps } | Pending::UnknownVersion { steps } => Some(steps.clone()),
+        _ => None,
+    };
+    let to_size: Vec<&str> = verdicts.iter().filter(|(_, p)| steps_of(p).is_some()).map(|(id, _)| id.as_str()).collect();
+    let measured = if to_size.is_empty() { Ok(vec![]) } else { sizes(&to_size) };
+    let bytes = |id: &str| measured.as_ref().ok().and_then(|m| disk_need(m, id));
+    verdicts
+        .into_iter()
+        .map(|(id, pending)| {
+            let app = state.apps.iter().find(|a| a.id == id);
+            let estimate = match steps_of(&pending) {
+                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: bytes(&id) },
+                None => Estimate { downtime_s: None, disk_bytes: None },
+            };
+            PendingApp { last_update: app.and_then(|a| a.last_update.clone()), skipped_revision: app.and_then(|a| a.skipped_revision), id, pending, estimate }
+        })
+        .collect()
 }
 
 /// One entry per installed app that has something to say. Apps without a record yet (not backfilled)
@@ -183,5 +267,25 @@ mod tests {
         assert_eq!(run(None, &[]), Pending::NotInCatalog);
         let json = serde_json::to_string(&Pending::RecordNewer).unwrap();
         assert_eq!(json, r#"{"kind":"record_newer"}"#);
+    }
+
+    #[test]
+    fn chain_stops_at_the_target_and_needs_every_breaking_step_accepted() {
+        let defs = [def(1, None, false, false), def(2, Some(1), true, false), def(3, Some(2), false, true)];
+        let refs: Vec<&Manifest> = defs.iter().collect();
+        assert_eq!(chain(Some(1), &refs, 2, &[2]).unwrap(), [step(1, 2, true, false)]);
+        assert_eq!(chain(Some(1), &refs, 3, &[2]).unwrap(), [step(1, 2, true, false), step(2, 3, false, true)]);
+        assert_eq!(chain(Some(1), &refs, 3, &[]).unwrap_err(), "update_breaking_not_accepted");
+        assert_eq!(chain(Some(1), &refs, 4, &[2]).unwrap_err(), "update_target_unknown");
+        assert_eq!(chain(Some(3), &refs, 3, &[]).unwrap_err(), "update_up_to_date");
+        assert_eq!(chain(Some(1), &[], 3, &[]).unwrap_err(), "update_not_in_catalog");
+        assert_eq!(chain(Some(9), &refs, 3, &[]).unwrap_err(), "update_no_path");
+        // The upper bound of the downtime: every step's health timeout.
+        let mut timed = defs.clone();
+        timed[1].health_timeout_s = 100;
+        timed[2].health_timeout_s = 20;
+        let refs: Vec<&Manifest> = timed.iter().collect();
+        assert_eq!(downtime_s(&chain(Some(1), &refs, 3, &[2]).unwrap(), &refs), 120);
+        assert_eq!(downtime_s(&chain(Some(1), &refs, 2, &[2]).unwrap(), &refs), 100);
     }
 }

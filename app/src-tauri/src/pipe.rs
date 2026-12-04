@@ -23,6 +23,7 @@
 //! thread per instance is plenty for one request at a time.
 
 use crate::installer::State;
+use crate::updates::{self, Step};
 use crate::{apps, catalog, mcp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -73,6 +74,7 @@ pub enum Op {
     Restart,
     Rename,
     Claim,
+    Update,
 }
 
 impl Op {
@@ -85,6 +87,7 @@ impl Op {
             Op::Restart => "restart",
             Op::Rename => "rename",
             Op::Claim => "claim",
+            Op::Update => "update",
         }
     }
 }
@@ -99,6 +102,12 @@ pub struct Request {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_data: Option<bool>,
+    /// Update: the revision to end at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u32>,
+    /// Update: the breaking steps' revisions the person agreed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_breaking: Option<Vec<u32>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +157,19 @@ pub struct Action {
     pub id: String,
     pub name: Option<String>,
     pub delete_data: bool,
+    /// Update: what the dialog lists, checked against the catalog and the app's install record.
+    pub update: Option<UpdatePlan>,
+}
+
+/// An update request as checked: from and to, every step with its breaking and security flags, the
+/// breaking steps accepted, and the most the app can be down (the steps' health timeouts).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct UpdatePlan {
+    pub from: Option<u32>,
+    pub to: u32,
+    pub steps: Vec<Step>,
+    pub accepted_breaking: Vec<u32>,
+    pub downtime_s: u64,
 }
 
 /// The pipe for a user and a distro, `\\.\pipe\konak-<sid-hash8>-<distro>`, so other Windows users
@@ -171,14 +193,18 @@ pub fn parse(line: &[u8]) -> Result<Request, String> {
     serde_json::from_slice(line).map_err(|e| format!("bad request: {e}"))
 }
 
-/// Checks a request against the saved state: the app the op needs, the fields the op takes, and the
-/// name rules for rename. Runs before any dialog, and again right before an approved op runs.
-pub fn validate(state: &State, req: &Request) -> Result<Action, String> {
+/// Checks a request against the saved state: the app the op needs, the fields the op takes, the
+/// name rules for rename, and for an update its chain from the revision `revision` reads from the
+/// app's install record. Runs before any dialog, and again right before an approved op runs.
+pub fn validate(state: &State, req: &Request, revision: &dyn Fn(&str) -> Result<Option<u32>, String>) -> Result<Action, String> {
     if !state.done {
         return Err("setup_not_done: finish Konak's setup first".into());
     }
     if req.delete_data.is_some() && req.op != Op::Remove {
         return Err("delete_data is only for remove".into());
+    }
+    if req.op != Op::Update && (req.to.is_some() || req.accept_breaking.is_some()) {
+        return Err("to and accept_breaking are only for update".into());
     }
     match (req.op, &req.name) {
         (Op::Rename, None) => return Err("rename needs a name".into()),
@@ -205,10 +231,29 @@ pub fn validate(state: &State, req: &Request) -> Result<Action, String> {
             Op::Start if !app.stopped => return Err(format!("not_stopped: {id} is not stopped (restart_app restarts it)")),
             Op::Stop if app.stopped => return Err(format!("already_stopped: {id}")),
             Op::Claim if app.claimed => return Err(format!("already_claimed: {id}")),
+            Op::Update if app.stopped => return Err(format!("update_app_stopped: {id} is stopped; an update starts it to check it, so start it first")),
             _ => {}
         }
     }
-    Ok(Action { op: req.op, id, name: req.name.clone(), delete_data: req.delete_data.unwrap_or(false) })
+    let update = if req.op == Op::Update { Some(plan_update(req, &id, revision)?) } else { None };
+    Ok(Action { op: req.op, id, name: req.name.clone(), delete_data: req.delete_data.unwrap_or(false), update })
+}
+
+fn plan_update(req: &Request, id: &str, revision: &dyn Fn(&str) -> Result<Option<u32>, String>) -> Result<UpdatePlan, String> {
+    let to = req.to.ok_or("update needs to: the revision to end at (see pending_updates)")?;
+    let accepted = req.accept_breaking.clone().unwrap_or_default();
+    let from = revision(id)?;
+    let defs = catalog::definitions(id);
+    let steps = updates::chain(from, &defs, to, &accepted).map_err(|code| match code {
+        // Ignoring the acceptance, the chain is valid: it names every breaking step to accept.
+        "update_breaking_not_accepted" => {
+            let all: Vec<u32> = defs.iter().map(|d| d.revision).collect();
+            let breaking: Vec<u32> = updates::chain(from, &defs, to, &all).unwrap_or_default().iter().filter(|s| s.breaking).map(|s| s.to).collect();
+            format!("{code}: these breaking steps need the person's agreement, listed in accept_breaking: {breaking:?}")
+        }
+        _ => format!("{code}: {id} (see pending_updates)"),
+    })?;
+    Ok(UpdatePlan { downtime_s: updates::downtime_s(&steps, &defs), from, to, steps, accepted_breaking: accepted })
 }
 
 // ---- Security descriptor ------------------------------------------------------------------
@@ -717,9 +762,12 @@ mod tests {
         parse(json.as_bytes())
     }
 
+    /// The record lookup of requests other than update, which never call it.
+    const NO_REV: fn(&str) -> Result<Option<u32>, String> = |_| Ok(None);
+
     #[test]
     fn parsing() {
-        assert_eq!(req(r#"{"op":"start","app":"movies"}"#).unwrap(), Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None });
+        assert_eq!(req(r#"{"op":"start","app":"movies"}"#).unwrap(), Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None });
         assert!(req(r#"{"op":"start","app":"x","force":true}"#).unwrap_err().contains("unknown field"));
         assert!(req(r#"{"op":"format_disk","app":"x"}"#).unwrap_err().contains("unknown variant"));
         assert!(req(r#"{"op":"start"}"#).unwrap_err().contains("missing field"));
@@ -754,8 +802,8 @@ mod tests {
     #[test]
     fn validation() {
         let s = state();
-        let v = |j: &str| validate(&s, &req(j).unwrap());
-        assert_eq!(v(r#"{"op":"remove","app":"movies.local","delete_data":true}"#).unwrap(), Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true });
+        let v = |j: &str| validate(&s, &req(j).unwrap(), &NO_REV);
+        assert_eq!(v(r#"{"op":"remove","app":"movies.local","delete_data":true}"#).unwrap(), Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true, update: None });
         assert!(!v(r#"{"op":"remove","app":"jellyfin"}"#).unwrap().delete_data);
         assert_eq!(v(r#"{"op":"stop","app":"jellyfin","delete_data":false}"#).unwrap_err(), "delete_data is only for remove");
         assert_eq!(v(r#"{"op":"install","app":"vaultwarden","delete_data":true}"#).unwrap_err(), "delete_data is only for remove");
@@ -783,14 +831,52 @@ mod tests {
         assert_eq!(v(r#"{"op":"stop","app":"movies"}"#).unwrap().id, "jellyfin");
         let mut stopped = state();
         stopped.apps[0].stopped = true;
-        let v2 = |j: &str| validate(&stopped, &req(j).unwrap());
+        let v2 = |j: &str| validate(&stopped, &req(j).unwrap(), &NO_REV);
         assert!(v2(r#"{"op":"stop","app":"movies"}"#).unwrap_err().starts_with("already_stopped"));
         assert_eq!(v2(r#"{"op":"start","app":"movies"}"#).unwrap().id, "jellyfin");
         assert_eq!(v2(r#"{"op":"restart","app":"movies"}"#).unwrap().id, "jellyfin");
         // Nothing before setup is done.
         let mut early = state();
         early.done = false;
-        assert!(validate(&early, &req(r#"{"op":"install","app":"vaultwarden"}"#).unwrap()).unwrap_err().starts_with("setup_not_done"));
+        assert!(validate(&early, &req(r#"{"op":"install","app":"vaultwarden"}"#).unwrap(), &NO_REV).unwrap_err().starts_with("setup_not_done"));
+    }
+
+    #[test]
+    fn update_requests() {
+        let s = state();
+        let newest = catalog::get("jellyfin").unwrap();
+        let (to, timeout) = (newest.revision, u64::from(newest.health_timeout_s));
+        // The record names no revision: one breaking step to the newest definition.
+        let unknown = |_: &str| Ok(None);
+        let v = |j: &str| validate(&s, &req(j).unwrap(), &unknown);
+        assert!(req(r#"{"op":"update","app":"movies","to":1,"accept_breaking":"1"}"#).is_err());
+        assert_eq!(v(r#"{"op":"update","app":"movies"}"#).unwrap_err(), "update needs to: the revision to end at (see pending_updates)");
+        assert_eq!(v(r#"{"op":"start","app":"movies","to":1}"#).unwrap_err(), "to and accept_breaking are only for update");
+        assert_eq!(v(r#"{"op":"stop","app":"movies","accept_breaking":[]}"#).unwrap_err(), "to and accept_breaking are only for update");
+        assert_eq!(v(r#"{"op":"update","app":"movies","to":1,"delete_data":true}"#).unwrap_err(), "delete_data is only for remove");
+        let refused = v(&format!(r#"{{"op":"update","app":"movies","to":{to}}}"#)).unwrap_err();
+        assert!(refused.starts_with("update_breaking_not_accepted") && refused.contains(&format!("[{to}]")), "{refused}");
+        assert!(v(&format!(r#"{{"op":"update","app":"movies","to":{}}}"#, to + 1)).unwrap_err().starts_with("update_target_unknown"));
+        let a = v(&format!(r#"{{"op":"update","app":"movies.local","to":{to},"accept_breaking":[{to}]}}"#)).unwrap();
+        let plan = UpdatePlan {
+            from: None,
+            to,
+            steps: vec![crate::updates::Step { from: None, to, breaking: true, security: newest.security }],
+            accepted_breaking: vec![to],
+            downtime_s: timeout,
+        };
+        assert_eq!(a, Action { op: Op::Update, id: "jellyfin".into(), name: None, delete_data: false, update: Some(plan) });
+        // Up to date, a record that cannot be read, a stopped app, an app not installed.
+        let current = |_: &str| Ok(Some(to));
+        assert!(validate(&s, &req(&format!(r#"{{"op":"update","app":"movies","to":{to}}}"#)).unwrap(), &current).unwrap_err().starts_with("update_up_to_date"));
+        let missing = |_: &str| Err("update_no_record".to_string());
+        assert_eq!(validate(&s, &req(r#"{"op":"update","app":"movies","to":1}"#).unwrap(), &missing).unwrap_err(), "update_no_record");
+        let mut stopped = state();
+        stopped.apps[0].stopped = true;
+        assert!(validate(&stopped, &req(r#"{"op":"update","app":"movies","to":1}"#).unwrap(), &unknown).unwrap_err().starts_with("update_app_stopped"));
+        assert!(v(r#"{"op":"update","app":"vaultwarden","to":1}"#).unwrap_err().starts_with("not_installed"));
+        // Other ops carry no plan.
+        assert_eq!(v(r#"{"op":"stop","app":"movies"}"#).unwrap().update, None);
     }
 
     #[test]
@@ -801,7 +887,7 @@ mod tests {
         let r: Reply = serde_json::from_str(r#"{"outcome":"failed","error":"x"}"#).unwrap();
         assert_eq!(r, Reply::new(Outcome::Failed, Some("x".into())));
         assert!(serde_json::from_str::<Reply>(r#"{"outcome":"ok"}"#).is_err());
-        assert_eq!(serde_json::to_string(&Request { op: Op::Rename, app: "git".into(), name: Some("code".into()), delete_data: None }).unwrap(), r#"{"op":"rename","app":"git","name":"code"}"#);
+        assert_eq!(serde_json::to_string(&Request { op: Op::Rename, app: "git".into(), name: Some("code".into()), delete_data: None, to: None, accept_breaking: None }).unwrap(), r#"{"op":"rename","app":"git","name":"code"}"#);
     }
 
     #[test]
@@ -941,7 +1027,7 @@ mod tests {
             let client = std::thread::spawn(move || {
                 let p = connect(&n2).unwrap();
                 let pid = p.server_pid().unwrap();
-                let r = exchange(&p, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None });
+                let r = exchange(&p, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None });
                 (pid, r)
             });
             assert_eq!(serve_once(server, &Reply::new(Outcome::Denied, None)).app, "movies", "round {round}");
@@ -1052,7 +1138,7 @@ mod tests {
     fn call_checks_the_server_and_returns_its_reply() {
         let distro = format!("test-call-{}-{}", std::process::id(), crate::confirm::new_id().unwrap());
         let l = Listener::bind(&name_for(&distro).unwrap(), 1).unwrap();
-        let client = std::thread::spawn(move || call(&distro, &Request { op: Op::Remove, app: "git".into(), name: None, delete_data: Some(true) }));
+        let client = std::thread::spawn(move || call(&distro, &Request { op: Op::Remove, app: "git".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None }));
         let server = &l.instances[0];
         assert!(server.accept());
         let got = parse(&server.read_line(MAX_REQUEST, Some(Instant::now() + REQUEST_TIMEOUT)).ok().unwrap()).unwrap();
@@ -1133,7 +1219,7 @@ mod tests {
             .unwrap();
         let mut out = std::io::BufReader::new(ps.stdout.take().unwrap()).lines();
         assert_eq!(out.next().unwrap().unwrap(), "ready");
-        let err = call(&distro, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None }).unwrap_err();
+        let err = call(&distro, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None }).unwrap_err();
         assert!(err.starts_with("refused: the pipe is served by ") && err.to_lowercase().ends_with("powershell.exe, not by this konak"), "{err}");
         // The server saw the connection end without a single byte of the request.
         assert_eq!(out.next().unwrap().unwrap(), "read -1");

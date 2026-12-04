@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appName } from "./api";
+  import { appName, formatBytes } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
 
@@ -12,12 +12,16 @@
   type Request = {
     id: string;
     requester: string | null;
-    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim";
+    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim" | "update";
     app: string;
     name: string | null;
     delete_data: boolean;
+    update: UpdatePlan | null;
+    disk_bytes: number | null;
     expires_unix: number;
   };
+  type Step = { from: number | null; to: number; breaking: boolean; security: boolean };
+  type UpdatePlan = { from: number | null; to: number; steps: Step[]; accepted_breaking: number[]; downtime_s: number };
 
   // Approve is armed only after the request has been on screen this long, and every new request
   // moves focus back to Deny, so a click or key meant for one request never lands on another.
@@ -34,6 +38,8 @@
   let destructive = $derived(pending?.op === "remove" && pending.delete_data);
   let effectKey = $derived(destructive ? "remove_delete" : pending?.op);
   let left = $derived(pending ? Math.max(0, Math.round(pending.expires_unix - now / 1000)) : 0);
+  let update = $derived(pending?.update ?? null);
+  const revision = (r: number | null) => (r === null ? t("panel.mcp.update.unknown") : String(r));
   let countdown = $derived(`${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
 
   function clean(name: string): string {
@@ -97,8 +103,24 @@
       class="rounded-lg border p-3 text-sm {destructive ? 'border-error-border bg-error-bg' : 'border-border bg-raised'}"
       role={destructive ? "alert" : undefined}
     >
-      {#if destructive}<span aria-hidden="true" class="mr-1">⚠</span>{/if}{t(`panel.mcp.effect.${effectKey}`, { app: label, name: pending.name ?? "" })}
+      {#if destructive}<span aria-hidden="true" class="mr-1">⚠</span>{/if}{t(`panel.mcp.effect.${effectKey}`, { app: label, name: pending.name ?? "", from: revision(update?.from ?? null), to: String(update?.to ?? "") })}
     </p>
+    {#if update}
+      <!-- Every step the update takes, each breaking and security one named in words. -->
+      <ul class="space-y-1 text-sm">
+        {#each update.steps as step (step.to)}
+          <li>
+            <span class="font-medium">{t("panel.mcp.update.step", { from: revision(step.from), to: String(step.to) })}</span>
+            {#if step.breaking}<span class="block text-error">⚠ {t("panel.mcp.update.breaking")}</span>{/if}
+            {#if step.security}<span class="block text-muted">{t("panel.mcp.update.security")}</span>{/if}
+          </li>
+        {/each}
+      </ul>
+      <p class="text-sm text-muted">
+        {t("panel.mcp.update.downtime", { minutes: String(Math.max(1, Math.ceil(update.downtime_s / 60))) })}
+        {pending.disk_bytes === null ? t("panel.mcp.update.disk_unknown") : t("panel.mcp.update.disk", { size: formatBytes(pending.disk_bytes) })}
+      </p>
+    {/if}
     <p class="text-sm font-medium">{t("panel.mcp.check")}</p>
     <p class="text-xs text-muted" aria-live="off">{t("panel.mcp.countdown", { time: countdown })}</p>
   {/if}

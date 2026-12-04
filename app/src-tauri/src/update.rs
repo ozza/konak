@@ -30,7 +30,7 @@ use crate::records::{self, InstallRecord, Loaded};
 use crate::services::Supervisor;
 use crate::settings;
 use crate::shell;
-use crate::updates::{self, Pending, Step};
+use crate::updates;
 
 /// How long an update can be undone, and how long its copy is kept.
 pub const UNDO_DAYS: u64 = 7;
@@ -243,19 +243,8 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
         Ok(Loaded::Missing) => return Err(refuse("update_no_record")),
         Err(e) => return Err(refuse(&e)),
     };
-    let steps: Vec<Step> = match updates::path(rec.revision, defs) {
-        Pending::Steps { steps } | Pending::UnknownVersion { steps } => steps,
-        Pending::UpToDate => return Err(refuse("update_up_to_date")),
-        Pending::NoPath { .. } => return Err(refuse("update_no_path")),
-        Pending::NotInCatalog => return Err(refuse("update_not_in_catalog")),
-        Pending::RecordNewer => return Err(refuse("record_newer")),
-    };
     // `to` may stop part-way along the chain; every breaking step up to it is still checked.
-    let n = steps.iter().position(|s| s.to == req.to).ok_or_else(|| refuse("update_target_unknown"))?;
-    let steps = &steps[..=n];
-    if steps.iter().any(|s| s.breaking && !req.accepted_breaking.contains(&s.to)) {
-        return Err(refuse("update_breaking_not_accepted"));
-    }
+    let steps = updates::chain(rec.revision, defs, req.to, &req.accepted_breaking).map_err(refuse)?;
     let plan = steps.iter().map(|s| defs.iter().find(|d| d.revision == s.to).copied()).collect::<Option<Vec<_>>>().ok_or_else(|| refuse("update_target_unknown"))?;
     Ok((plan, rec, app))
 }

@@ -3,7 +3,7 @@
 //! through the redactor. Stdout carries protocol messages only: nothing else may print to it.
 //!
 //! The read-only tools work here directly. The write tools (install, remove, start, stop,
-//! restart, rename, claim) never act here: they forward the request over the pipe to the running
+//! restart, rename, claim, update) never act here: they forward the request over the pipe to the running
 //! Konak window (`pipe`), where a person approves or denies each one, and the call waits for that.
 
 use crate::diag::{self, Distro};
@@ -70,10 +70,38 @@ pub struct RenameArgs {
     pub name: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateArgs {
+    /// Installed app: its catalog id or its `.local` name without the suffix.
+    pub app: String,
+    /// The revision to end at: the `to` of a step pending_updates lists for this app (normally the last).
+    pub to: u32,
+    /// The revisions of the breaking steps up to `to` that the person agreed to, each one. Ask the
+    /// person about every breaking step before listing it; an update with a breaking step not listed
+    /// is refused.
+    pub accept_breaking: Option<Vec<u32>>,
+}
+
+fn update_request(args: UpdateArgs) -> Request {
+    Request { op: Op::Update, app: args.app, name: None, delete_data: None, to: Some(args.to), accept_breaking: Some(args.accept_breaking.unwrap_or_default()) }
+}
+
+/// Every installed app's update state (`updates::pending_apps`); `sizes` measures the apps' disk use.
+fn pending_updates(paths: &Paths, sizes: &crate::updates::Sizes) -> Value {
+    json!({
+        "apps": crate::updates::pending_apps(paths, sizes),
+        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is null when it could not be measured (distro not running).",
+    })
+}
+
 /// Forwards a write request to the running Konak and turns its reply into a tool result.
 fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
     let reply = pipe::call(&paths.distro, &req)?;
-    let what = json!({"op": req.op.as_str(), "app": req.app});
+    let mut what = json!({"op": req.op.as_str(), "app": req.app});
+    if let Some(to) = req.to {
+        what["to"] = json!(to);
+    }
     match reply.outcome {
         Outcome::Done => Ok(json!({"outcome": "done", "request": what})),
         Outcome::Running => Ok(json!({"outcome": "running", "request": what, "note": "approved and still running after 15 minutes; konak_status shows the result"})),
@@ -261,9 +289,21 @@ impl Server {
         self.run(|p, _| Ok(json!({"checks": diag::diagnose(&diag::gather(p))}))).await
     }
 
+    #[tool(description = "Pending app updates: for each installed app, its update state (up to date, the steps to the newest revision with their breaking and security flags, or why there is no update), its last update (Undo is in the Konak window only, within 7 days), a revision the person skipped, and an estimate (downtime upper bound in seconds, disk space in bytes). Read-only; never starts the distro.")]
+    async fn pending_updates(&self) -> Result<String, String> {
+        self.run(|p, d| {
+            let running = d.running;
+            Ok(pending_updates(p, &|ids| crate::updates::distro_sizes(p, running, ids)))
+        })
+        .await
+    }
+
     /// Sends a write request to the Konak window and waits for the person's answer and the result.
     async fn write(&self, op: Op, app: String, name: Option<String>, delete_data: Option<bool>) -> Result<String, String> {
-        let req = Request { op, app, name, delete_data };
+        self.send(Request { op, app, name, delete_data, to: None, accept_breaking: None }).await
+    }
+
+    async fn send(&self, req: Request) -> Result<String, String> {
         self.run(move |p, _| forward(p, req)).await
     }
 
@@ -301,6 +341,11 @@ impl Server {
     async fn claim_app(&self, Parameters(args): Parameters<AppArgs>) -> Result<String, String> {
         self.write(Op::Claim, args.app, None, None).await
     }
+
+    #[tool(description = "Updates an installed app to a newer revision, along the steps pending_updates lists. Konak keeps a copy of the app first and puts it back if any step fails. Every breaking step up to `to` must be in accept_breaking, after you asked the person about it. A person must approve this in the Konak window, which lists every step, the downtime and the disk space; the call waits for that answer (up to 5 minutes) and then for the update (up to 15 minutes). Fails if Konak is not running, the app is stopped, or a backup, restore or update runs.")]
+    async fn update_app(&self, Parameters(args): Parameters<UpdateArgs>) -> Result<String, String> {
+        self.send(update_request(args)).await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -308,7 +353,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("konak", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Tools for a Konak home server on this Windows PC. The read-only tools (konak_status, app_logs, network_check, mdns_check, resources, diagnose) never start the Konak distro; when it is stopped they say so. The write tools (install_app, remove_app, start_app, stop_app, restart_app, rename_app, claim_app) need the Konak app running: a person approves or denies each request in the Konak window, and the call waits for that answer (up to 5 minutes) and for the operation (up to 15 minutes). A denied request changes nothing; do not retry it without asking the person.")
+            .with_instructions("Tools for a Konak home server on this Windows PC. The read-only tools (konak_status, app_logs, network_check, mdns_check, resources, diagnose, pending_updates) never start the Konak distro; when it is stopped they say so. The read-only pending_updates lists available app updates. The write tools (install_app, remove_app, start_app, stop_app, restart_app, rename_app, claim_app, update_app) need the Konak app running: a person approves or denies each request in the Konak window, and the call waits for that answer (up to 5 minutes) and for the operation (up to 15 minutes). A denied request changes nothing; do not retry it without asking the person.")
     }
 }
 
@@ -353,12 +398,14 @@ mod tests {
     fn write_tools_say_a_person_confirms() {
         let tools = Server::tool_router().list_all();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        for w in ["install_app", "remove_app", "start_app", "stop_app", "restart_app", "rename_app", "claim_app"] {
+        for w in ["install_app", "remove_app", "start_app", "stop_app", "restart_app", "rename_app", "claim_app", "update_app"] {
             let t = tools.iter().find(|t| t.name == w).unwrap_or_else(|| panic!("{w} missing from {names:?}"));
             let d = t.description.as_deref().unwrap_or_default();
             assert!(d.contains("A person must approve this in the Konak window") && d.contains("waits"), "{w}: {d}");
         }
-        assert_eq!(tools.len(), 13, "{names:?}");
+        assert_eq!(tools.len(), 15, "{names:?}");
+        assert!(names.contains(&"pending_updates"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("undo")), "no MCP Undo: {names:?}");
     }
 
     /// rmcp deserializes tool arguments with serde before the tool runs, so an unknown argument
@@ -372,7 +419,7 @@ mod tests {
         assert!(serde_json::from_value::<RemoveArgs>(json!({"app": "x", "delete_data": true, "name": "y"})).is_err());
         assert!(serde_json::from_value::<RenameArgs>(json!({"app": "x", "name": "y", "delete_data": false})).is_err());
         let tools = Server::tool_router().list_all();
-        for w in ["install_app", "remove_app", "start_app", "stop_app", "restart_app", "rename_app", "claim_app"] {
+        for w in ["install_app", "remove_app", "start_app", "stop_app", "restart_app", "rename_app", "claim_app", "update_app"] {
             let schema = &tools.iter().find(|t| t.name == w).unwrap().input_schema;
             assert_eq!(schema.get("additionalProperties"), Some(&json!(false)), "{w}: {schema:?}");
             assert_eq!(schema.get("type"), Some(&json!("object")), "{w}");
@@ -384,7 +431,7 @@ mod tests {
     fn write_without_konak_running_says_so() {
         let home = std::env::temp_dir().join("konak-mcp-nopipe");
         let paths = Paths { home: home.clone(), distro: format!("konak-nopipe-{}", std::process::id()), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
-        let err = forward(&paths, Request { op: Op::Start, app: "jellyfin".into(), name: None, delete_data: None }).unwrap_err();
+        let err = forward(&paths, Request { op: Op::Start, app: "jellyfin".into(), name: None, delete_data: None, to: None, accept_breaking: None }).unwrap_err();
         assert_eq!(err, pipe::NOT_RUNNING);
     }
 
@@ -433,5 +480,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(v["apps"][0]["url"], "https://vault.local:18443");
         assert_eq!(v["heartbeat"]["web_ports"], json!({"http": 18080, "https": 18443}));
+    }
+
+    #[test]
+    fn mcp_update_args_validated() {
+        let parse = |v: Value| serde_json::from_value::<UpdateArgs>(v).map(|a| (a.app, a.to, a.accept_breaking));
+        let a = parse(json!({"app": "movies", "to": 3, "accept_breaking": [2, 3]})).unwrap();
+        assert_eq!(a, ("movies".to_string(), 3, Some(vec![2, 3])));
+        assert_eq!(parse(json!({"app": "movies", "to": 3})).unwrap().2, None);
+        assert!(parse(json!({"app": "movies", "to": 3, "force": true})).unwrap_err().to_string().contains("unknown field"));
+        assert!(parse(json!({"app": "movies", "to": 3, "accepted_breaking": [3]})).unwrap_err().to_string().contains("unknown field"));
+        assert!(parse(json!({"app": "movies"})).unwrap_err().to_string().contains("missing field"));
+        assert!(parse(json!({"app": "movies", "to": -1})).is_err());
+        assert!(parse(json!({"app": "movies", "to": 3, "accept_breaking": "3"})).is_err());
+        // The pipe request carries exactly what the person is asked about.
+        assert_eq!(
+            update_request(UpdateArgs { app: "movies".into(), to: 3, accept_breaking: None }),
+            Request { op: Op::Update, app: "movies".into(), name: None, delete_data: None, to: Some(3), accept_breaking: Some(vec![]) }
+        );
+        let tools = Server::tool_router().list_all();
+        let schema = &tools.iter().find(|t| t.name == "update_app").unwrap().input_schema;
+        assert!(schema["properties"].get("to").is_some() && schema["properties"].get("accept_breaking").is_some(), "{schema:?}");
+    }
+
+    #[test]
+    fn pending_updates_tool_output_shape() {
+        use crate::backup::{AppSize, VolumeSize};
+        let home = std::env::temp_dir().join(format!("konak-mcp-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let mut s = State::default();
+        s.done = true;
+        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: Some(7) });
+        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let newest = catalog::get("forgejo").unwrap();
+        // A record without a revision: one breaking step to the newest definition.
+        crate::records::save(&paths, &crate::records::InstallRecord { revision: None, ..crate::records::from_catalog(newest) }).unwrap();
+        crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
+        let asked = std::cell::RefCell::new(vec![]);
+        let sizes = |ids: &[&str]| {
+            asked.borrow_mut().extend(ids.iter().map(|i| i.to_string()));
+            Ok(vec![AppSize { id: "forgejo".into(), folder: 100, volumes: vec![VolumeSize { podman_name: "forgejo_db".into(), name: "db".into(), bytes: 50 }] }])
+        };
+        let v = pending_updates(&paths, &sizes);
+        let failed = pending_updates(&paths, &|_| Err("distro not running".into()));
+        let _ = std::fs::remove_dir_all(&home);
+        let step = json!({"from": null, "to": newest.revision, "breaking": true, "security": newest.security});
+        assert_eq!(
+            v["apps"][0],
+            json!({
+                "id": "forgejo",
+                "pending": {"kind": "unknown_version", "steps": [step]},
+                "last_update": null,
+                "skipped_revision": 7,
+                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": 300},
+            })
+        );
+        assert_eq!(v["apps"][1], json!({"id": "jellyfin", "pending": {"kind": "up_to_date"}, "last_update": null, "skipped_revision": null, "estimate": {"downtime_s": null, "disk_bytes": null}}));
+        assert_eq!(v["apps"].as_array().unwrap().len(), 2);
+        // Only apps with steps are measured; a measuring failure never blocks the list.
+        assert_eq!(*asked.borrow(), ["forgejo"]);
+        assert_eq!(failed["apps"][0]["estimate"], json!({"downtime_s": newest.health_timeout_s, "disk_bytes": null}));
+        assert!(v["note"].as_str().is_some_and(|n| n.contains("update_app")), "{v}");
     }
 }

@@ -595,7 +595,22 @@ struct PipeHost<'a> {
 
 impl confirm::Host for PipeHost<'_> {
     fn validate(&self, req: &pipe::Request) -> Result<pipe::Action, String> {
-        State::try_load(&self.k.paths).and_then(|s| pipe::validate(&s, req))
+        let p = &self.k.paths;
+        // An update needs the run lock: refused at once while it is held, never queued.
+        if req.op == pipe::Op::Update && backup::running() {
+            return Err(format!("{}: a backup, restore or update is running; try again when it is done", held_reason(backup::running_op().as_deref())));
+        }
+        let revision = |id: &str| match records::load(p, id)? {
+            records::Loaded::Known(r) => Ok(r.revision),
+            records::Loaded::Newer { .. } => Err("record_newer".to_string()),
+            records::Loaded::Missing => Err("update_no_record".to_string()),
+        };
+        State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
+    }
+
+    fn disk_bytes(&self, id: &str) -> Option<u64> {
+        let p = &self.k.paths;
+        updates::distro_sizes(p, diag::distro(p).running, &[id]).ok().and_then(|m| updates::disk_need(&m, id))
     }
 
     fn busy(&self, id: &str) -> bool {
@@ -615,7 +630,8 @@ impl confirm::Host for PipeHost<'_> {
     }
 
     fn shown(&self, payload: &confirm::Payload) {
-        log(&self.k.paths, &format!("mcp request {}: {} {} (delete_data={}, name={:?}) from {}", payload.id, payload.op, payload.app, payload.delete_data, payload.name, self.requester.unwrap_or("unknown")));
+        let update = payload.update.as_ref().map(|u| format!(", update {:?} -> {} accepting {:?}", u.from, u.to, u.accepted_breaking)).unwrap_or_default();
+        log(&self.k.paths, &format!("mcp request {}: {} {} (delete_data={}, name={:?}{update}) from {}", payload.id, payload.op, payload.app, payload.delete_data, payload.name, self.requester.unwrap_or("unknown")));
         call_attention(self.app, payload);
         let _ = self.app.emit("mcp-confirm", payload);
     }
@@ -701,7 +717,11 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
     let k = app.state::<Konak>();
     let (tx, rx) = mpsc::channel();
     if let Err(e) = start_action(app.clone(), action, tx) {
-        return if e == "busy" { reply(Busy, format!("{} has an operation in progress", action.id)) } else { reply(Failed, e) };
+        return match e.as_str() {
+            "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
+            "backup_running" | "update_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
+            _ => reply(Failed, e),
+        };
     }
     match rx.recv_timeout(OP_WAIT) {
         Ok(Ok(())) => pipe::Reply::new(Done, None),
@@ -732,6 +752,11 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
         pipe::Op::Restart => spawn_op_notify(app, id, op, done, move |p| apps::restart(p, &id2)),
         pipe::Op::Stop => spawn_op_notify(app, id, op, done, move |p| apps::stop(p, &id2)),
         pipe::Op::Start => spawn_op_notify(app, id, op, done, move |p| apps::start(p, &id2)),
+        pipe::Op::Update => {
+            let plan = a.update.clone().ok_or("update needs a plan")?;
+            let req = update::UpdateRequest { id: id2, to: plan.to, accepted_breaking: plan.accepted_breaking };
+            spawn_update_op(app, id, "update", done, move |p, h, t, g| update::run(p, h, t, g, &req).map(|_| ()))
+        }
     }
 }
 
@@ -889,7 +914,8 @@ fn cancel_backup() -> Result<(), String> {
 /// What runs now, for the panel after a reload and for the tray's Quit.
 #[derive(Serialize)]
 struct RunStatus {
-    /// `backup`, `restore`, `recover` (the startup recovery of an unfinished run), or null.
+    /// `backup`, `restore`, `update` (an update or an Undo), `recover` (the startup recovery of an
+    /// unfinished run), or null.
     running: Option<String>,
 }
 
@@ -910,9 +936,109 @@ async fn last_scheduled_backup(app: AppHandle) -> Result<Option<backup::Schedule
 fn quit_allowed(app: &AppHandle) -> bool {
     let Some(op) = backup::running_op() else { return true };
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    let key = if op == "backup" { "tray.quit_refused_backup" } else { "tray.quit_refused_restore" };
-    app.dialog().message(ui_text(key)).title("Konak").kind(MessageDialogKind::Warning).show(|_| {});
+    app.dialog().message(ui_text(quit_refused_key(&op))).title("Konak").kind(MessageDialogKind::Warning).show(|_| {});
     false
+}
+
+/// The tray's text for a Quit refused while `op` runs.
+fn quit_refused_key(op: &str) -> &'static str {
+    match op {
+        "backup" => "tray.quit_refused_backup",
+        "update" => "tray.quit_refused_update",
+        _ => "tray.quit_refused_restore",
+    }
+}
+
+/// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself.
+fn held_reason(op: Option<&str>) -> &'static str {
+    if op == Some("update") {
+        "update_running"
+    } else {
+        "backup_running"
+    }
+}
+
+// ---- Updates -----------------------------------------------------------------------------------
+
+/// Every installed app's update state, with the estimate of its whole chain. Never starts the
+/// distro: while it is stopped the disk estimates are null.
+#[tauri::command]
+async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, String> {
+    blocking(app, |p| {
+        let running = diag::distro(p).running;
+        updates::pending_apps(p, &|ids| updates::distro_sizes(p, running, ids))
+    })
+    .await
+}
+
+/// Progress of an update or an Undo, emitted as `update-progress`: `step` is the engine's (`check`,
+/// `pull`, `copy`, `render:<rev>`, `rollback`, ...), `state` running, done or failed.
+#[derive(Serialize, Clone)]
+struct UpdateProgress {
+    id: String,
+    step: String,
+    state: &'static str,
+    error: Option<String>,
+}
+
+struct ProgressHost(AppHandle);
+
+impl update::UpdateHost for ProgressHost {
+    fn step(&self, id: &str, step: &str) {
+        let _ = self.0.emit("update-progress", UpdateProgress { id: id.to_string(), step: step.to_string(), state: "running", error: None });
+    }
+}
+
+/// Runs an update or an Undo as an app operation (`op` `update` or `undo`): under the run lock (a
+/// held lock refuses at once, with its holder's reason) and with the app busy (refused at once
+/// when another operation holds it). The last `update-progress` event says done or failed.
+fn spawn_update_op(
+    app: AppHandle,
+    id: String,
+    op: &'static str,
+    done: Option<mpsc::Sender<Result<(), String>>>,
+    work: impl FnOnce(&Paths, &dyn update::UpdateHost, &dyn update::UpdateTarget, &backup::Guard) -> Result<(), update::Failed> + Send + 'static,
+) -> Result<(), String> {
+    let guard = backup::Guard::acquire("update").map_err(|_| held_reason(backup::running_op().as_deref()).to_string())?;
+    let handle = app.clone();
+    let id2 = id.clone();
+    spawn_op_notify(app, id, op, done, move |p| {
+        let _awake = backup::KeepAwake::new();
+        let k = handle.state::<Konak>();
+        let target = update::DistroUpdateTarget(p, k.sup.clone(), &guard);
+        let host = ProgressHost(handle.clone());
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(p, &host, &target, &guard))) {
+            Ok(r) => r,
+            Err(_) => {
+                // The app goes back to its copy, or is finished, as at the next start.
+                log(p, &format!("{op} {id2}: the run panicked"));
+                update::recover(p, &update::Quiet, &target);
+                Err(update::Failed { step: "recover", reason: "internal error".into() })
+            }
+        };
+        let (state, step, error) = match &result {
+            Ok(()) => ("done", "done", None),
+            Err(f) => ("failed", f.step, Some(redact::Redactor::new(vec![]).apply(&f.reason))),
+        };
+        let _ = handle.emit("update-progress", UpdateProgress { id: id2.clone(), step: step.into(), state, error });
+        result.map_err(|f| f.reason)
+    })
+}
+
+/// Updates an app to revision `to` along its chain; `accepted_breaking` names each breaking step the
+/// user ticked. Progress arrives as `update-progress` events.
+#[tauri::command]
+fn update_app(app: AppHandle, id: String, to: u32, accepted_breaking: Vec<u32>) -> Result<(), String> {
+    let req = update::UpdateRequest { id: id.clone(), to, accepted_breaking };
+    spawn_update_op(app, id, "update", None, move |p, h, t, g| update::run(p, h, t, g, &req).map(|_| ()))
+}
+
+/// Puts an app back as it was before its last update (within `update::UNDO_DAYS`). Progress
+/// arrives as `update-progress` events.
+#[tauri::command]
+fn undo_update(app: AppHandle, id: String) -> Result<(), String> {
+    let id2 = id.clone();
+    spawn_update_op(app, id, "undo", None, move |p, h, t, g| update::undo(p, h, t, g, &id2))
 }
 
 /// Starts a backup; progress arrives as `backup-progress` events.
@@ -1302,7 +1428,10 @@ pub fn run() {
             last_scheduled_backup,
             list_backups,
             inspect_backup,
-            restore_backup
+            restore_backup,
+            pending_updates,
+            update_app,
+            undo_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1375,6 +1504,8 @@ mod tests {
             include_str!("restore.rs"),
             include_str!("lib.rs"),
             include_str!("redact.rs"),
+            include_str!("update.rs"),
+            include_str!("updates.rs"),
         ];
         let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let has_text = |code: &str| {
@@ -1382,7 +1513,7 @@ mod tests {
                 [&l["errors"][code], &l["panel"]["restore"]["note"][code], &l["panel"]["backup"]["step"][code]].iter().any(|v| v.is_string())
             })
         };
-        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart)_[a-z_]+)""#).unwrap();
+        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo)_[a-z_]+)""#).unwrap();
         // Literals of that shape that are not codes (a settings field in tests).
         const NOT_CODES: &[&str] = &["password_set"];
         let mut missing: Vec<&str> = sources
@@ -1400,12 +1531,30 @@ mod tests {
 
     #[test]
     fn attention_text_names_the_action_and_the_app() {
-        for op in [pipe::Op::Install, pipe::Op::Remove, pipe::Op::Start, pipe::Op::Stop, pipe::Op::Restart, pipe::Op::Rename, pipe::Op::Claim] {
+        for op in [pipe::Op::Install, pipe::Op::Remove, pipe::Op::Start, pipe::Op::Stop, pipe::Op::Restart, pipe::Op::Rename, pipe::Op::Claim, pipe::Op::Update] {
             let (title, body) = attention_text(op.as_str(), "jellyfin");
             assert!(title.contains("Jellyfin") && !title.contains('{') && !title.starts_with("panel."), "{op:?}: {title}");
             assert!(!body.is_empty() && !body.starts_with("panel."), "{body}");
         }
         // An id without a display name is shown as it is.
         assert!(attention_text("install", "nosuchapp").0.contains("nosuchapp"));
+    }
+
+    /// The tray's Quit and the panel name an update as what runs, not a restore.
+    #[test]
+    fn a_running_update_is_named() {
+        assert_eq!(quit_refused_key("backup"), "tray.quit_refused_backup");
+        assert_eq!(quit_refused_key("update"), "tray.quit_refused_update");
+        assert_eq!(quit_refused_key("restore"), "tray.quit_refused_restore");
+        assert_eq!(quit_refused_key("recover"), "tray.quit_refused_restore");
+        for key in ["tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"] {
+            for l in [LOCALE_EN, LOCALE_TR] {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                assert!(key.split('.').try_fold(&v, |v, p| v.get(p)).is_some_and(|v| v.is_string()), "{key}");
+            }
+        }
+        assert_eq!(held_reason(Some("update")), "update_running");
+        assert_eq!(held_reason(Some("backup")), "backup_running");
+        assert_eq!(held_reason(None), "backup_running");
     }
 }
