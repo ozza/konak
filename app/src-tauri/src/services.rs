@@ -19,6 +19,7 @@ use crate::paths::Paths;
 use crate::records::Serve;
 use crate::shell;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::Child;
@@ -375,6 +376,9 @@ pub struct Supervisor {
     /// them. Listening there without a rule would make Windows ask "allow access?", and Allow
     /// opens the program on Public networks too.
     lan_blocked: AtomicBool,
+    /// Apps whose route is taken out while an update works on them (`pause_route`); in memory only,
+    /// an update that did not finish is resumed by `update::recover` at the next start.
+    paused: Mutex<HashSet<String>>,
 }
 
 fn alive(c: &mut Option<Child>) -> bool {
@@ -408,6 +412,7 @@ impl Supervisor {
             rerender: OnceLock::new(),
             after_tick: OnceLock::new(),
             lan_blocked: AtomicBool::new(false),
+            paused: Mutex::new(HashSet::new()),
         })
     }
 
@@ -433,6 +438,23 @@ impl Supervisor {
     /// Set once, before `start`: how the claimed apps are re-rendered when the web ports change.
     pub fn set_rerender(&self, f: impl Fn(&Paths, WebPorts) -> Result<(), String> + Send + Sync + 'static) {
         let _ = self.rerender.set(Box::new(f));
+    }
+
+    /// Leaves the app's route (its Caddy site and mDNS name) out from the next tick on, until
+    /// `resume_route`; the caller ticks to apply it at once.
+    pub fn pause_route(&self, id: &str) {
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string());
+    }
+
+    pub fn resume_route(&self, id: &str) {
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
+    }
+
+    /// `routes` without the paused ones.
+    fn unpaused(&self, mut routes: Vec<Route>) -> Vec<Route> {
+        let paused = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        routes.retain(|r| !paused.contains(&r.id));
+        routes
     }
 
     /// The web ports Caddy serves on, for the panel.
@@ -651,6 +673,7 @@ impl Supervisor {
                 None => (vec![], vec![]),
             },
         };
+        let routes = self.unpaused(routes);
         let mut names = vec![HOME_NAME.to_string()];
         names.extend(routes.iter().map(|r| r.name.clone()));
         let ip = lan_ip();
@@ -873,6 +896,20 @@ mod tests {
         assert!(skipped.is_empty());
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].id.as_str(), r[0].port, r[0].https), ("gone-from-catalog", 17150, true));
+    }
+
+    #[test]
+    fn paused_routes_are_left_out_until_resumed() {
+        let paths = crate::settings::tests::temp_paths("route-pause");
+        let sup = Supervisor::new(paths.clone());
+        let all = vec![route("jellyfin", 17101, false), route("immich", 17102, false)];
+        sup.pause_route("jellyfin");
+        let paused: Vec<String> = sup.unpaused(all.clone()).into_iter().map(|r| r.id).collect();
+        sup.resume_route("jellyfin");
+        let resumed = sup.unpaused(all.clone());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(paused, ["immich"]);
+        assert_eq!(resumed, all);
     }
 
     #[test]

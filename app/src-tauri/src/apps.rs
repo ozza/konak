@@ -369,7 +369,7 @@ fn redacted(paths: &Paths, text: &str) -> String {
 /// Renders the app under `name` for the web `ports` and, with `up`, (re)creates and starts it; with
 /// `hook`, runs it after the app is healthy. Without `up` only the files are written (a stopped app
 /// stays stopped) and `hook` is not run.
-fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
+pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     let mut mounts = String::new();
     for (var, kind) in &m.mounts {
         let dir = if kind == "photos" { &paths.photos } else { &paths.media };
@@ -380,7 +380,11 @@ fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opt
     let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
     let mode = if up { "up" } else { "render" };
-    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&mounts), &b64(hook), mode];
+    // The definition's own health timeout and migration probe, for every render (an update's
+    // steps need them; an install, rename or claim of a definition without a probe gets 300 s).
+    let timeout = m.health_timeout_s.to_string();
+    let probe = m.migration_probe.as_deref().unwrap_or("");
+    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&mounts), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
     crate::log(paths, &format!("install {} as {name}: {}", m.id, redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
@@ -425,7 +429,7 @@ fn windows_side_check(id: &str, port: u16, window: std::time::Duration) -> Resul
 }
 
 /// Whether an install or render error says the app was started but did not pass its health checks:
-/// app-install.sh's probe ("did not answer on <path> within 5 minutes") or `windows_side_check`.
+/// app-install.sh's probe ("did not answer on <path> within <n> seconds") or `windows_side_check`.
 pub(crate) fn health_failed(error: &str) -> bool {
     error.contains(" did not answer on ") || error.contains("does not answer from Windows")
 }
@@ -1039,8 +1043,8 @@ mod tests {
 
     #[test]
     fn health_failures_are_told_from_other_install_errors() {
-        assert!(INSTALL_SH.contains(r#"echo "$id did not answer on $health within 5 minutes""#), "the message health_failed looks for");
-        assert!(health_failed("install of immich failed: curl: (7) ...\nimmich did not answer on /api/server/ping within 5 minutes"));
+        assert!(INSTALL_SH.contains(r#"echo "$id did not answer on $health within $timeout seconds""#), "the message health_failed looks for");
+        assert!(health_failed("install of immich failed: curl: (7) ...\nimmich did not answer on /api/server/ping within 300 seconds"));
         assert!(health_failed(&windows_side_check("immich", 1, std::time::Duration::ZERO).unwrap_err()));
         assert!(!health_failed("install of immich failed: Error response from daemon: pull access denied"));
     }

@@ -1251,6 +1251,20 @@ fn is_write_error(e: &str) -> bool {
     e.contains("backup_no_space") || e.contains("cannot write the backup file")
 }
 
+/// What one written file holds and where it goes: the scheduled and manual backups (`run`, with
+/// the settings of the day) and the copy an update makes of one app (`write`).
+pub struct CopySpec {
+    pub dir: PathBuf,
+    pub file_name: String,
+    pub passphrase: SecretString,
+    /// The installed apps to include, in `state.json` order.
+    pub apps: Vec<String>,
+    pub photos: bool,
+    pub media: bool,
+    /// The age scrypt work factor (`backup_format::SCRYPT_LOG_N`; lower in tests).
+    pub log_n: u8,
+}
+
 /// The run; on success the backup file and what it left out (from `checksums.json`, plus apps that
 /// were archived but did not start again).
 #[allow(clippy::too_many_arguments)]
@@ -1266,25 +1280,73 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     settings::check_location(paths, &loc).map_err(|e| fail("prepare", e))?;
     let dir = PathBuf::from(&loc);
     remove_stale_partials(paths, &dir);
+    let local = local_of(created).ok_or_else(|| fail("prepare", "cannot read the local time"))?;
+    let spec = CopySpec {
+        dir,
+        file_name: file_name(local),
+        passphrase: pw,
+        apps: included(paths, &state, &s.backup.include.apps).iter().map(|a| a.id.clone()).collect(),
+        photos: s.backup.include.photos,
+        media: s.backup.include.media,
+        log_n,
+    };
+    let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out)?;
+    prune(paths, &spec.dir, s.backup.keep as usize, &spec.passphrase, &final_path);
+    Ok((final_path, left_out))
+}
 
-    let selected = included(paths, &state, &s.backup.include.apps);
+/// Writes one file of the update's kind: the apps of `spec` (each at rest, as a backup does), never
+/// listed in the backup history and never pruned. Fails unless every app is in it whole; a failure
+/// leaves no file. The manifest carries this install's `own_proof`, so a restore of it trusts its records.
+pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -> Result<PathBuf, Failed> {
+    let ctx = Ctx { host, total: Cell::new(0), last: Cell::new(None) };
+    let created = now();
+    let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
+    let s = settings::load(paths);
+    let (mut partial, mut ids) = (None, vec![]);
+    let result = write_steps(paths, &ctx, apps, spec, &state, &s, created, &mut partial, &mut ids);
+    let remove = |p: &Path| {
+        if let Err(e) = std::fs::remove_file(p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::log(paths, &format!("copy: cannot remove {}: {e}", p.display()));
+            }
+        }
+    };
+    if let Some(p) = &partial {
+        remove(p);
+    }
+    let (file, left_out) = result?;
+    if ids != spec.apps || !left_out.is_empty() {
+        remove(&file);
+        let why = if left_out.is_empty() { format!("not every app could be copied ({} of {})", ids.join(","), spec.apps.join(",")) } else { left_out.join("; ") };
+        return Err(Failed { step: "app", app: spec.apps.first().cloned(), error: why });
+    }
+    Ok(file)
+}
+
+/// The file of `spec`, from the size check to its verified final name; with what it left out.
+#[allow(clippy::too_many_arguments)]
+fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state: &State, s: &settings::Settings, created: u64, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
+    let dir = &spec.dir;
+    let pw = &spec.passphrase;
+    let log_n = spec.log_n;
+    let selected: Vec<&InstalledApp> = state.apps.iter().filter(|a| spec.apps.contains(&a.id)).collect();
     *ids_out = selected.iter().map(|a| a.id.clone()).collect();
     let id_refs: Vec<&str> = ids_out.iter().map(String::as_str).collect();
     let sizes = if id_refs.is_empty() { vec![] } else { apps.sizes(&id_refs).map_err(|e| fail("prepare", e))? };
-    let photos = (s.backup.include.photos && paths.photos.is_dir()).then(|| folder_size(&paths.photos));
-    let media = (s.backup.include.media && paths.media.is_dir()).then(|| folder_size(&paths.media));
+    let photos = (spec.photos && paths.photos.is_dir()).then(|| folder_size(&paths.photos));
+    let media = (spec.media && paths.media.is_dir()).then(|| folder_size(&paths.media));
     let app_bytes = |a: &AppSize| a.folder + a.volumes.iter().map(|v| v.bytes).sum::<u64>();
     let total = sizes.iter().map(app_bytes).sum::<u64>() + photos.unwrap_or(0) + media.unwrap_or(0);
     ctx.total.set(total);
-    let free = free_space(&dir).map_err(|e| fail("prepare", e))?;
+    let free = free_space(dir).map_err(|e| fail("prepare", e))?;
     if free < total + SPACE_MARGIN {
-        crate::log(paths, &format!("backup: {free} bytes free in {loc}, about {total} needed"));
+        crate::log(paths, &format!("backup: {free} bytes free in {}, about {total} needed", dir.display()));
         return Err(fail("prepare", "backup_no_space"));
     }
 
-    let local = local_of(created).ok_or_else(|| fail("prepare", "cannot read the local time"))?;
-    let name = file_name(local);
-    let final_path = dir.join(&name);
+    let name = &spec.file_name;
+    let final_path = dir.join(name);
     let partial = dir.join(format!("{name}{PARTIAL}"));
     if final_path.exists() {
         return Err(fail("prepare", "backup_exists"));
@@ -1326,7 +1388,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     // Over the manifest as written: its install id, time and every app's record.
     manifest.own_proof = own_proof(paths, &manifest);
     crate::log(paths, &format!("backup started: {} ({} apps, about {total} bytes)", partial.display(), manifest.apps.len()));
-    let mut w = Writer::new(BufWriter::with_capacity(1 << 20, file), &pw, &manifest, log_n).map_err(|e| fail("prepare", write_error(e)))?;
+    let mut w = Writer::new(BufWriter::with_capacity(1 << 20, file), pw, &manifest, log_n).map_err(|e| fail("prepare", write_error(e)))?;
 
     ctx.step("konak", None, w.bytes());
     let konak = |e| fail("konak", write_error(e));
@@ -1461,7 +1523,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
 
     // The whole file read back (decrypted, every checksum) before it gets its final name.
     ctx.step("verify", None, ctx.total.get());
-    let b = fmt::open(&partial, &pw).map_err(|e| fail("verify", e.to_string()))?;
+    let b = fmt::open(&partial, pw).map_err(|e| fail("verify", e.to_string()))?;
     let read_back = b.manifest.clone();
     b.for_each_entry(|_, _, _| if cancelled() { Err(CANCELLED.into()) } else { Ok(()) }).map_err(|e| fail("verify", e.to_string()))?;
     if read_back != manifest {
@@ -1471,7 +1533,6 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     ctx.step("finish", None, ctx.total.get());
     std::fs::rename(&partial, &final_path).map_err(|e| fail("finish", format!("cannot rename the finished backup: {e}")))?;
     *partial_out = None;
-    prune(paths, &dir, s.backup.keep as usize, &pw, &final_path);
     let mut left_out = sums.skipped;
     left_out.extend(not_started);
     ids_out.retain(|i| !absent.contains(i));
@@ -2119,6 +2180,46 @@ pub(crate) mod tests {
         cleanup(&paths, &out);
         assert_eq!(r.unwrap_err().step, "verify");
         assert!(left.is_empty(), "no backup file, no partial file: {left:?}");
+    }
+
+    #[test]
+    fn a_copy_spec_writes_one_app_outside_the_history() {
+        let (paths, out) = konak_with_apps("copy-spec", &["nextcloud", "jellyfin"]);
+        let dir = temp_dir("copy-spec-dir");
+        // A backup of the user's in the same folder is neither counted nor pruned.
+        std::fs::write(dir.join("konak-20260101-000000.konakbackup"), b"other").unwrap();
+        let mut apps = FakeApps::new(false);
+        apps.sizes = vec![size("nextcloud", &["db"]), size("jellyfin", &[])];
+        let spec = |ids: &[&str]| CopySpec {
+            dir: dir.clone(),
+            file_name: "nextcloud-7.konakbackup".into(),
+            passphrase: SecretString::from("copy key".to_string()),
+            apps: ids.iter().map(|s| s.to_string()).collect(),
+            photos: false,
+            media: false,
+            log_n: 10,
+        };
+        let host = fake_host();
+        let r = write(&paths, &host, &apps, &spec(&["nextcloud"]));
+        let ghost = write(&paths, &host, &apps, &CopySpec { file_name: "ghost-7.konakbackup".into(), ..spec(&["ghost"]) });
+        let file = r.unwrap();
+        let b = fmt::open(&file, &SecretString::from("copy key".to_string())).unwrap();
+        let manifest = b.manifest.clone();
+        let sums = b.for_each_entry(|_, _, _| Ok(())).unwrap();
+        let own = proves_own(&paths, &manifest);
+        let (history, mut names) = (load_history(&paths), files_in(&dir));
+        names.sort();
+        cleanup(&paths, &out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(file, dir.join("nextcloud-7.konakbackup"));
+        assert_eq!(manifest.apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["nextcloud"]);
+        assert_eq!((manifest.photos_bytes, manifest.media_bytes), (None, None));
+        assert!(sums.entries.iter().all(|e| !e.path.starts_with("photos/") && !e.path.starts_with("apps/jellyfin")));
+        assert!(own, "the copy carries its own proof");
+        assert!(history.is_empty(), "never in the backup history");
+        assert_eq!(names, ["konak-20260101-000000.konakbackup", "nextcloud-7.konakbackup"], "nothing pruned, no partial left");
+        assert!(ghost.is_err(), "an app the copy cannot hold fails it");
+        assert!(sums.skipped.is_empty());
     }
 
     #[test]

@@ -2,19 +2,24 @@
 # `up -d` recreates only containers whose config changed (a rename re-renders KONAK_HOST/KONAK_URL
 # this way). Empty arguments are passed as "-" because wsl.exe may drop empty strings.
 # Args: id port health_path compose_b64 env_b64 secrets mounts_b64 [post_hook_b64] [mode]
+#       [health_timeout_s] [migration_probe_b64]
 #   env_b64:    KEY=VALUE lines, already templated by Konak (KONAK_HOST, KONAK_URL, KONAK_PORT, ...)
 #   secrets:    space-separated var names; a missing one gets `openssl rand -hex 32`
 #   mounts_b64: "VAR<TAB>C:\Windows\path" lines, turned into Linux paths with wslpath
 #   mode:       up (default) starts the app; render only writes compose.yml and .env, so a stopped
 #               app stays stopped (its next `up -d` uses them)
+#   health_timeout_s: how long the app may take to answer, and its migration probe to pass (300)
+#   migration_probe_b64: bash run in the app folder with .env exported, every 5 s until it exits 0
 set -euo pipefail
 dash() { [ "$1" = "-" ] && echo "" || echo "$1"; }
 id="$1" port="$2" health="$3"
 compose=$(dash "$4" | base64 -d) env=$(dash "$5" | base64 -d) secrets=$(dash "$6")
 mounts=$(dash "$7" | base64 -d) hook=$(dash "${8:--}" | base64 -d) mode="${9:-up}"
+timeout="${10:-300}" probe=$(dash "${11:--}" | base64 -d)
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
 [[ "$port" =~ ^[0-9]+$ ]] || { echo "bad port: $port" >&2; exit 2; }
 [[ "$mode" = up || "$mode" = render ]] || { echo "bad mode: $mode" >&2; exit 2; }
+[[ "$timeout" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "bad health timeout: $timeout" >&2; exit 2; }
 
 # KONAK_APPS_DIR only exists so the script can be tested outside the distro.
 dir=${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id
@@ -82,17 +87,31 @@ probe_target() {
 # Failed probes are expected while the app starts: only the last one's error is kept, and it is
 # printed only when the app never answers.
 healthy=0 err="" start=$SECONDS
-deadline=$((SECONDS + 300))
+deadline=$((SECONDS + timeout))
 while [ "$SECONDS" -lt "$deadline" ]; do
   target=$(probe_target || true)
   if err=$(curl -fsS -o /dev/null --max-time 3 -H "Host: 127.0.0.1:$port" "http://${target:-127.0.0.1:$port}$health" 2>&1); then healthy=1; break; fi
   sleep 2
 done
-[ "$healthy" = 1 ] || { [ -z "$err" ] || echo "$err" >&2; echo "$id did not answer on $health within 5 minutes" >&2; exit 1; }
+[ "$healthy" = 1 ] || { [ -z "$err" ] || echo "$err" >&2; echo "$id did not answer on $health within $timeout seconds" >&2; exit 1; }
 
-if [ -n "$hook" ]; then
+if [ -n "$hook" ] || [ -n "$probe" ]; then
   # .env is exported line by line instead of sourced, so values are never run as shell code.
   while IFS= read -r line; do if [ -n "$line" ]; then export "$line"; fi; done < .env
+fi
+
+# The data migration a new definition starts is done when its probe passes, within the same deadline.
+if [ -n "$probe" ]; then
+  migrated=0 perr=""
+  while :; do
+    if perr=$(bash -euo pipefail -c "$probe" 2>&1 </dev/null); then migrated=1; break; fi
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 5
+  done
+  [ "$migrated" = 1 ] || { [ -z "$perr" ] || printf '%s\n' "$perr" | tail -n 3 >&2; echo "$id migration probe did not pass within $timeout seconds" >&2; exit 1; }
+fi
+
+if [ -n "$hook" ]; then
   bash -euo pipefail -c "$hook" 2>&1
 fi
 echo "healthy after $((SECONDS - start)) s"

@@ -322,7 +322,7 @@ pub fn definition_hash(m: &Manifest) -> String {
 
 /// Full image references of a compose file, digest included (`image: "x/y:1@sha256:..." # note` ->
 /// `x/y:1@sha256:...`): quotes and trailing comments stripped.
-fn compose_image_refs(compose: &str) -> Vec<String> {
+pub(crate) fn compose_image_refs(compose: &str) -> Vec<String> {
     compose
         .lines()
         .filter_map(|l| l.trim().strip_prefix("image:"))

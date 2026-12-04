@@ -16,6 +16,7 @@ pub mod services;
 pub mod settings;
 pub mod shell;
 pub mod uninstall;
+pub mod update;
 pub mod updates;
 
 use installer::{Flow, Preflight, State, STEPS};
@@ -1014,12 +1015,13 @@ fn recovery_apps(paths: &Paths) -> Vec<(String, &'static str)> {
         .and_then(|v| v["app"].as_str().map(String::from));
     let mut out: Vec<(String, &'static str)> = backup::inflight_app(paths).into_iter().map(|id| (id, "start")).collect();
     out.extend(restore_app.filter(|id| !out.iter().any(|(o, _)| o == id)).map(|id| (id, "restore")));
+    out.extend(update::inflight_app(paths).filter(|id| !out.iter().any(|(o, _)| o == id)).map(|id| (id, "update")));
     out
 }
 
-/// Whether a backup or a restore did not finish (its record is still there).
+/// Whether a backup, a restore or an update did not finish (its record is still there).
 fn has_unfinished_run(paths: &Paths) -> bool {
-    ["backup-inflight.json", "restore-inflight.json"].iter().any(|f| paths.home.join(f).exists())
+    ["backup-inflight.json", "restore-inflight.json", "update-inflight.json"].iter().any(|f| paths.home.join(f).exists())
 }
 
 /// Marks `ids` busy; returns those it marked (an id already busy is left to its holder).
@@ -1065,9 +1067,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 sup.start()
             },
             || {
-                if guard.is_none() {
-                    return;
-                }
+                let Some(guard) = guard.as_ref() else { return };
                 let _awake = backup::KeepAwake::new();
                 // Seen by an uninstall or the installer's `--stop`, which wait for it instead of
                 // cutting a rollback in the middle.
@@ -1076,6 +1076,9 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 // left half done goes back to its previous data.
                 backup::recover(&paths, &backup::DistroApps(&paths));
                 restore::recover(&paths, &restore::DistroTarget(&paths));
+                // An update that did not finish is undone from its copy, or finished at its commit;
+                // after the restore's recovery, since an update's rollback is a restore.
+                update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone(), guard));
             },
         );
         // Records an older Konak wrote move to the current format, keeping the original as `.prev`.
@@ -1319,6 +1322,16 @@ mod tests {
         let calls = std::cell::RefCell::new(vec![]);
         startup_sequence(|| calls.borrow_mut().push("leftovers"), || calls.borrow_mut().push("services"), || calls.borrow_mut().push("recover"));
         assert_eq!(*calls.borrow(), ["leftovers", "services", "recover"]);
+    }
+
+    #[test]
+    fn an_unfinished_update_is_recovered_at_start() {
+        let paths = settings::tests::temp_paths("recovery-update");
+        std::fs::write(paths.home.join("update-inflight.json"), r#"{"id":"forgejo","phase":"copied"}"#).unwrap();
+        let (unfinished, apps) = (has_unfinished_run(&paths), recovery_apps(&paths));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(unfinished);
+        assert_eq!(apps, [("forgejo".to_string(), "update")]);
     }
 
     #[test]
