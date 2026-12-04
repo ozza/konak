@@ -436,11 +436,59 @@ fn manifest(id: &str) -> Result<&'static Manifest, String> {
 
 /// The definition an installed app is rendered from: its install record, or the catalog's entry
 /// when it has no record. A newer or unreadable record is never replaced by the catalog's entry.
+///
+/// An installed app without a record (a repair or web-port re-render that runs before the start's
+/// `records::backfill_all` reached it) is first frozen from the compose file it runs, so it is
+/// never re-rendered from a newer catalog entry; the catalog's entry only when that read fails.
 pub fn definition(paths: &Paths, id: &str) -> Result<Manifest, String> {
+    definition_with(paths, id, &|i| records::read_installed_compose(paths, i))
+}
+
+/// `definition` with the reader of the installed compose file passed in, so it is tested without a distro.
+fn definition_with(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<String, String>) -> Result<Manifest, String> {
     match records::load(paths, id)? {
         Loaded::Known(r) => Ok(r.definition),
         Loaded::Newer { .. } => Err("record_newer".into()),
-        Loaded::Missing => manifest(id).cloned(),
+        Loaded::Missing => match backfill_now(paths, id, read_compose)? {
+            Some(m) => Ok(m),
+            None => manifest(id).cloned(),
+        },
+    }
+}
+
+/// The record of an installed app without one, made now from its compose file (`records::backfill`).
+/// `None` when the app is not installed, the read fails or the catalog lacks the app.
+fn backfill_now(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<String, String>) -> Result<Option<Manifest>, String> {
+    if !State::try_load(paths).is_ok_and(|s| s.apps.iter().any(|a| a.id == id)) {
+        return Ok(None);
+    }
+    let compose = match read_compose(id) {
+        Ok(c) if !c.trim().is_empty() => c,
+        Ok(_) => {
+            crate::log(paths, &format!("record backfill {id}: read failed: empty compose; using the catalog's entry"));
+            return Ok(None);
+        }
+        Err(e) => {
+            crate::log(paths, &format!("record backfill {id}: read failed: {e}; using the catalog's entry"));
+            return Ok(None);
+        }
+    };
+    let Some(rec) = records::backfill(catalog::get(id), &compose) else { return Ok(None) };
+    match records::save_new(paths, &rec) {
+        Ok(true) => {
+            crate::log(paths, &format!("record backfill {id}: record written {}", rec.revision.map_or("unknown".to_string(), |n| format!("revision {n}"))));
+            Ok(Some(rec.definition))
+        }
+        // Written meanwhile (the start's backfill): that one counts.
+        Ok(false) => match records::load(paths, id)? {
+            Loaded::Known(r) => Ok(Some(r.definition)),
+            Loaded::Newer { .. } => Err("record_newer".into()),
+            Loaded::Missing => Ok(Some(rec.definition)),
+        },
+        Err(e) => {
+            crate::log(paths, &format!("record backfill {id}: save failed: {e}"));
+            Ok(Some(rec.definition))
+        }
     }
 }
 
@@ -786,6 +834,30 @@ mod tests {
         let paths = crate::settings::tests::temp_paths("def-catalog");
         assert_eq!(definition(&paths, "jellyfin").unwrap(), catalog::get("jellyfin").unwrap().clone());
         assert_eq!(definition(&paths, "no-such-app"), Err("unknown_app".to_string()));
+    }
+
+    #[test]
+    fn definition_of_an_installed_app_without_record_freezes_the_compose_it_runs() {
+        let paths = crate::settings::tests::temp_paths("def-backfill");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let installed = "services: {installed: {}}\n".to_string();
+        let def = definition_with(&paths, "jellyfin", &|_| Ok(installed.clone()));
+        let rec = crate::records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(def.map(|m| m.compose), Ok(installed.clone()));
+        let Ok(Loaded::Known(rec)) = rec else { panic!("no record: {rec:?}") };
+        assert_eq!((rec.revision, rec.definition.compose), (None, installed));
+    }
+
+    #[test]
+    fn definition_of_an_installed_app_falls_back_to_the_catalog_when_the_read_fails() {
+        let paths = crate::settings::tests::temp_paths("def-backfill-fail");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let def = definition_with(&paths, "jellyfin", &|_| Err("distro down".into()));
+        let rec = crate::records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(def, Ok(catalog::get("jellyfin").unwrap().clone()));
+        assert_eq!(rec, Ok(Loaded::Missing));
     }
 
     #[test]

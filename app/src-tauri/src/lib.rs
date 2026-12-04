@@ -1078,14 +1078,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
             },
         );
         // Apps installed before install records existed get one from the compose file they run.
-        records::backfill_all(&paths, &|id| {
-            let out = shell::distro_script(&paths.distro, records::READ_COMPOSE_SH, &[id]);
-            if out.ok {
-                records::decode_marked(&out.text)
-            } else {
-                Err(shell::tail(&out.text, 3))
-            }
-        });
+        records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "done", error: None });

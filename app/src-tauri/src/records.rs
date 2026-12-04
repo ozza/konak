@@ -92,6 +92,16 @@ pub fn decode_marked(text: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "compose not UTF-8".to_string())
 }
 
+/// Reads an installed app's compose file from Konak's distro (`READ_COMPOSE_SH`, `decode_marked`).
+pub fn read_installed_compose(paths: &Paths, id: &str) -> Result<String, String> {
+    let out = crate::shell::distro_script(&paths.distro, READ_COMPOSE_SH, &[id]);
+    if out.ok {
+        decode_marked(&out.text)
+    } else {
+        Err(crate::shell::tail(&out.text, 3))
+    }
+}
+
 /// The record for an app installed before records existed. A compose file equal to the catalog's
 /// (trailing whitespace aside) is that revision; anything else keeps the installed compose and has
 /// no revision. `None` when the catalog no longer knows the app.
