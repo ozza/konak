@@ -753,7 +753,10 @@
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device."
+      "description": "Watch your movies, shows and music on any device.",
+      "notes": {
+        "2": "Same Jellyfin 12.4, now pinned to the image that also runs on ARM PCs. Nothing changes for you."
+      }
     },
     "immich": {
       "name": "Immich",
