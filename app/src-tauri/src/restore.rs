@@ -1598,12 +1598,12 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
         return Ok((rec.definition.clone(), rec, false));
     }
     // Equal to this catalog's definition of the record's revision (the newest for a record without
-    // one): that definition, and a record made from it.
+    // one), `images` aside (`catalog::same_definition`): that definition, and a record made from it.
     let known = match rec.revision {
         Some(r) => defs.iter().copied().find(|d| d.revision == r),
         None => newest,
     };
-    if let Some(d) = known.filter(|d| **d == rec.definition) {
+    if let Some(d) = known.filter(|d| catalog::same_definition(d, &rec.definition)) {
         return Ok((d.clone(), records::from_catalog(d), false));
     }
     let m = newest.ok_or("unknown_app")?;
@@ -2311,6 +2311,39 @@ mod tests {
         assert_eq!(rec.format, records::FORMAT);
         assert_eq!(def.compose, v["definition"]["compose"].as_str().unwrap());
         assert_eq!(def.health_timeout_s, 300);
+    }
+
+    #[test]
+    fn a_format_1_record_matches_its_definition_now_that_it_authors_images() {
+        // Format-1 records carry no `images`; the embedded revision-1 definitions author them now.
+        // A foreign (or unproven) backup's record equal to that definition apart from them is still
+        // trusted, and the record saved is the catalog's, images included.
+        let mut matched = 0;
+        for (id, text) in [("jellyfin", include_str!("testdata/records/format1/jellyfin.json")), ("forgejo", include_str!("testdata/records/format1/forgejo.json"))] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            let r1 = catalog::definition(id, 1).unwrap();
+            assert!(!r1.images.is_empty(), "{id} r1 authors images");
+            let converted = records::decode(v.clone()).unwrap();
+            assert!(converted.definition.images.is_empty());
+            if !catalog::same_definition(&converted.definition, r1) {
+                continue;
+            }
+            matched += 1;
+            let mut am = app(id, id, false, &[]);
+            am.record = Some(v);
+            let (def, rec, from_catalog) = restore_definition(&am, false).unwrap();
+            assert!(!from_catalog, "{id}: trusted by equality");
+            assert_eq!((&def, rec), (r1, records::from_catalog(r1)), "{id}");
+        }
+        assert!(matched > 0, "a fixture equal to its revision-1 definition apart from images");
+        // A record that differs elsewhere still is not trusted.
+        let r1 = catalog::definition("jellyfin", 1).unwrap();
+        let mut other = records::from_catalog(r1);
+        other.definition.images.clear();
+        other.definition.post_rename = Some("touch /root/x".into());
+        let mut am = app("jellyfin", "films", false, &[]);
+        am.record = Some(serde_json::to_value(&other).unwrap());
+        assert!(restore_definition(&am, false).unwrap().2);
     }
 
     #[test]

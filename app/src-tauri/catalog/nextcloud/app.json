@@ -20,5 +20,10 @@
     "OVERWRITEHOST": "${KONAK_HOSTPORT}",
     "OVERWRITECLIURL": "${KONAK_URL}"
   },
-  "post_rename": "occ() { docker-compose -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nst=$(occ status --output=json)\ncase \"$st\" in *'\"installed\":true'*) occ config:system:set trusted_domains 0 --value=\"$KONAK_HOST\"; occ config:system:set overwrite.cli.url --value=\"$KONAK_URL\" ;; esac\n"
+  "post_rename": "occ() { docker-compose -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nst=$(occ status --output=json)\ncase \"$st\" in *'\"installed\":true'*) occ config:system:set trusted_domains 0 --value=\"$KONAK_HOST\"; occ config:system:set overwrite.cli.url --value=\"$KONAK_URL\" ;; esac\n",
+  "images": {
+    "docker.io/library/postgres": "18.7",
+    "docker.io/library/redis": "8.10.3",
+    "docker.io/library/nextcloud": "35.0.3"
+  }
 }

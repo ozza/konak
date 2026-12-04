@@ -163,6 +163,13 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if m.revision > 1 && m.images.is_empty() {
         return err("images must list the image versions above revision 1");
     }
+    // Every image's version is authored above revision 1, so the breaking-diff floor sees a major
+    // bump of any of them (a database image's too, not only the app's).
+    if m.revision > 1 {
+        if let Some(repo) = compose_images(&m.compose).iter().map(|i| image_repository(i)).find(|r| !m.images.contains_key(*r)) {
+            return err(&format!("images must list the version of {repo} above revision 1"));
+        }
+    }
     for line in m.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
             if !image.contains("@sha256:") {
@@ -314,6 +321,14 @@ impl Manifest {
         out.dedup();
         out
     }
+}
+
+/// Whether two definitions are the same apart from `images`: records of format 1 carry none, and
+/// revision-1 definitions authored them later, so a record installed from a definition is still
+/// that definition. The images themselves are pinned in the compose, which is compared.
+pub fn same_definition(a: &Manifest, b: &Manifest) -> bool {
+    let bare = |m: &Manifest| Manifest { images: BTreeMap::new(), ..m.clone() };
+    bare(a) == bare(b)
 }
 
 /// The sha256 (hex) of a definition's canonical JSON, compose included. The JSON is deterministic:
@@ -652,6 +667,11 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let mut m = demo.clone();
         m.images.clear();
         assert!(validate(&m).unwrap_err().contains("images"));
+        // One image without an authored version (the database's) is refused too.
+        let mut m = demo.clone();
+        m.images.remove("docker.io/library/postgres");
+        let e = validate(&m).unwrap_err();
+        assert!(e.contains("images") && e.contains("docker.io/library/postgres"), "{e}");
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no images");
         let mut m = demo.clone();
         m.from = Some(2);
@@ -681,6 +701,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             let mut m = demo.clone();
             m.migration_probe = None;
             m.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:abc\n");
+            m.images = [(format!("example.test/{db}"), "1".to_string())].into();
             assert!(validate(&m).unwrap_err().contains("migration_probe"), "{db}");
         }
         let mut m = demo.clone();
@@ -885,6 +906,12 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             let defs = definitions(&m.id);
             for to in defs.iter().filter(|d| d.revision > 1) {
                 for from in defs.iter().filter(|s| s.revision >= to.from.unwrap_or(1) && s.revision < to.revision) {
+                    // A repository both sides run needs a version on the `from` side too, or its
+                    // major bump would be invisible to the floor.
+                    let from_repos: Vec<String> = compose_images(&from.compose).iter().map(|i| image_repository(i).to_string()).collect();
+                    for repo in to.images.keys().filter(|r| from_repos.contains(*r)) {
+                        assert!(from.images.contains_key(repo), "{} {} authors no version of {repo}, which {} also runs: author one", m.id, from.revision, to.revision);
+                    }
                     let reasons = diff_requires_breaking(from, to);
                     assert!(
                         reasons.is_empty() || to.breaking,

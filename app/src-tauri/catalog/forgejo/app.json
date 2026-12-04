@@ -9,5 +9,6 @@
   "mounts": {},
   "min_ram_mb": 512,
   "env": {},
-  "claimed_env": { "FORGEJO_DISABLE_REGISTRATION": "true" }
+  "claimed_env": { "FORGEJO_DISABLE_REGISTRATION": "true" },
+  "images": { "codeberg.org/forgejo/forgejo": "15.0.12" }
 }
