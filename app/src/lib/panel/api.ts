@@ -216,11 +216,15 @@ export type PendingApp = {
   /** The revision the user undid: not offered again, but a newer one is. */
   skipped_revision: number | null;
   estimate: { downtime_s: number | null; disk_bytes: number | null };
+  /** The route is closed after an update or Undo that did not finish; Konak tries again at its next start. */
+  offline: boolean;
+  /** update / undo: the copy is kept; no_copy: none was made. Null when only the route is known paused. */
+  offline_cause: "update" | "undo" | "no_copy" | null;
 };
 /** `step` is the engine's (`check`, `pull`, `render:<rev>`, `rollback`, ...); `state` says when it ends. */
 export type UpdateProgress = { id: string; step: string; state: "running" | "done" | "failed"; error: string | null };
 /** An update or Undo the panel follows: the rows it shows, the step it is at, and how it ended. */
-export type UpdateRun = { op: "update" | "undo"; rows: string[]; at: string; state: UpdateProgress["state"]; failed?: string[] };
+export type UpdateRun = { op: "update" | "undo"; rows: string[]; at: string; state: UpdateProgress["state"]; failed?: string[]; end?: string };
 
 /** `update::UNDO_DAYS`: how long an update can be undone. */
 export const UNDO_DAYS = 7;
@@ -259,7 +263,7 @@ export function advance(run: UpdateRun, p: UpdateProgress): UpdateRun {
   if (p.state !== "running") {
     if (p.state !== "failed") return { ...run, state: p.state };
     const rolledBack = run.at === "rollback" && p.step !== "rollback";
-    return { ...run, state: p.state, failed: rolledBack ? failed : [...failed, run.at] };
+    return { ...run, state: p.state, failed: rolledBack ? failed : [...failed, run.at], end: p.step };
   }
   if (p.step === "done") return run;
   const at = run.rows.indexOf(run.at);
@@ -267,6 +271,9 @@ export function advance(run: UpdateRun, p: UpdateProgress): UpdateRun {
   const rows = run.rows.includes(p.step) ? run.rows : [...run.rows.slice(0, at + 1), p.step, ...run.rows.slice(at + 1)];
   return { ...run, rows, at: p.step, state: "running" };
 }
+
+/** A failed update that left the app as it was: neither its rollback nor the restart of the old app failed. */
+export const asBefore = (run: UpdateRun) => run.op === "update" && run.state === "failed" && run.end !== "rollback" && run.end !== "restart_old";
 
 /** Each row's state, for StepList. */
 export function rowStates(run: UpdateRun): { id: string; state: "pending" | "running" | "done" | "failed" }[] {
@@ -277,12 +284,4 @@ export function rowStates(run: UpdateRun): { id: string; state: "pending" | "run
     if (i === at) return { id, state: run.state === "running" ? "running" : "done" };
     return { id, state: "pending" };
   });
-}
-
-/** A failed run that leaves the app's route closed until the next start: a rollback or an Undo that
- *  failed, or the old app that did not start again after a failed stop or copy (`back_to_old`). */
-export function leavesOffline(op: "update" | "undo", p: UpdateProgress): boolean {
-  if (p.state !== "failed") return false;
-  if (op === "undo") return p.step === "undo";
-  return p.step === "rollback" || ((p.step === "stop" || p.step === "copy") && (p.error ?? "").includes("starting the old app failed"));
 }

@@ -450,6 +450,10 @@ impl Supervisor {
         self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
     }
 
+    pub fn route_paused(&self, id: &str) -> bool {
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(id)
+    }
+
     /// `routes` without the paused ones.
     fn unpaused(&self, mut routes: Vec<Route>) -> Vec<Route> {
         let paused = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

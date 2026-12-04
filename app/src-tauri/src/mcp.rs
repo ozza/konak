@@ -90,8 +90,8 @@ fn update_request(args: UpdateArgs) -> Request {
 /// Every installed app's update state (`updates::pending_apps`); `sizes` measures the apps' disk use.
 fn pending_updates(paths: &Paths, sizes: &crate::updates::Sizes) -> Value {
     json!({
-        "apps": crate::updates::pending_apps(paths, sizes),
-        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is null when it could not be measured (distro not running).",
+        "apps": crate::updates::pending_apps(paths, sizes, &|_| false),
+        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is null when it could not be measured (distro not running). offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: its copy is kept; no_copy: none was made); Konak tries again at its next start.",
     })
 }
 
@@ -518,6 +518,9 @@ mod tests {
         // A record without a revision: one breaking step to the newest definition.
         crate::records::save(&paths, &crate::records::InstallRecord { revision: None, ..crate::records::from_catalog(newest) }).unwrap();
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
+        // An Undo of jellyfin that did not finish: offline, with its copy kept.
+        let inflight = json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "undoing", "copy": home.join("c.konakbackup"), "old_record": null});
+        std::fs::write(home.join("update-inflight.json"), inflight.to_string()).unwrap();
         let asked = std::cell::RefCell::new(vec![]);
         let sizes = |ids: &[&str]| {
             asked.borrow_mut().extend(ids.iter().map(|i| i.to_string()));
@@ -535,9 +538,11 @@ mod tests {
                 "last_update": null,
                 "skipped_revision": 7,
                 "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": 300},
+                "offline": false,
+                "offline_cause": null,
             })
         );
-        assert_eq!(v["apps"][1], json!({"id": "jellyfin", "pending": {"kind": "up_to_date"}, "last_update": null, "skipped_revision": null, "estimate": {"downtime_s": null, "disk_bytes": null}}));
+        assert_eq!(v["apps"][1], json!({"id": "jellyfin", "pending": {"kind": "up_to_date"}, "last_update": null, "skipped_revision": null, "estimate": {"downtime_s": null, "disk_bytes": null}, "offline": true, "offline_cause": "undo"}));
         assert_eq!(v["apps"].as_array().unwrap().len(), 2);
         // Only apps with steps are measured; a measuring failure never blocks the list.
         assert_eq!(*asked.borrow(), ["forgejo"]);

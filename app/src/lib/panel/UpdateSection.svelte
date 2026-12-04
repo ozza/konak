@@ -1,30 +1,35 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { t, locale } from "$lib/i18n";
   import StepList from "$lib/StepList.svelte";
-  import { appName, canUndo, formatBytes, releaseNotes, rowStates, undoUntil, updateSteps, type AppInfo, type Op, type PendingApp, type UpdateRun } from "./api";
+  import { appName, asBefore, canUndo, formatBytes, releaseNotes, rowStates, undoUntil, updateSteps, type AppInfo, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
   import UpdateDialog from "./UpdateDialog.svelte";
 
   // The app page's update section: an offered update, the notices for apps Konak cannot update,
-  // a running update's steps, Undo while the copy is kept, and the notice for an app a failed
-  // rollback or Undo left offline. Says nothing for an app that is up to date with nothing to undo.
+  // a running update's steps and how it ended, Undo while the copy is kept, and the notice for an
+  // app an unfinished update or Undo left offline (from `pending_updates`, so it survives a reload).
+  // Says nothing for an app that is up to date with nothing to undo.
   let {
     app,
     info,
     busy,
     run,
-    offline,
+    failure,
     onupdate,
     onundo,
+    ondismiss,
   }: {
     app: AppInfo;
     info: PendingApp | undefined;
     busy: Op | undefined;
     run: UpdateRun | undefined;
-    offline: "update" | "undo" | undefined;
+    /** The failure of `run`, shown here instead of the page's generic failure note. */
+    failure: Failure | undefined;
     onupdate: (args: { to: number; acceptedBreaking: number[]; expectedFrom: number | null }) => void;
     onundo: () => void;
+    ondismiss: () => void;
   } = $props();
 
   let label = $derived(appName(app.id));
@@ -32,8 +37,16 @@
   let pending = $derived(info?.pending ?? { kind: "up_to_date" as const });
   let steps = $derived(updateSteps(pending));
   let last = $derived(info?.last_update ?? null);
-  let undoable = $derived(canUndo(last));
+  // The Undo window closes while the page is open: the clock is read once a minute.
+  let now = $state(Date.now() / 1000);
+  onMount(() => {
+    const timer = setInterval(() => (now = Date.now() / 1000), 60_000);
+    return () => clearInterval(timer);
+  });
+  let undoable = $derived(canUndo(last, now));
   let skipped = $derived(!!steps && info?.skipped_revision === steps[steps.length - 1].to);
+  // While its own update or Undo runs, the app is offline on purpose; the notice is for what is left after.
+  let offline = $derived(info?.offline && run?.state !== "running" && busy !== "update" && busy !== "undo" ? (info.offline_cause ?? "no_copy") : null);
   let shown = $derived(!!offline || !!run || pending.kind !== "up_to_date" || undoable);
   let confirming = $state<PendingApp | null>(null);
   let undoing = $state(false);
@@ -52,6 +65,9 @@
     confirming = null;
     undoing = false;
   });
+  $effect(() => {
+    if (!undoable) undoing = false;
+  });
 </script>
 
 {#if shown}
@@ -68,8 +84,21 @@
       <div class="flex flex-col gap-2">
         <p class="text-sm font-medium" role="status">
           {t(`panel.update.run.${run.op}.${run.state}`)}
-          {#if run.state === "failed" && !offline && run.op === "update"}{t("panel.update.run.update.as_before")}{/if}
+          {#if asBefore(run) && !offline}{t("panel.update.run.update.as_before")}{/if}
         </p>
+        {#if failure && run.state === "failed"}
+          <div class="rounded-md border border-error-border bg-error-bg p-3 text-sm" role="alert">
+            {#if failure.message}
+              <p>{failure.message}</p>
+            {:else if failure.details}
+              <details>
+                <summary class="cursor-pointer">{t("errors.details")}</summary>
+                <pre class="mt-2 text-xs break-all whitespace-pre-wrap">{failure.details}</pre>
+              </details>
+            {/if}
+            <button type="button" class="mt-2 text-xs underline focus-visible:outline-2 focus-visible:outline-accent" onclick={ondismiss}>{t("panel.dismiss")}</button>
+          </div>
+        {/if}
         <StepList steps={rowStates(run)} label={rowLabel} />
       </div>
     {/if}
@@ -78,7 +107,7 @@
       {@const target = steps[steps.length - 1]}
       <div class="flex flex-col gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
-          <p class="text-sm font-semibold">{t("panel.update.available", { from: revision(steps[0].from), to: String(target.to) })}</p>
+          <p class="text-sm font-semibold">{t(skipped ? "panel.update.skipped_heading" : "panel.update.available", { from: revision(steps[0].from), to: String(target.to) })}</p>
           {#if steps.some((s) => s.security)}
             <span class="inline-flex items-center gap-1 rounded-full bg-ok-bg px-2.5 py-0.5 text-xs font-semibold text-ok"><Icon name="lock" size={12} />{t("panel.update.badge.security")}</span>
           {/if}
@@ -87,7 +116,7 @@
           {/if}
         </div>
         {#if pending.kind === "unknown_version"}<p class="text-[13px]">{t("panel.update.unknown_version", { to: String(target.to) })}</p>{/if}
-        {#if skipped}<p class="text-[13px] text-muted">{t("panel.update.skipped", { rev: String(target.to) })}</p>{/if}
+        {#if skipped}<p class="text-[13px] text-muted">{t("panel.update.skipped")}</p>{/if}
         <details class="text-[13px]">
           <summary class="cursor-pointer font-medium text-link">{t("panel.update.notes")}</summary>
           <ul class="mt-2 flex flex-col gap-2">

@@ -104,6 +104,11 @@ pub struct PendingApp {
     pub last_update: Option<LastUpdate>,
     pub skipped_revision: Option<u32>,
     pub estimate: Estimate,
+    /// The app's route is closed after an update or Undo that did not finish (the operation record
+    /// names it, or its route is paused): Konak tries again at the next start.
+    pub offline: bool,
+    /// Why, when the operation record says: whether a copy is kept, and whether it was an Undo.
+    pub offline_cause: Option<crate::update::Offline>,
 }
 
 /// Measures the given apps' folders and volumes (`backup::Apps::sizes`).
@@ -125,8 +130,11 @@ pub fn distro_sizes(paths: &Paths, running: bool, ids: &[&str]) -> Result<Vec<Ap
 
 /// `pending` with each app's Undo and skip state and the estimate of its whole chain. `sizes` measures
 /// the apps that have steps, all at once; when it fails the disk estimates are null, never an error.
-pub fn pending_apps(paths: &Paths, sizes: &Sizes) -> Vec<PendingApp> {
+/// `paused` says whether an app's route is paused in this process (the MCP server has no supervisor
+/// and passes `|_| false`; the operation record still marks the app offline there).
+pub fn pending_apps(paths: &Paths, sizes: &Sizes, paused: &dyn Fn(&str) -> bool) -> Vec<PendingApp> {
     let state = State::load(paths);
+    let inflight = crate::update::inflight_offline(paths);
     let verdicts = pending(paths);
     let steps_of = |p: &Pending| match p {
         Pending::Steps { steps } | Pending::UnknownVersion { steps } => Some(steps.clone()),
@@ -143,7 +151,9 @@ pub fn pending_apps(paths: &Paths, sizes: &Sizes) -> Vec<PendingApp> {
                 Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: bytes(&id) },
                 None => Estimate { downtime_s: None, disk_bytes: None },
             };
-            PendingApp { last_update: app.and_then(|a| a.last_update.clone()), skipped_revision: app.and_then(|a| a.skipped_revision), id, pending, estimate }
+            let offline_cause = inflight.as_ref().filter(|(i, _)| *i == id).map(|(_, c)| *c);
+            let offline = offline_cause.is_some() || paused(&id);
+            PendingApp { last_update: app.and_then(|a| a.last_update.clone()), skipped_revision: app.and_then(|a| a.skipped_revision), id, pending, estimate, offline, offline_cause }
         })
         .collect()
 }

@@ -26,7 +26,6 @@
     ondismiss,
     update,
     run,
-    offline,
     onupdate,
     onundo,
   }: {
@@ -42,7 +41,6 @@
     ondismiss: () => void;
     update: PendingApp | undefined;
     run: UpdateRun | undefined;
-    offline: "update" | "undo" | undefined;
     onupdate: (args: { to: number; acceptedBreaking: number[]; expectedFrom: number | null }) => void;
     onundo: () => void;
   } = $props();
@@ -106,16 +104,17 @@
     </div>
   {/if}
 
-  {#if busy}
+  <!-- An update or Undo shows its own progress and failure in the update section. -->
+  {#if busy && !(run && (busy === "update" || busy === "undo"))}
     <p class="flex items-center gap-2 text-sm text-link" role="status"><Icon name="restart" />{t(`panel.busy.${busy}`)}</p>
   {/if}
-  {#if failed}
+  {#if failed && !(run && (failed.op === "update" || failed.op === "undo"))}
     <FailureNote failure={failed} {ondismiss} />
   {/if}
   {#if !app.claimed}
     <ClaimBanner {app} disabled={!!busy} onclaim={() => onop("claim")} />
   {/if}
-  <UpdateSection {app} info={update} {busy} {run} {offline} {onupdate} {onundo} />
+  <UpdateSection {app} info={update} {busy} {run} failure={failed && run && (failed.op === "update" || failed.op === "undo") ? failed : undefined} {onupdate} {onundo} {ondismiss} />
 
   <div class="grid grid-cols-[repeat(auto-fit,minmax(260px,1fr))] gap-4">
     <div class="card">

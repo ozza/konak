@@ -5,7 +5,9 @@
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
-// rolls it back, ?updrollback fails the rollback too (the offline notice), ?undofail fails an Undo there.
+// rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the copy and
+// the restart of the old app (offline, no copy), ?undofail fails an Undo there. ?offline starts with
+// Jellyfin offline after a failed update (as after a reload).
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
@@ -88,6 +90,8 @@ const pend = (id: string, pending: PendingApp["pending"], extra: Partial<Pending
   last_update: null,
   skipped_revision: null,
   estimate: "steps" in pending ? { downtime_s: 420, disk_bytes: 1.2 * 1024 ** 3 } : { downtime_s: null, disk_bytes: null },
+  offline: false,
+  offline_cause: null,
   ...extra,
 });
 function jellyfinUpdate(): PendingApp {
@@ -103,7 +107,7 @@ function jellyfinUpdate(): PendingApp {
     case "skipped":
       return pend("jellyfin", { kind: "steps", steps: chain }, { skipped_revision: 3 });
     default:
-      return pend("jellyfin", { kind: "steps", steps: chain });
+      return pend("jellyfin", { kind: "steps", steps: chain }, q.has("offline") ? { offline: true, offline_cause: "update" } : {});
   }
 }
 let updates: PendingApp[] = [
@@ -115,12 +119,13 @@ let updates: PendingApp[] = [
 const setUpdate = (id: string, patch: Partial<PendingApp>) => (updates = updates.map((u) => (u.id === id ? { ...u, ...patch } : u)));
 
 /** Emits an update's or Undo's steps one per `ms`, then its end (`failAt`: the step it fails at). */
-function updateRun(id: string, op: "update" | "undo", steps: string[], failAt: string | null, error: string | null, after: () => void, ms = 1200) {
+function updateRun(id: string, op: "update" | "undo", steps: string[], failAt: string | null, error: string | null, after: () => void, ms = 1200, failed: () => void = () => {}) {
   emit("app-progress", { id, op, state: "running", error: null });
   steps.forEach((step, i) => setTimeout(() => emit("update-progress", { id, step, state: "running", error: null }), i * ms));
   setTimeout(() => {
     emit("update-progress", { id, step: failAt ?? "done", state: failAt ? "failed" : "done", error });
     if (!failAt) after();
+    else failed();
     emit("app-progress", { id, op, state: failAt ? "failed" : "done", error });
   }, steps.length * ms);
 }
@@ -258,12 +263,16 @@ export function installMock() {
           if (steps.some((s) => s.breaking && !(a.acceptedBreaking as number[]).includes(s.to))) throw "update_breaking_not_accepted";
           const renders = steps.filter((s) => s.to <= a.to).map((s) => `render:${s.to}`);
           const base = ["check", "preflight", "pull", "stop", "copy"];
+          if (q.has("updrestart")) {
+            const error = "copy failed: no space left on device; starting the old app failed: health check timed out";
+            return updateRun(a.id, "update", base, "restart_old", error, () => {}, 1200, () => setUpdate(a.id, { offline: true, offline_cause: "no_copy" }));
+          }
           if (q.has("updfail") || q.has("updrollback")) {
             const rollback = q.has("updrollback");
             const error = rollback
               ? "health: revision 3 did not become healthy within 300 s; rollback failed: the copy could not be restored"
               : "revision 3 did not become healthy within 300 s";
-            return updateRun(a.id, "update", [...base, ...renders, "rollback"], rollback ? "rollback" : "health", error, () => {});
+            return updateRun(a.id, "update", [...base, ...renders, "rollback"], rollback ? "rollback" : "health", error, () => {}, 1200, () => rollback && setUpdate(a.id, { offline: true, offline_cause: "update" }));
           }
           return updateRun(a.id, "update", [...base, ...renders, "commit", "done"], null, null, () =>
             setUpdate(a.id, { pending: { kind: "up_to_date" }, last_update: { from: steps[0].from, to: a.to, unix: nowUnix() }, estimate: { downtime_s: null, disk_bytes: null } }),
@@ -273,10 +282,11 @@ export function installMock() {
           const u = updates.find((x) => x.id === a.id)!;
           if (!u.last_update) throw "undo_unavailable";
           const last = u.last_update;
+          const undoFailed = () => setUpdate(a.id, { offline: true, offline_cause: "undo" });
           return updateRun(a.id, "undo", ["check", "undo", "done"], q.has("undofail") ? "undo" : null, q.has("undofail") ? "the copy could not be restored" : null, () => {
             setUpdate(a.id, { pending: { kind: "steps", steps: [{ from: last.from, to: last.to, breaking: false, security: false }] }, last_update: null, skipped_revision: last.to, estimate: { downtime_s: 300, disk_bytes: null } });
             apps = apps.map((x) => (x.id === a.id ? { ...x, stopped: false, status: "running", containers: containers[x.id] ?? [] } : x));
-          });
+          }, 1200, undoFailed);
         }
         case "mcp_answer":
           console.info("[mock] mcp answer", a.id, a.approve);

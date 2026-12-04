@@ -970,9 +970,10 @@ fn held_reason(op: Option<&str>) -> &'static str {
 /// distro: while it is stopped the disk estimates are null.
 #[tauri::command]
 async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, String> {
-    blocking(app, |p| {
+    let sup = app.state::<Konak>().sup.clone();
+    blocking(app, move |p| {
         let running = diag::distro(p).running;
-        updates::pending_apps(p, &|ids| updates::distro_sizes(p, running, ids))
+        updates::pending_apps(p, &|ids| updates::distro_sizes(p, running, ids), &|id| sup.route_paused(id))
     })
     .await
 }

@@ -298,7 +298,7 @@
       "no_match": "Aramaya uyan uygulama yok.",
       "setup_needed": "Kurulum gerekiyor",
       "updates_sub": "{n} güncelleme var",
-      "updates_none": "Hepsi güncel"
+      "updates_none": "Yüklenecek güncelleme yok"
     },
     "host": {
       "title": "Bu bilgisayar",
@@ -678,7 +678,7 @@
     "updates": {
       "title": "Güncellemeler",
       "intro": "Yeni sürümü olan uygulamalar. Konak bir uygulamayı asla kendiliğinden güncellemez: neyin değiştiğini görmek ve güncellemek için birini açın.",
-      "none": "Tüm uygulamalar güncel.",
+      "none": "Yüklenecek bir güncelleme yok.",
       "undone": "bu güncellemeyi geri aldınız"
     },
     "update": {
@@ -692,14 +692,15 @@
       "notes_none": "Bu revizyon için sürüm notu yok.",
       "button": "Revizyon {to} sürümüne güncelle",
       "stopped": "Güncellemek için uygulamayı başlatın: Konak her yeni revizyonun başlayıp çalıştığını denetler.",
-      "skipped": "Revizyon {rev} güncellemesini geri aldınız, bu yüzden yeniden önerilmiyor. Yine de buradan kurabilirsiniz.",
+      "skipped": "Konak bunu yeniden önermez; yine de buradan kurabilirsiniz.",
       "unknown_version": "Konak bu uygulamanın hangi revizyonda çalıştığını bilmiyor; bu yüzden revizyon {to} güncellemesi tek adımdır ve uyumsuz değişiklik sayılır.",
       "no_path": "Buradan bir yol yok: bu uygulama revizyon {rev} ile çalışıyor ve bu Konak'ta ondan başlayan bir güncelleme yok. Uygulama çalışmaya devam eder; daha yeni bir Konak bir yol sunabilir.",
       "record_newer": "Bu uygulama daha yeni bir Konak ile kuruldu, bu yüzden bu sürüm onu güncellemez. Uygulama çalışmaya devam eder; güncellemelerini almak için Konak'ı güncelleyin.",
       "not_in_catalog": "Artık güncellenmiyor: bu uygulama artık Konak'ın kataloğunda değil. Çalışmaya devam eder; başlatma, durdurma, yedekleme ve kaldırma çalışır.",
       "offline": {
         "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor.",
-        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor."
+        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor.",
+        "no_copy": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener."
       },
       "run": {
         "update": {
@@ -745,7 +746,8 @@
         "stopped": "Uygulama şu an durdurulmuş; geri almadan sonra yeniden çalışır.",
         "cancel": "Vazgeç",
         "confirm": "Güncellemeyi geri al"
-      }
+      },
+      "skipped_heading": "Revizyon {from} → {to} (geri alındı)"
     }
   },
   "apps": {

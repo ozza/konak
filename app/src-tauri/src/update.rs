@@ -382,7 +382,8 @@ fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) ->
             unmark(paths);
             failed
         }
-        Err(e) => Failed { reason: format!("{}; starting the old app failed: {e}", failed.reason), ..failed },
+        // A step of its own, so the panel can say the app is offline without a copy to come back from.
+        Err(e) => Failed { step: "restart_old", reason: format!("{} failed: {}; starting the old app failed: {e}", failed.step, failed.reason) },
     }
 }
 
@@ -622,6 +623,34 @@ pub fn recover(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget) -> Op
 pub fn inflight_app(paths: &Paths) -> Option<String> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_str().map(String::from))
+}
+
+/// Why an app is offline after an update or Undo that did not finish, for the panel.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Offline {
+    /// An update whose rollback is pending: the pre-update copy is kept.
+    Update,
+    /// An Undo that did not finish: its copy is kept.
+    Undo,
+    /// The old app did not start again before any copy was made (or the record is unreadable).
+    NoCopy,
+}
+
+/// The app an unfinished update or Undo left with its route closed, and why. A record at its commit
+/// is not one: every step passed and the route was resumed (or is at the next start).
+pub fn inflight_offline(paths: &Paths) -> Option<(String, Offline)> {
+    let body = std::fs::read(inflight_file(paths)).ok()?;
+    let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
+        return inflight_app(paths).map(|id| (id, Offline::NoCopy));
+    };
+    let cause = match (m.phase.as_str(), &m.copy) {
+        ("commit", _) => return None,
+        ("undoing" | "undone", _) => Offline::Undo,
+        (_, Some(_)) => Offline::Update,
+        (_, None) => Offline::NoCopy,
+    };
+    Some((m.id, cause))
 }
 
 /// Partial copies a run that ended mid-copy left in `update-copies`.
@@ -1121,7 +1150,9 @@ mod tests {
         let t = Fake::failing(&["render 2", "restore"]);
         let r = go(&paths, &t, &req(2, &[]));
         let inflight = inflight_file(&paths).exists();
+        let offline = inflight_offline(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(offline, Some(("jellyfin".into(), Offline::Update)), "the copy is kept");
         let f = r.unwrap_err();
         assert_eq!(f.step, "rollback");
         assert!(f.reason.contains("render 2 failed") && f.reason.contains("restore failed"), "{f:?}");
@@ -1136,10 +1167,12 @@ mod tests {
         let t = Fake::failing(&["copy", "start_old"]);
         let r = go(&paths, &t, &req(2, &[]));
         let inflight = inflight_file(&paths).exists();
+        let offline = inflight_offline(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = r.unwrap_err();
-        assert_eq!(f.step, "copy");
-        assert!(f.reason.contains("starting the old app failed"), "{f:?}");
+        assert_eq!(f.step, "restart_old");
+        assert!(f.reason.starts_with("copy failed") && f.reason.contains("starting the old app failed"), "{f:?}");
+        assert_eq!(offline, Some(("jellyfin".into(), Offline::NoCopy)));
         assert_eq!(t.calls(), s(&["pull 2", "pause jellyfin", "stop", "copy", "start_old"]));
         assert!(inflight, "the next start tries again");
     }
@@ -1539,8 +1572,10 @@ mod tests {
         let r = undo_go(&paths, &t, unix + 1, &|_| Ok(old_record()));
         let (app, phase) = (app_state(&paths), std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).map(|m| m.phase));
         let copy_left = copies_dir(&paths).join(app.last_update.as_ref().unwrap().copy.as_str()).is_file();
+        let offline = inflight_offline(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err().step, "undo");
+        assert_eq!(offline, Some((ID.into(), Offline::Undo)));
         assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "restore"]));
         assert_eq!(phase.as_deref(), Some("undoing"), "the next start retries");
         assert!(copy_left && app.skipped_revision.is_none());

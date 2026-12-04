@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, leavesOffline, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -57,8 +57,6 @@
   let updates = $state<PendingApp[] | null>(null);
   /** The update or Undo each app runs, or the one that failed (kept until its failure is dismissed). */
   let runs = $state<Record<string, UpdateRun>>({});
-  /** Apps a failed rollback or Undo left offline until Konak's next start. */
-  let offline = $state<Record<string, "update" | "undo">>({});
   let updateCount = $derived(updates ? updates.filter(offered).length : null);
   const loadUpdates = () =>
     invoke<PendingApp[]>("pending_updates")
@@ -208,14 +206,10 @@
       if (!run) return;
       runs = patch(runs, p.id, advance(run, p));
       if (p.state === "done") {
-        offline = patch(offline, p.id, null);
         // Shown as finished until the new update state is in, so the old offer does not flash back.
         loadUpdates().finally(() => runs[p.id]?.state === "done" && (runs = patch(runs, p.id, null)));
       }
-      if (p.state === "failed") {
-        failed = patch(failed, p.id, { op: run.op, ...errorText(p.error) });
-        if (leavesOffline(run.op, p)) offline = patch(offline, p.id, run.op);
-      }
+      if (p.state === "failed") failed = patch(failed, p.id, { op: run.op, ...errorText(p.error) });
     });
     // After the user approves an AI agent's request, show where its progress appears: the install
     // panel for an install, the app's page for everything else.
@@ -304,7 +298,6 @@
           }}
           update={updates?.find((u) => u.id === current.id)}
           run={runs[current.id]}
-          offline={offline[current.id]}
           onupdate={(args) => runUpdate(current.id, "update", args)}
           onundo={() => runUpdate(current.id, "undo")}
         />
