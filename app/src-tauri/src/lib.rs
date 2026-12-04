@@ -458,8 +458,19 @@ fn install_app(app: AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn remove_app(app: AppHandle, id: String, delete_data: bool) -> Result<(), String> {
-    let id2 = id.clone();
-    spawn_op(app, id, "remove", move |p| apps::remove(p, &id2, delete_data))
+    let work = remove_op(&app, id.clone(), delete_data);
+    spawn_op(app, id, "remove", work)
+}
+
+/// `apps::remove`, then the app's route is no longer held paused: a removal ends an unfinished
+/// update of it (`update::cancel_for_removal`), whose route stayed closed until then.
+fn remove_op(app: &AppHandle, id: String, delete_data: bool) -> impl FnOnce(&Paths) -> Result<(), String> + Send + 'static {
+    let sup = app.state::<Konak>().sup.clone();
+    move |p| {
+        apps::remove(p, &id, delete_data)?;
+        sup.resume_route(&id);
+        Ok(())
+    }
 }
 
 /// Local name checks answer at once; the LAN check and the re-render run on the thread.
@@ -747,8 +758,8 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
     match a.op {
         pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| apps::install(p, &id2).map(|_| ())),
         pipe::Op::Remove => {
-            let delete_data = a.delete_data;
-            spawn_op_notify(app, id, op, done, move |p| apps::remove(p, &id2, delete_data))
+            let work = remove_op(&app, id2, a.delete_data);
+            spawn_op_notify(app, id, op, done, work)
         }
         pipe::Op::Rename => {
             let name = a.name.clone().ok_or("rename needs a name")?;

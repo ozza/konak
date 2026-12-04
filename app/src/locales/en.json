@@ -118,7 +118,7 @@
     "update_running": "An app update is already running.",
     "update_app_stopped": "This app is stopped. Start it first: an update starts it to check that it works.",
     "update_breaking_not_accepted": "This update has steps that need your agreement. Tick each one, then try again.",
-    "update_no_copy_key": "Konak cannot read the key that protects its update copies, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "update_no_copy_key": "Konak cannot read the key that protects its update copies, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why. If an app is offline because of this, remove that app (its data is kept) and restore it from a backup.",
     "update_no_install_key": "Konak cannot read its install key, which proves that an update copy is its own, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "update_no_path": "There is no update path from the version this app runs. It keeps running as it is.",
     "update_no_record": "Konak does not know yet how this app was set up, so it cannot update it. Restart Konak, then try again.",
@@ -126,7 +126,7 @@
     "update_not_in_catalog": "This app is no longer in Konak's catalog, so there is no update for it.",
     "update_not_installed": "This app is not installed.",
     "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
-    "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app (its data is kept) and restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "update_up_to_date": "This app is already up to date.",
     "undo_unavailable": "This update can no longer be undone: its copy has expired or is missing, or the earlier version is no longer on this PC.",
     "undo_no_space": "There is not enough free disk space to undo this update. The app keeps running as it is. Free up space, then try again.",
@@ -700,9 +700,9 @@
       "record_newer": "This app was set up by a newer Konak, so this one does not update it. The app keeps running; update Konak to get its updates.",
       "not_in_catalog": "No longer updated: this app is not in Konak's catalog any more. It keeps running, and start, stop, backup and remove still work.",
       "offline": {
-        "update": "{app} is offline after a failed update. Konak tries again at its next start; the pre-update copy is kept.",
-        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the pre-update copy is kept.",
-        "no_copy": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start."
+        "update": "{app} is offline after a failed update. Konak tries again at its next start; the pre-update copy is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
+        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the pre-update copy is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
+        "no_copy": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup."
       },
       "run": {
         "update": {

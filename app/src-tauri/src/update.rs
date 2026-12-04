@@ -695,6 +695,21 @@ pub fn inflight_app(paths: &Paths) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_str().map(String::from))
 }
 
+/// The app `id` was removed: an update or Undo of it that did not finish is cancelled, so no later
+/// start puts its copy back over a reinstall or a restore. The copy file stays (its path is logged;
+/// it ages out with the other copies after `UNDO_DAYS`). The caller resumes the app's route.
+/// Returns whether there was one.
+pub fn cancel_for_removal(paths: &Paths, id: &str) -> bool {
+    if inflight_app(paths).as_deref() != Some(id) {
+        return false;
+    }
+    let copy = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).and_then(|m| m.copy);
+    let kept = copy.map_or("it had no copy".to_string(), |c| format!("its copy is kept at {}", c.display()));
+    crate::log(paths, &format!("update {id}: the app was removed, so its unfinished update or Undo is cancelled; {kept}"));
+    unmark(paths);
+    true
+}
+
 /// Why an app is offline after an update or Undo that did not finish, for the panel.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -914,6 +929,9 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         self.1.tick();
     }
     fn resume_route(&self, id: &str) {
+        // A web-port re-render skipped the app while its update held it: rendered now, before its
+        // route opens again.
+        crate::apps::rerender_postponed(self.0, id);
         self.1.resume_route(id);
         self.1.tick();
     }

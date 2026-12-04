@@ -2184,6 +2184,7 @@ mod tests {
         let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
         let saved = crate::records::load(&paths, "vaultwarden");
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)));
     }

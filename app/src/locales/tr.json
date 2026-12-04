@@ -118,7 +118,7 @@
     "update_running": "Zaten bir uygulama güncellemesi sürüyor.",
     "update_app_stopped": "Bu uygulama durdurulmuş. Önce başlatın: güncelleme, çalıştığını denetlemek için uygulamayı başlatır.",
     "update_breaking_not_accepted": "Bu güncellemede onayınızı gerektiren adımlar var. Her birini işaretleyip tekrar deneyin.",
-    "update_no_copy_key": "Konak, güncelleme kopyalarını koruyan anahtarı okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "update_no_copy_key": "Konak, güncelleme kopyalarını koruyan anahtarı okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler. Bu yüzden bir uygulama çevrimdışı kaldıysa o uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
     "update_no_install_key": "Konak, bir güncelleme kopyasının kendisine ait olduğunu kanıtlayan kurulum anahtarını okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_no_path": "Bu uygulamanın çalıştığı sürümden bir güncelleme yolu yok. Uygulama olduğu gibi çalışmaya devam ediyor.",
     "update_no_record": "Konak bu uygulamanın nasıl kurulduğunu henüz bilmiyor, bu yüzden güncelleyemiyor. Konak'ı yeniden başlatıp tekrar deneyin.",
@@ -126,7 +126,7 @@
     "update_not_in_catalog": "Bu uygulama artık Konak'ın kataloğunda değil, bu yüzden bir güncellemesi yok.",
     "update_not_installed": "Bu uygulama kurulu değil.",
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
-    "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kopyasının süresi dolmuş ya da kopya kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "undo_no_space": "Bu güncellemeyi geri almak için yeterli boş disk alanı yok. Uygulama olduğu gibi çalışmaya devam ediyor. Yer açıp tekrar deneyin.",
@@ -700,9 +700,9 @@
       "record_newer": "Bu uygulama daha yeni bir Konak ile kuruldu, bu yüzden bu sürüm onu güncellemez. Uygulama çalışmaya devam eder; güncellemelerini almak için Konak'ı güncelleyin.",
       "not_in_catalog": "Artık güncellenmiyor: bu uygulama artık Konak'ın kataloğunda değil. Çalışmaya devam eder; başlatma, durdurma, yedekleme ve kaldırma çalışır.",
       "offline": {
-        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor.",
-        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor.",
-        "no_copy": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener."
+        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
+        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
+        "no_copy": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin."
       },
       "run": {
         "update": {
