@@ -178,7 +178,9 @@
       "start": "Başlatılıyor…",
       "stop": "Durduruluyor…",
       "backup": "Yedekleniyor…",
-      "restore": "Geri yükleniyor…"
+      "restore": "Geri yükleniyor…",
+      "update": "Güncelleniyor…",
+      "undo": "Güncelleme geri alınıyor…"
     },
     "failed": {
       "install": "Kurulum başarısız oldu. Konak uygulamayı durdurdu ve verilerini sakladı, yeniden deneyebilirsiniz.",
@@ -294,7 +296,9 @@
       "host_attention": "İlgi gerekiyor",
       "apps": "Uygulamalar · {n}",
       "no_match": "Aramaya uyan uygulama yok.",
-      "setup_needed": "Kurulum gerekiyor"
+      "setup_needed": "Kurulum gerekiyor",
+      "updates_sub": "{n} güncelleme var",
+      "updates_none": "Hepsi güncel"
     },
     "host": {
       "title": "Bu bilgisayar",
@@ -670,6 +674,78 @@
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",
       "backup_open": "Yedekleme ayarları"
+    },
+    "updates": {
+      "title": "Güncellemeler",
+      "intro": "Yeni sürümü olan uygulamalar. Konak bir uygulamayı asla kendiliğinden güncellemez: neyin değiştiğini görmek ve güncellemek için birini açın.",
+      "none": "Tüm uygulamalar güncel.",
+      "undone": "bu güncellemeyi geri aldınız"
+    },
+    "update": {
+      "title": "Güncelleme",
+      "available": "Güncelleme var: revizyon {from} → {to}",
+      "badge": {
+        "security": "Güvenlik düzeltmesi",
+        "breaking": "Uyumsuz değişiklik"
+      },
+      "notes": "Yenilikler",
+      "notes_none": "Bu revizyon için sürüm notu yok.",
+      "button": "Revizyon {to} sürümüne güncelle",
+      "stopped": "Güncellemek için uygulamayı başlatın: Konak her yeni revizyonun başlayıp çalıştığını denetler.",
+      "skipped": "Revizyon {rev} güncellemesini geri aldınız, bu yüzden yeniden önerilmiyor. Yine de buradan kurabilirsiniz.",
+      "unknown_version": "Konak bu uygulamanın hangi revizyonda çalıştığını bilmiyor; bu yüzden revizyon {to} güncellemesi tek adımdır ve uyumsuz değişiklik sayılır.",
+      "no_path": "Buradan bir yol yok: bu uygulama revizyon {rev} ile çalışıyor ve bu Konak'ta ondan başlayan bir güncelleme yok. Uygulama çalışmaya devam eder; daha yeni bir Konak bir yol sunabilir.",
+      "record_newer": "Bu uygulama daha yeni bir Konak ile kuruldu, bu yüzden bu sürüm onu güncellemez. Uygulama çalışmaya devam eder; güncellemelerini almak için Konak'ı güncelleyin.",
+      "not_in_catalog": "Artık güncellenmiyor: bu uygulama artık Konak'ın kataloğunda değil. Çalışmaya devam eder; başlatma, durdurma, yedekleme ve kaldırma çalışır.",
+      "offline": {
+        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor.",
+        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor."
+      },
+      "run": {
+        "update": {
+          "running": "Güncelleniyor. Uygulama bir süre kullanılamaz.",
+          "failed": "Güncelleme tamamlanmadı.",
+          "done": "Güncelleme tamamlandı.",
+          "as_before": "Uygulama güncellemeden önceki haliyle duruyor."
+        },
+        "undo": {
+          "running": "Güncelleme geri alınıyor.",
+          "failed": "Geri alma tamamlanmadı.",
+          "done": "Güncelleme geri alındı."
+        }
+      },
+      "step": {
+        "check": "Güncelleme denetleniyor",
+        "preflight": "Boş disk alanı denetleniyor",
+        "pull": "Yeni sürüm indiriliyor",
+        "stop": "Uygulama durduruluyor",
+        "copy": "Uygulamanın kopyası alınıyor",
+        "render": "Revizyon {rev}: başlatılıyor ve denetleniyor",
+        "commit": "Tamamlanıyor",
+        "rollback": "Kopya geri yükleniyor",
+        "undo": "Güncelleme öncesi kopya geri yükleniyor",
+        "recover": "Önceki bir güncelleme tamamlanıyor"
+      },
+      "dialog": {
+        "title": "{app} güncellensin mi?",
+        "intro": "{app}, revizyon {from} sürümünden {to} sürümüne adım adım güncellenir:",
+        "steps": "Güncelleme adımları",
+        "copy": "Konak hiçbir şeyi değiştirmeden önce uygulamayı durdurur ve kopyasını alır. Bir adım başarısız olursa kopyayı geri yükler ve uygulama eskisi gibi çalışır.",
+        "undo": "Güncellemeyi {days} gün boyunca geri alabilirsiniz.",
+        "tick_all": "Güncellemek için her uyumsuz değişikliği işaretleyin.",
+        "cancel": "Vazgeç",
+        "confirm": "Güncelle"
+      },
+      "undo": {
+        "available": "{date} tarihinde revizyon {from} sürümünden {to} sürümüne güncellendi. {until} tarihine kadar geri alabilirsiniz.",
+        "button": "Güncellemeyi geri al",
+        "title": "{app} güncellemesi geri alınsın mı?",
+        "body": "{app}, güncellemeden hemen önceki haline, revizyon {from} sürümüne döner.",
+        "warning": "Güncellemeden bu yana uygulamada yapılan değişiklikler kaybolur. Fotoğraflar ve Medya klasörleriniz geri sarılmaz.",
+        "stopped": "Uygulama şu an durdurulmuş; geri almadan sonra yeniden çalışır.",
+        "cancel": "Vazgeç",
+        "confirm": "Güncellemeyi geri al"
+      }
     }
   },
   "apps": {

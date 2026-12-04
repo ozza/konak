@@ -12,6 +12,7 @@
     host,
     checks,
     busy,
+    updateCount,
     onselect,
   }: {
     apps: AppInfo[] | null;
@@ -19,6 +20,8 @@
     host: HostInfo | null;
     checks: Check[] | null;
     busy: Record<string, Op>;
+    /** Apps with an update to offer; null until known. */
+    updateCount: number | null;
     onselect: (id: string) => void;
   } = $props();
 
@@ -58,6 +61,16 @@
       <span class="w-3.5 text-center text-xs {hostOk ? 'text-ok' : 'text-warn'}">
         <span aria-hidden="true">{hostOk ? "●" : "!"}</span><span class="sr-only">{hostOk ? t("panel.sidebar.host_ok") : t("panel.sidebar.host_attention")}</span>
       </span>
+    {/if}
+  </button>
+  <button type="button" class={item(selected === "updates")} aria-current={selected === "updates" ? "page" : undefined} onclick={() => onselect("updates")}>
+    <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-lg bg-icon-tile text-icon-ink"><Icon name="restart" size={18} /></span>
+    <span class="flex min-w-0 flex-1 flex-col">
+      <span class="text-sm font-semibold">{t("panel.updates.title")}</span>
+      <span class="text-xs text-muted">{updateCount === null ? t("panel.loading") : updateCount > 0 ? t("panel.sidebar.updates_sub", { n: updateCount }) : t("panel.sidebar.updates_none")}</span>
+    </span>
+    {#if updateCount}
+      <span class="inline-flex min-w-5 items-center justify-center rounded-full bg-accent px-1.5 text-xs font-bold text-on-accent" aria-hidden="true">{updateCount}</span>
     {/if}
   </button>
 

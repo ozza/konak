@@ -57,10 +57,17 @@
   // behind another window is not armed until the user has been looking at it for ARM_MS.
   let focused = $state(document.hasFocus());
 
+  // The ticks belong to one request: they reset when another request arrives, not when the window
+  // regains focus (the arming effect below re-runs then). A derived id changes only with the request.
+  let pendingId = $derived(pending?.id ?? null);
+  $effect(() => {
+    void pendingId;
+    ticked = [];
+  });
+
   $effect(() => {
     const id = pending?.id;
     armed = false;
-    ticked = [];
     if (!id) return;
     tick().then(() => denyButton?.focus());
     if (!focused) return;

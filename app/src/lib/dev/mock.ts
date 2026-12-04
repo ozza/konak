@@ -2,9 +2,13 @@
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
 // ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=update shows the step list). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
+// Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
+// Immich (stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
+// (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
+// rolls it back, ?updrollback fails the rollback too (the offline notice), ?undofail fails an Undo there.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import type { AppInfo, Manifest, Op } from "$lib/panel/api";
+import type { AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
 
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";
@@ -72,6 +76,54 @@ const logs = [
   "jellyfin  | [10:42:19] [WRN] Slow query detected in library scan (412 ms)",
   "jellyfin  | [10:43:00] [INF] API_KEY=[redacted] loaded from environment",
 ].join("\n");
+
+const chain: UpdateStep[] = [
+  { from: 1, to: 2, breaking: false, security: true },
+  { from: 2, to: 3, breaking: true, security: false },
+];
+const nowUnix = () => Math.floor(Date.now() / 1000);
+const pend = (id: string, pending: PendingApp["pending"], extra: Partial<PendingApp> = {}): PendingApp => ({
+  id,
+  pending,
+  last_update: null,
+  skipped_revision: null,
+  estimate: "steps" in pending ? { downtime_s: 420, disk_bytes: 1.2 * 1024 ** 3 } : { downtime_s: null, disk_bytes: null },
+  ...extra,
+});
+function jellyfinUpdate(): PendingApp {
+  switch (q.get("upd")) {
+    case "unknown_version":
+      return pend("jellyfin", { kind: "unknown_version", steps: [{ from: null, to: 3, breaking: true, security: false }] });
+    case "record_newer":
+      return pend("jellyfin", { kind: "record_newer" });
+    case "not_in_catalog":
+      return pend("jellyfin", { kind: "not_in_catalog" });
+    case "up_to_date":
+      return pend("jellyfin", { kind: "up_to_date" });
+    case "skipped":
+      return pend("jellyfin", { kind: "steps", steps: chain }, { skipped_revision: 3 });
+    default:
+      return pend("jellyfin", { kind: "steps", steps: chain });
+  }
+}
+let updates: PendingApp[] = [
+  jellyfinUpdate(),
+  pend("nextcloud", { kind: "up_to_date" }, { last_update: { from: 1, to: 2, unix: nowUnix() - 2 * 86400 } }),
+  pend("forgejo", { kind: "no_path", installed: 4 }),
+  pend("immich", { kind: "up_to_date" }, { last_update: { from: 1, to: 2, unix: nowUnix() - 86400 } }),
+];
+const setUpdate = (id: string, patch: Partial<PendingApp>) => (updates = updates.map((u) => (u.id === id ? { ...u, ...patch } : u)));
+
+/** Emits an update's or Undo's steps one per `ms`, then its end (`failAt`: the step it fails at). */
+function updateRun(id: string, op: "update" | "undo", steps: string[], failAt: string | null, error: string | null, after: () => void, ms = 1200) {
+  emit("app-progress", { id, op, state: "running", error: null });
+  steps.forEach((step, i) => setTimeout(() => emit("update-progress", { id, step, state: "running", error: null }), i * ms));
+  setTimeout(() => {
+    emit("update-progress", { id, step: failAt ?? "done", state: failAt ? "failed" : "done", error });
+    if (!failAt) after();
+    emit("app-progress", { id, op, state: failAt ? "failed" : "done", error });
+  }, steps.length * ms);
+}
 
 let firewallMissing = q.has("firewall");
 let repairing = false;
@@ -193,6 +245,38 @@ export function installMock() {
                 }
               : null;
           return { id: "req-1", requester: "claude.exe", op, app: "jellyfin", name: op === "rename" ? "films" : null, delete_data: q.has("delete"), update, disk_bytes: null, expires_unix: Date.now() / 1000 + 300 };
+        }
+        case "pending_updates":
+          await wait(300);
+          return updates.filter((u) => apps.some((x) => x.id === u.id));
+        case "update_app": {
+          const u = updates.find((x) => x.id === a.id)!;
+          const steps = "steps" in u.pending ? u.pending.steps : [];
+          console.info("[mock] update", a);
+          if (steps.length === 0) throw "update_up_to_date";
+          if (a.expectedFrom !== steps[0].from) throw "update_changed";
+          if (steps.some((s) => s.breaking && !(a.acceptedBreaking as number[]).includes(s.to))) throw "update_breaking_not_accepted";
+          const renders = steps.filter((s) => s.to <= a.to).map((s) => `render:${s.to}`);
+          const base = ["check", "preflight", "pull", "stop", "copy"];
+          if (q.has("updfail") || q.has("updrollback")) {
+            const rollback = q.has("updrollback");
+            const error = rollback
+              ? "health: revision 3 did not become healthy within 300 s; rollback failed: the copy could not be restored"
+              : "revision 3 did not become healthy within 300 s";
+            return updateRun(a.id, "update", [...base, ...renders, "rollback"], rollback ? "rollback" : "health", error, () => {});
+          }
+          return updateRun(a.id, "update", [...base, ...renders, "commit", "done"], null, null, () =>
+            setUpdate(a.id, { pending: { kind: "up_to_date" }, last_update: { from: steps[0].from, to: a.to, unix: nowUnix() }, estimate: { downtime_s: null, disk_bytes: null } }),
+          );
+        }
+        case "undo_update": {
+          const u = updates.find((x) => x.id === a.id)!;
+          if (!u.last_update) throw "undo_unavailable";
+          const last = u.last_update;
+          return updateRun(a.id, "undo", ["check", "undo", "done"], q.has("undofail") ? "undo" : null, q.has("undofail") ? "the copy could not be restored" : null, () => {
+            setUpdate(a.id, { pending: { kind: "steps", steps: [{ from: last.from, to: last.to, breaking: false, security: false }] }, last_update: null, skipped_revision: last.to, estimate: { downtime_s: 300, disk_bytes: null } });
+            apps = apps.map((x) => (x.id === a.id ? { ...x, stopped: false, status: "running", containers: containers[x.id] ?? [] } : x));
+          });
         }
         case "mcp_answer":
           console.info("[mock] mcp answer", a.id, a.approve);

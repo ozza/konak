@@ -178,7 +178,9 @@
       "start": "Starting…",
       "stop": "Stopping…",
       "backup": "Backing up…",
-      "restore": "Restoring…"
+      "restore": "Restoring…",
+      "update": "Updating…",
+      "undo": "Undoing the update…"
     },
     "failed": {
       "install": "Install failed. Konak stopped the app and kept its data, so you can try again.",
@@ -294,7 +296,9 @@
       "host_attention": "Needs attention",
       "apps": "Apps · {n}",
       "no_match": "No app matches the search.",
-      "setup_needed": "Setup needed"
+      "setup_needed": "Setup needed",
+      "updates_sub": "{n} available",
+      "updates_none": "Everything up to date"
     },
     "host": {
       "title": "This PC",
@@ -670,6 +674,78 @@
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",
       "backup_open": "Backup settings"
+    },
+    "updates": {
+      "title": "Updates",
+      "intro": "Apps with a newer version. Konak never updates an app on its own: open one to see what changes and update it.",
+      "none": "Every app is up to date.",
+      "undone": "you undid this update"
+    },
+    "update": {
+      "title": "Update",
+      "available": "Update available: revision {from} → {to}",
+      "badge": {
+        "security": "Security fix",
+        "breaking": "Breaking change"
+      },
+      "notes": "What's new",
+      "notes_none": "No release notes for this revision.",
+      "button": "Update to revision {to}",
+      "stopped": "Start the app to update it: Konak checks that each new revision starts and works.",
+      "skipped": "You undid the update to revision {rev}, so it is not offered again. You can still install it here.",
+      "unknown_version": "Konak does not know which revision this app runs, so the update to revision {to} is one step, treated as a breaking change.",
+      "no_path": "No path from here: this app runs revision {rev}, and this Konak has no update that starts from it. The app keeps running; a later Konak may offer one.",
+      "record_newer": "This app was set up by a newer Konak, so this one does not update it. The app keeps running; update Konak to get its updates.",
+      "not_in_catalog": "No longer updated: this app is not in Konak's catalog any more. It keeps running, and start, stop, backup and remove still work.",
+      "offline": {
+        "update": "{app} is offline after a failed update. Konak tries again at its next start; the pre-update copy is kept.",
+        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the pre-update copy is kept."
+      },
+      "run": {
+        "update": {
+          "running": "Updating. The app is unavailable for part of it.",
+          "failed": "The update did not finish.",
+          "done": "The update is finished.",
+          "as_before": "The app is as it was before the update."
+        },
+        "undo": {
+          "running": "Undoing the update.",
+          "failed": "The Undo did not finish.",
+          "done": "The update was undone."
+        }
+      },
+      "step": {
+        "check": "Checking the update",
+        "preflight": "Checking free disk space",
+        "pull": "Downloading the new version",
+        "stop": "Stopping the app",
+        "copy": "Keeping a copy of the app",
+        "render": "Revision {rev}: starting and checking",
+        "commit": "Finishing",
+        "rollback": "Putting the copy back",
+        "undo": "Putting the pre-update copy back",
+        "recover": "Finishing an earlier update"
+      },
+      "dialog": {
+        "title": "Update {app}?",
+        "intro": "{app} is updated from revision {from} to {to}, one step at a time:",
+        "steps": "Update steps",
+        "copy": "Before it changes anything, Konak stops the app and keeps a copy of it. If a step fails, Konak puts the copy back and the app runs as before.",
+        "undo": "You can undo the update for {days} days.",
+        "tick_all": "Tick every breaking change to update.",
+        "cancel": "Cancel",
+        "confirm": "Update"
+      },
+      "undo": {
+        "available": "Updated from revision {from} to {to} on {date}. You can undo it until {until}.",
+        "button": "Undo update",
+        "title": "Undo the update of {app}?",
+        "body": "{app} goes back to revision {from}, as it was just before the update.",
+        "warning": "Changes made in the app since the update are lost. Your Photos and Media folders are not rewound.",
+        "stopped": "The app is stopped now; after the Undo it is running again.",
+        "cancel": "Cancel",
+        "confirm": "Undo update"
+      }
     }
   },
   "apps": {

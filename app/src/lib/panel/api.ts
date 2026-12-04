@@ -195,3 +195,94 @@ export function nameError(name: string, id: string, apps: AppInfo[]): string | n
   if (apps.some((a) => a.id !== id && a.name === name)) return "name_in_use";
   return null;
 }
+
+// Updates: the contract of `pending_updates`, `update_app`, `undo_update` and `update-progress`
+// (src-tauri/src/updates.rs, update.rs, lib.rs).
+/** One step of a chain; `from` is null only for the single step of an unknown installed revision. */
+export type UpdateStep = { from: number | null; to: number; breaking: boolean; security: boolean };
+export type Pending =
+  | { kind: "up_to_date" }
+  | { kind: "steps"; steps: UpdateStep[] }
+  | { kind: "no_path"; installed: number }
+  | { kind: "unknown_version"; steps: UpdateStep[] }
+  | { kind: "record_newer" }
+  | { kind: "not_in_catalog" };
+/** The last update, kept for Undo until its copy expires. */
+export type LastUpdate = { from: number | null; to: number; unix: number };
+export type PendingApp = {
+  id: string;
+  pending: Pending;
+  last_update: LastUpdate | null;
+  /** The revision the user undid: not offered again, but a newer one is. */
+  skipped_revision: number | null;
+  estimate: { downtime_s: number | null; disk_bytes: number | null };
+};
+/** `step` is the engine's (`check`, `pull`, `render:<rev>`, `rollback`, ...); `state` says when it ends. */
+export type UpdateProgress = { id: string; step: string; state: "running" | "done" | "failed"; error: string | null };
+/** An update or Undo the panel follows: the rows it shows, the step it is at, and how it ended. */
+export type UpdateRun = { op: "update" | "undo"; rows: string[]; at: string; state: UpdateProgress["state"]; failed?: string[] };
+
+/** `update::UNDO_DAYS`: how long an update can be undone. */
+export const UNDO_DAYS = 7;
+export const undoUntil = (last: LastUpdate) => last.unix + UNDO_DAYS * 86400;
+export const canUndo = (last: LastUpdate | null, nowUnix = Date.now() / 1000) => !!last && nowUnix <= undoUntil(last);
+
+/** The steps an update would take, or null when there is nothing to update. */
+export function updateSteps(p: Pending): UpdateStep[] | null {
+  return p.kind === "steps" || p.kind === "unknown_version" ? p.steps : null;
+}
+
+/** Offered updates: steps whose target the user has not undone. */
+export function offered(p: PendingApp): boolean {
+  const steps = updateSteps(p.pending);
+  return !!steps && p.skipped_revision !== steps[steps.length - 1].to;
+}
+
+/** An app's release notes for one revision, or null when the catalog has none. */
+export function releaseNotes(id: string, rev: number): string | null {
+  const key = `apps.${id}.notes.${rev}`;
+  const text = t(key);
+  return text === key ? null : text;
+}
+
+/** The rows an update shows while it runs, from the chain it takes; Undo checks, then restores. */
+export function runRows(op: "update" | "undo", steps: UpdateStep[] | null): string[] {
+  if (op === "undo") return ["check", "undo"];
+  return ["check", "preflight", "pull", "stop", "copy", ...(steps ?? []).map((s) => `render:${s.to}`), "commit"];
+}
+
+/** A run after one `update-progress` event. A step the rows do not name is put after the current one.
+ *  A rollback follows a failed row: that row is marked failed and the rows it no longer reaches go.
+ *  On the end, the current row fails too, unless it is a rollback that worked. */
+export function advance(run: UpdateRun, p: UpdateProgress): UpdateRun {
+  const failed = run.failed ?? [];
+  if (p.state !== "running") {
+    if (p.state !== "failed") return { ...run, state: p.state };
+    const rolledBack = run.at === "rollback" && p.step !== "rollback";
+    return { ...run, state: p.state, failed: rolledBack ? failed : [...failed, run.at] };
+  }
+  if (p.step === "done") return run;
+  const at = run.rows.indexOf(run.at);
+  if (p.step === "rollback") return { ...run, rows: [...run.rows.slice(0, at + 1), "rollback"], at: p.step, failed: [...failed, run.at] };
+  const rows = run.rows.includes(p.step) ? run.rows : [...run.rows.slice(0, at + 1), p.step, ...run.rows.slice(at + 1)];
+  return { ...run, rows, at: p.step, state: "running" };
+}
+
+/** Each row's state, for StepList. */
+export function rowStates(run: UpdateRun): { id: string; state: "pending" | "running" | "done" | "failed" }[] {
+  const at = run.rows.indexOf(run.at);
+  return run.rows.map((id, i) => {
+    if (run.failed?.includes(id)) return { id, state: "failed" };
+    if (i < at) return { id, state: "done" };
+    if (i === at) return { id, state: run.state === "running" ? "running" : "done" };
+    return { id, state: "pending" };
+  });
+}
+
+/** A failed run that leaves the app's route closed until the next start: a rollback or an Undo that
+ *  failed, or the old app that did not start again after a failed stop or copy (`back_to_old`). */
+export function leavesOffline(op: "update" | "undo", p: UpdateProgress): boolean {
+  if (p.state !== "failed") return false;
+  if (op === "undo") return p.step === "undo";
+  return p.step === "rollback" || ((p.step === "stop" || p.step === "copy") && (p.error ?? "").includes("starting the old app failed"));
+}
