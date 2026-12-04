@@ -680,25 +680,45 @@ fn install_id_file(paths: &Paths) -> PathBuf {
 /// This Konak install's id (32 hex digits), made once and kept in the Konak home. Backups carry it
 /// in their manifest, so retention deletes only this install's files (a shared NAS folder, or a
 /// file copied in by hand, is left alone).
+///
+/// The file is rewritten only when it is missing or holds no valid id. When it cannot be read for
+/// another reason, or no random id is available, the id returned is made for this call only and is
+/// not saved: this call treats every backup as not its own, and the stored id survives.
 pub fn install_id(paths: &Paths) -> String {
     let file = install_id_file(paths);
-    if let Ok(s) = std::fs::read_to_string(&file) {
-        let s = s.trim();
-        if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return s.to_string();
+    match std::fs::read_to_string(&file) {
+        Ok(s) => {
+            let s = s.trim();
+            if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return s.to_string();
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            crate::log(paths, &format!("backup: cannot read the install id ({e}); using one for this call only"));
+            return fresh_install_id(paths).0;
         }
     }
-    let mut bytes = [0u8; 16];
-    if let Err(e) = getrandom::fill(&mut bytes) {
-        crate::log(paths, &format!("backup: no random install id ({e}); using the time and pid"));
-        bytes[..8].copy_from_slice(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes()[..8]);
-        bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
-    }
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    if let Err(e) = settings::write_atomic(&file, id.as_bytes()) {
-        crate::log(paths, &format!("backup: cannot save the install id: {e}"));
+    let (id, saveable) = fresh_install_id(paths);
+    if saveable {
+        if let Err(e) = settings::write_atomic(&file, id.as_bytes()) {
+            crate::log(paths, &format!("backup: cannot save the install id: {e}"));
+        }
     }
     id
+}
+
+/// A new id, and whether it is random (and so may be saved).
+fn fresh_install_id(paths: &Paths) -> (String, bool) {
+    let mut bytes = [0u8; 16];
+    let mut random = true;
+    if let Err(e) = getrandom::fill(&mut bytes) {
+        crate::log(paths, &format!("backup: no random install id ({e}); using the time and pid, not saved"));
+        bytes[..8].copy_from_slice(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes()[..8]);
+        bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+        random = false;
+    }
+    (bytes.iter().map(|b| format!("{b:02x}")).collect(), random)
 }
 
 /// Deletes Konak's backups beyond the newest `keep` in `dir`. `written` is the file this run just
@@ -953,7 +973,7 @@ fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>
     match crate::records::load(paths, id) {
         Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(&r.definition.compose)),
         Ok(Loaded::Newer { .. }) => {
-            let raw = std::fs::read(paths.records_dir().join(format!("{id}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            let raw = crate::records::path(paths, id).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
             (raw, catalog_images(id))
         }
         _ => (None, catalog_images(id)),
@@ -2109,6 +2129,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_missing_install_id_is_created_and_kept() {
+        let paths = crate::settings::tests::temp_paths("install-id-missing");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        assert!(!install_id_file(&paths).exists());
+        let a = install_id(&paths);
+        let on_disk = std::fs::read_to_string(install_id_file(&paths)).unwrap();
+        let b = install_id(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((on_disk.trim(), b.as_str()), (a.as_str(), a.as_str()));
+    }
+
+    #[test]
+    fn an_invalid_install_id_is_replaced() {
+        let paths = crate::settings::tests::temp_paths("install-id-invalid");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::write(install_id_file(&paths), "not an id").unwrap();
+        let a = install_id(&paths);
+        let on_disk = std::fs::read_to_string(install_id_file(&paths)).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(on_disk.trim(), a);
+        assert!(a.len() == 32 && a.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn an_unreadable_install_id_is_not_overwritten() {
+        let paths = crate::settings::tests::temp_paths("install-id-unreadable");
+        // A directory in place of the file: reading it fails with something other than NotFound.
+        std::fs::create_dir_all(install_id_file(&paths)).unwrap();
+        let a = install_id(&paths);
+        let still_a_dir = install_id_file(&paths).is_dir();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(still_a_dir, "the stored id was not replaced");
+        assert!(a.len() == 32 && a.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
     fn backup_includes_record() {
         let (paths, out) = konak_with_apps("run-record", &["jellyfin"]);
         let mut rec = crate::records::from_catalog(crate::catalog::get("jellyfin").unwrap());
@@ -2127,7 +2183,7 @@ pub(crate) mod tests {
         cleanup(&paths, &out);
         let am = &manifest.apps[0];
         let record = am.record.as_ref().expect("the manifest carries the record");
-        assert_eq!(record["format"], 1);
+        assert_eq!(record["format"], crate::records::FORMAT);
         assert_eq!(serde_json::from_value::<crate::records::InstallRecord>(record.clone()).unwrap(), rec);
         assert_eq!(am.images, ["example.test/frozen:7"], "images come from the record's compose");
     }
@@ -2135,7 +2191,7 @@ pub(crate) mod tests {
     #[test]
     fn backup_keeps_a_newer_record_as_it_is() {
         let (paths, out) = konak_with_apps("run-record-newer", &["jellyfin"]);
-        let raw = serde_json::json!({ "format": 2, "revision": 9, "definition": { "port": 17101, "health_path": "/", "future_field": [1] } });
+        let raw = serde_json::json!({ "format": crate::records::FORMAT + 1, "revision": 9, "definition": { "port": 17101, "health_path": "/", "future_field": [1] } });
         std::fs::create_dir_all(paths.records_dir()).unwrap();
         std::fs::write(paths.records_dir().join("jellyfin.json"), raw.to_string()).unwrap();
         let mut apps = FakeApps::new(true);

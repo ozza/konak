@@ -47,6 +47,11 @@ pub enum Loaded {
     Missing,
 }
 
+/// The record file of an app, for readers that need the raw bytes; the same id check as every other path.
+pub(crate) fn path(paths: &Paths, id: &str) -> Result<PathBuf, String> {
+    file(paths, id)
+}
+
 fn file(paths: &Paths, id: &str) -> Result<PathBuf, String> {
     if !crate::catalog::valid_label(id) {
         return Err("record_unreadable".into());
@@ -126,7 +131,7 @@ pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String,
     for app in &state.apps {
         let id = &app.id;
         let line = match load(paths, id) {
-            Ok(Loaded::Missing) => match read_compose(id) {
+            Ok(Loaded::Missing) => Some(match read_compose(id) {
                 Err(e) => format!("read failed: {e}"),
                 Ok(compose) if compose.trim().is_empty() => "read failed: empty compose".to_string(),
                 Ok(compose) => match backfill(crate::catalog::get(id), &compose) {
@@ -140,11 +145,14 @@ pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String,
                         Err(e) => format!("save failed: {e}"),
                     },
                 },
-            },
-            Ok(_) => "kept existing".to_string(),
-            Err(_) => "kept existing (unreadable)".to_string(),
+            }),
+            // An app that already has a record needs no line, on every start.
+            Ok(_) => None,
+            Err(_) => Some("kept existing (unreadable)".to_string()),
         };
-        crate::log(paths, &format!("record backfill {id}: {line}"));
+        if let Some(line) = line {
+            crate::log(paths, &format!("record backfill {id}: {line}"));
+        }
     }
 }
 
@@ -211,10 +219,18 @@ pub fn save_new(paths: &Paths, rec: &InstallRecord) -> Result<bool, String> {
     if path.exists() {
         return Ok(false);
     }
-    let tmp = path.with_extension(format!("new{}", std::process::id()));
+    // Unique per call: two threads of this process may save the same app at once.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("new{}-{n}", std::process::id()));
     write_atomic(&tmp, &encode(rec)?).map_err(|e| e.to_string())?;
-    let linked = std::fs::hard_link(&tmp, &path);
-    let _ = std::fs::remove_file(&tmp);
+    link_new(&tmp, &path)
+}
+
+/// Hard-links `tmp` to `path` and removes `tmp`; `Ok(false)` when `path` already exists.
+fn link_new(tmp: &std::path::Path, path: &std::path::Path) -> Result<bool, String> {
+    let linked = std::fs::hard_link(tmp, path);
+    let _ = std::fs::remove_file(tmp);
     match linked {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -289,11 +305,12 @@ mod tests {
     fn newer_format_loads_serve_only() {
         let paths = temp_paths("rec-newer");
         std::fs::create_dir_all(paths.records_dir()).unwrap();
-        let json = r#"{"format":2,"revision":7,"definition":{"port":17105,"https":true,"health_path":"/x","secrets":["A"],"future":1},"other":true}"#;
+        let newer = FORMAT + 1;
+        let json = format!(r#"{{"format":{newer},"revision":7,"definition":{{"port":17105,"https":true,"health_path":"/x","secrets":["A"],"future":1}},"other":true}}"#);
         std::fs::write(path(&paths), json).unwrap();
         match load(&paths, &id()).unwrap() {
             Loaded::Newer { format, serve } => {
-                assert_eq!(format, 2);
+                assert_eq!(format, FORMAT + 1);
                 assert_eq!(serve.port, 17105);
                 assert!(serve.https);
                 assert_eq!(serve.health_path, "/x");
@@ -339,8 +356,8 @@ mod tests {
     fn save_refuses_over_a_newer_format() {
         let paths = temp_paths("rec-refuse");
         std::fs::create_dir_all(paths.records_dir()).unwrap();
-        let json = r#"{"format":2,"definition":{"port":1,"health_path":"/"}}"#;
-        std::fs::write(path(&paths), json).unwrap();
+        let json = format!(r#"{{"format":{},"definition":{{"port":1,"health_path":"/"}}}}"#, FORMAT + 1);
+        std::fs::write(path(&paths), &json).unwrap();
         assert_eq!(save(&paths, &rec(1)), Err("record_newer".to_string()));
         assert_eq!(std::fs::read_to_string(path(&paths)).unwrap(), json);
     }
@@ -353,6 +370,47 @@ mod tests {
         assert_eq!(load(&paths, &id()), Ok(Loaded::Known(rec(1))));
         let leftovers = std::fs::read_dir(paths.records_dir()).unwrap().count();
         assert_eq!(leftovers, 1, "temp file removed");
+    }
+
+    #[test]
+    fn link_new_reports_a_target_that_appeared_after_the_precheck() {
+        let paths = temp_paths("rec-link");
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        let target = path(&paths);
+        let tmp = target.with_extension("new-test");
+        std::fs::write(&tmp, "mine").unwrap();
+        std::fs::write(&target, "theirs").unwrap();
+        assert_eq!(link_new(&tmp, &target), Ok(false));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs");
+        assert!(!tmp.exists(), "temp file removed");
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&tmp, "mine").unwrap();
+        assert_eq!(link_new(&tmp, &target), Ok(true));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+    }
+
+    #[test]
+    fn save_new_from_many_threads_writes_once_and_leaves_no_temp_files() {
+        let paths = temp_paths("rec-threads");
+        let results: Vec<_> = (0..8)
+            .map(|_| {
+                let p = paths.clone();
+                std::thread::spawn(move || save_new(&p, &rec(1)))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
+        assert_eq!(results.iter().filter(|r| **r == Ok(true)).count(), 1);
+        assert_eq!(std::fs::read_dir(paths.records_dir()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn path_uses_the_validated_name() {
+        let paths = temp_paths("rec-path");
+        assert_eq!(super::path(&paths, &id()), Ok(paths.records_dir().join(format!("{}.json", id()))));
+        assert_eq!(super::path(&paths, "../x"), Err("record_unreadable".to_string()));
     }
 
     #[test]

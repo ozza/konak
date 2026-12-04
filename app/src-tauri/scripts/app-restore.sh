@@ -9,7 +9,8 @@
 #                                    a staging folder, checked (files and folders only; at the top
 #                                    only .env and the catalog's bind sources, which must be folders)
 #                                    and moved into place. The archive's compose.yml is dropped:
-#                                    app-install.sh renders it from the catalog.
+#                                    app-install.sh renders it from the restore definition (the
+#                                    backup's record when trusted, else the catalog's entry).
 #   import id compose_name podman_name   stdin: `podman volume export` output for that volume
 #   rollback id had_old              removes what the restore made; with had_old=1 moves the set-aside
 #                                    folder and volume content back (refused when the set-aside
@@ -158,7 +159,8 @@ case "$cmd" in
       p="$staging/$id/$b"
       [ ! -e "$p" ] || [ -d "$p" ] || { echo "$b is not a folder" >&2; exit 4; }
     done
-    # app-install.sh renders compose.yml and .env from the catalog (keeping .env's secrets). The
+    # app-install.sh renders compose.yml and .env from the restore definition (the backup's record
+    # when trusted, else the catalog's entry), keeping .env's secrets. The
     # archive's compose.yml, and what an interrupted install left, never reach a compose call.
     rm -f -- "$staging/$id/compose.yml" "$staging/$id/.env.new" "$staging/$id"/.compose.yml.?????? "$staging/$id"/.env.??????
     # Nothing else at the top: docker-compose would take a compose.yaml or compose.override.yml

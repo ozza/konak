@@ -584,7 +584,12 @@ pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> 
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
     })?;
-    records::remove(paths, id)
+    // The containers and the state are gone: a record file that cannot be deleted is only logged,
+    // so the app does not stay half removed in the panel's eyes.
+    if let Err(e) = records::remove(paths, id) {
+        crate::log(paths, &format!("remove {id}: the install record was not deleted: {e}"));
+    }
+    Ok(())
 }
 
 /// Renames an installed app: local checks, LAN conflict check, then re-renders its env (and runs the
@@ -680,20 +685,45 @@ fn claim_follow_up_failed(paths: &Paths, id: &str, rendered_for: WebPorts, e: &s
 /// recorded only once every app succeeded, so a failure is retried as a whole. Unclaimed apps are
 /// left alone; `claim` renders them for the ports of that moment. `on_app` hears each app's result.
 pub fn rerender_for_ports(paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)) -> Result<(), String> {
+    rerender_for_ports_with(
+        paths,
+        ports,
+        on_app,
+        &|i| records::read_installed_compose(paths, i),
+        &|m, a, ports| run_install(paths, m, &a.name, true, m.post_rename.as_deref(), ports, !a.stopped),
+    )
+}
+
+/// `rerender_for_ports` with the reader of an installed compose file and the render of one app passed
+/// in, so it is tested without a distro.
+fn rerender_for_ports_with(
+    paths: &Paths,
+    ports: WebPorts,
+    on_app: &dyn Fn(&str, &Result<(), String>),
+    read_compose: &dyn Fn(&str) -> Result<String, String>,
+    render: &dyn Fn(&Manifest, &InstalledApp, WebPorts) -> Result<(), String>,
+) -> Result<(), String> {
     let state = State::try_load(paths)?;
     if state.rendered_ports == ports {
         return Ok(());
     }
     let mut failed = vec![];
     for a in state.apps.iter().filter(|a| a.claimed) {
-        let m = match definition(paths, &a.id) {
+        let m = match definition_with(paths, &a.id, read_compose) {
             Ok(m) => m,
+            // A record that cannot be read may be a passing fault: the supervisor retries it.
+            Err(e) if e == "record_unreadable" => {
+                crate::log(paths, &format!("re-render of {} failed: {e}", a.id));
+                failed.push(format!("re-render of {} failed: {e}", a.id));
+                continue;
+            }
+            // A newer record is left to a newer Konak; there is nothing to retry.
             Err(e) => {
                 crate::log(paths, &format!("re-render of {} skipped: {e}", a.id));
                 continue;
             }
         };
-        let result = run_install(paths, &m, &a.name, true, m.post_rename.as_deref(), ports, !a.stopped);
+        let result = render(&m, a, ports);
         on_app(&a.id, &result);
         if let Err(e) = result {
             failed.push(e);
@@ -820,6 +850,11 @@ mod tests {
         std::fs::write(paths.records_dir().join(format!("{id}.json")), json).unwrap();
     }
 
+    fn write_newer_record(paths: &Paths, id: &str) {
+        let json = format!(r#"{{"format":{},"definition":{{"port":17150,"health_path":"/h"}}}}"#, records::FORMAT + 1);
+        write_record(paths, id, &json);
+    }
+
     #[test]
     fn definition_prefers_the_record() {
         let paths = crate::settings::tests::temp_paths("def-record");
@@ -863,7 +898,7 @@ mod tests {
     #[test]
     fn definition_refuses_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("def-refuse");
-        write_record(&paths, "jellyfin", r#"{"format":2,"definition":{"port":17150,"health_path":"/h"}}"#);
+        write_newer_record(&paths, "jellyfin");
         write_record(&paths, "forgejo", "{oops");
         assert_eq!(definition(&paths, "jellyfin"), Err("record_newer".to_string()));
         assert_eq!(definition(&paths, "forgejo"), Err("record_unreadable".to_string()));
@@ -872,7 +907,7 @@ mod tests {
     #[test]
     fn serve_survives_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("serve-survive");
-        write_record(&paths, "jellyfin", r#"{"format":2,"definition":{"port":17150,"health_path":"/h"}}"#);
+        write_newer_record(&paths, "jellyfin");
         write_record(&paths, "forgejo", "{oops");
         assert_eq!(serve(&paths, "jellyfin").unwrap().port, 17150);
         assert_eq!(serve(&paths, "forgejo").unwrap().port, catalog::get("forgejo").unwrap().port);
@@ -1207,6 +1242,9 @@ time="2026-11-24" level=warning msg="something""#;
     fn rerender_for_ports_is_a_no_op_when_already_rendered_and_records_only_on_success() {
         let home = std::env::temp_dir().join(format!("konak-rerender-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let read = |_: &str| -> Result<String, String> { Err("no distro in a unit test".into()) };
+        let render = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Err("render failed".into()) };
+        let rerender_for_ports = |paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)| rerender_for_ports_with(paths, ports, on_app, &read, &render);
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false });
         s.save(&paths);
@@ -1231,6 +1269,61 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(after.rendered_ports, WebPorts::FALLBACKS[0], "retried as a whole later");
         assert!(after.apps[0].stopped, "a stopped app stays stopped");
         assert_eq!(*seen.borrow(), ["forgejo"]);
+    }
+
+    #[test]
+    fn rerender_for_ports_counts_an_unreadable_record_as_a_failure_and_skips_a_newer_one() {
+        let ok = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Ok(()) };
+        let read = |_: &str| -> Result<String, String> { Err("no distro in a unit test".into()) };
+        let none = |_: &str, _: &Result<(), String>| {};
+        let setup = |name: &str, record: Option<&str>| {
+            let paths = crate::settings::tests::temp_paths(name);
+            state_with(&[("forgejo", "git")]).save(&paths);
+            match record {
+                Some("newer") => write_newer_record(&paths, "forgejo"),
+                Some(raw) => write_record(&paths, "forgejo", raw),
+                None => {}
+            }
+            paths
+        };
+        let paths = setup("rerender-unreadable", Some("{oops"));
+        let before = State::load(&paths).rendered_ports;
+        let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
+        let res = rerender_for_ports_with(&paths, target, &none, &read, &ok);
+        assert!(res.as_ref().is_err_and(|e| e.contains("record_unreadable")), "{res:?}");
+        assert_eq!(State::load(&paths).rendered_ports, before, "retried by the supervisor");
+        assert_eq!(crate::records::load(&paths, "forgejo"), Err("record_unreadable".to_string()));
+
+        let paths = setup("rerender-newer", Some("newer"));
+        let before = State::load(&paths).rendered_ports;
+        let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
+        assert_eq!(rerender_for_ports_with(&paths, target, &none, &read, &ok), Ok(()));
+        assert_eq!(State::load(&paths).rendered_ports, target, "a newer record is a logged skip");
+    }
+
+    #[test]
+    fn backfill_now_uses_a_record_that_appeared_meanwhile() {
+        let paths = crate::settings::tests::temp_paths("backfill-race");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let mut other = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        other.definition.compose = "services: {written-meanwhile: {}}".into();
+        // The reader plays the other thread: its record lands before this one's save_new.
+        let known = {
+            let read = |_: &str| -> Result<String, String> {
+                crate::records::save(&paths, &other).unwrap();
+                Ok("services: {mine: {}}\n".to_string())
+            };
+            backfill_now(&paths, "jellyfin", &read)
+        };
+        assert_eq!(known.map(|m| m.map(|m| m.compose)), Ok(Some("services: {written-meanwhile: {}}".to_string())));
+
+        let paths = crate::settings::tests::temp_paths("backfill-race-newer");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let read = |_: &str| -> Result<String, String> {
+            write_newer_record(&paths, "jellyfin");
+            Ok("services: {mine: {}}\n".to_string())
+        };
+        assert_eq!(backfill_now(&paths, "jellyfin", &read).map(|m| m.map(|m| m.id)), Err("record_newer".to_string()));
     }
 
     #[test]

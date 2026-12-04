@@ -1561,13 +1561,12 @@ fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRec
     Ok((m.clone(), records::from_catalog(m), true))
 }
 
-/// An app installed here whose record a newer Konak wrote (`record_newer`) or that cannot be read
+/// An app whose local record a newer Konak wrote (`record_newer`) or that cannot be read
 /// (`record_unreadable`): its replace is refused before anything of it is touched, so a restore
 /// never renders over a record this Konak does not understand.
 fn local_record_blocks(paths: &Paths, id: &str) -> Option<String> {
-    if !State::try_load(paths).is_ok_and(|s| s.apps.iter().any(|a| a.id == id)) {
-        return None;
-    }
+    // Whether or not the app is installed: a stale record a newer Konak wrote (or damage) would be
+    // replaced by this restore's record just the same.
     match records::load(paths, id) {
         Ok(records::Loaded::Newer { .. }) => Some("record_newer".into()),
         Err(_) => Some("record_unreadable".into()),
@@ -1737,6 +1736,8 @@ mod tests {
         redactor_extras: RefCell<Vec<Vec<String>>>,
         /// `(restore-inflight.json, the app's record file)`: `commit` notes what it finds there.
         commit_view: Option<(PathBuf, PathBuf)>,
+        /// `bring_up` makes a directory here (a record save that then fails).
+        block_record: Option<PathBuf>,
     }
 
     struct FakeSink {
@@ -1814,6 +1815,9 @@ mod tests {
             self.defs.borrow_mut().push((id.to_string(), def.compose.clone()));
             self.call(format!("up {id} {name} claimed={claimed} up={up}"));
             assert!(!self.panic_up, "a bug in the middle of a restore");
+            if let Some(p) = &self.block_record {
+                std::fs::create_dir_all(p).unwrap();
+            }
             if let Some(w) = &self.watch {
                 self.call(format!("seen {} {}", w.file_name().unwrap().to_string_lossy(), w.exists()));
             }
@@ -2090,8 +2094,16 @@ mod tests {
 
     #[test]
     fn a_replace_over_a_newer_or_unreadable_local_record_is_refused_for_that_app() {
-        for (tag, text, code) in [("newer", r#"{"format":99,"definition":{"port":17150,"health_path":"/h"}}"#, "record_newer"), ("unreadable", "{oops", "record_unreadable")] {
-            let (paths, file) = setup(&format!("replace-local-{tag}"), &[("vaultwarden", "vault-l", false), ("forgejo", "git-l", false)]);
+        let newer = format!(r#"{{"format":{},"definition":{{"port":17150,"health_path":"/h"}}}}"#, records::FORMAT + 1);
+        // `installed` false: the app is not installed here, only a stale record is (it blocks just the same).
+        for (tag, text, code, installed) in [
+            ("newer", newer.as_str(), "record_newer", true),
+            ("unreadable", "{oops", "record_unreadable", true),
+            ("newer-not-installed", newer.as_str(), "record_newer", false),
+            ("unreadable-not-installed", "{oops", "record_unreadable", false),
+        ] {
+            let on_pc: &[(&str, &str, bool)] = if installed { &[("vaultwarden", "vault-l", false), ("forgejo", "git-l", false)] } else { &[("forgejo", "git-l", false)] };
+            let (paths, file) = setup(&format!("replace-local-{tag}"), on_pc);
             write_backup(&file, &[app("vaultwarden", "vault-l", false, &[]), app("forgejo", "git-l", false, &[])], None, &[]);
             std::fs::create_dir_all(paths.records_dir()).unwrap();
             std::fs::write(paths.records_dir().join("vaultwarden.json"), text).unwrap();
@@ -2140,7 +2152,7 @@ mod tests {
     fn restore_refuses_a_newer_record() {
         let (paths, file) = setup("record-newer", &[]);
         let mut newer = app("vaultwarden", "vault-new", false, &[]);
-        newer.record = Some(serde_json::json!({ "format": 2, "anything": [1, 2] }));
+        newer.record = Some(serde_json::json!({ "format": records::FORMAT + 1, "anything": [1, 2] }));
         write_backup(&file, &[newer, app("forgejo", "git-new", false, &[])], None, &[]);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], false, false)).unwrap();
@@ -2215,6 +2227,22 @@ mod tests {
     }
 
     #[test]
+    fn a_record_of_another_valid_app_or_of_a_lower_format_is_damage() {
+        let own_record = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut am = app("vaultwarden", "vault-x", false, &[]);
+            let mut v = serde_json::to_value(frozen_record("vaultwarden")).unwrap();
+            edit(&mut v);
+            am.record = Some(v);
+            restore_definition(&am, true)
+        };
+        assert!(own_record(&|_| {}).is_ok(), "the unedited record is fine");
+        let other = own_record(&|v| v["definition"]["id"] = "forgejo".into()).unwrap_err();
+        assert!(other.starts_with("backup_damaged") && other.contains("another app"), "{other}");
+        let low = own_record(&|v| v["format"] = 0.into()).unwrap_err();
+        assert!(low.starts_with("backup_damaged") && low.contains("unknown format"), "{low}");
+    }
+
+    #[test]
     fn an_app_id_that_is_not_a_label_is_damage_even_without_a_record() {
         let bad = app("../x", "x", false, &[]);
         let err = restore_definition(&bad, true).unwrap_err();
@@ -2225,9 +2253,9 @@ mod tests {
     fn a_save_failure_does_not_fail_a_committed_restore() {
         let (paths, file) = setup("record-save-fails", &[]);
         write_backup(&file, &[app("vaultwarden", "vault-sf", false, &[])], None, &[]);
-        // A directory where the record file goes: the save fails after the app is up.
-        std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
-        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        // A directory appears where the record file goes while the app comes up: the save fails after it is up.
+        let target = FakeTarget { block_record: Some(paths.records_dir().join("vaultwarden.json")), ..Default::default() };
+        let host = FakeHost::default();
         let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
         let state = State::load(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
