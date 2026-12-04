@@ -112,7 +112,8 @@
     "backup_not_running": "No backup is running.",
     "restore_app_data_left": "Data from an earlier copy of this app is still on this PC. To restore over it, tick the box above that names it and start the restore again; that data is then deleted.",
     "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it.",
-    "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app."
+    "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app.",
+    "restore_update_konak_first": "This backup was made with a newer version of this app. Update Konak first."
   },
   "tray": {
     "open": "Open Konak",
@@ -631,7 +632,8 @@
       "ca_windows": "If this PC trusts its current Konak certificate, Windows asks you to confirm removing it first.",
       "running_elsewhere": "A restore is running. Its progress is in the restore window.",
       "needs_photos": "Files of {apps} are in the Photos folder. Restore that folder too, unless the files are already there; otherwise the app may miss them or not start.",
-      "needs_media": "Files of {apps} are in the Media folder. Restore that folder too, unless the files are already there; otherwise the app may miss them."
+      "needs_media": "Files of {apps} are in the Media folder. Restore that folder too, unless the files are already there; otherwise the app may miss them.",
+      "older_than_installed": "This backup has an older version of {app}. Its data goes back to that version, and an update will be offered afterwards."
     },
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",

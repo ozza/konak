@@ -112,7 +112,8 @@
     "backup_not_running": "Çalışan bir yedekleme yok.",
     "restore_app_data_left": "Bu uygulamanın önceki bir kopyasının verileri hâlâ bu bilgisayarda. Üzerine geri yüklemek için yukarıda adının geçtiği kutuyu işaretleyip geri yüklemeyi yeniden başlatın; o veriler o zaman silinir.",
     "restore_app_newer": "Bu yedek, uygulamanın bu Konak'takinden daha yeni bir sürümüyle alınmış. Konak'ı güncelleyin, sonra geri yükleyin.",
-    "restore_record_newer": "Bu yedek Konak'ın daha yeni bir sürümüyle alınmış. Bu uygulamayı geri yüklemek için Konak'ı güncelleyin."
+    "restore_record_newer": "Bu yedek Konak'ın daha yeni bir sürümüyle alınmış. Bu uygulamayı geri yüklemek için Konak'ı güncelleyin.",
+    "restore_update_konak_first": "Bu yedek uygulamanın daha yeni bir sürümüyle alınmış. Önce Konak'ı güncelleyin."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -631,7 +632,8 @@
       "ca_windows": "Bu bilgisayar mevcut Konak sertifikasına güveniyorsa, Windows önce onu kaldırmayı onaylamanızı ister.",
       "running_elsewhere": "Bir geri yükleme çalışıyor. İlerlemesi geri yükleme penceresinde.",
       "needs_photos": "{apps} dosyaları Fotoğraflar klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz ya da başlamayabilir.",
-      "needs_media": "{apps} dosyaları Medya klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz."
+      "needs_media": "{apps} dosyaları Medya klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz.",
+      "older_than_installed": "Bu yedekte {app} uygulamasının daha eski bir sürümü var. Verisi o sürüme döner; ardından güncelleme önerilir."
     },
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",

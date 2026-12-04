@@ -932,7 +932,8 @@ fn narrowed(req: &Request, m: &Manifest) -> Request {
 /// definition's (`restore_app_newer`), or installed here
 /// (`restore_app_exists`) or data of it left in the distro (`restore_app_data_left`, after a
 /// removal that kept the data) without `replace`. A record of a newer format
-/// (`restore_record_newer`), and a replaced app whose record here is newer or unreadable
+/// (`restore_record_newer`) or of a revision above this catalog's (`restore_update_konak_first`),
+/// and a replaced app whose record here is newer or unreadable
 /// (`record_newer`, `record_unreadable`), are left to the app's own turn, so the
 /// other apps are still restored. Each app's turn checks again later (`Walk::begin`).
 /// `own`: the backup was made by this Konak install (`own_backup`).
@@ -943,7 +944,7 @@ fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request, own
         // of the request are still restored.
         let cm = match restore_definition(&am, own) {
             Ok((def, ..)) => def,
-            Err(e) if e == "restore_record_newer" => return None,
+            Err(e) if e == "restore_record_newer" || e == "restore_update_konak_first" => return None,
             Err(e) => return Some(e),
         };
         if let Some(newer) = image_versions(&cm, &am).newer.first() {
@@ -1523,20 +1524,28 @@ fn stage_name(s: &Stage) -> String {
 }
 
 /// The definition an app is restored from and the record to save for it: the backup's record,
-/// or for a backup made before records the catalog's entry. A record of a newer format is refused
-/// (`restore_record_newer`); one that does not hold together is damage.
+/// or for a backup made before records the catalog's entry. A record of a newer format
+/// (`restore_record_newer`) or of a revision above this catalog's newest
+/// (`restore_update_konak_first`) is refused; one that does not hold together is damage.
 ///
-/// A record runs as root on this PC (its compose, its `post_rename`), so it is used only when it
-/// is this Konak's catalog entry or the backup was made by this Konak install (`own`). Any other
-/// record is replaced by the catalog's entry, told by the third value (`true`), or refused
-/// (`unknown_app`) when the catalog lacks the app.
+/// A record runs as root on this PC (its compose, its `post_rename`), so it is used only when the
+/// backup was made by this Konak install (`own`), or when it equals this catalog's definition of
+/// its revision (any revision this Konak embeds; then the record saved is made from that
+/// definition). Any other record is replaced by the catalog's newest entry, told by the third
+/// value (`true`), or refused (`unknown_app`) when the catalog lacks the app.
 fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRecord, bool), String> {
+    restore_definition_with(am, own, &catalog::definitions(&am.id))
+}
+
+/// `restore_definition` over `defs`, the app's definitions in ascending revision (the last is the newest).
+fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Result<(AppDef, InstallRecord, bool), String> {
     // The id names files and is an argument of scripts: checked before anything else uses it.
     if !catalog::valid_label(&am.id) {
         return Err(format!("backup_damaged: {:?} is not an app id", am.id));
     }
+    let newest = defs.last().copied();
     let Some(value) = &am.record else {
-        let m = catalog::get(&am.id).ok_or("unknown_app")?;
+        let m = newest.ok_or("unknown_app")?;
         return Ok((m.clone(), records::from_catalog(m), false));
     };
     let damaged = |why: &str| format!("backup_damaged: the record of {} {why}", am.id);
@@ -1552,11 +1561,25 @@ fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRec
     }
     // The record comes from a file: it must pass what a catalog entry passes.
     catalog::validate(&rec.definition).map_err(|e| damaged(&format!("is not valid: {e}")))?;
-    let catalog_entry = catalog::get(&am.id);
-    if own || catalog_entry == Some(&rec.definition) {
+    // Made with a newer catalog than this Konak's: this Konak cannot tell what it runs.
+    if let (Some(r), Some(n)) = (rec.revision, newest) {
+        if r > n.revision {
+            return Err("restore_update_konak_first".into());
+        }
+    }
+    if own {
         return Ok((rec.definition.clone(), rec, false));
     }
-    let m = catalog_entry.ok_or("unknown_app")?;
+    // Equal to this catalog's definition of the record's revision (the newest for a record without
+    // one): that definition, and a record made from it.
+    let known = match rec.revision {
+        Some(r) => defs.iter().copied().find(|d| d.revision == r),
+        None => newest,
+    };
+    if let Some(d) = known.filter(|d| **d == rec.definition) {
+        return Ok((d.clone(), records::from_catalog(d), false));
+    }
+    let m = newest.ok_or("unknown_app")?;
     Ok((m.clone(), records::from_catalog(m), true))
 }
 
@@ -1573,9 +1596,14 @@ fn local_record_blocks(paths: &Paths, id: &str) -> Option<String> {
     }
 }
 
-/// Whether the backup was made by this Konak install; a missing id on either side is not.
+/// Whether the backup was made by this Konak install: its `own_proof` verifies with this PC's
+/// install key (`backup::proves_own`). The install id alone is not enough (it is copied with the
+/// Konak home), so backups made before proofs are not own.
 fn own_backup(paths: &Paths, m: &Manifest) -> bool {
-    m.install_id.as_deref().is_some_and(|i| i == crate::backup::install_id(paths))
+    match (&m.install_id, &m.own_proof) {
+        (Some(id), Some(proof)) => crate::backup::proves_own(paths, id, m.created_unix, proof),
+        _ => false,
+    }
 }
 
 /// Sets the app's volumes to those the definition's compose declares for it (less `SKIP_VOLUMES`),
@@ -1903,6 +1931,7 @@ mod tests {
             volumes: volumes.iter().map(|v| VolumeManifest { name: v.to_string(), podman_name: format!("{id}_{v}") }).collect(),
             images: vec![],
             record: None,
+            older_than_installed: false,
         }
     }
 
@@ -1933,20 +1962,24 @@ mod tests {
     /// `photos_first`: Photos before the apps; without, apps first and Photos last (the order the
     /// backup writes, so Immich's database never references a photo the file misses).
     fn write_backup_ordered(path: &Path, apps: &[AppManifest], ca: Option<(&str, &str)>, photos: &[(&str, &[u8])], photos_first: bool) {
-        write_backup_from(path, apps, ca, photos, photos_first, None);
+        write_backup_from(path, apps, ca, photos, photos_first, None, None);
     }
 
-    /// A backup made by this PC's Konak (its install id in the manifest).
+    /// A backup made by this PC's Konak (its install id and its proof made with this PC's key).
     fn write_own_backup(paths: &Paths, path: &Path, apps: &[AppManifest]) {
-        write_backup_from(path, apps, None, &[], false, Some(crate::backup::install_id(paths)));
+        let id = crate::backup::install_id(paths);
+        let proof = crate::backup::own_proof(paths, &id, 1);
+        write_backup_from(path, apps, None, &[], false, Some(id), proof);
     }
 
-    /// `install_id`: the Konak install that made the backup (`None`: unknown, never this PC's).
-    fn write_backup_from(path: &Path, apps: &[AppManifest], ca: Option<(&str, &str)>, photos: &[(&str, &[u8])], photos_first: bool, install_id: Option<String>) {
+    /// `install_id`: the Konak install that made the backup (`None`: unknown, never this PC's);
+    /// `own_proof`: its proof (`backup::own_proof`), for a backup made on this PC.
+    fn write_backup_from(path: &Path, apps: &[AppManifest], ca: Option<(&str, &str)>, photos: &[(&str, &[u8])], photos_first: bool, install_id: Option<String>, own_proof: Option<String>) {
         let m = Manifest {
             format: fmt::FORMAT,
             konak_version: "0.1.0".into(),
             install_id,
+            own_proof,
             created_unix: 1,
             apps: apps.to_vec(),
             photos_bytes: (!photos.is_empty()).then_some(photos.iter().map(|p| p.1.len() as u64).sum()),
@@ -2044,7 +2077,7 @@ mod tests {
             let (paths, file) = setup(&format!("record-{tag}"), &[]);
             let mut a = app("vaultwarden", "vault-f", false, &[]);
             a.record = Some(serde_json::to_value(foreign_record()).unwrap());
-            write_backup_from(&file, &[a], None, &[], false, install_id);
+            write_backup_from(&file, &[a], None, &[], false, install_id, None);
             let (host, target) = (FakeHost::default(), FakeTarget::default());
             let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
             let saved = crate::records::load(&paths, "vaultwarden");
@@ -2081,13 +2114,14 @@ mod tests {
         rec.revision = None;
         let mut a = app("vaultwarden", "vault-eq", false, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
-        write_backup_from(&file, &[a], None, &[], false, Some("0".repeat(32)));
+        write_backup_from(&file, &[a], None, &[], false, Some("0".repeat(32)), None);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
         let saved = crate::records::load(&paths, "vaultwarden");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
-        assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)));
+        // Equal to the catalog's definition: the record saved is made from that definition.
+        assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(catalog::get("vaultwarden").unwrap()))));
         assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
     }
 
@@ -2125,7 +2159,7 @@ mod tests {
         rec.definition.id = "gone-app".into();
         let mut a = app("gone-app", "gone", false, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
-        write_backup_from(&file, &[a], None, &[], false, Some("0".repeat(32)));
+        write_backup_from(&file, &[a], None, &[], false, Some("0".repeat(32)), None);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let r = restore(&paths, &host, &target, &request(&file, &["gone-app"], false, false));
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2858,7 +2892,7 @@ mod tests {
     #[test]
     fn a_missing_chunk_fails_the_app() {
         let (paths, file) = setup("chunk", &[]);
-        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, created_unix: 1, apps: vec![app("forgejo", "git-c", false, &[])], photos_bytes: None, media_bytes: None, konak_files: vec![] };
+        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, own_proof: None, created_unix: 1, apps: vec![app("forgejo", "git-c", false, &[])], photos_bytes: None, media_bytes: None, konak_files: vec![] };
         let f = io::BufWriter::new(std::fs::File::create(&file).unwrap());
         let mut w = fmt::Writer::new(f, &pw("the backup password"), &m, TEST_LOG_N).unwrap();
         w.add_bytes("apps/forgejo/folder/000000", b"first", 0o600, 1).unwrap();
@@ -3058,6 +3092,137 @@ mod tests {
         // The contract's field names, next to the manifest's.
         let json = serde_json::to_value(&good).unwrap();
         assert!(json["ca_fingerprint"].is_string() && json["ca_valid"] == true && json["format"] == 1);
+    }
+
+    #[test]
+    fn inspect_marks_older_revision_than_installed() {
+        let (paths, file) = setup("inspect-older", &[("vaultwarden", "vault-io", false), ("forgejo", "git-io", false)]);
+        let with_record = |id: &str, revision: Option<u32>| {
+            let mut a = app(id, id, false, &[]);
+            let mut rec = crate::records::from_catalog(catalog::get(id).unwrap());
+            rec.revision = revision;
+            a.record = Some(serde_json::to_value(rec).unwrap());
+            a
+        };
+        // Installed here: vaultwarden at revision 2, forgejo at 1, jellyfin at 3 (its backup has no revision).
+        for (id, revision) in [("vaultwarden", 2), ("forgejo", 1), ("jellyfin", 3)] {
+            let mut rec = crate::records::from_catalog(catalog::get(id).unwrap());
+            rec.revision = Some(revision);
+            crate::records::save(&paths, &rec).unwrap();
+        }
+        let apps = [with_record("vaultwarden", Some(1)), with_record("forgejo", Some(1)), with_record("jellyfin", None), app("immich", "photos-io", false, &[])];
+        write_backup(&file, &apps, None, &[]);
+        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let older: Vec<(&str, bool)> = inspected.manifest.apps.iter().map(|a| (a.id.as_str(), a.older_than_installed)).collect();
+        assert_eq!(older, [("vaultwarden", true), ("forgejo", false), ("jellyfin", false), ("immich", false)]);
+        let json = serde_json::to_value(&inspected).unwrap();
+        assert_eq!(json["apps"][0]["older_than_installed"], true, "the dialog reads it: {json}");
+    }
+
+    #[test]
+    fn own_proof_verifies_only_with_this_pcs_key() {
+        let paths = crate::settings::tests::temp_paths("own-proof");
+        let id = crate::backup::install_id(&paths);
+        let base = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: Some(id.clone()), own_proof: None, created_unix: 42, apps: vec![], photos_bytes: None, media_bytes: None, konak_files: vec![] };
+        let proof = crate::backup::own_proof(&paths, &id, 42);
+        let key_file = paths.home.join("install-key.dpapi");
+        let blob = std::fs::read(&key_file).ok();
+        let again = crate::backup::own_proof(&paths, &id, 42);
+        let mine = Manifest { own_proof: proof.clone(), ..base.clone() };
+        let cases = [
+            ("this PC's proof", own_backup(&paths, &mine)),
+            // A backup made before proofs: the install id alone no longer counts.
+            ("same install id, no proof", own_backup(&paths, &base)),
+            // Another PC that copied this install id, with a key of its own.
+            ("same install id, another key", own_backup(&paths, &Manifest { own_proof: Some(crate::backup::proof_with(&[7u8; 32], &id, 42)), ..base.clone() })),
+            ("another time", own_backup(&paths, &Manifest { created_unix: 43, ..mine.clone() })),
+            ("another install id", own_backup(&paths, &Manifest { install_id: Some("0".repeat(32)), ..mine.clone() })),
+            ("no install id", own_backup(&paths, &Manifest { install_id: None, ..mine.clone() })),
+            ("not hex", own_backup(&paths, &Manifest { own_proof: Some("zz".into()), ..base.clone() })),
+        ];
+        // A key file that cannot be unprotected is kept as it is; nothing is own, no proof is made.
+        std::fs::write(&key_file, b"not a DPAPI blob").unwrap();
+        let (broken_proof, broken_own) = (crate::backup::own_proof(&paths, &id, 42), own_backup(&paths, &mine));
+        let kept = std::fs::read(&key_file).unwrap();
+        // No key file at all: verifying does not create one.
+        std::fs::remove_file(&key_file).unwrap();
+        let without_key = own_backup(&paths, &mine);
+        let created = key_file.exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let proof = proof.expect("a proof with this PC's key");
+        assert!(proof.len() == 64 && proof.bytes().all(|b| b.is_ascii_hexdigit()), "{proof}");
+        assert_eq!(again.as_deref(), Some(proof.as_str()), "the key is made once and kept");
+        let blob = blob.expect("the key file");
+        assert!(blob.len() > 32, "DPAPI-protected, not the raw key");
+        assert_eq!(cases.iter().map(|(t, own)| (*t, *own)).filter(|(_, own)| *own).collect::<Vec<_>>(), [("this PC's proof", true)]);
+        assert_eq!((broken_proof, broken_own, kept.as_slice()), (None, false, &b"not a DPAPI blob"[..]));
+        assert!(!without_key && !created);
+    }
+
+    fn demo_catalog() -> catalog::Catalog {
+        catalog::parse_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/catalog")).unwrap()
+    }
+
+    fn demo_app(rec: &InstallRecord) -> AppManifest {
+        let mut am = app("demo", "demo", false, &[]);
+        am.record = Some(serde_json::to_value(rec).unwrap());
+        am
+    }
+
+    #[test]
+    fn old_revision_record_equal_to_embedded_definition_is_trusted_and_saved_from_catalog() {
+        let cat = demo_catalog();
+        let defs = cat.definitions("demo");
+        let (old, newest) = (cat.definition("demo", 1).unwrap(), cat.get("demo").unwrap());
+        // A foreign backup's record of revision 1, equal to that definition: rendered from it, and
+        // the record saved is the catalog's.
+        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&records::from_catalog(old)), false, &defs).unwrap();
+        assert_eq!((&def, &saved, from_catalog), (old, &records::from_catalog(old), false));
+        // Equal to the newest definition: the same.
+        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&records::from_catalog(newest)), false, &defs).unwrap();
+        assert_eq!((&def, &saved, from_catalog), (newest, &records::from_catalog(newest), false));
+        // Revision 1, but changed: not trusted, the newest definition renders it.
+        let mut changed = records::from_catalog(old);
+        changed.definition.post_rename = Some("touch /root/x".into());
+        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&changed), false, &defs).unwrap();
+        assert_eq!((&def, &saved, from_catalog), (newest, &records::from_catalog(newest), true));
+        // Revision 2 claimed for revision 1's definition: not equal to definition 2, not trusted.
+        let mut relabelled = records::from_catalog(old);
+        relabelled.revision = Some(2);
+        let (def, _, from_catalog) = restore_definition_with(&demo_app(&relabelled), false, &defs).unwrap();
+        assert_eq!((def.revision, from_catalog), (2, true));
+        assert_eq!(def, *newest);
+        // Own: the record as it is.
+        let (def, saved, from_catalog) = restore_definition_with(&demo_app(&changed), true, &defs).unwrap();
+        assert_eq!((def, saved, from_catalog), (changed.definition.clone(), changed, false));
+    }
+
+    #[test]
+    fn record_above_newest_revision_is_refused() {
+        let cat = demo_catalog();
+        let defs = cat.definitions("demo");
+        let mut rec = records::from_catalog(cat.get("demo").unwrap());
+        rec.revision = Some(3);
+        for own in [false, true] {
+            assert_eq!(restore_definition_with(&demo_app(&rec), own, &defs).unwrap_err(), "restore_update_konak_first", "own {own}");
+        }
+        // Through a restore: that app fails before anything of it is touched; the others are restored.
+        let (paths, file) = setup("record-above-newest", &[]);
+        let mut above = crate::records::from_catalog(catalog::get("vaultwarden").unwrap());
+        above.revision = Some(catalog::get("vaultwarden").unwrap().revision + 1);
+        let mut a = app("vaultwarden", "vault-above", false, &[]);
+        a.record = Some(serde_json::to_value(&above).unwrap());
+        write_backup(&file, &[a, app("forgejo", "git-above", false, &[])], None, &[]);
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], false, false)).unwrap();
+        let record = crate::records::load(&paths, "vaultwarden");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
+        assert_eq!(failed, [("vaultwarden", "restore_update_konak_first")]);
+        assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"]);
+        assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden") || c.starts_with("probe")), "{:?}", target.calls.borrow());
+        assert_eq!(record, Ok(crate::records::Loaded::Missing));
     }
 
     #[test]

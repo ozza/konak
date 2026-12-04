@@ -17,7 +17,10 @@ use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
 use crate::settings::{self, Schedule};
 use crate::shell;
-use age::secrecy::SecretString;
+use age::secrecy::zeroize::Zeroize;
+use age::secrecy::{ExposeSecret, SecretBox, SecretString};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::io::{BufWriter, Write};
@@ -637,6 +640,15 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     if let Some(h) = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, path)) {
         manifest.apps.retain(|a| h.apps.contains(&a.id));
     }
+    // The restore dialog warns when an app's data would go back to an older revision than the one here.
+    for a in &mut manifest.apps {
+        let backed_up = a.record.as_ref().and_then(|r| r.get("revision")?.as_u64());
+        let here = match crate::records::load(paths, &a.id) {
+            Ok(crate::records::Loaded::Known(rec)) => rec.revision.map(u64::from),
+            _ => None,
+        };
+        a.older_than_installed = matches!((backed_up, here), (Some(b), Some(h)) if b < h);
+    }
     let (mut crt, mut key) = (None, None);
     if manifest.konak_files.iter().any(|f| f == "ca/root.crt") {
         // Stopped with an error once both are read, or at the first Photos/Media entry.
@@ -706,6 +718,134 @@ pub fn install_id(paths: &Paths) -> String {
         }
     }
     id
+}
+
+fn install_key_file(paths: &Paths) -> PathBuf {
+    paths.home.join("install-key.dpapi")
+}
+
+/// This PC's install key: 32 random bytes, kept DPAPI-protected for the Windows user in the Konak
+/// home. It never leaves the PC: not in a backup, not in a log, not in any answer.
+type InstallKey = SecretBox<[u8; 32]>;
+
+/// Logs a problem with the install key once per process and Konak home (every backup and restore asks for the key).
+fn key_problem(paths: &Paths, why: &str) {
+    static LOGGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let first = {
+        let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !seen.contains(&paths.home);
+        if first {
+            seen.push(paths.home.clone());
+        }
+        first
+    };
+    if first {
+        crate::log(paths, &format!("install key: {why}; backups are not proven to be this PC's"));
+    }
+}
+
+/// The stored key; `Ok(None)` when there is no key file, an error when it cannot be read or unprotected.
+fn read_install_key(paths: &Paths) -> Result<Option<InstallKey>, String> {
+    let blob = match std::fs::read(install_key_file(paths)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read the key file: {e}")),
+    };
+    let mut plain = settings::dpapi::unprotect_bytes(&blob).map_err(|e| format!("cannot unprotect the key file: {e}"))?;
+    let key = <[u8; 32]>::try_from(plain.as_slice()).ok().map(|k| SecretBox::new(Box::new(k)));
+    plain.zeroize();
+    key.map(Some).ok_or_else(|| "the key file does not hold a key".into())
+}
+
+/// The install key; with `create`, made on first need. Created with create-new semantics (a temp file
+/// hard-linked to the name), so two processes never make two keys: the one that loses uses the
+/// winner's. A key file that exists but cannot be read or unprotected is never replaced: `None`
+/// (no proof made, no backup own) until it can be read again.
+fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
+    match read_install_key(paths) {
+        Ok(Some(key)) => return Some(key),
+        Ok(None) if !create => return None,
+        Ok(None) => {}
+        Err(e) => {
+            key_problem(paths, &format!("{e} (kept as it is)"));
+            return None;
+        }
+    }
+    let mut bytes = Box::new([0u8; 32]);
+    if let Err(e) = getrandom::fill(bytes.as_mut_slice()) {
+        key_problem(paths, &format!("no random bytes for a key ({e})"));
+        return None;
+    }
+    let key = SecretBox::new(bytes);
+    let blob = match settings::dpapi::protect(key.expose_secret()) {
+        Ok(b) => b,
+        Err(e) => {
+            key_problem(paths, &format!("cannot protect a new key ({e})"));
+            return None;
+        }
+    };
+    let file = install_key_file(paths);
+    // Unique per call: two threads of this process may make a key at once.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = paths.home.join(format!("install-key.new{}-{n}", std::process::id()));
+    let linked = settings::write_atomic(&tmp, &blob).and_then(|()| std::fs::hard_link(&tmp, &file));
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Some(key),
+        // Another process or thread made it first: its key is the one.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read_install_key(paths) {
+            Ok(k) => k,
+            Err(e) => {
+                key_problem(paths, &format!("{e} (kept as it is)"));
+                None
+            }
+        },
+        Err(e) => {
+            key_problem(paths, &format!("cannot save a new key ({e})"));
+            None
+        }
+    }
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn proof_mac(key: &[u8; 32], install_id: &str, created: u64) -> HmacSha256 {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(format!("{install_id}:{created}").as_bytes());
+    mac
+}
+
+/// Hex HMAC-SHA256 over `install_id:created` with `key`.
+pub(crate) fn proof_with(key: &[u8; 32], install_id: &str, created: u64) -> String {
+    proof_mac(key, install_id, created).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The manifest's `own_proof` for a backup this install writes (the key is made on first need);
+/// `None` when no key is available.
+pub fn own_proof(paths: &Paths, install_id: &str, created: u64) -> Option<String> {
+    let key = install_key(paths, true)?;
+    Some(proof_with(key.expose_secret(), install_id, created))
+}
+
+/// Whether `proof` was made with this PC's key over `install_id:created` (constant-time compare).
+/// Without a key file none is made: nothing can be proven with a key made now.
+pub fn proves_own(paths: &Paths, install_id: &str, created: u64, proof: &str) -> bool {
+    let Some(bytes) = unhex32(proof) else { return false };
+    let Some(key) = install_key(paths, false) else { return false };
+    proof_mac(key.expose_secret(), install_id, created).verify_slice(&bytes).is_ok()
+}
+
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    let s = s.as_bytes();
+    if s.len() != 64 || !s.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in s.chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// A new id, and whether it is random (and so may be saved).
@@ -1141,10 +1281,12 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     let ca = [("ca/root.crt", paths.ca_cert()), ("ca/root.key", paths.ca_key())];
     let mut konak_files: Vec<String> = ca.iter().filter(|(_, p)| p.is_file()).map(|(n, _)| n.to_string()).collect();
     konak_files.extend(["state.json".to_string(), "settings.json".to_string()]);
+    let id = install_id(paths);
     let manifest = Manifest {
         format: fmt::FORMAT,
         konak_version: env!("CARGO_PKG_VERSION").into(),
-        install_id: Some(install_id(paths)),
+        install_id: Some(id.clone()),
+        own_proof: own_proof(paths, &id, created),
         created_unix: created,
         apps: selected
             .iter()
@@ -1160,6 +1302,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
                     volumes: z.volumes.iter().map(|v| VolumeManifest { name: v.name.clone(), podman_name: v.podman_name.clone() }).collect(),
                     images,
                     record,
+                    older_than_installed: false,
                 }
             })
             .collect(),
@@ -1777,7 +1920,7 @@ pub(crate) mod tests {
         // install), one it does not.
         let mut other = m.clone();
         other.created_unix = 5;
-        other.apps = vec![AppManifest { id: "forgejo".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![], record: None }];
+        other.apps = vec![AppManifest { id: "forgejo".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![], record: None, older_than_installed: false }];
         for (name, password) in [("konak-20250101-000000.konakbackup", "a long enough secret"), ("konak-20240101-000000.konakbackup", "another password!")] {
             let w = std::io::BufWriter::new(std::fs::File::create(out.join(name)).unwrap());
             let (mut f, _) = Writer::new(w, &SecretString::from(password.to_string()), &other, 10).unwrap().finish(5).unwrap();

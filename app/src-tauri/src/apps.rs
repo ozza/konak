@@ -506,11 +506,31 @@ fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
     State::try_load(paths)?.apps.into_iter().find(|a| a.id == id).ok_or_else(|| "not_installed".into())
 }
 
+/// The definition `install` renders `id` from, and the record to save once it is up (`None`: keep
+/// the record there is). A repair renders from the install record. An app removed with "keep data"
+/// still has its record: the reinstall renders from it (the kept data belongs to that definition)
+/// and keeps it. Otherwise a new install renders from the catalog. A record a newer Konak wrote
+/// (`record_newer`) or that cannot be read (`record_unreadable`) refuses the install before
+/// anything runs.
+fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifest, Option<records::InstallRecord>), String> {
+    if state.apps.iter().any(|a| a.id == id) {
+        return Ok((definition(paths, id)?, None));
+    }
+    match records::load(paths, id)? {
+        Loaded::Known(rec) => Ok((rec.definition, None)),
+        Loaded::Newer { .. } => Err("record_newer".into()),
+        Loaded::Missing => {
+            let m = manifest(id)?.clone();
+            let rec = records::from_catalog(&m);
+            Ok((m, Some(rec)))
+        }
+    }
+}
+
 /// Installs an app, or re-renders and restarts an installed one under its current name (repair).
 pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
     let state = State::try_load(paths)?;
-    // A repair renders from the install record; a new install from the catalog.
-    let m = if state.apps.iter().any(|a| a.id == id) { definition(paths, id)? } else { manifest(id)?.clone() };
+    let (m, new_record) = install_definition(paths, &state, id)?;
     let m = &m;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
@@ -522,10 +542,9 @@ pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
     let repair = reservation.is_none();
     let rendered = run_install(paths, m, &name, claimed, None, render_ports(paths)?, true).and_then(|()| {
         // Freeze the definition once the app is up, before it is listed as installed.
-        if repair {
-            Ok(())
-        } else {
-            records::save(paths, &records::from_catalog(m))
+        match &new_record {
+            Some(rec) if !repair => records::save(paths, rec),
+            _ => Ok(()),
         }
     });
     if let Err(e) = rendered {
@@ -571,11 +590,16 @@ pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
 /// Removes the app's containers; `delete_data` also deletes its data in the distro. Windows folders
 /// (media, photos) are never deleted.
 pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> {
+    remove_with(paths, id, delete_data, &|mode| shell::distro_script(&paths.distro, REMOVE_SH, &[id, mode]))
+}
+
+/// `remove` with the removal script's runner passed in (its mode argument), so it is tested without a distro.
+fn remove_with(paths: &Paths, id: &str, delete_data: bool, run_remove: &dyn Fn(&str) -> shell::Out) -> Result<(), String> {
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
     let mode = if delete_data { "--delete-data" } else { "keep" };
-    let out = shell::distro_script(&paths.distro, REMOVE_SH, &[id, mode]);
+    let out = run_remove(mode);
     crate::log(paths, &format!("remove {id} ({mode}): {}", redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
         return Err(redacted(paths, &format!("remove of {id} failed: {}", tail(&out.text, 6))));
@@ -584,10 +608,14 @@ pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> 
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
     })?;
+    // "Keep data" keeps the record too: the kept data belongs to that definition, and a reinstall
+    // renders from it (`install_definition`). With the data the record goes.
     // The containers and the state are gone: a record file that cannot be deleted is only logged,
     // so the app does not stay half removed in the panel's eyes.
-    if let Err(e) = records::remove(paths, id) {
-        crate::log(paths, &format!("remove {id}: the install record was not deleted: {e}"));
+    if delete_data {
+        if let Err(e) = records::remove(paths, id) {
+            crate::log(paths, &format!("remove {id}: the install record was not deleted: {e}"));
+        }
     }
     Ok(())
 }
@@ -853,6 +881,64 @@ mod tests {
     fn write_newer_record(paths: &Paths, id: &str) {
         let json = format!(r#"{{"format":{},"definition":{{"port":17150,"health_path":"/h"}}}}"#, records::FORMAT + 1);
         write_record(paths, id, &json);
+    }
+
+    fn ran_ok() -> shell::Out {
+        shell::Out { ok: true, code: Some(0), text: String::new() }
+    }
+
+    #[test]
+    fn remove_keep_data_keeps_record() {
+        for (tag, delete_data) in [("keep", false), ("delete", true)] {
+            let paths = crate::settings::tests::temp_paths(&format!("remove-record-{tag}"));
+            state_with(&[("jellyfin", "media")]).save(&paths);
+            let mut rec = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+            crate::records::save(&paths, &rec).unwrap();
+            rec.definition.compose.push_str("\n# second\n");
+            crate::records::save(&paths, &rec).unwrap();
+            let file = paths.records_dir().join("jellyfin.json");
+            let prev = paths.records_dir().join("jellyfin.json.prev");
+            let modes = std::cell::RefCell::new(vec![]);
+            let r = remove_with(&paths, "jellyfin", delete_data, &|mode| {
+                modes.borrow_mut().push(mode.to_string());
+                ran_ok()
+            });
+            let (left, prev_left) = (crate::records::load(&paths, "jellyfin"), prev.is_file());
+            let still_listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(r, Ok(()), "{tag}");
+            assert!(!still_listed, "{tag}");
+            if delete_data {
+                assert_eq!(*modes.borrow(), ["--delete-data"]);
+                assert_eq!(left, Ok(Loaded::Missing), "the record goes with the data");
+                assert!(!prev_left && !file.exists());
+            } else {
+                assert_eq!(*modes.borrow(), ["keep"]);
+                assert_eq!(left, Ok(Loaded::Known(rec)), "the record stays with the data");
+                assert!(prev_left);
+            }
+        }
+    }
+
+    #[test]
+    fn reinstall_renders_kept_record() {
+        let paths = crate::settings::tests::temp_paths("reinstall-kept");
+        let state = state_with(&[]);
+        // Removed with "keep data": not in state.json, its record kept.
+        let mut kept = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        kept.definition.compose.push_str("\n# kept\n");
+        crate::records::save(&paths, &kept).unwrap();
+        let reinstall = install_definition(&paths, &state, "jellyfin");
+        let fresh = install_definition(&paths, &state, "forgejo");
+        write_newer_record(&paths, "immich");
+        write_record(&paths, "vaultwarden", "{oops");
+        let (newer, unreadable) = (install_definition(&paths, &state, "immich"), install_definition(&paths, &state, "vaultwarden"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(reinstall, Ok((kept.definition.clone(), None)), "rendered from the kept record, which is kept as it is");
+        let cat = catalog::get("forgejo").unwrap();
+        assert_eq!(fresh, Ok((cat.clone(), Some(crate::records::from_catalog(cat)))));
+        assert_eq!(newer, Err("record_newer".to_string()));
+        assert_eq!(unreadable, Err("record_unreadable".to_string()));
     }
 
     #[test]

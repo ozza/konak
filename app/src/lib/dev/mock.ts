@@ -219,7 +219,7 @@ export function installMock() {
             created_unix: 1795575600,
             apps: [
               { id: "jellyfin", name: "movies", claimed: true, stopped: false, size_bytes: 120 * 1_048_576 },
-              { id: "vaultwarden", name: "vault", claimed: true, stopped: false, size_bytes: 3 * 1_048_576 },
+              { id: "vaultwarden", name: "vault", claimed: true, stopped: false, size_bytes: 3 * 1_048_576, older_than_installed: true },
             ],
             photos_bytes: 2.4 * GB,
             media_bytes: null,

@@ -140,6 +140,9 @@
       {#if manifest.media_bytes !== null}
         <label class="flex items-center gap-2.5 text-sm"><input type="checkbox" bind:checked={media} class="size-4 accent-accent" />{t("panel.restore.media", { size: formatBytes(manifest.media_bytes) })}</label>
       {/if}
+      {#each manifest.apps.filter((a) => a.older_than_installed && chosen.includes(a.id)) as a (a.id)}
+        <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.restore.older_than_installed", { app: appName(a.id) })}</p>
+      {/each}
       {#if photos || media}<p class="text-xs text-muted">{t("panel.restore.folders_merge")}</p>{/if}
       <!-- Apps that mount a shared folder keep files there their data refers to (Immich will not even start without its Photos). -->
       {#each [["photos", photos, manifest.photos_bytes], ["media", media, manifest.media_bytes]] as [kind, picked, bytes] (kind)}

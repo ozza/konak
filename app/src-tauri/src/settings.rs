@@ -382,6 +382,11 @@ pub mod dpapi {
     }
 
     pub fn unprotect(data: &[u8]) -> Result<String, String> {
+        String::from_utf8(unprotect_bytes(data)?).map_err(|_| "not text".to_string())
+    }
+
+    /// `unprotect` for binary secrets (a key); the caller wipes the bytes when done.
+    pub fn unprotect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         let (input, entropy) = (blob(data), blob(ENTROPY));
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
         // SAFETY: as in `protect`.
@@ -389,7 +394,7 @@ pub mod dpapi {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        String::from_utf8(take(out)).map_err(|_| "not text".to_string())
+        Ok(take(out))
     }
 }
 

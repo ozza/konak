@@ -89,7 +89,8 @@ export type BackupManifest = {
   format: number;
   konak_version: string;
   created_unix: number;
-  apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number }[];
+  /** `older_than_installed`: the app's revision in the backup is older than the one installed here (absent: false). */
+  apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number; older_than_installed?: boolean }[];
   photos_bytes: number | null;
   media_bytes: number | null;
   /** Konak files in the backup, e.g. "ca/root.crt". */
