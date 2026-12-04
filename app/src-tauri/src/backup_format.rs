@@ -60,9 +60,11 @@ pub struct Manifest {
     /// files. `None` in files of earlier builds.
     #[serde(default)]
     pub install_id: Option<String>,
-    /// Proof that this PC's Konak wrote the file: hex HMAC-SHA256 over `install_id:created_unix`
-    /// with the install key that never leaves the PC (`backup::own_proof`). `None` in files of
-    /// earlier builds, or when no key was available.
+    /// Proof that this PC's Konak wrote the file: hex HMAC-SHA256 over
+    /// `install_id:created_unix:<apps digest>` (the SHA-256 of the ordered app ids and records, so
+    /// the proof vouches for exactly the records a restore may run) with the install key that never
+    /// leaves the PC (`backup::own_proof`). `None` in files of earlier builds, or when no key was
+    /// available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_proof: Option<String>,
     pub created_unix: u64,

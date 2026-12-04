@@ -63,7 +63,8 @@ const MAX_SUFFIX: u32 = 9;
 const LOG_LINES: u32 = 1000;
 
 // Progress steps (locale keys).
-const CHECK: &str = "restore_check";
+/// The step a restore is refused at before it changes anything.
+pub(crate) const CHECK: &str = "restore_check";
 const VERIFY: &str = "restore_verify";
 const KONAK: &str = "restore_konak";
 const APP: &str = "restore_app";
@@ -103,6 +104,10 @@ pub struct Request {
     pub media: bool,
     /// Restore the backup's root CA too (an explicit choice; only on a Konak with no apps).
     pub ca: bool,
+    /// The restore is an update's rollback or Undo (`update::DistroUpdateTarget`): the app an
+    /// unfinished update names is the one it puts back. Any other restore refuses that app
+    /// (`update_unfinished`), so the update's recovery never overwrites it later.
+    pub for_update: bool,
 }
 
 /// `restore-progress` event payload: the contract's fields, plus `summary` on the final event.
@@ -953,8 +958,13 @@ fn narrowed(req: &Request, m: &Manifest) -> Request {
 /// (`record_newer`, `record_unreadable`), are left to the app's own turn, so the
 /// other apps are still restored. Each app's turn checks again later (`Walk::begin`).
 /// `own`: the backup was made by this Konak install (`own_backup`).
-fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request, own: bool) -> Vec<AppFailure> {
+fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request, own: bool, unfinished_update: Option<&str>) -> Vec<AppFailure> {
     let refused = |id: &str| -> Option<String> {
+        // An update or Undo of this app did not finish: its recovery would put the pre-update copy
+        // back over whatever this restore writes.
+        if !req.for_update && unfinished_update == Some(id) {
+            return Some("update_unfinished".into());
+        }
         let Some(mut am) = m.apps.iter().find(|a| a.id == id).cloned() else { return Some("restore_app_not_in_backup".into()) };
         // A record of a newer format is that app's own failure, told in its turn: the other apps
         // of the request are still restored.
@@ -1010,7 +1020,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     })?;
     let req = &narrowed(req, &backup.manifest);
     let own = own_backup(paths, &backup.manifest);
-    let refused = refusals(target, &state, &backup.manifest, req, own);
+    let refused = refusals(target, &state, &backup.manifest, req, own, crate::update::inflight_app(paths).as_deref());
     if let Some(first) = refused.first() {
         let code = first.error.clone();
         log(paths, &format!("restore: refused before reading the file: {:?}", refused.iter().map(|f| (&f.id, &f.error)).collect::<Vec<_>>()));
@@ -1083,8 +1093,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
 /// What a restore writes, per destination: the distro (the chosen apps' folders and volumes) and
 /// the Photos and Media folders (when chosen). The sizes are the archive's, so a merge that finds
 /// identical files needs less. `restore_no_space` when a destination lacks room for its part plus
-/// a margin; nothing has been changed then. The apps' part counts both inside the distro (its ext4)
-/// and on the Windows volume of its VHDX; parts on one Windows volume count together.
+/// a margin; nothing has been changed then (`short_of_space`).
 fn check_space(paths: &Paths, target: &dyn Target, req: &Request, sizes: &[(String, u64)]) -> Result<(), String> {
     let (mut apps, mut photos, mut media) = (0u64, 0u64, 0u64);
     for (path, size) in sizes {
@@ -1095,39 +1104,59 @@ fn check_space(paths: &Paths, target: &dyn Target, req: &Request, sizes: &[(Stri
             _ => {}
         }
     }
-    if apps > 0 {
-        let free = target.distro_free()?;
-        if free < apps + DISTRO_MARGIN {
-            log(paths, &format!("restore: {free} bytes free in the distro, {apps} needed plus a margin"));
-            return Err("restore_no_space".into());
+    match short_of_space(paths, apps, &[(&paths.photos, photos), (&paths.media, media)], &|| target.distro_free(), &|d| target.windows_free(d))? {
+        None => Ok(()),
+        Some(why) => {
+            log(paths, &format!("restore: {why}"));
+            Err("restore_no_space".into())
         }
     }
-    // The distro's disk is a VHDX that grows on a Windows volume (and never shrinks), so the apps'
-    // part also needs room there, together with Photos/Media when they share that volume; with the
-    // distro's margin on top, since a full volume stops every app's database.
+}
+
+/// The room a restore needs, shared by the restore's own check and an update's preflight (whose
+/// rollback is a restore), so the two never drift: `apps` bytes of app data into the distro, and
+/// `others` bytes into Windows folders (Photos, Media; an update's copy in the Konak home).
+///
+/// The apps' part needs room inside the distro (its ext4) plus `DISTRO_MARGIN`, and also on the
+/// Windows volume of the distro's VHDX, which grows (and never shrinks), with the distro's margin on
+/// top, since a full volume stops every app's database. Parts on one Windows volume count together,
+/// with `backup::SPACE_MARGIN` once per volume. `Ok(Some(why))` names the destination that lacks room.
+pub(crate) fn short_of_space(
+    paths: &Paths,
+    apps: u64,
+    others: &[(&Path, u64)],
+    distro_free: &dyn Fn() -> Result<u64, String>,
+    windows_free: &dyn Fn(&Path) -> Result<u64, String>,
+) -> Result<Option<String>, String> {
+    if apps > 0 {
+        let free = distro_free()?;
+        if free < apps.saturating_add(DISTRO_MARGIN) {
+            return Ok(Some(format!("{free} bytes free in the distro, {apps} needed plus a margin")));
+        }
+    }
     let volume = |p: &Path| p.ancestors().last().map(|r| r.to_string_lossy().to_lowercase());
     let distro_dir = paths.distro_dir();
     let mut wanted: Vec<(&Path, u64, u64)> = vec![];
-    for (dir, need, margin) in [(distro_dir.as_path(), apps, DISTRO_MARGIN), (paths.photos.as_path(), photos, 0), (paths.media.as_path(), media, 0)] {
+    let parts = std::iter::once((distro_dir.as_path(), apps, DISTRO_MARGIN)).chain(others.iter().map(|(d, n)| (*d, *n, 0)));
+    for (dir, need, margin) in parts {
         if need == 0 {
             continue;
         }
         match wanted.iter_mut().find(|(d, _, _)| volume(d) == volume(dir)) {
             Some(w) => {
-                w.1 += need;
+                w.1 = w.1.saturating_add(need);
                 w.2 += margin;
             }
             None => wanted.push((dir, need, margin)),
         }
     }
     for (dir, need, margin) in wanted {
-        let free = target.windows_free(dir)?;
-        if free < need + margin + crate::backup::SPACE_MARGIN {
-            log(paths, &format!("restore: {free} bytes free for {}, {need} needed plus a margin", dir.display()));
-            return Err("restore_no_space".into());
+        let free = windows_free(dir)?;
+        if free < need.saturating_add(margin).saturating_add(crate::backup::SPACE_MARGIN) {
+            return Ok(Some(format!("{free} bytes free for {}, {need} needed plus a margin", dir.display())));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn restore_ca(paths: &Paths, host: &dyn Host, target: &dyn Target, v: &Verified, chosen: bool, fresh: bool, summary: &mut Summary) {
@@ -1291,6 +1320,10 @@ impl Walk<'_> {
         self.seen.push(id.to_string());
         let skip = Current::Skip(id.to_string());
         if !self.req.apps.iter().any(|a| a == id) {
+            return skip;
+        }
+        if !self.req.for_update && crate::update::inflight_app(self.ctx.paths).as_deref() == Some(id) {
+            self.record_failure(id, "update_unfinished".into());
             return skip;
         }
         let Some(mut am) = self.manifest.apps.iter().find(|a| a.id == id).cloned() else {
@@ -2051,7 +2084,7 @@ mod tests {
     }
 
     fn request(file: &Path, apps: &[&str], replace: bool, photos: bool) -> Request {
-        Request { path: file.to_string_lossy().to_string(), password: "the backup password".into(), apps: apps.iter().map(|a| a.to_string()).collect(), replace: if replace { apps.iter().map(|a| a.to_string()).collect() } else { vec![] }, photos, media: false, ca: false }
+        Request { path: file.to_string_lossy().to_string(), password: "the backup password".into(), apps: apps.iter().map(|a| a.to_string()).collect(), replace: if replace { apps.iter().map(|a| a.to_string()).collect() } else { vec![] }, photos, media: false, ca: false, for_update: false }
     }
 
     fn restore(paths: &Paths, host: &FakeHost, target: &FakeTarget, req: &Request) -> Result<Summary, Failed> {
@@ -2086,6 +2119,25 @@ mod tests {
         assert_ne!(rec.definition.compose, catalog::get("vaultwarden").unwrap().compose);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)), "the record is written after the restore");
         assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
+    }
+
+    /// While an update of the app did not finish, a restore refuses it before anything changes (its
+    /// recovery would put the pre-update copy back over it); the update's own rollback does not.
+    #[test]
+    fn a_restore_refuses_an_app_an_unfinished_update_names() {
+        let (paths, file) = setup("update-unfinished", &[("vaultwarden", "vault", false)]);
+        write_own_backup(&paths, &file, &[app("vaultwarden", "vault", false, &[])]);
+        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"vaultwarden"}"#).unwrap();
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let refused = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], true, false));
+        let untouched = target.defs.borrow().is_empty();
+        let target2 = FakeTarget::default();
+        let rollback = restore(&paths, &FakeHost::default(), &target2, &Request { for_update: true, ..request(&file, &["vaultwarden"], true, false) });
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let f = refused.unwrap_err();
+        assert_eq!((f.step, f.error.as_str()), (CHECK, "update_unfinished"));
+        assert!(untouched);
+        assert_eq!(rollback.map(|s| s.restored.len()), Ok(1), "the update's own restore goes through");
     }
 
     /// The catalog's vaultwarden record with a `post_rename` of its own (run as root on a rename).
@@ -3406,7 +3458,7 @@ mod tests {
 
     #[test]
     fn a_ca_only_restore_is_a_choice() {
-        let req = |ca| Request { path: String::new(), password: String::new(), apps: vec![], replace: vec![], photos: false, media: false, ca };
+        let req = |ca| Request { path: String::new(), password: String::new(), apps: vec![], replace: vec![], photos: false, media: false, ca, for_update: false };
         assert!(!chosen_something(&req(false)));
         assert!(chosen_something(&req(true)));
     }

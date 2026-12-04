@@ -118,6 +118,7 @@
     "update_app_stopped": "Bu uygulama durdurulmuş. Önce başlatın: güncelleme, çalıştığını denetlemek için uygulamayı başlatır.",
     "update_breaking_not_accepted": "Bu güncellemede onayınızı gerektiren adımlar var. Her birini işaretleyip tekrar deneyin.",
     "update_no_copy_key": "Konak, güncelleme kopyalarını koruyan anahtarı okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "update_no_install_key": "Konak, bir güncelleme kopyasının kendisine ait olduğunu kanıtlayan kurulum anahtarını okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_no_path": "Bu uygulamanın çalıştığı sürümden bir güncelleme yolu yok. Uygulama olduğu gibi çalışmaya devam ediyor.",
     "update_no_record": "Konak bu uygulamanın nasıl kurulduğunu henüz bilmiyor, bu yüzden güncelleyemiyor. Konak'ı yeniden başlatıp tekrar deneyin.",
     "update_no_space": "Bu güncelleme için yeterli boş disk alanı yok. Konak'ın uygulamanın bir kopyası için yere ihtiyacı var. Yer açıp tekrar deneyin.",
@@ -127,6 +128,7 @@
     "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kopyasının süresi dolmuş ya da kopya kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
+    "undo_no_space": "Bu güncellemeyi geri almak için yeterli boş disk alanı yok. Uygulama olduğu gibi çalışmaya devam ediyor. Yer açıp tekrar deneyin.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
   },
   "tray": {

@@ -1113,7 +1113,7 @@ impl restore::Host for RestoreHost {
 #[allow(clippy::too_many_arguments)]
 fn restore_backup(app: AppHandle, path: String, password: String, apps: Vec<String>, replace: Vec<String>, photos: bool, media: bool, ca: Option<bool>) -> Result<(), String> {
     let paths = app.state::<Konak>().paths.clone();
-    let req = restore::Request { path, password, apps, replace, photos, media, ca: ca.unwrap_or(false) };
+    let req = restore::Request { path, password, apps, replace, photos, media, ca: ca.unwrap_or(false), for_update: false };
     restore::precheck(&paths, &req)?;
     let guard = backup::Guard::acquire("restore")?;
     log(&paths, &format!("restore of {} starting", req.path));

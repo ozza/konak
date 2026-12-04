@@ -544,6 +544,7 @@ type Render<'a> = dyn Fn(&Manifest, &str, bool, WebPorts) -> Result<(), String> 
 /// `install` with the name pick (a LAN check) and the render passed in, so it is tested without a
 /// network or a distro.
 fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render) -> Result<InstalledApp, String> {
+    refuse_unfinished_update(paths, id)?;
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id)?;
     let m = &m;
@@ -602,6 +603,16 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render) -> Re
     Ok(app)
 }
 
+/// `update_unfinished` while an update or Undo of the app did not finish (`update-inflight.json`
+/// names it): its recovery at the next start puts the pre-update copy back, which would bring a
+/// removed app back or overwrite a fresh install. Panel and MCP both come through here.
+fn refuse_unfinished_update(paths: &Paths, id: &str) -> Result<(), String> {
+    match crate::update::inflight_app(paths) {
+        Some(i) if i == id => Err("update_unfinished".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Removes the app's containers; `delete_data` also deletes its data in the distro. Windows folders
 /// (media, photos) are never deleted.
 pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> {
@@ -610,6 +621,7 @@ pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> 
 
 /// `remove` with the removal script's runner passed in (its mode argument), so it is tested without a distro.
 fn remove_with(paths: &Paths, id: &str, delete_data: bool, run_remove: &dyn Fn(&str) -> shell::Out) -> Result<(), String> {
+    refuse_unfinished_update(paths, id)?;
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
@@ -751,7 +763,14 @@ fn rerender_for_ports_with(
         return Ok(());
     }
     let mut failed = vec![];
+    // An app an update holds (or left half done) is not rendered from its record meanwhile: retried later.
+    let updating = crate::update::inflight_app(paths);
     for a in state.apps.iter().filter(|a| a.claimed) {
+        if updating.as_deref() == Some(a.id.as_str()) {
+            crate::log(paths, &format!("re-render of {} postponed: an update of it did not finish", a.id));
+            failed.push(format!("re-render of {} postponed: update_unfinished", a.id));
+            continue;
+        }
         let m = match definition_with(paths, &a.id, read_compose) {
             Ok(m) => m,
             // A record that cannot be read may be a passing fault: the supervisor retries it.
@@ -933,6 +952,35 @@ mod tests {
                 assert!(prev_left);
             }
         }
+    }
+
+    /// While an update of the app did not finish, remove and install (repair too) refuse before
+    /// anything runs; other apps are not affected.
+    #[test]
+    fn remove_and_install_refuse_an_app_an_unfinished_update_names() {
+        let paths = crate::settings::tests::temp_paths("unfinished-update");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"jellyfin","from":1,"to":2,"steps_done":[],"phase":"rendered","copy":null,"old_record":null}"#).unwrap();
+        let ran = std::cell::Cell::new(0);
+        let removed = remove_with(&paths, "jellyfin", false, &|_| {
+            ran.set(ran.get() + 1);
+            ran_ok()
+        });
+        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> {
+            ran.set(ran.get() + 1);
+            Ok(())
+        };
+        let repaired = install_with(&paths, "jellyfin", &|_, base| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &render);
+        let other = install_with(&paths, "forgejo", &|_, base| Ok((base.to_string(), reserve(&paths, "forgejo", base)?)), &render);
+        let listed = State::load(&paths).apps.iter().any(|a| a.id == "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(removed, Err("update_unfinished".to_string()));
+        assert_eq!(repaired.unwrap_err(), "update_unfinished");
+        assert!(other.is_ok(), "{other:?}");
+        assert_eq!(ran.get(), 1, "only the other app's install ran");
+        assert!(listed);
     }
 
     #[test]
@@ -1420,6 +1468,20 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(res.as_ref().is_err_and(|e| e.contains("record_unreadable")), "{res:?}");
         assert_eq!(State::load(&paths).rendered_ports, before, "retried by the supervisor");
         assert_eq!(crate::records::load(&paths, "forgejo"), Err("record_unreadable".to_string()));
+
+        // An app an unfinished update names is not rendered meanwhile: a failure, so it is retried.
+        let paths = setup("rerender-updating", None);
+        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"forgejo"}"#).unwrap();
+        let before = State::load(&paths).rendered_ports;
+        let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
+        let rendered = std::cell::Cell::new(false);
+        let res = rerender_for_ports_with(&paths, target, &none, &read, &|_, _, _| {
+            rendered.set(true);
+            Ok(())
+        });
+        assert!(res.as_ref().is_err_and(|e| e.contains("update_unfinished")), "{res:?}");
+        assert!(!rendered.get());
+        assert_eq!(State::load(&paths).rendered_ports, before, "retried by the supervisor");
 
         let paths = setup("rerender-newer", Some("newer"));
         let before = State::load(&paths).rendered_ports;
