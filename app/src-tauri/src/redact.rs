@@ -88,7 +88,16 @@ impl Redactor {
     /// Loads the secret values of every app installed in the distro (one wsl call). When the distro
     /// cannot be read, only the generic patterns apply.
     pub fn load(paths: &Paths) -> Self {
-        let names = secret_names(paths);
+        Self::load_with(paths, &[])
+    }
+
+    /// Like `load`, with more secret names: those of a definition that is not on disk yet (a
+    /// restore's, before its record is written).
+    pub fn load_with(paths: &Paths, extra: &[String]) -> Self {
+        let mut names = secret_names(paths);
+        names.extend(extra.iter().cloned());
+        names.sort();
+        names.dedup();
         let keys: Vec<&str> = names.iter().map(String::as_str).collect();
         if keys.is_empty() {
             return Redactor::new(vec![]);

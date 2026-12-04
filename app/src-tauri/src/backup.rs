@@ -940,13 +940,23 @@ fn included<'a>(paths: &Paths, state: &'a State, selected: &[String]) -> Vec<&'a
     state.apps.iter().filter(|a| crate::apps::serve(paths, &a.id).is_some() && (selected.is_empty() || selected.contains(&a.id))).collect()
 }
 
-/// The app's record for the manifest, and the definition its images come from: the record when it
-/// is readable and of this Konak's format, else the catalog's entry (no record in the file).
+fn catalog_images(id: &str) -> Vec<String> {
+    crate::catalog::get(id).map(|m| fmt::compose_images(&m.compose)).unwrap_or_default()
+}
+
+/// The app's record for the manifest, and the images it ran with. A record of this Konak's format
+/// gives both. A record of a newer format is stored as it is (an older Konak refuses it at a
+/// restore, a newer one restores it faithfully); its images come from the catalog's entry. Without
+/// a readable record the file has none, and a restore uses the catalog's entry.
 fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>) {
     use crate::records::Loaded;
     match crate::records::load(paths, id) {
         Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(&r.definition.compose)),
-        _ => (None, crate::catalog::get(id).map(|m| fmt::compose_images(&m.compose)).unwrap_or_default()),
+        Ok(Loaded::Newer { .. }) => {
+            let raw = std::fs::read(paths.records_dir().join(format!("{id}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            (raw, catalog_images(id))
+        }
+        _ => (None, catalog_images(id)),
     }
 }
 
@@ -2120,6 +2130,23 @@ pub(crate) mod tests {
         assert_eq!(record["format"], 1);
         assert_eq!(serde_json::from_value::<crate::records::InstallRecord>(record.clone()).unwrap(), rec);
         assert_eq!(am.images, ["example.test/frozen:7"], "images come from the record's compose");
+    }
+
+    #[test]
+    fn backup_keeps_a_newer_record_as_it_is() {
+        let (paths, out) = konak_with_apps("run-record-newer", &["jellyfin"]);
+        let raw = serde_json::json!({ "format": 2, "revision": 9, "definition": { "port": 17101, "health_path": "/", "future_field": [1] } });
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(paths.records_dir().join("jellyfin.json"), raw.to_string()).unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("jellyfin", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false);
+        drop(guard);
+        let manifest = fmt::open(&r.unwrap(), &SecretString::from(PW.to_string())).unwrap().manifest;
+        cleanup(&paths, &out);
+        assert_eq!(manifest.apps[0].record, Some(raw));
     }
 
     #[test]

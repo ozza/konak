@@ -75,8 +75,8 @@ thread_local! {
     static REDACTOR: std::cell::RefCell<crate::redact::Redactor> = std::cell::RefCell::new(crate::redact::Redactor::new(vec![]));
 }
 
-fn load_redactor(target: &dyn Target) {
-    let r = target.redactor();
+fn load_redactor(target: &dyn Target, extra: &[String]) {
+    let r = target.redactor(extra);
     REDACTOR.with(|c| *c.borrow_mut() = r);
 }
 
@@ -276,8 +276,9 @@ pub trait Target {
     fn name_free_on_lan(&self, name: &str) -> Result<bool, String>;
     /// Bytes free on the distro's disk.
     fn distro_free(&self) -> Result<u64, String>;
-    /// The secret values of the apps in the distro, for the log.
-    fn redactor(&self) -> crate::redact::Redactor;
+    /// The secret values of the apps in the distro, for the log; `extra` are secret names of a
+    /// definition that has no record on disk yet.
+    fn redactor(&self, extra: &[String]) -> crate::redact::Redactor;
     /// Before the backup's root CA replaces this Konak's: takes the current root out of this user's
     /// trusted roots when it is there (Windows asks to confirm), so no root Konak no longer has stays
     /// trusted. What it did, or why it could not.
@@ -384,8 +385,8 @@ impl Target for DistroTarget<'_> {
         }
         text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the distro's free space: {text}"))
     }
-    fn redactor(&self) -> crate::redact::Redactor {
-        crate::redact::Redactor::load(self.0)
+    fn redactor(&self, extra: &[String]) -> crate::redact::Redactor {
+        crate::redact::Redactor::load_with(self.0, extra)
     }
     fn untrust_old_root(&self) -> Result<String, String> {
         crate::ca::untrust_if_trusted(self.0)
@@ -435,7 +436,7 @@ pub fn recover(paths: &Paths, target: &dyn Target) -> Option<String> {
 /// `recover`, with why the marker stays when it does.
 fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<(), String>)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
-    load_redactor(target);
+    load_redactor(target, &[]);
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
         log(paths, "restore: the record of an unfinished restore is unreadable; removed");
         unmark(paths);
@@ -887,7 +888,7 @@ fn password(paths: &Paths, given: &str) -> Result<SecretString, String> {
 pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, req: &Request) -> Result<Summary, Failed> {
     let t0 = Instant::now();
     let _marker = crate::backup::RunMarker::new(paths, "restore");
-    load_redactor(target);
+    load_redactor(target, &[]);
     let ctx = Ctx { paths, host, total: Cell::new(0), last: Cell::new(None) };
     let mut summary = Summary::default();
     let result = run_steps(&ctx, target, req, &mut summary);
@@ -920,12 +921,15 @@ fn narrowed(req: &Request, m: &Manifest) -> Request {
     Request { photos: req.photos && m.photos_bytes.is_some(), media: req.media && m.media_bytes.is_some(), ca: req.ca && m.konak_files.iter().any(|f| f == "ca/root.crt"), ..req.clone() }
 }
 
-/// The chosen apps the restore would refuse, told from the manifest, the catalog, `state.json` and
-/// a probe of the distro, before the long read of the file: not in the backup, not in the catalog,
-/// made with newer images than this Konak's catalog (`restore_app_newer`), or installed here
+/// The chosen apps the restore would refuse, told from the manifest, the app's definition (the
+/// backup's record, or the catalog's entry for a backup without one), `state.json` and a probe of
+/// the distro, before the long read of the file: not in the backup, without a definition
+/// (`unknown_app`), a record that is not valid (`backup_damaged`), made with newer images than that
+/// definition's (`restore_app_newer`), or installed here
 /// (`restore_app_exists`) or data of it left in the distro (`restore_app_data_left`, after a
-/// removal that kept the data) without `replace`. Each app's turn checks again later
-/// (`Walk::begin`).
+/// removal that kept the data) without `replace`. A record of a newer format
+/// (`restore_record_newer`) is left to the app's own turn, so the other apps are still restored.
+/// Each app's turn checks again later (`Walk::begin`).
 fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request) -> Vec<AppFailure> {
     let refused = |id: &str| -> Option<String> {
         let Some(mut am) = m.apps.iter().find(|a| a.id == id).cloned() else { return Some("restore_app_not_in_backup".into()) };
@@ -1355,7 +1359,7 @@ impl Walk<'_> {
                 match s {
                     Stage::Folder => {
                         t.folder_done = true;
-                        load_redactor(self.target);
+                        load_redactor(self.target, &t.def.secrets);
                     }
                     Stage::Volume(v) => t.volumes_done.push(v),
                 }
@@ -1398,15 +1402,20 @@ impl Walk<'_> {
         match result {
             Ok(()) => {
                 let paths = self.ctx.paths;
-                // The app runs: a record that cannot be written is logged, and the app falls back
-                // to the catalog's entry (or keeps the record already here).
-                if let Err(e) = records::save(paths, &t.record) {
-                    log(paths, &format!("restore {id}: the install record was not saved: {e}"));
-                }
+                // The record is written only once the turn can no longer be rolled back, so a crash
+                // never leaves the backup's record next to rolled-back data. A save that fails is
+                // logged: the app runs and falls back to the catalog's entry (or keeps the record
+                // already here).
+                let save_record = |paths: &Paths| {
+                    if let Err(e) = records::save(paths, &t.record) {
+                        log(paths, &format!("restore {id}: the install record was not saved: {e}"));
+                    }
+                };
                 if t.had_old {
                     // From here a crash redoes the commit instead of rolling back.
-                    if let Err(e) = mark(paths, &Inflight { app: id.clone(), had_old: true, old: t.old.clone(), phase: "commit".into() }) {
-                        log(paths, &format!("restore {id}: {e}"));
+                    match mark(paths, &Inflight { app: id.clone(), had_old: true, old: t.old.clone(), phase: "commit".into() }) {
+                        Ok(()) => save_record(paths),
+                        Err(e) => log(paths, &format!("restore {id}: {e}; the install record is not saved")),
                     }
                     match self.target.commit(&id) {
                         Ok(()) => unmark(paths),
@@ -1415,6 +1424,11 @@ impl Walk<'_> {
                     }
                 } else {
                     unmark(paths);
+                    if inflight_file(paths).exists() {
+                        log(paths, &format!("restore {id}: the turn's marker is still there; the install record is not saved"));
+                    } else {
+                        save_record(paths);
+                    }
                 }
                 self.ctx.host.release(&id, &Ok(()));
                 self.ctx.host.apps_changed();
@@ -1495,6 +1509,10 @@ fn stage_name(s: &Stage) -> String {
 /// or for a backup made before records the catalog's entry. A record of a newer format is refused
 /// (`restore_record_newer`); one that does not hold together is damage.
 fn restore_definition(am: &AppManifest) -> Result<(AppDef, InstallRecord), String> {
+    // The id names files and is an argument of scripts: checked before anything else uses it.
+    if !catalog::valid_label(&am.id) {
+        return Err(format!("backup_damaged: {:?} is not an app id", am.id));
+    }
     let Some(value) = &am.record else {
         let m = catalog::get(&am.id).ok_or("unknown_app")?;
         return Ok((m.clone(), records::from_catalog(m)));
@@ -1511,13 +1529,15 @@ fn restore_definition(am: &AppManifest) -> Result<(AppDef, InstallRecord), Strin
     if rec.definition.id != am.id {
         return Err(damaged("is of another app"));
     }
+    // The record comes from a file: it must pass what a catalog entry passes.
+    catalog::validate(&rec.definition).map_err(|e| damaged(&format!("is not valid: {e}")))?;
     Ok((rec.definition.clone(), rec))
 }
 
-/// Sets the app's volumes to those the catalog's compose declares for it (less `SKIP_VOLUMES`),
+/// Sets the app's volumes to those the definition's compose declares for it (less `SKIP_VOLUMES`),
 /// with the Podman names docker-compose gives them (`<id>_<name>`), never the manifest's names.
 /// Returns the manifest's other volumes (ignored), and the declared ones the backup does not have
-/// (made before the catalog declared them: the app starts with them empty, as a new install does).
+/// (made before the definition declared them: the app starts with them empty, as a new install does).
 /// The manifest is authenticated with the file, so a missing volume is not damage; a volume the
 /// manifest lists but the file lacks is (`complete`).
 fn catalog_volumes(m: &catalog::Manifest, am: &mut AppManifest) -> (Vec<String>, Vec<String>) {
@@ -1596,8 +1616,9 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<(), String> 
         return Err(format!("backup_damaged: volume {} is missing", v.name));
     }
     t.up_tried = true;
-    // The restored .env is in place: its secrets are masked in the log from here.
-    load_redactor(target);
+    // The restored .env is in place: its secrets are masked in the log from here, those the
+    // backup's definition names too (its record is not on disk yet).
+    load_redactor(target, &t.def.secrets);
     target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped).map_err(|e| format!("{}: {e}", if apps::health_failed(&e) { "restore_app_unhealthy" } else { "restore_app_failed" }))?;
     let (name, claimed, stopped) = (t.name.clone(), t.am.claimed, t.am.stopped);
     apps::update_state(ctx.paths, |s| {
@@ -1666,6 +1687,10 @@ mod tests {
         fail_commit: bool,
         /// `(id, compose)` of the definition each `bring_up` was given.
         defs: RefCell<Vec<(String, String)>>,
+        /// The extra secret names each `redactor` call was given.
+        redactor_extras: RefCell<Vec<Vec<String>>>,
+        /// `(restore-inflight.json, the app's record file)`: `commit` notes what it finds there.
+        commit_view: Option<(PathBuf, PathBuf)>,
     }
 
     struct FakeSink {
@@ -1721,6 +1746,10 @@ mod tests {
         }
         fn commit(&self, id: &str) -> Result<(), String> {
             self.call(format!("commit {id}"));
+            if let Some((marker, record)) = &self.commit_view {
+                let phase = std::fs::read(marker).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["phase"].as_str().map(String::from));
+                self.call(format!("commit-saw marker={phase:?} record={}", record.is_file()));
+            }
             if self.fail_commit {
                 return Err("commit failed".into());
             }
@@ -1771,7 +1800,8 @@ mod tests {
         fn windows_free(&self, _: &Path) -> Result<u64, String> {
             Ok(self.windows_free.unwrap_or(u64::MAX / 2))
         }
-        fn redactor(&self) -> crate::redact::Redactor {
+        fn redactor(&self, extra: &[String]) -> crate::redact::Redactor {
+            self.redactor_extras.borrow_mut().push(extra.to_vec());
             crate::redact::Redactor::new(vec![FAKE_SECRET.into()])
         }
         fn untrust_old_root(&self) -> Result<String, String> {
@@ -1969,6 +1999,74 @@ mod tests {
         assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"]);
         assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden") || c.starts_with("probe")), "{:?}", target.calls.borrow());
         assert_eq!(record_of_newer, Ok(crate::records::Loaded::Missing));
+    }
+
+    #[test]
+    fn the_backups_secret_names_are_masked_during_the_turn() {
+        let (paths, file) = setup("record-secrets", &[]);
+        let mut rec = frozen_record("vaultwarden");
+        rec.definition.secrets.push("ONLY_IN_THE_BACKUP".into());
+        let mut a = app("vaultwarden", "vault-sec", false, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        write_backup(&file, &[a], None, &[]);
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let extras = target.redactor_extras.borrow();
+        let with: Vec<_> = extras.iter().filter(|e| e.iter().any(|n| n == "ONLY_IN_THE_BACKUP")).collect();
+        assert!(!with.is_empty(), "loaded before bring_up: {extras:?}");
+        assert!(extras.last().is_some_and(|e| e.iter().any(|n| n == "ONLY_IN_THE_BACKUP")), "still set when a failure saves the logs: {extras:?}");
+    }
+
+    #[test]
+    fn the_record_is_written_only_once_the_turn_is_recorded_as_committed() {
+        let (paths, file) = setup("record-order", &[("vaultwarden", "vault-o", false), ("forgejo", "git-o", false)]);
+        write_backup(&file, &[app("vaultwarden", "vault-o", false, &[]), app("forgejo", "git-o", false, &[])], None, &[]);
+        std::fs::remove_file(paths.home.join("state.json")).ok();
+        let mut st = State::default();
+        st.done = true;
+        st.apps = vec![InstalledApp { id: "vaultwarden".into(), name: "vault-o".into(), installed_unix: 7, claimed: true, stopped: false }];
+        st.save(&paths);
+        let target = FakeTarget { commit_view: Some((inflight_file(&paths), paths.records_dir().join("vaultwarden.json"))), ..Default::default() };
+        let host = FakeHost::default();
+        restore(&paths, &host, &target, &Request { replace: vec!["vaultwarden".into()], ..request(&file, &["vaultwarden", "forgejo"], false, false) }).unwrap();
+        let marker_after = inflight_file(&paths).exists();
+        let (v, f) = (paths.records_dir().join("vaultwarden.json").is_file(), paths.records_dir().join("forgejo.json").is_file());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let saw: Vec<String> = target.calls.borrow().iter().filter(|c| c.starts_with("commit-saw")).cloned().collect();
+        assert_eq!(saw, ["commit-saw marker=Some(\"commit\") record=true"], "a replaced app: marked as committed before its record is written");
+        assert!(!marker_after && v && f, "no marker is left; both records are written (the app without old data after its marker is cleared)");
+    }
+
+    #[test]
+    fn a_record_that_is_not_valid_is_refused_as_damage_before_anything_is_touched() {
+        for (tag, edit) in [
+            ("bad-id", Box::new(|r: &mut crate::records::InstallRecord| r.definition.id = "../x".into()) as Box<dyn Fn(&mut crate::records::InstallRecord)>),
+            ("unpinned", Box::new(|r| r.definition.compose = r.definition.compose.replace("@sha256:", "@sha000:"))),
+            ("bad-port", Box::new(|r| r.definition.port = 80)),
+        ] {
+            let (paths, file) = setup(&format!("record-invalid-{tag}"), &[]);
+            let mut rec = frozen_record("vaultwarden");
+            edit(&mut rec);
+            let mut a = app("vaultwarden", "vault-bad", false, &[]);
+            a.record = Some(serde_json::to_value(&rec).unwrap());
+            write_backup(&file, &[a], None, &[]);
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let r = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false));
+            let calls = target.calls.borrow().clone();
+            let records = paths.records_dir().exists() && std::fs::read_dir(paths.records_dir()).unwrap().count() > 0;
+            let _ = std::fs::remove_dir_all(&paths.home);
+            let err = r.unwrap_err();
+            assert!(err.error.starts_with("backup_damaged"), "{tag}: {err:?}");
+            assert!(calls.is_empty() && !records, "{tag}: {calls:?}");
+        }
+    }
+
+    #[test]
+    fn an_app_id_that_is_not_a_label_is_damage_even_without_a_record() {
+        let bad = app("../x", "x", false, &[]);
+        let err = restore_definition(&bad).unwrap_err();
+        assert!(err.starts_with("backup_damaged"), "{err}");
     }
 
     #[test]

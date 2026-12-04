@@ -80,7 +80,8 @@ pub struct AppManifest {
     pub size_bytes: u64,
     #[serde(default)]
     pub volumes: Vec<VolumeManifest>,
-    /// The catalog's image references the app ran with (`compose_images`), so a restore can tell
+    /// The image references of the app's definition (its record's compose, else the catalog's) at
+    /// backup time (`compose_images`), so a restore can tell
     /// data from newer or much older images. Empty in files made before it was recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,

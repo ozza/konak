@@ -83,8 +83,20 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
         return err("compose comes from compose.yml, not app.json");
     }
     m.compose = compose.to_string();
-    if m.id != id || !valid_label(&m.id) {
-        return err("id must match its folder and be a DNS label");
+    if m.id != id {
+        return err("id must match its folder");
+    }
+    validate(&m).map_err(|e| format!("{id}: {e}"))?;
+    Ok(m)
+}
+
+/// Everything a definition must satisfy, whether it comes from the embedded catalog or from a
+/// backup's record: ids and names that are safe in paths and scripts, ports, env names, images
+/// pinned by digest, the app port on 127.0.0.1.
+pub fn validate(m: &Manifest) -> Result<(), String> {
+    let err = |msg: &str| Err(msg.to_string());
+    if !valid_label(&m.id) {
+        return err("id must be a DNS label");
     }
     if !valid_label(&m.default_name) || m.default_name == "konak" {
         return err("default_name must be a DNS label other than konak");
@@ -115,7 +127,7 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
     if m.env.values().chain(m.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
-    for line in compose.lines().map(str::trim) {
+    for line in m.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
             if !image.contains("@sha256:") {
                 return err(&format!("image not pinned by digest: {}", image.trim()));
@@ -125,7 +137,7 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
             return err("the app port must bind 127.0.0.1");
         }
     }
-    Ok(m)
+    Ok(())
 }
 
 pub fn all() -> &'static [Manifest] {
@@ -202,6 +214,25 @@ mod tests {
         let json = GOOD.replace(r#""min_ram_mb""#, r#""compose":"services: {}","min_ram_mb""#);
         let e = parse("demo", &json, COMPOSE).unwrap_err();
         assert!(e.contains("compose comes from compose.yml"), "{e}");
+    }
+
+    #[test]
+    fn validate_is_what_parse_checks_after_reading() {
+        let ok = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!(validate(&ok), Ok(()));
+        let bad = |f: &dyn Fn(&mut Manifest)| {
+            let mut m = ok.clone();
+            f(&mut m);
+            validate(&m).unwrap_err()
+        };
+        assert!(bad(&|m| m.id = "../x".into()).contains("DNS label"));
+        assert!(bad(&|m| m.default_name = "a/b".into()).contains("default_name"));
+        assert!(bad(&|m| m.port = 80).contains("17100-17199"));
+        assert!(bad(&|m| m.compose = m.compose.replace("@sha256:", "@x:")).contains("not pinned"));
+        assert!(bad(&|m| m.env.insert("A".into(), "x
+y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
+        assert!(bad(&|m| m.compose.push_str("    ports: [\"${KONAK_PORT}:80\"]
+")).contains("127.0.0.1"));
     }
 
     #[test]
