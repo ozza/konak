@@ -3,8 +3,10 @@
 //!
 //! Order of a run (the progress steps):
 //! 1. `restore_check`: the file is opened (password, manifest) and the choice is checked against the
-//!    manifest, `state.json` and the distro: an app not in the backup, not in the catalog, or
-//!    installed here without `replace` refuses the whole restore at once, before the long read.
+//!    manifest, `state.json` and the distro: an app not in the backup, without a definition (the
+//!    backup's record when this Konak may use it, see `restore_definition`, else the catalog's
+//!    entry), or installed here without `replace` refuses the whole restore at once, before the
+//!    long read.
 //! 2. `restore_verify`: the whole file is read and checked (age authentication, every entry against
 //!    `checksums.json`). Nothing is changed before this passes. The CA files are kept in memory.
 //! 3. `restore_konak`: the CA rule (`ca_action`). `settings.json` and the backup password are never
@@ -132,7 +134,9 @@ pub struct Summary {
     /// it starts empty), `restore_app_older` (a database image older than this Konak's can take
     /// over by itself; the app may not start), `restore_ca_restored`, `restore_ca_kept` (chosen, but
     /// this Konak has apps), `restore_ca_invalid` (not a root as Konak makes it), `restore_ca_failed`
-    /// (also: this PC still trusts the current root), `restore_settings_kept`.
+    /// (also: this PC still trusts the current root), `restore_settings_kept`,
+    /// `restore_definition_from_catalog` (another Konak's backup: its record was not used, the app
+    /// was rendered from this catalog's entry).
     pub notes: Vec<&'static str>,
 }
 
@@ -928,15 +932,17 @@ fn narrowed(req: &Request, m: &Manifest) -> Request {
 /// definition's (`restore_app_newer`), or installed here
 /// (`restore_app_exists`) or data of it left in the distro (`restore_app_data_left`, after a
 /// removal that kept the data) without `replace`. A record of a newer format
-/// (`restore_record_newer`) is left to the app's own turn, so the other apps are still restored.
-/// Each app's turn checks again later (`Walk::begin`).
-fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request) -> Vec<AppFailure> {
+/// (`restore_record_newer`), and a replaced app whose record here is newer or unreadable
+/// (`record_newer`, `record_unreadable`), are left to the app's own turn, so the
+/// other apps are still restored. Each app's turn checks again later (`Walk::begin`).
+/// `own`: the backup was made by this Konak install (`own_backup`).
+fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request, own: bool) -> Vec<AppFailure> {
     let refused = |id: &str| -> Option<String> {
         let Some(mut am) = m.apps.iter().find(|a| a.id == id).cloned() else { return Some("restore_app_not_in_backup".into()) };
         // A record of a newer format is that app's own failure, told in its turn: the other apps
         // of the request are still restored.
-        let cm = match restore_definition(&am) {
-            Ok((def, _)) => def,
+        let cm = match restore_definition(&am, own) {
+            Ok((def, ..)) => def,
             Err(e) if e == "restore_record_newer" => return None,
             Err(e) => return Some(e),
         };
@@ -986,7 +992,8 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         fail(CHECK, e.code)
     })?;
     let req = &narrowed(req, &backup.manifest);
-    let refused = refusals(target, &state, &backup.manifest, req);
+    let own = own_backup(paths, &backup.manifest);
+    let refused = refusals(target, &state, &backup.manifest, req, own);
     if let Some(first) = refused.first() {
         let code = first.error.clone();
         log(paths, &format!("restore: refused before reading the file: {:?}", refused.iter().map(|f| (&f.id, &f.error)).collect::<Vec<_>>()));
@@ -994,7 +1001,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         return Err(fail(CHECK, code));
     }
     for am in backup.manifest.apps.iter().filter(|a| req.apps.contains(&a.id)) {
-        let older = restore_definition(am).map(|(def, _)| image_versions(&def, am).older).unwrap_or_default();
+        let older = restore_definition(am, own).map(|(def, ..)| image_versions(&def, am).older).unwrap_or_default();
         if !older.is_empty() {
             log(paths, &format!("restore {}: made with older images this Konak's cannot take over by themselves: {older:?}", am.id));
             if !summary.notes.contains(&"restore_app_older") {
@@ -1273,13 +1280,23 @@ impl Walk<'_> {
             self.record_failure(id, "backup_damaged: the app is not in the manifest".into());
             return skip;
         };
-        let (def, record) = match restore_definition(&am) {
+        let (def, record, from_catalog) = match restore_definition(&am, own_backup(self.ctx.paths, self.manifest)) {
             Ok(d) => d,
             Err(e) => {
                 self.record_failure(id, e);
                 return skip;
             }
         };
+        if let Some(e) = local_record_blocks(self.ctx.paths, id) {
+            self.record_failure(id, e);
+            return skip;
+        }
+        if from_catalog {
+            log(self.ctx.paths, &format!("restore {id}: the backup came from another Konak and its record differs from this catalog's; rendered from the catalog"));
+            if !self.summary.notes.contains(&"restore_definition_from_catalog") {
+                self.summary.notes.push("restore_definition_from_catalog");
+            }
+        }
         let (ignored_volumes, missing_volumes) = catalog_volumes(&def, &mut am);
         if !ignored_volumes.is_empty() {
             log(self.ctx.paths, &format!("restore {id}: volumes {ignored_volumes:?} of the backup are not the catalog's; ignored"));
@@ -1508,14 +1525,19 @@ fn stage_name(s: &Stage) -> String {
 /// The definition an app is restored from and the record to save for it: the backup's record,
 /// or for a backup made before records the catalog's entry. A record of a newer format is refused
 /// (`restore_record_newer`); one that does not hold together is damage.
-fn restore_definition(am: &AppManifest) -> Result<(AppDef, InstallRecord), String> {
+///
+/// A record runs as root on this PC (its compose, its `post_rename`), so it is used only when it
+/// is this Konak's catalog entry or the backup was made by this Konak install (`own`). Any other
+/// record is replaced by the catalog's entry, told by the third value (`true`), or refused
+/// (`unknown_app`) when the catalog lacks the app.
+fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRecord, bool), String> {
     // The id names files and is an argument of scripts: checked before anything else uses it.
     if !catalog::valid_label(&am.id) {
         return Err(format!("backup_damaged: {:?} is not an app id", am.id));
     }
     let Some(value) = &am.record else {
         let m = catalog::get(&am.id).ok_or("unknown_app")?;
-        return Ok((m.clone(), records::from_catalog(m)));
+        return Ok((m.clone(), records::from_catalog(m), false));
     };
     let damaged = |why: &str| format!("backup_damaged: the record of {} {why}", am.id);
     let format = value.get("format").and_then(|f| f.as_u64()).ok_or_else(|| damaged("has no format"))?;
@@ -1531,7 +1553,31 @@ fn restore_definition(am: &AppManifest) -> Result<(AppDef, InstallRecord), Strin
     }
     // The record comes from a file: it must pass what a catalog entry passes.
     catalog::validate(&rec.definition).map_err(|e| damaged(&format!("is not valid: {e}")))?;
-    Ok((rec.definition.clone(), rec))
+    let catalog_entry = catalog::get(&am.id);
+    if own || catalog_entry == Some(&rec.definition) {
+        return Ok((rec.definition.clone(), rec, false));
+    }
+    let m = catalog_entry.ok_or("unknown_app")?;
+    Ok((m.clone(), records::from_catalog(m), true))
+}
+
+/// An app installed here whose record a newer Konak wrote (`record_newer`) or that cannot be read
+/// (`record_unreadable`): its replace is refused before anything of it is touched, so a restore
+/// never renders over a record this Konak does not understand.
+fn local_record_blocks(paths: &Paths, id: &str) -> Option<String> {
+    if !State::try_load(paths).is_ok_and(|s| s.apps.iter().any(|a| a.id == id)) {
+        return None;
+    }
+    match records::load(paths, id) {
+        Ok(records::Loaded::Newer { .. }) => Some("record_newer".into()),
+        Err(_) => Some("record_unreadable".into()),
+        Ok(_) => None,
+    }
+}
+
+/// Whether the backup was made by this Konak install; a missing id on either side is not.
+fn own_backup(paths: &Paths, m: &Manifest) -> bool {
+    m.install_id.as_deref().is_some_and(|i| i == crate::backup::install_id(paths))
 }
 
 /// Sets the app's volumes to those the definition's compose declares for it (less `SKIP_VOLUMES`),
@@ -1884,10 +1930,20 @@ mod tests {
     /// `photos_first`: Photos before the apps; without, apps first and Photos last (the order the
     /// backup writes, so Immich's database never references a photo the file misses).
     fn write_backup_ordered(path: &Path, apps: &[AppManifest], ca: Option<(&str, &str)>, photos: &[(&str, &[u8])], photos_first: bool) {
+        write_backup_from(path, apps, ca, photos, photos_first, None);
+    }
+
+    /// A backup made by this PC's Konak (its install id in the manifest).
+    fn write_own_backup(paths: &Paths, path: &Path, apps: &[AppManifest]) {
+        write_backup_from(path, apps, None, &[], false, Some(crate::backup::install_id(paths)));
+    }
+
+    /// `install_id`: the Konak install that made the backup (`None`: unknown, never this PC's).
+    fn write_backup_from(path: &Path, apps: &[AppManifest], ca: Option<(&str, &str)>, photos: &[(&str, &[u8])], photos_first: bool, install_id: Option<String>) {
         let m = Manifest {
             format: fmt::FORMAT,
             konak_version: "0.1.0".into(),
-            install_id: None,
+            install_id,
             created_unix: 1,
             apps: apps.to_vec(),
             photos_bytes: (!photos.is_empty()).then_some(photos.iter().map(|p| p.1.len() as u64).sum()),
@@ -1959,7 +2015,7 @@ mod tests {
         let rec = frozen_record("vaultwarden");
         let mut a = app("vaultwarden", "vault-rec", false, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
-        write_backup(&file, &[a], None, &[]);
+        write_own_backup(&paths, &file, &[a]);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
         let saved = crate::records::load(&paths, "vaultwarden");
@@ -1968,6 +2024,102 @@ mod tests {
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
         assert_ne!(rec.definition.compose, catalog::get("vaultwarden").unwrap().compose);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)), "the record is written after the restore");
+        assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
+    }
+
+    /// The catalog's vaultwarden record with a `post_rename` of its own (run as root on a rename).
+    fn foreign_record() -> crate::records::InstallRecord {
+        let mut rec = frozen_record("vaultwarden");
+        rec.definition.post_rename = Some("touch /root/not-from-this-catalog".into());
+        assert_ne!(rec.definition.post_rename, catalog::get("vaultwarden").unwrap().post_rename);
+        rec
+    }
+
+    #[test]
+    fn a_foreign_backups_record_is_not_used_and_the_catalog_renders_the_app() {
+        for (tag, install_id) in [("foreign-other", Some("0".repeat(32))), ("foreign-none", None)] {
+            let (paths, file) = setup(&format!("record-{tag}"), &[]);
+            let mut a = app("vaultwarden", "vault-f", false, &[]);
+            a.record = Some(serde_json::to_value(foreign_record()).unwrap());
+            write_backup_from(&file, &[a], None, &[], false, install_id);
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+            let saved = crate::records::load(&paths, "vaultwarden");
+            let _ = std::fs::remove_dir_all(&paths.home);
+            let cat = catalog::get("vaultwarden").unwrap();
+            assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
+            assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose.clone())], "{tag}");
+            assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))), "{tag}");
+            assert!(summary.notes.contains(&"restore_definition_from_catalog"), "{tag}: {:?}", summary.notes);
+        }
+    }
+
+    #[test]
+    fn this_pcs_own_backup_keeps_a_record_that_differs_from_the_catalog() {
+        let (paths, file) = setup("record-own", &[]);
+        let rec = foreign_record();
+        let mut a = app("vaultwarden", "vault-own", false, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        write_own_backup(&paths, &file, &[a]);
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let saved = crate::records::load(&paths, "vaultwarden");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
+        assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)));
+        assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
+    }
+
+    #[test]
+    fn a_foreign_record_equal_to_this_catalog_is_used() {
+        let (paths, file) = setup("record-foreign-equal", &[]);
+        let mut rec = crate::records::from_catalog(catalog::get("vaultwarden").unwrap());
+        // Told apart from a record made from the catalog by its revision.
+        rec.revision = None;
+        let mut a = app("vaultwarden", "vault-eq", false, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        write_backup_from(&file, &[a], None, &[], false, Some("0".repeat(32)));
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let saved = crate::records::load(&paths, "vaultwarden");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)));
+        assert!(!summary.notes.contains(&"restore_definition_from_catalog"), "{:?}", summary.notes);
+    }
+
+    #[test]
+    fn a_replace_over_a_newer_or_unreadable_local_record_is_refused_for_that_app() {
+        for (tag, text, code) in [("newer", r#"{"format":99,"definition":{"port":17150,"health_path":"/h"}}"#, "record_newer"), ("unreadable", "{oops", "record_unreadable")] {
+            let (paths, file) = setup(&format!("replace-local-{tag}"), &[("vaultwarden", "vault-l", false), ("forgejo", "git-l", false)]);
+            write_backup(&file, &[app("vaultwarden", "vault-l", false, &[]), app("forgejo", "git-l", false, &[])], None, &[]);
+            std::fs::create_dir_all(paths.records_dir()).unwrap();
+            std::fs::write(paths.records_dir().join("vaultwarden.json"), text).unwrap();
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], true, false)).unwrap();
+            let left = std::fs::read_to_string(paths.records_dir().join("vaultwarden.json")).unwrap();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
+            assert_eq!(failed, [("vaultwarden", code)], "{tag}");
+            assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"], "{tag}");
+            assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden")), "{tag}: {:?}", target.calls.borrow());
+            assert_eq!(left, text, "{tag}: the local record is left alone");
+        }
+    }
+
+    #[test]
+    fn a_foreign_record_of_an_app_this_catalog_lacks_is_refused() {
+        let (paths, file) = setup("record-foreign-unknown", &[]);
+        let mut rec = foreign_record();
+        rec.definition.id = "gone-app".into();
+        let mut a = app("gone-app", "gone", false, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        write_backup_from(&file, &[a], None, &[], false, Some("0".repeat(32)));
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let r = restore(&paths, &host, &target, &request(&file, &["gone-app"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err().error, "unknown_app");
+        assert!(target.defs.borrow().is_empty());
     }
 
     #[test]
@@ -2008,7 +2160,7 @@ mod tests {
         rec.definition.secrets.push("ONLY_IN_THE_BACKUP".into());
         let mut a = app("vaultwarden", "vault-sec", false, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
-        write_backup(&file, &[a], None, &[]);
+        write_own_backup(&paths, &file, &[a]);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2065,7 +2217,7 @@ mod tests {
     #[test]
     fn an_app_id_that_is_not_a_label_is_damage_even_without_a_record() {
         let bad = app("../x", "x", false, &[]);
-        let err = restore_definition(&bad).unwrap_err();
+        let err = restore_definition(&bad, true).unwrap_err();
         assert!(err.starts_with("backup_damaged"), "{err}");
     }
 
