@@ -57,6 +57,8 @@
     "name_reserved": "Bu ad Konak ana sayfasına ayrılmıştır.",
     "name_in_use": "Bu adı başka bir uygulama kullanıyor.",
     "name_taken_on_lan": "Ağınızdaki başka bir cihaz bu adı kullanıyor.",
+    "record_newer": "Bu uygulama Konak'ın daha yeni bir sürümüyle kurulmuş. Ayarlarını değiştirmek için Konak'ı güncelleyin.",
+    "record_unreadable": "Konak bu uygulamanın kurulum kaydını okuyamıyor. Uygulama çalışmaya devam ediyor; ayrıntılar günlükte.",
     "no_lan_ip": "Bu bilgisayar bir ağa bağlı değil.",
     "busy": "Bu uygulamada başka bir işlem sürüyor. Bittiğinde tekrar deneyin.",
     "unknown_app": "Bu uygulama katalogda yok.",

@@ -446,7 +446,10 @@ async fn app_stats(app: AppHandle) -> Result<Vec<apps::AppStats>, String> {
 
 #[tauri::command]
 fn install_app(app: AppHandle, id: String) -> Result<(), String> {
-    catalog::get(&id).ok_or("unknown_app")?;
+    // A repair of an installed app works from its install record, so the catalog need not have it.
+    if catalog::get(&id).is_none() && !State::load(&app.state::<Konak>().paths).apps.iter().any(|a| a.id == id) {
+        return Err("unknown_app".into());
+    }
     let id2 = id.clone();
     spawn_op(app, id, "install", move |p| apps::install(p, &id2).map(|_| ()))
 }

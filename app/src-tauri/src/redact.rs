@@ -6,6 +6,7 @@
 //! shared link `/share/<key>`.
 
 use crate::paths::Paths;
+use crate::records::{self, Loaded};
 use crate::{catalog, shell};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -52,6 +53,29 @@ pub fn env_values(env: &str, keys: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The names of the secret variables: the catalog's, and those of every install record, so an app
+/// the catalog no longer has stays masked.
+pub fn secret_names(paths: &Paths) -> Vec<String> {
+    let mut names: Vec<String> = catalog::all().iter().flat_map(|m| m.secrets.iter().cloned()).collect();
+    if let Ok(dir) = std::fs::read_dir(paths.records_dir()) {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            match records::load(paths, id) {
+                Ok(Loaded::Known(r)) => names.extend(r.definition.secrets),
+                Ok(Loaded::Newer { serve, .. }) => names.extend(serve.secrets),
+                _ => {}
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 impl Redactor {
     pub fn new(mut secrets: Vec<String>) -> Self {
         // Very short values would mask ordinary words; generated secrets are 64 hex characters.
@@ -64,7 +88,8 @@ impl Redactor {
     /// Loads the secret values of every app installed in the distro (one wsl call). When the distro
     /// cannot be read, only the generic patterns apply.
     pub fn load(paths: &Paths) -> Self {
-        let keys: Vec<&str> = catalog::all().iter().flat_map(|m| m.secrets.iter().map(String::as_str)).collect();
+        let names = secret_names(paths);
+        let keys: Vec<&str> = names.iter().map(String::as_str).collect();
         if keys.is_empty() {
             return Redactor::new(vec![]);
         }
@@ -115,6 +140,20 @@ mod tests {
         assert_eq!(f("cannot write the backup file: password=hunter22"), ("restore_app_failed".into(), Some("cannot write the backup file: password=[redacted]".into())));
         assert_eq!(f("stop of nextcloud failed"), ("restore_app_failed".into(), Some("stop of nextcloud failed".into())));
         assert_eq!(f("immich_server exited"), ("restore_app_failed".into(), Some("immich_server exited".into())));
+    }
+
+    #[test]
+    fn redactor_knows_record_secrets() {
+        let paths = crate::settings::tests::temp_paths("redact-record");
+        let mut rec = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        rec.definition.secrets.push("ONLY_IN_RECORD".into());
+        crate::records::save(&paths, &rec).unwrap();
+        let names = secret_names(&paths);
+        assert!(names.iter().any(|n| n == "ONLY_IN_RECORD"));
+        let keys: Vec<&str> = names.iter().map(String::as_str).collect();
+        let r = Redactor::new(env_values("ONLY_IN_RECORD=abcdef123456
+", &keys));
+        assert_eq!(r.apply("ONLY_IN_RECORD=abcdef123456"), "ONLY_IN_RECORD=[redacted]");
     }
 
     #[test]

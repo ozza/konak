@@ -57,6 +57,8 @@
     "name_reserved": "This name is reserved for Konak's home page.",
     "name_in_use": "Another app already uses this name.",
     "name_taken_on_lan": "Another device on your network already uses this name.",
+    "record_newer": "This app was set up by a newer Konak. Update Konak to change its settings.",
+    "record_unreadable": "Konak cannot read this app's install record. The app keeps running; see the log.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",

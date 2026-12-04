@@ -356,7 +356,7 @@ impl Target for DistroTarget<'_> {
         self.sink(id, &["import", id, &v.name, &v.podman_name])
     }
     fn bring_up(&self, id: &str, name: &str, claimed: bool, up: bool) -> Result<(), String> {
-        apps::render_restored(self.0, id, name, claimed, up)
+        apps::render_restored(self.0, &apps::definition(self.0, id)?, name, claimed, up)
     }
     fn start_old(&self, id: &str) -> Result<(), String> {
         let out = apps::compose(self.0, id, "up -d --remove-orphans");

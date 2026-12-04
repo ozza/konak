@@ -130,7 +130,7 @@ fn status(paths: &Paths, d: &Distro) -> Value {
     } else {
         s.apps
             .iter()
-            .filter_map(|a| catalog::get(&a.id).map(|m| json!({"id": a.id, "name": a.name, "url": apps::url(m, &a.name, ports), "claimed": a.claimed, "status": "distro_not_running"})))
+            .filter_map(|a| apps::serve(paths, &a.id).map(|m| json!({"id": a.id, "name": a.name, "url": ports.url(m.https, &a.name), "claimed": a.claimed, "status": "distro_not_running"})))
             .collect()
     };
     json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "heartbeat": heartbeat_json(paths)})

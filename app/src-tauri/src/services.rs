@@ -16,7 +16,8 @@
 
 use crate::installer::State;
 use crate::paths::Paths;
-use crate::{catalog, shell};
+use crate::records::Serve;
+use crate::shell;
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
@@ -193,20 +194,20 @@ impl Route {
     }
 }
 
-/// Routes for the installed apps that are still in the catalog and claimed. An unclaimed app is
+/// Routes for the claimed installed apps that `serve` knows (their record, else the catalog). An unclaimed app is
 /// reachable only from this PC (`http://127.0.0.1:<port>`) until its admin account exists.
-pub fn routes(state: &State) -> Vec<Route> {
-    routes_checked(state).0
+pub fn routes(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> Vec<Route> {
+    routes_checked(state, serve).0
 }
 
 /// Routes, plus the ids of apps left out because their name is already taken (by an earlier app or
 /// the home page). Caddy rejects a config with two sites of the same name, so one bad entry in
 /// `state.json` must never reach it and take down every route.
-pub fn routes_checked(state: &State) -> (Vec<Route>, Vec<String>) {
+pub fn routes_checked(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> (Vec<Route>, Vec<String>) {
     let mut seen = vec![HOME_NAME.to_string()];
     let (mut routes, mut skipped) = (vec![], vec![]);
     for a in state.apps.iter().filter(|a| a.claimed) {
-        let Some(m) = catalog::get(&a.id) else { continue };
+        let Some(m) = serve(&a.id) else { continue };
         if seen.contains(&a.name) {
             skipped.push(a.id.clone());
             continue;
@@ -644,7 +645,7 @@ impl Supervisor {
         // A state.json that cannot be read keeps the running config rather than dropping every app.
         let state = State::try_load(&self.paths);
         let (routes, skipped) = match &state {
-            Ok(s) => routes_checked(s),
+            Ok(s) => routes_checked(s, &|id| crate::apps::serve(&self.paths, id)),
             Err(_) => match &p.config {
                 Some((_, r, _, _)) => (r.clone(), vec![]),
                 None => (vec![], vec![]),
@@ -744,6 +745,7 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog;
     use std::path::PathBuf;
 
     fn route(name: &str, port: u16, https: bool) -> Route {
@@ -861,12 +863,25 @@ mod tests {
     }
 
     #[test]
+    fn routes_use_serve() {
+        use crate::installer::InstalledApp;
+        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false };
+        let mut s = State::default();
+        s.apps = vec![app("gone-from-catalog", "old"), app("other", "other")];
+        let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![] });
+        let (r, skipped) = routes_checked(&s, &serve);
+        assert!(skipped.is_empty());
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].id.as_str(), r[0].port, r[0].https), ("gone-from-catalog", 17150, true));
+    }
+
+    #[test]
     fn unclaimed_apps_get_no_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false };
         let mut s = State::default();
         s.apps = vec![app("jellyfin", "movies", true), app("forgejo", "git", false)];
-        let r = routes(&s);
+        let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].name, "movies");
     }
@@ -877,7 +892,7 @@ mod tests {
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false };
         let mut s = State::default();
         s.apps = vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")];
-        let (r, skipped) = routes_checked(&s);
+        let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin", "nextcloud"]);
         assert_eq!(skipped, ["immich", "forgejo"]);
         let files = CaddyFiles { storage: Path::new("s"), site: Path::new("w"), ca: None };
