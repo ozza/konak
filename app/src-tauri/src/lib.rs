@@ -1038,8 +1038,9 @@ fn spawn_update_op(
             Ok(()) => ("done", "done", None),
             Err(f) => ("failed", f.step, Some(failure_redactor(p).apply(&f.reason))),
         };
-        let _ = handle.emit("update-progress", UpdateProgress { id: id2.clone(), step: step.into(), state, error });
-        result.map_err(|f| f.reason)
+        let _ = handle.emit("update-progress", UpdateProgress { id: id2.clone(), step: step.into(), state, error: error.clone() });
+        // The same redacted text goes to `app-progress`, the log and the MCP reply.
+        result.map_err(|_| error.unwrap_or_default())
     })
 }
 
