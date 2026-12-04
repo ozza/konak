@@ -136,7 +136,8 @@ pub struct Summary {
     /// this Konak has apps), `restore_ca_invalid` (not a root as Konak makes it), `restore_ca_failed`
     /// (also: this PC still trusts the current root), `restore_settings_kept`,
     /// `restore_definition_from_catalog` (another Konak's backup: its record was not used, the app
-    /// was rendered from this catalog's entry).
+    /// was rendered from this catalog's entry), `restore_record_not_saved` (the app was restored, but
+    /// its install record could not be written).
     pub notes: Vec<&'static str>,
 }
 
@@ -410,6 +411,10 @@ struct Inflight {
     old: Option<InstalledApp>,
     /// `restore` (roll back after a crash) or `commit` (restored and recorded; redo the commit).
     phase: String,
+    /// The install record this turn saves once it is committed, so a crash after the `commit` mark
+    /// still ends with the right record. Absent in marks of the `restore` phase and in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<serde_json::Value>,
 }
 
 fn inflight_file(paths: &Paths) -> PathBuf {
@@ -448,7 +453,17 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
     };
     let id = m.app.clone();
     if m.phase == "commit" {
-        match target.commit(&id) {
+        if let Some(value) = &m.record {
+            match serde_json::from_value::<records::InstallRecord>(value.clone()) {
+                Ok(rec) => match records::save(paths, &rec) {
+                    Ok(()) => log(paths, &format!("restore {id}: the install record of an unfinished restore is saved now")),
+                    Err(e) => log(paths, &format!("restore {id}: the install record of an unfinished restore was not saved: {e}")),
+                },
+                Err(e) => log(paths, &format!("restore {id}: the install record of an unfinished restore is unreadable: {e}")),
+            }
+        }
+        // A new app has no set-aside copy to delete.
+        match if m.had_old { target.commit(&id) } else { Ok(()) } {
             Ok(()) => {
                 log(paths, &format!("restore {id}: an unfinished restore had been recorded; its set-aside copy is deleted now"));
                 unmark(paths);
@@ -1344,7 +1359,7 @@ impl Walk<'_> {
             log(self.ctx.paths, &format!("restore {id}: {from}.local is taken; restoring it as {name}.local"));
         }
         // Recorded before anything changes, so a Konak that ends mid-turn rolls it back at its next start.
-        if let Err(e) = mark(self.ctx.paths, &Inflight { app: id.to_string(), had_old, old: old.clone(), phase: "restore".into() }) {
+        if let Err(e) = mark(self.ctx.paths, &Inflight { app: id.to_string(), had_old, old: old.clone(), phase: "restore".into(), record: None }) {
             self.release_failed(id, &e);
             self.record_failure(id, e);
             return skip;
@@ -1421,32 +1436,32 @@ impl Walk<'_> {
             Ok(()) => {
                 let paths = self.ctx.paths;
                 // The record is written only once the turn can no longer be rolled back, so a crash
-                // never leaves the backup's record next to rolled-back data. A save that fails is
-                // logged: the app runs and falls back to the catalog's entry (or keeps the record
-                // already here).
-                let save_record = |paths: &Paths| {
-                    if let Err(e) = records::save(paths, &t.record) {
-                        log(paths, &format!("restore {id}: the install record was not saved: {e}"));
-                    }
-                };
+                // never leaves the backup's record next to rolled-back data. The mark that says so
+                // carries the record, so a crash from here on still ends with it (`recover`). A save
+                // that fails is logged and noted: the app runs and falls back to the catalog's entry
+                // (or keeps the record already here).
+                let record = serde_json::to_value(&t.record).ok();
+                let mut saved = false;
+                // From here a crash redoes the commit instead of rolling back.
+                match mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }) {
+                    Ok(()) => match records::save(paths, &t.record) {
+                        Ok(()) => saved = true,
+                        Err(e) => log(paths, &format!("restore {id}: the install record was not saved: {e}")),
+                    },
+                    Err(e) => log(paths, &format!("restore {id}: {e}; the install record is not saved")),
+                }
+                if !saved && !self.summary.notes.contains(&"restore_record_not_saved") {
+                    self.summary.notes.push("restore_record_not_saved");
+                }
                 if t.had_old {
-                    // From here a crash redoes the commit instead of rolling back.
-                    match mark(paths, &Inflight { app: id.clone(), had_old: true, old: t.old.clone(), phase: "commit".into() }) {
-                        Ok(()) => save_record(paths),
-                        Err(e) => log(paths, &format!("restore {id}: {e}; the install record is not saved")),
-                    }
                     match self.target.commit(&id) {
                         Ok(()) => unmark(paths),
                         // The marker stays: the next start deletes the set-aside copy.
                         Err(e) => log(paths, &format!("restore {id}: the set-aside copy was not deleted: {e}")),
                     }
                 } else {
+                    // The mark stayed until the record was saved.
                     unmark(paths);
-                    if inflight_file(paths).exists() {
-                        log(paths, &format!("restore {id}: the turn's marker is still there; the install record is not saved"));
-                    } else {
-                        save_record(paths);
-                    }
                 }
                 self.ctx.host.release(&id, &Ok(()));
                 self.ctx.host.apps_changed();
@@ -2296,6 +2311,52 @@ mod tests {
     }
 
     #[test]
+    fn crash_after_commit_mark_writes_record_at_recover() {
+        for had_old in [true, false] {
+            let (paths, _) = setup(&format!("crash-record-{had_old}"), &[("vaultwarden", "vault-cr", false)]);
+            let rec = frozen_record("vaultwarden");
+            let old = had_old.then(|| InstalledApp { id: "vaultwarden".into(), name: "vault-old".into(), installed_unix: 3, claimed: true, stopped: false });
+            mark(&paths, &Inflight { app: "vaultwarden".into(), had_old, old, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+            let target = FakeTarget::default();
+            let recovered = recover(&paths, &target);
+            let loaded = crate::records::load(&paths, "vaultwarden");
+            let marker_left = inflight_file(&paths).exists();
+            let calls = target.calls.borrow().clone();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(recovered.as_deref(), Some("vaultwarden"));
+            assert!(matches!(loaded, Ok(crate::records::Loaded::Known(r)) if r.definition.compose == rec.definition.compose), "had_old={had_old}");
+            assert!(!marker_left, "had_old={had_old}");
+            assert_eq!(calls, if had_old { vec!["commit vaultwarden".to_string()] } else { vec![] }, "had_old={had_old}");
+        }
+    }
+
+    #[test]
+    fn a_restore_marks_the_commit_with_the_record_and_keeps_the_mark_for_a_new_app_until_it_is_saved() {
+        let (paths, file) = setup("record-in-mark", &[]);
+        write_backup(&file, &[app("vaultwarden", "vault-m", false, &[])], None, &[]);
+        let target = FakeTarget { commit_view: Some((inflight_file(&paths), paths.records_dir().join("vaultwarden.json"))), ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let marker_after = inflight_file(&paths).exists();
+        let saved = paths.records_dir().join("vaultwarden.json").is_file();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.restored.len(), 1);
+        assert!(saved && !marker_after);
+    }
+
+    #[test]
+    fn failed_record_save_is_a_summary_note() {
+        let (paths, file) = setup("record-note", &[]);
+        write_backup(&file, &[app("vaultwarden", "vault-rn", false, &[])], None, &[]);
+        let target = FakeTarget { block_record: Some(paths.records_dir().join("vaultwarden.json")), ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let marker_after = inflight_file(&paths).exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        assert!(summary.notes.contains(&"restore_record_not_saved"), "{:?}", summary.notes);
+        assert!(!marker_after);
+    }
+
+    #[test]
     fn a_save_failure_does_not_fail_a_committed_restore() {
         let (paths, file) = setup("record-save-fails", &[]);
         write_backup(&file, &[app("vaultwarden", "vault-sf", false, &[])], None, &[]);
@@ -2564,19 +2625,19 @@ mod tests {
         let (paths, _) = setup("recover", &[("forgejo", "git-restored", true), ("nextcloud", "cloud-restored", false)]);
         let old = InstalledApp { id: "forgejo".into(), name: "git-old".into(), installed_unix: 3, claimed: true, stopped: true };
         // A new app (no old data): its entry, which a crash left behind, is removed again.
-        mark(&paths, &Inflight { app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into() }).unwrap();
+        mark(&paths, &Inflight { app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into(), record: None }).unwrap();
         let t = FakeTarget::default();
         recover(&paths, &t);
         let after_new = State::load(&paths).apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         // A replaced, stopped app: its old entry comes back, it is not started.
-        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "restore".into() }).unwrap();
+        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &t);
         let after_old = State::load(&paths).apps;
-        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "commit".into() }).unwrap();
+        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
         recover(&paths, &t);
         let commit_marker_left = inflight_file(&paths).exists();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
-        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "restore".into() }).unwrap();
+        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &failing);
         let failed_marker_left = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2591,7 +2652,7 @@ mod tests {
     fn a_leftover_turn_is_recovered_before_a_new_restore_and_blocks_it_while_it_stays() {
         let (paths, file) = setup("leftover", &[]);
         write_backup(&file, &[app("forgejo", "git-l", false, &[])], None, &[]);
-        let leftover = Inflight { app: "vaultwarden".into(), had_old: false, old: None, phase: "restore".into() };
+        let leftover = Inflight { app: "vaultwarden".into(), had_old: false, old: None, phase: "restore".into(), record: None };
         mark(&paths, &leftover).unwrap();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
         let blocked = restore(&paths, &FakeHost::default(), &failing, &request(&file, &["forgejo"], false, false));
@@ -2730,7 +2791,7 @@ mod tests {
     fn a_leftover_turn_that_cannot_be_undone_says_which_app_and_why() {
         let (paths, file) = setup("leftover-why", &[]);
         write_backup(&file, &[app("forgejo", "git-w", false, &[])], None, &[]);
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into() }).unwrap();
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
         let host = FakeHost::default();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
         let blocked = restore(&paths, &host, &failing, &request(&file, &["forgejo"], false, false));
