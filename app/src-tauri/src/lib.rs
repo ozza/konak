@@ -1077,6 +1077,16 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 restore::recover(&paths, &restore::DistroTarget(&paths));
             },
         );
+        // Apps installed before install records existed get one from the compose file they run.
+        records::backfill_all(&paths, &|id| {
+            let out = shell::distro_script(&paths.distro, "cat /var/lib/konak/apps/\"$1\"/compose.yml
+", &[id]);
+            if out.ok {
+                Ok(out.text)
+            } else {
+                Err(shell::tail(&out.text, 3))
+            }
+        });
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "done", error: None });

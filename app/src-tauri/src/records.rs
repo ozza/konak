@@ -64,6 +64,51 @@ pub fn from_catalog(m: &Manifest) -> InstallRecord {
     InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone() }
 }
 
+/// The record for an app installed before records existed. A compose file equal to the catalog's
+/// (trailing whitespace aside) is that revision; anything else keeps the installed compose and has
+/// no revision. `None` when the catalog no longer knows the app.
+pub fn backfill(catalog: Option<&Manifest>, installed_compose: &str) -> Option<InstallRecord> {
+    let m = catalog?;
+    if m.compose.trim_end() == installed_compose.trim_end() {
+        return Some(from_catalog(m));
+    }
+    let mut definition = m.clone();
+    definition.compose = installed_compose.to_string();
+    Some(InstallRecord { format: FORMAT, revision: None, definition })
+}
+
+/// Gives every installed app that has no record one, from the compose file it runs. Creates only,
+/// so a record that exists (or appears meanwhile) is never touched; failures leave the app without
+/// a record, and the next start tries again.
+pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String, String>) {
+    let state = match crate::installer::State::try_load(paths) {
+        Ok(s) => s,
+        Err(e) => return crate::log(paths, &format!("record backfill: state unreadable: {e}")),
+    };
+    for app in &state.apps {
+        let id = &app.id;
+        let line = match load(paths, id) {
+            Ok(Loaded::Missing) => match read_compose(id) {
+                Err(e) => format!("read failed: {e}"),
+                Ok(compose) => match backfill(crate::catalog::get(id), &compose) {
+                    None => "not in catalog".to_string(),
+                    Some(rec) => match save_new(paths, &rec) {
+                        Ok(true) => match rec.revision {
+                            Some(n) => format!("record written revision {n}"),
+                            None => "record written unknown".to_string(),
+                        },
+                        Ok(false) => "kept existing".to_string(),
+                        Err(e) => format!("read failed: save: {e}"),
+                    },
+                },
+            },
+            Ok(_) => "kept existing".to_string(),
+            Err(_) => "kept existing (unreadable)".to_string(),
+        };
+        crate::log(paths, &format!("record backfill {id}: {line}"));
+    }
+}
+
 pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
     let path = file(paths, id)?;
     let bytes = match std::fs::read(&path) {
@@ -261,5 +306,73 @@ mod tests {
         remove(&paths, &id()).unwrap();
         assert!(!path(&paths).exists() && !prev_file(&path(&paths)).exists());
         remove(&paths, &id()).unwrap();
+    }
+
+    fn installed(paths: &Paths, ids: &[&str]) {
+        let apps: Vec<crate::installer::InstalledApp> = ids
+            .iter()
+            .map(|i| serde_json::from_value(serde_json::json!({"id": i, "name": i, "installed_unix": 1})).unwrap())
+            .collect();
+        let mut st = crate::installer::State::default();
+        st.done = true;
+        st.apps = apps;
+        st.save(paths);
+    }
+
+    #[test]
+    fn backfill_equal_compose_is_revision_1() {
+        let m = &crate::catalog::all()[0];
+        let r = backfill(Some(m), &format!("{}
+
+", m.compose)).unwrap();
+        assert_eq!(r, from_catalog(m));
+    }
+
+    #[test]
+    fn backfill_changed_compose_is_unknown_and_keeps_installed_compose() {
+        let m = &crate::catalog::all()[0];
+        let r = backfill(Some(m), "services: {}
+").unwrap();
+        assert_eq!(r.revision, None);
+        assert_eq!(r.definition.compose, "services: {}
+");
+        let mut expected = m.clone();
+        expected.compose = "services: {}
+".into();
+        assert_eq!(r.definition, expected);
+    }
+
+    #[test]
+    fn backfill_unknown_app_is_none() {
+        assert_eq!(backfill(None, "x"), None);
+    }
+
+    #[test]
+    fn backfill_all_writes_missing_records_and_skips_existing() {
+        let paths = temp_paths("rec-backfill-skip");
+        let id = id();
+        installed(&paths, &[&id]);
+        save(&paths, &rec(9)).unwrap();
+        backfill_all(&paths, &|_| Ok("other".into()));
+        assert_eq!(load(&paths, &id), Ok(Loaded::Known(rec(9))));
+    }
+
+    #[test]
+    fn backfill_all_writes_a_record_for_a_missing_one() {
+        let paths = temp_paths("rec-backfill-write");
+        let id = id();
+        installed(&paths, &[&id]);
+        let compose = crate::catalog::all()[0].compose.clone();
+        backfill_all(&paths, &|_| Ok(compose.clone()));
+        assert_eq!(load(&paths, &id), Ok(Loaded::Known(from_catalog(&crate::catalog::all()[0]))));
+    }
+
+    #[test]
+    fn backfill_all_leaves_app_missing_when_read_fails() {
+        let paths = temp_paths("rec-backfill-fail");
+        let id = id();
+        installed(&paths, &[&id]);
+        backfill_all(&paths, &|_| Err("distro down".into()));
+        assert_eq!(load(&paths, &id), Ok(Loaded::Missing));
     }
 }
