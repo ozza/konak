@@ -604,7 +604,10 @@ pub fn undo(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, guard: &
     undo_with(paths, host, t, guard, id, now(), &|copy| open_copy(paths, id, copy))
 }
 
-fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: &Guard, id: &str, now: u64, open: &dyn Fn(&Path) -> Result<(InstallRecord, u64), String>) -> Result<(), Failed> {
+/// Reads a copy: its install record for the app and the size of the app's data (`open_copy`).
+type OpenCopy<'a> = dyn Fn(&Path) -> Result<(InstallRecord, u64), String> + 'a;
+
+fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: &Guard, id: &str, now: u64, open: &OpenCopy) -> Result<(), Failed> {
     let _marker = crate::backup::RunMarker::new(paths, "update");
     if inflight_file(paths).is_file() {
         recover_with(paths, host, t, &|i, rev| crate::catalog::definition(i, rev).cloned());
@@ -1583,7 +1586,7 @@ mod tests {
         records::from_catalog(&chain()[0])
     }
 
-    fn undo_go(paths: &Paths, t: &Fake, now: u64, open: &dyn Fn(&Path) -> Result<(InstallRecord, u64), String>) -> Result<(), Failed> {
+    fn undo_go(paths: &Paths, t: &Fake, now: u64, open: &OpenCopy) -> Result<(), Failed> {
         let guard = crate::backup::tests::test_guard();
         undo_with(paths, &Quiet, t, &guard, ID, now, open)
     }
