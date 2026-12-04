@@ -1079,10 +1079,9 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         );
         // Apps installed before install records existed get one from the compose file they run.
         records::backfill_all(&paths, &|id| {
-            let out = shell::distro_script(&paths.distro, "cat /var/lib/konak/apps/\"$1\"/compose.yml
-", &[id]);
+            let out = shell::distro_script(&paths.distro, records::READ_COMPOSE_SH, &[id]);
             if out.ok {
-                Ok(out.text)
+                records::decode_marked(&out.text)
             } else {
                 Err(shell::tail(&out.text, 3))
             }

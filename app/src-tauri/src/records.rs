@@ -64,6 +64,34 @@ pub fn from_catalog(m: &Manifest) -> InstallRecord {
     InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone() }
 }
 
+pub const COMPOSE_BEGIN: &str = "KONAK-COMPOSE-BEGIN";
+pub const COMPOSE_END: &str = "KONAK-COMPOSE-END";
+
+/// Script that prints an app's compose file base64-encoded between two marker lines, so stray
+/// output (wsl.exe or shell warnings) around it cannot end up in a record.
+pub const READ_COMPOSE_SH: &str = "echo KONAK-COMPOSE-BEGIN
+base64 -w0 /var/lib/konak/apps/\"$1\"/compose.yml
+echo
+echo KONAK-COMPOSE-END
+";
+
+/// The compose text between the markers; an error when the markers, the base64 or the UTF-8 are bad.
+pub fn decode_marked(text: &str) -> Result<String, String> {
+    use base64::Engine;
+    let mut lines = text.lines().map(str::trim);
+    lines.find(|l| *l == COMPOSE_BEGIN).ok_or("compose start marker missing")?;
+    let mut body = String::new();
+    loop {
+        match lines.next() {
+            Some(l) if l == COMPOSE_END => break,
+            Some(l) => body.push_str(l),
+            None => return Err("compose end marker missing".into()),
+        }
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body).map_err(|e| format!("compose not base64: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| "compose not UTF-8".to_string())
+}
+
 /// The record for an app installed before records existed. A compose file equal to the catalog's
 /// (trailing whitespace aside) is that revision; anything else keeps the installed compose and has
 /// no revision. `None` when the catalog no longer knows the app.
@@ -90,6 +118,7 @@ pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String,
         let line = match load(paths, id) {
             Ok(Loaded::Missing) => match read_compose(id) {
                 Err(e) => format!("read failed: {e}"),
+                Ok(compose) if compose.trim().is_empty() => "read failed: empty compose".to_string(),
                 Ok(compose) => match backfill(crate::catalog::get(id), &compose) {
                     None => "not in catalog".to_string(),
                     Some(rec) => match save_new(paths, &rec) {
@@ -98,7 +127,7 @@ pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String,
                             None => "record written unknown".to_string(),
                         },
                         Ok(false) => "kept existing".to_string(),
-                        Err(e) => format!("read failed: save: {e}"),
+                        Err(e) => format!("save failed: {e}"),
                     },
                 },
             },
@@ -348,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn backfill_all_writes_missing_records_and_skips_existing() {
+    fn backfill_all_skips_apps_with_a_record() {
         let paths = temp_paths("rec-backfill-skip");
         let id = id();
         installed(&paths, &[&id]);
@@ -373,6 +402,63 @@ mod tests {
         let id = id();
         installed(&paths, &[&id]);
         backfill_all(&paths, &|_| Err("distro down".into()));
+        assert_eq!(load(&paths, &id), Ok(Loaded::Missing));
+    }
+
+    fn marked(body: &str) -> String {
+        use base64::Engine;
+        format!("{COMPOSE_BEGIN}
+{}
+{COMPOSE_END}
+", base64::engine::general_purpose::STANDARD.encode(body))
+    }
+
+    #[test]
+    fn marked_compose_decodes_clean_output() {
+        assert_eq!(decode_marked(&marked("services: {}
+")), Ok("services: {}
+".to_string()));
+    }
+
+    #[test]
+    fn marked_compose_ignores_stray_lines_around_the_markers() {
+        let text = format!("wsl: warning
+{}some stderr
+", marked("a: 1
+"));
+        assert_eq!(decode_marked(&text), Ok("a: 1
+".to_string()));
+    }
+
+    #[test]
+    fn marked_compose_without_end_marker_is_an_error() {
+        let text = marked("a: 1
+").replace(COMPOSE_END, "");
+        assert!(decode_marked(&text).is_err());
+        assert!(decode_marked("no markers at all").is_err());
+    }
+
+    #[test]
+    fn marked_compose_with_bad_base64_or_utf8_is_an_error() {
+        assert!(decode_marked(&format!("{COMPOSE_BEGIN}
+!!!
+{COMPOSE_END}
+")).is_err());
+        use base64::Engine;
+        let bad = base64::engine::general_purpose::STANDARD.encode([0xffu8, 0xfe]);
+        assert!(decode_marked(&format!("{COMPOSE_BEGIN}
+{bad}
+{COMPOSE_END}
+")).is_err());
+    }
+
+    #[test]
+    fn backfill_all_leaves_app_missing_when_compose_is_empty() {
+        let paths = temp_paths("rec-backfill-empty");
+        let id = id();
+        installed(&paths, &[&id]);
+        backfill_all(&paths, &|_| Ok("  
+".into()));
         assert_eq!(load(&paths, &id), Ok(Loaded::Missing));
     }
 }
