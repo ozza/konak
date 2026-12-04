@@ -802,7 +802,7 @@ fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = paths.home.join(format!("install-key.new{}-{n}", std::process::id()));
-    let linked = settings::write_atomic(&tmp, &blob).and_then(|()| std::fs::hard_link(&tmp, &file));
+    let linked = settings::write_atomic(&tmp, &blob).and_then(|()| settings::link_new(&tmp, &file));
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => Some(key),
@@ -1580,6 +1580,29 @@ fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppS
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Makers racing for the first install key all end with the one key stored: the losers of
+    /// the create-new link read the winner's, never replace it.
+    #[test]
+    fn racing_makers_of_the_install_key_get_one_key() {
+        let paths = crate::settings::tests::temp_paths("install-key-race");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let keys: Vec<[u8; 32]> = std::thread::scope(|s| {
+            let makers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        *install_key(&paths, true).expect("a key").expose_secret()
+                    })
+                })
+                .collect();
+            makers.into_iter().map(|m| m.join().unwrap()).collect()
+        });
+        let stored = install_key(&paths, false).map(|k| *k.expose_secret());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(keys.iter().all(|k| Some(*k) == stored), "every maker got the stored key");
+    }
     use time::macros::datetime;
 
     /// Apps without a distro: `sizes` as given, and every folder and volume stream is `data`.

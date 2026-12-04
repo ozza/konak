@@ -900,6 +900,9 @@ mod tests {
         };
         let r = plan.request("jellyfin");
         assert_eq!(r, crate::update::UpdateRequest { id: "jellyfin".into(), to: 3, accepted_breaking: vec![3], expected_from: Some(1) });
+        // A breaking step shown but not accepted is never passed on as accepted (the engine then refuses).
+        let unticked = UpdatePlan { accepted_breaking: vec![2], ..plan.clone() };
+        assert_eq!(unticked.request("jellyfin").accepted_breaking, Vec::<u32>::new());
         let unknown = UpdatePlan { from: None, ..plan };
         assert_eq!(unknown.request("jellyfin").expected_from, None);
     }

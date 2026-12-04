@@ -220,7 +220,7 @@ fn update_key(paths: &Paths, create: bool) -> Result<Option<SecretString>, Strin
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = paths.home.join(format!("update-key.new{}-{n}", std::process::id()));
-    let linked = settings::write_atomic(&tmp, &blob).and_then(|()| std::fs::hard_link(&tmp, update_key_file(paths)));
+    let linked = settings::write_atomic(&tmp, &blob).and_then(|()| settings::link_new(&tmp, &update_key_file(paths)));
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(Some(key)),
@@ -1028,11 +1028,13 @@ mod tests {
         refuse_restore: Option<&'static str>,
         /// What `free_distro` answers once an image was pulled.
         after_pull_distro: Option<u64>,
+        /// `resume_route` first records the phase the operation record in this home holds (`phase <p>`).
+        watch_phase: Option<Paths>,
     }
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_windows: 100 << 30, free_distro: 100 << 30, app_bytes: 1 << 30, nest: None, spoil_record: None, images_missing: false, refuse_restore: None, after_pull_distro: None }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_windows: 100 << 30, free_distro: 100 << 30, app_bytes: 1 << 30, nest: None, spoil_record: None, images_missing: false, refuse_restore: None, after_pull_distro: None, watch_phase: None }
         }
         fn failing(what: &[&str]) -> Self {
             Fake { fail: what.iter().map(|s| s.to_string()).collect(), ..Fake::new() }
@@ -1055,6 +1057,10 @@ mod tests {
             let _ = self.call(format!("pause {id}"));
         }
         fn resume_route(&self, id: &str) {
+            if let Some(p) = &self.watch_phase {
+                let phase = std::fs::read(inflight_file(p)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).map_or("none".to_string(), |m| m.phase);
+                self.calls.borrow_mut().push(format!("phase {phase}"));
+            }
             let _ = self.call(format!("resume {id}"));
         }
         fn stop(&self, _id: &str) -> Result<(), String> {
@@ -1178,6 +1184,18 @@ mod tests {
         assert!(o.copy.file_name().unwrap().to_string_lossy().starts_with("jellyfin-") && o.copy.to_string_lossy().ends_with(".konakbackup"));
         assert_eq!(rev, Some(3), "the last step's record is saved");
         assert!(!inflight, "the operation record is gone");
+    }
+
+    /// The run marks its commit before the record is saved, so a crash between them is finished at
+    /// the next start, never rolled back over a saved record.
+    #[test]
+    fn the_run_marks_its_commit_before_the_route_resumes() {
+        let paths = konak("commit-mark");
+        let t = Fake { watch_phase: Some(paths.clone()), ..Fake::new() };
+        let r = go(&paths, &t, &req(3, &[3]));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(t.calls().iter().rev().take(2).cloned().collect::<Vec<_>>(), s(&["resume jellyfin", "phase commit"]));
     }
 
     #[test]
@@ -1505,6 +1523,28 @@ mod tests {
         assert_eq!(c.expose_secret(), a.expose_secret(), "never the backup password, so changing it cannot break Undo");
     }
 
+    /// Makers racing for the first update key all end with the one key stored (create-new).
+    #[test]
+    fn racing_makers_of_the_update_key_get_one_key() {
+        let paths = crate::settings::tests::temp_paths("update-key-race");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let keys: Vec<String> = std::thread::scope(|s| {
+            let makers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        copy_passphrase(&paths).unwrap().expose_secret().to_string()
+                    })
+                })
+                .collect();
+            makers.into_iter().map(|m| m.join().unwrap()).collect()
+        });
+        let stored = copy_passphrase(&paths).unwrap().expose_secret().to_string();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(keys.iter().all(|k| *k == stored), "every maker got the stored key");
+    }
+
     fn mark_phase(paths: &Paths, phase: &str, copy: bool) {
         let copy = copy.then(|| {
             std::fs::create_dir_all(copies_dir(paths)).unwrap();
@@ -1515,6 +1555,46 @@ mod tests {
         let old = serde_json::to_value(records::from_catalog(&chain()[0])).unwrap();
         let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: phase.into(), copy, old_record: old };
         settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+
+    /// A record at its commit is not offline (every step passed); before it, an update with a copy,
+    /// one without, and an Undo each tell their own cause.
+    #[test]
+    fn inflight_offline_tells_each_phase() {
+        let paths = konak("offline-phases");
+        let mut got = vec![];
+        for (phase, copy) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false)] {
+            mark_phase(&paths, phase, copy);
+            got.push(inflight_offline(&paths));
+        }
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let off = |c| Some((ID.to_string(), c));
+        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoCopy), off(Offline::Undo), off(Offline::Undo)]);
+    }
+
+    /// At start, a commit whose record cannot be saved keeps its operation record (the next start
+    /// saves it) and opens the route (every step passed); once the save works it is finished.
+    #[test]
+    fn a_commit_whose_record_save_fails_at_start_is_retried() {
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let paths = konak("commit-retry");
+        mark_phase(&paths, "commit", true);
+        let file = records::path(&paths, ID).unwrap();
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, br#"{"format":99,"definition":{"port":17150,"health_path":"/"}}"#).unwrap();
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &def_of);
+        let kept = inflight_file(&paths).exists();
+        std::fs::write(&file, &good).unwrap();
+        let t2 = Fake::new();
+        recover_with(&paths, &Quiet, &t2, &def_of);
+        let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(kept, "a failed save is tried again at the next start");
+        assert_eq!(t.calls(), s(&["resume jellyfin"]));
+        assert!(!left);
+        assert_eq!(rev, Some(3));
     }
 
     #[test]

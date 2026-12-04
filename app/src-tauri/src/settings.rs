@@ -293,6 +293,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Gives the written file `tmp` the name `path` only when no file has it (a hard link: it fails
+/// with `AlreadyExists` instead of replacing one). What makes a key with create-new semantics.
+pub(crate) fn link_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
 // ---- Backup password ---------------------------------------------------------------------------
 
 pub const MIN_PASSWORD_CHARS: usize = 12;
@@ -409,6 +415,24 @@ pub mod dpapi {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A key file that exists is never replaced, whatever the new one holds.
+    #[test]
+    fn link_new_never_replaces_a_file() {
+        let paths = temp_paths("link-new");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let (tmp, file) = (paths.home.join("key.new"), paths.home.join("key"));
+        std::fs::write(&file, b"first").unwrap();
+        std::fs::write(&tmp, b"second").unwrap();
+        let r = super::link_new(&tmp, &file);
+        let left = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        let fresh = super::link_new(&file, &tmp).is_ok() && std::fs::read(&tmp).unwrap() == b"first";
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(left, b"first");
+        assert!(fresh, "a free name is linked");
+    }
+
     use super::*;
 
     #[test]

@@ -47,7 +47,12 @@ pub fn path(installed: Option<u32>, defs: &[&Manifest]) -> Pending {
     }
     let start = at;
     let mut steps = vec![];
-    while at < newest.revision {
+    // Every hop moves up, so there is at most one per definition: the bound keeps a hop that does
+    // not move (a broken edge rule) from looping for ever.
+    for _ in 0..defs.len() {
+        if at >= newest.revision {
+            break;
+        }
         let hop = defs
             .iter()
             .filter(|d| d.revision > at && d.from.is_some_and(|f| f <= at))
@@ -55,11 +60,12 @@ pub fn path(installed: Option<u32>, defs: &[&Manifest]) -> Pending {
         let Some(d) = hop else {
             return Pending::NoPath { installed: start };
         };
+        debug_assert!(d.revision > at, "a hop from {at} must move up, not to {}", d.revision);
         steps.push(Step { from: Some(at), to: d.revision, breaking: d.breaking, security: d.security });
         at = d.revision;
     }
-    if steps.is_empty() {
-        // Installed revision above the newest definition.
+    if steps.is_empty() || at < newest.revision {
+        // Installed revision above the newest definition, or the hops ran out below it.
         return Pending::NoPath { installed: start };
     }
     Pending::Steps { steps }
@@ -205,6 +211,15 @@ mod tests {
     fn up_to_date() {
         let defs = [def(1, None, false, false), def(2, Some(1), false, false)];
         assert_eq!(run(Some(2), &defs), Pending::UpToDate);
+    }
+
+    /// A definition that is an edge from its own revision (`from` at or below it) is never a hop:
+    /// the walk stops with no path instead of standing still.
+    #[test]
+    fn a_dead_end_after_a_step_is_no_path_and_never_loops() {
+        let defs = [def(1, None, false, false), def(2, Some(1), false, false), def(3, Some(3), false, false)];
+        assert_eq!(run(Some(1), &defs), Pending::NoPath { installed: 1 });
+        assert_eq!(run(Some(2), &defs), Pending::NoPath { installed: 2 });
     }
 
     #[test]
