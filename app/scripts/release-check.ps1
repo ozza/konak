@@ -7,8 +7,8 @@ Exit code 1 on a missing digest or a version mismatch. Makes network calls to pu
 (Docker Hub, GHCR, Codeberg) with anonymous tokens; touches no distro.
 The definitions come from the Rust side (the ignored test `print_catalog_images`), so the catalog and this
 script cannot drift.
-It checks ALL embedded definitions; an old definition removed from every update path should be deleted
-from the catalog, not skipped here.
+It checks ALL embedded definitions, old ones included: published definitions stay in the catalog (an
+install on an old revision still needs its update path, and revisions.lock never drops a line).
 #>
 $ErrorActionPreference = 'Stop'
 $crate = Join-Path $PSScriptRoot '..\src-tauri'
