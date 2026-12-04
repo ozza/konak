@@ -111,7 +111,8 @@
     "backup_cancelled": "The backup was cancelled. No file was kept.",
     "backup_not_running": "No backup is running.",
     "restore_app_data_left": "Data from an earlier copy of this app is still on this PC. To restore over it, tick the box above that names it and start the restore again; that data is then deleted.",
-    "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it."
+    "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it.",
+    "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app."
   },
   "tray": {
     "open": "Open Konak",

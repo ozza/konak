@@ -934,9 +934,20 @@ fn write_error(e: std::io::Error) -> String {
     }
 }
 
-/// The apps a run includes: installed, in the catalog, and selected (none selected = all).
-fn included<'a>(state: &'a State, selected: &[String]) -> Vec<&'a InstalledApp> {
-    state.apps.iter().filter(|a| crate::catalog::get(&a.id).is_some() && (selected.is_empty() || selected.contains(&a.id))).collect()
+/// The apps a run includes: installed, known to Konak (a record or a catalog entry), and selected
+/// (none selected = all).
+fn included<'a>(paths: &Paths, state: &'a State, selected: &[String]) -> Vec<&'a InstalledApp> {
+    state.apps.iter().filter(|a| crate::apps::serve(paths, &a.id).is_some() && (selected.is_empty() || selected.contains(&a.id))).collect()
+}
+
+/// The app's record for the manifest, and the definition its images come from: the record when it
+/// is readable and of this Konak's format, else the catalog's entry (no record in the file).
+fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>) {
+    use crate::records::Loaded;
+    match crate::records::load(paths, id) {
+        Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(&r.definition.compose)),
+        _ => (None, crate::catalog::get(id).map(|m| fmt::compose_images(&m.compose)).unwrap_or_default()),
+    }
 }
 
 /// The quick checks `backup_now` answers at once.
@@ -1072,7 +1083,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     let dir = PathBuf::from(&loc);
     remove_stale_partials(paths, &dir);
 
-    let selected = included(&state, &s.backup.include.apps);
+    let selected = included(paths, &state, &s.backup.include.apps);
     *ids_out = selected.iter().map(|a| a.id.clone()).collect();
     let id_refs: Vec<&str> = ids_out.iter().map(String::as_str).collect();
     let sizes = if id_refs.is_empty() { vec![] } else { apps.sizes(&id_refs).map_err(|e| fail("prepare", e))? };
@@ -1108,14 +1119,18 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
         apps: selected
             .iter()
             .zip(&sizes)
-            .map(|(a, z)| AppManifest {
-                id: a.id.clone(),
-                name: a.name.clone(),
-                claimed: a.claimed,
-                stopped: a.stopped,
-                size_bytes: app_bytes(z),
-                volumes: z.volumes.iter().map(|v| VolumeManifest { name: v.name.clone(), podman_name: v.podman_name.clone() }).collect(),
-                images: crate::catalog::get(&a.id).map(|m| fmt::compose_images(&m.compose)).unwrap_or_default(),
+            .map(|(a, z)| {
+                let (record, images) = record_of(paths, &a.id);
+                AppManifest {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    claimed: a.claimed,
+                    stopped: a.stopped,
+                    size_bytes: app_bytes(z),
+                    volumes: z.volumes.iter().map(|v| VolumeManifest { name: v.name.clone(), podman_name: v.podman_name.clone() }).collect(),
+                    images,
+                    record,
+                }
             })
             .collect(),
         photos_bytes: photos,
@@ -1732,7 +1747,7 @@ pub(crate) mod tests {
         // install), one it does not.
         let mut other = m.clone();
         other.created_unix = 5;
-        other.apps = vec![AppManifest { id: "forgejo".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![] }];
+        other.apps = vec![AppManifest { id: "forgejo".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![], record: None }];
         for (name, password) in [("konak-20250101-000000.konakbackup", "a long enough secret"), ("konak-20240101-000000.konakbackup", "another password!")] {
             let w = std::io::BufWriter::new(std::fs::File::create(out.join(name)).unwrap());
             let (mut f, _) = Writer::new(w, &SecretString::from(password.to_string()), &other, 10).unwrap().finish(5).unwrap();
@@ -2081,5 +2096,44 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(a, b);
         assert!(a.len() == 32 && a.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn backup_includes_record() {
+        let (paths, out) = konak_with_apps("run-record", &["jellyfin"]);
+        let mut rec = crate::records::from_catalog(crate::catalog::get("jellyfin").unwrap());
+        rec.definition.compose = "services:
+  web:
+    image: example.test/frozen:7
+".into();
+        crate::records::save(&paths, &rec).unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("jellyfin", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false);
+        drop(guard);
+        let manifest = fmt::open(&r.unwrap(), &SecretString::from(PW.to_string())).unwrap().manifest;
+        cleanup(&paths, &out);
+        let am = &manifest.apps[0];
+        let record = am.record.as_ref().expect("the manifest carries the record");
+        assert_eq!(record["format"], 1);
+        assert_eq!(serde_json::from_value::<crate::records::InstallRecord>(record.clone()).unwrap(), rec);
+        assert_eq!(am.images, ["example.test/frozen:7"], "images come from the record's compose");
+    }
+
+    #[test]
+    fn backup_keeps_an_app_the_catalog_lacks() {
+        let paths = crate::settings::tests::temp_paths("included-record-only");
+        let mut rec = crate::records::from_catalog(crate::catalog::get("jellyfin").unwrap());
+        rec.definition.id = "ghost".into();
+        crate::records::save(&paths, &rec).unwrap();
+        let mut st = State::default();
+        st.apps = ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false }).collect();
+        let ids: Vec<&str> = included(&paths, &st, &[]).iter().map(|a| a.id.as_str()).collect();
+        let only: Vec<&str> = included(&paths, &st, &["ghost".to_string()]).iter().map(|a| a.id.as_str()).collect();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(ids, ["ghost", "jellyfin"], "an app with neither record nor catalog entry is left out");
+        assert_eq!(only, ["ghost"]);
     }
 }
