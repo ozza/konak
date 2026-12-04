@@ -16,6 +16,7 @@ pub mod services;
 pub mod settings;
 pub mod shell;
 pub mod uninstall;
+pub mod updates;
 
 use installer::{Flow, Preflight, State, STEPS};
 use paths::Paths;
