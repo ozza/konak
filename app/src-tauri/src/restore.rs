@@ -1524,7 +1524,7 @@ fn image_major(image: &str) -> (&str, Option<u64>) {
 /// The backup's image versions against the catalog's, per repository both have. A backup made
 /// before the manifest recorded images has none and passes.
 fn image_versions(cm: &catalog::Manifest, am: &AppManifest) -> ImageVersions {
-    let ours = fmt::compose_images(cm.compose);
+    let ours = fmt::compose_images(&cm.compose);
     let mut out = ImageVersions::default();
     for theirs in &am.images {
         let (repo, Some(was)) = image_major(theirs) else { continue };
@@ -2332,7 +2332,7 @@ mod tests {
         assert_eq!(image_major("ghcr.io/immich-app/postgres:14-vectorchord0.4.3@sha256:bc"), ("ghcr.io/immich-app/postgres", Some(14)));
         assert_eq!(image_major("docker.io/jellyfin/jellyfin@sha256:7d"), ("docker.io/jellyfin/jellyfin", None));
         assert_eq!(image_major("localhost:5000/x:2"), ("localhost:5000/x", Some(2)));
-        let ours = fmt::compose_images(catalog::get("nextcloud").unwrap().compose);
+        let ours = fmt::compose_images(&catalog::get("nextcloud").unwrap().compose);
         assert!(ours.iter().any(|i| i.starts_with("docker.io/library/postgres:18.")), "{ours:?}");
     }
 

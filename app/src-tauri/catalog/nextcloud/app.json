@@ -1,6 +1,7 @@
 {
   "id": "nextcloud",
   "default_name": "nextcloud",
+  "revision": 1,
   "port": 17103,
   "https": false,
   "health_path": "/status.php",

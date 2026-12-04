@@ -1,6 +1,7 @@
 {
   "id": "vaultwarden",
   "default_name": "vaultwarden",
+  "revision": 1,
   "port": 17104,
   "https": true,
   "claim_at_install": true,

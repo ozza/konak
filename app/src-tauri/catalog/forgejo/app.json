@@ -1,6 +1,7 @@
 {
   "id": "forgejo",
   "default_name": "forgejo",
+  "revision": 1,
   "port": 17105,
   "https": false,
   "health_path": "/api/healthz",

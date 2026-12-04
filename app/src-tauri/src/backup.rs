@@ -1115,7 +1115,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
                 stopped: a.stopped,
                 size_bytes: app_bytes(z),
                 volumes: z.volumes.iter().map(|v| VolumeManifest { name: v.name.clone(), podman_name: v.podman_name.clone() }).collect(),
-                images: crate::catalog::get(&a.id).map(|m| fmt::compose_images(m.compose)).unwrap_or_default(),
+                images: crate::catalog::get(&a.id).map(|m| fmt::compose_images(&m.compose)).unwrap_or_default(),
             })
             .collect(),
         photos_bytes: photos,

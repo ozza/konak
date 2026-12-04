@@ -26,11 +26,13 @@ pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 /// Windows folders an app may mount. Keys are what manifests write in `mounts`.
 pub const MOUNT_KINDS: [&str; 2] = ["media", "photos"];
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
     pub default_name: String,
+    /// Bumped whenever this definition changes in a way an installed app must be able to tell.
+    pub revision: u32,
     pub port: u16,
     #[serde(default)]
     pub https: bool,
@@ -57,8 +59,9 @@ pub struct Manifest {
     /// Bash run in the app directory (with `.env` loaded) after a rename has recreated the containers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_rename: Option<String>,
-    #[serde(skip)]
-    pub compose: &'static str,
+    /// Comes from `compose.yml`, never from `app.json`; serialized so an install record can keep it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub compose: String,
 }
 
 /// `.local` name rule, also used for app ids: a DNS label in lower case.
@@ -73,10 +76,13 @@ fn valid_env_name(s: &str) -> bool {
     !b.is_empty() && b[0].is_ascii_uppercase() && b.iter().all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
-pub fn parse(id: &str, json: &str, compose: &'static str) -> Result<Manifest, String> {
+pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
     let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
-    m.compose = compose;
     let err = |msg: &str| Err(format!("{id}: {msg}"));
+    if !m.compose.is_empty() {
+        return err("compose comes from compose.yml, not app.json");
+    }
+    m.compose = compose.to_string();
     if m.id != id || !valid_label(&m.id) {
         return err("id must match its folder and be a DNS label");
     }
@@ -173,7 +179,7 @@ impl Manifest {
 mod tests {
     use super::*;
 
-    const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"health_path":"/","min_ram_mb":256,
+    const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,
         "secrets":["DB_PASSWORD"],"mounts":{"MEDIA_DIR":"media"},"env":{"URL":"${KONAK_URL}"}}"#;
     const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:abc\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
 
@@ -182,6 +188,30 @@ mod tests {
         let skipping: Vec<&str> = all().iter().filter(|m| m.claim_at_install).map(|m| m.id.as_str()).collect();
         // Nextcloud, Forgejo, Jellyfin and Immich give the first visitor the admin account.
         assert_eq!(skipping, ["vaultwarden"]);
+    }
+
+    #[test]
+    fn every_app_has_a_revision() {
+        for m in all() {
+            assert!(m.revision >= 1, "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn app_json_may_not_carry_compose() {
+        let json = GOOD.replace(r#""min_ram_mb""#, r#""compose":"services: {}","min_ram_mb""#);
+        let e = parse("demo", &json, COMPOSE).unwrap_err();
+        assert!(e.contains("compose comes from compose.yml"), "{e}");
+    }
+
+    #[test]
+    fn manifest_round_trips_with_compose() {
+        for m in all() {
+            let back: Manifest = serde_json::from_str(&serde_json::to_string(m).unwrap()).unwrap();
+            assert_eq!(&back, m);
+            assert_eq!(back.compose, get(&m.id).unwrap().compose);
+            assert!(!back.compose.is_empty());
+        }
     }
 
     #[test]
