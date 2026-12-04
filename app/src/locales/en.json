@@ -126,7 +126,8 @@
     "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
     "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "update_up_to_date": "This app is already up to date.",
-    "undo_unavailable": "This update can no longer be undone: its copy has expired or is missing, or the earlier version is no longer on this PC."
+    "undo_unavailable": "This update can no longer be undone: its copy has expired or is missing, or the earlier version is no longer on this PC.",
+    "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."
   },
   "tray": {
     "open": "Open Konak",
@@ -502,11 +503,13 @@
       "update": {
         "unknown": "unknown",
         "step": "Revision {from} → {to}",
-        "breaking": "Breaking change: the app may work differently afterwards. Approving accepts it.",
+        "breaking": "Breaking change: the app may work differently afterwards.",
         "security": "Security fix",
         "downtime": "The app may be unavailable for up to {minutes} min.",
         "disk": "Needs about {size} of free disk space.",
-        "disk_unknown": "The disk space it needs could not be measured now."
+        "disk_unknown": "The disk space it needs could not be measured now.",
+        "accept": "I accept this breaking change",
+        "tick_all": "Tick every breaking change to approve."
       },
       "check": "Approve only if you asked an AI agent for this.",
       "countdown": "Denied automatically in {time}.",

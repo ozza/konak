@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
+// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=update shows the step list). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppInfo, Manifest, Op } from "$lib/panel/api";
@@ -178,7 +178,21 @@ export function installMock() {
         case "mcp_pending": {
           const op = q.get("mcp");
           if (!op) return null;
-          return { id: "req-1", requester: "claude.exe", op, app: "jellyfin", name: op === "rename" ? "films" : null, delete_data: q.has("delete"), expires_unix: Date.now() / 1000 + 300 };
+          // ?mcp=update: one security step, then one breaking step; the disk need could not be measured.
+          const update =
+            op === "update"
+              ? {
+                  from: 1,
+                  to: 3,
+                  steps: [
+                    { from: 1, to: 2, breaking: false, security: true },
+                    { from: 2, to: 3, breaking: true, security: false },
+                  ],
+                  accepted_breaking: [3],
+                  downtime_s: 420,
+                }
+              : null;
+          return { id: "req-1", requester: "claude.exe", op, app: "jellyfin", name: op === "rename" ? "films" : null, delete_data: q.has("delete"), update, disk_bytes: null, expires_unix: Date.now() / 1000 + 300 };
         }
         case "mcp_answer":
           console.info("[mock] mcp answer", a.id, a.approve);

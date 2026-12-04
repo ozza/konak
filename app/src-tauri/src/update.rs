@@ -48,6 +48,9 @@ pub struct UpdateRequest {
     pub to: u32,
     /// The revisions of the breaking steps the user ticked one by one.
     pub accepted_breaking: Vec<u32>,
+    /// The revision the confirmed chain starts from; a record at another one refuses with
+    /// `update_changed` (the app changed after the person confirmed).
+    pub expected_from: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,6 +246,9 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
         Ok(Loaded::Missing) => return Err(refuse("update_no_record")),
         Err(e) => return Err(refuse(&e)),
     };
+    if rec.revision != req.expected_from {
+        return Err(refuse("update_changed"));
+    }
     // `to` may stop part-way along the chain; every breaking step up to it is still checked.
     let steps = updates::chain(rec.revision, defs, req.to, &req.accepted_breaking).map_err(refuse)?;
     let plan = steps.iter().map(|s| defs.iter().find(|d| d.revision == s.to).copied()).collect::<Option<Vec<_>>>().ok_or_else(|| refuse("update_target_unknown"))?;
@@ -980,8 +986,9 @@ mod tests {
         paths
     }
 
+    /// From revision 1, the record `konak` saves.
     fn req(to: u32, accepted: &[u32]) -> UpdateRequest {
-        UpdateRequest { id: ID.into(), to, accepted_breaking: accepted.to_vec() }
+        UpdateRequest { id: ID.into(), to, accepted_breaking: accepted.to_vec(), expected_from: Some(1) }
     }
 
     fn go(paths: &Paths, t: &Fake, r: &UpdateRequest) -> Result<Outcome, Failed> {
@@ -1191,6 +1198,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("check", "update_app_stopped"));
         assert!(t.calls().is_empty());
+    }
+
+    /// The record moved since the person confirmed the update (another update, a restore): nothing runs.
+    #[test]
+    fn a_record_that_changed_since_the_confirmation_is_refused() {
+        let paths = konak("changed");
+        let t = Fake::new();
+        let moved = go(&paths, &t, &UpdateRequest { expected_from: Some(2), ..req(3, &[3]) });
+        let unknown = go(&paths, &t, &UpdateRequest { expected_from: None, ..req(3, &[3]) });
+        let rev = revision(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(moved.unwrap_err(), fail("check", "update_changed"));
+        assert_eq!(unknown.unwrap_err(), fail("check", "update_changed"));
+        assert!(t.calls().is_empty());
+        assert_eq!(rev, Some(1));
     }
 
     #[test]

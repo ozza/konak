@@ -725,13 +725,19 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
     }
     match rx.recv_timeout(OP_WAIT) {
         Ok(Ok(())) => pipe::Reply::new(Done, None),
-        Ok(Err(e)) => {
-            // Secret values are read only from a running distro, as the MCP server does.
-            let r = if diag::distro(&k.paths).running { redact::Redactor::load(&k.paths) } else { redact::Redactor::new(vec![]) };
-            reply(Failed, r.apply(&e))
-        }
+        Ok(Err(e)) => reply(Failed, failure_redactor(&k.paths).apply(&e)),
         Err(mpsc::RecvTimeoutError::Timeout) => pipe::Reply::new(Running, None),
         Err(mpsc::RecvTimeoutError::Disconnected) => reply(Failed, "the operation ended without a result"),
+    }
+}
+
+/// The redactor for failure texts that leave Konak (MCP replies, update events). Secret values are
+/// read only from a running distro, as the MCP server does.
+fn failure_redactor(paths: &Paths) -> redact::Redactor {
+    if diag::distro(paths).running {
+        redact::Redactor::load(paths)
+    } else {
+        redact::Redactor::new(vec![])
     }
 }
 
@@ -754,7 +760,7 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
         pipe::Op::Start => spawn_op_notify(app, id, op, done, move |p| apps::start(p, &id2)),
         pipe::Op::Update => {
             let plan = a.update.clone().ok_or("update needs a plan")?;
-            let req = update::UpdateRequest { id: id2, to: plan.to, accepted_breaking: plan.accepted_breaking };
+            let req = plan.request(&id2);
             spawn_update_op(app, id, "update", done, move |p, h, t, g| update::run(p, h, t, g, &req).map(|_| ()))
         }
     }
@@ -1018,7 +1024,7 @@ fn spawn_update_op(
         };
         let (state, step, error) = match &result {
             Ok(()) => ("done", "done", None),
-            Err(f) => ("failed", f.step, Some(redact::Redactor::new(vec![]).apply(&f.reason))),
+            Err(f) => ("failed", f.step, Some(failure_redactor(p).apply(&f.reason))),
         };
         let _ = handle.emit("update-progress", UpdateProgress { id: id2.clone(), step: step.into(), state, error });
         result.map_err(|f| f.reason)
@@ -1026,10 +1032,12 @@ fn spawn_update_op(
 }
 
 /// Updates an app to revision `to` along its chain; `accepted_breaking` names each breaking step the
-/// user ticked. Progress arrives as `update-progress` events.
+/// user ticked, `expected_from` the revision the chain the user confirmed starts from (the first
+/// step's `from` in `pending_updates`; `update_changed` when the app is no longer there). Progress
+/// arrives as `update-progress` events.
 #[tauri::command]
-fn update_app(app: AppHandle, id: String, to: u32, accepted_breaking: Vec<u32>) -> Result<(), String> {
-    let req = update::UpdateRequest { id: id.clone(), to, accepted_breaking };
+fn update_app(app: AppHandle, id: String, to: u32, accepted_breaking: Vec<u32>, expected_from: Option<u32>) -> Result<(), String> {
+    let req = update::UpdateRequest { id: id.clone(), to, accepted_breaking, expected_from };
     spawn_update_op(app, id, "update", None, move |p, h, t, g| update::run(p, h, t, g, &req).map(|_| ()))
 }
 

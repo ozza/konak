@@ -126,7 +126,8 @@
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
     "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
-    "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kopyasının süresi dolmuş ya da kopya kayıp, veya önceki sürüm artık bu bilgisayarda değil."
+    "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kopyasının süresi dolmuş ya da kopya kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
+    "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -502,11 +503,13 @@
       "update": {
         "unknown": "bilinmeyen",
         "step": "Revizyon {from} → {to}",
-        "breaking": "Uyumu bozan değişiklik: uygulama sonrasında farklı çalışabilir. Onaylarsanız bunu kabul etmiş olursunuz.",
+        "breaking": "Uyumu bozan değişiklik: uygulama sonrasında farklı çalışabilir.",
         "security": "Güvenlik düzeltmesi",
         "downtime": "Uygulama en fazla {minutes} dakika kullanılamayabilir.",
         "disk": "Yaklaşık {size} boş disk alanı gerekir.",
-        "disk_unknown": "Gereken disk alanı şu an ölçülemedi."
+        "disk_unknown": "Gereken disk alanı şu an ölçülemedi.",
+        "accept": "Bu uyumu bozan değişikliği kabul ediyorum",
+        "tick_all": "Onaylamak için uyumu bozan her değişikliği işaretleyin."
       },
       "check": "Yalnızca bunu bir yapay zekâ ajanından siz istediyseniz onaylayın.",
       "countdown": "{time} içinde otomatik olarak reddedilir.",

@@ -39,6 +39,11 @@
   let effectKey = $derived(destructive ? "remove_delete" : pending?.op);
   let left = $derived(pending ? Math.max(0, Math.round(pending.expires_unix - now / 1000)) : 0);
   let update = $derived(pending?.update ?? null);
+  // An update is approved only once the person has ticked every breaking step themselves; the
+  // agent's accept_breaking does not count here.
+  let ticked = $state<number[]>([]);
+  let allTicked = $derived(!update || update.steps.every((s) => !s.breaking || ticked.includes(s.to)));
+  let ready = $derived(armed && allTicked);
   const revision = (r: number | null) => (r === null ? t("panel.mcp.update.unknown") : String(r));
   let countdown = $derived(`${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
 
@@ -55,6 +60,7 @@
   $effect(() => {
     const id = pending?.id;
     armed = false;
+    ticked = [];
     if (!id) return;
     tick().then(() => denyButton?.focus());
     if (!focused) return;
@@ -64,7 +70,7 @@
 
   /** Sends the answer once; the dialog closing afterwards finds no pending request and does nothing. */
   function answer(approve: boolean) {
-    if (!pending || (approve && !armed)) return;
+    if (!pending || (approve && !ready)) return;
     const id = pending.id;
     pending = null;
     answerError = null;
@@ -111,7 +117,18 @@
         {#each update.steps as step (step.to)}
           <li>
             <span class="font-medium">{t("panel.mcp.update.step", { from: revision(step.from), to: String(step.to) })}</span>
-            {#if step.breaking}<span class="block text-error">⚠ {t("panel.mcp.update.breaking")}</span>{/if}
+            {#if step.breaking}
+              <span class="block text-error">⚠ {t("panel.mcp.update.breaking")}</span>
+              <label class="mt-1 flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={ticked.includes(step.to)}
+                  onchange={(e) => (ticked = e.currentTarget.checked ? [...ticked, step.to] : ticked.filter((r) => r !== step.to))}
+                  class="size-4 accent-accent"
+                />
+                {t("panel.mcp.update.accept")}
+              </label>
+            {/if}
             {#if step.security}<span class="block text-muted">{t("panel.mcp.update.security")}</span>{/if}
           </li>
         {/each}
@@ -120,6 +137,7 @@
         {t("panel.mcp.update.downtime", { minutes: String(Math.max(1, Math.ceil(update.downtime_s / 60))) })}
         {pending.disk_bytes === null ? t("panel.mcp.update.disk_unknown") : t("panel.mcp.update.disk", { size: formatBytes(pending.disk_bytes) })}
       </p>
+      {#if !allTicked}<p class="text-sm font-medium">{t("panel.mcp.update.tick_all")}</p>{/if}
     {/if}
     <p class="text-sm font-medium">{t("panel.mcp.check")}</p>
     <p class="text-xs text-muted" aria-live="off">{t("panel.mcp.countdown", { time: countdown })}</p>
@@ -130,7 +148,7 @@
     {#key pending?.id}
       <!-- svelte-ignore a11y_autofocus -->
       <button type="button" class="btn" autofocus bind:this={denyButton} onclick={() => answer(false)}>{t("panel.mcp.deny")}</button>
-      <button type="button" class={destructive ? "btn-danger" : "btn-primary"} disabled={!armed} onclick={() => answer(true)}>{t("panel.mcp.approve")}</button>
+      <button type="button" class={destructive ? "btn-danger" : "btn-primary"} disabled={!ready} onclick={() => answer(true)}>{t("panel.mcp.approve")}</button>
     {/key}
   {/snippet}
 </Dialog>

@@ -172,6 +172,15 @@ pub struct UpdatePlan {
     pub downtime_s: u64,
 }
 
+impl UpdatePlan {
+    /// The engine's request for this plan: from the revision the dialog showed, accepting only the
+    /// breaking steps it listed.
+    pub fn request(&self, id: &str) -> crate::update::UpdateRequest {
+        let breaking: Vec<u32> = self.steps.iter().filter(|s| s.breaking).map(|s| s.to).filter(|to| self.accepted_breaking.contains(to)).collect();
+        crate::update::UpdateRequest { id: id.to_string(), to: self.to, accepted_breaking: breaking, expected_from: self.from }
+    }
+}
+
 /// The pipe for a user and a distro, `\\.\pipe\konak-<sid-hash8>-<distro>`, so other Windows users
 /// and isolated dev runs (`KONAK_DISTRO`) do not collide. The hash is the first 8 hex digits of the
 /// SHA-256 of the SID string. Characters a pipe name cannot carry become `_`.
@@ -877,6 +886,22 @@ mod tests {
         assert!(v(r#"{"op":"update","app":"vaultwarden","to":1}"#).unwrap_err().starts_with("not_installed"));
         // Other ops carry no plan.
         assert_eq!(v(r#"{"op":"stop","app":"movies"}"#).unwrap().update, None);
+    }
+
+    /// What runs after approval: from the revision the dialog showed, and only the breaking steps it listed.
+    #[test]
+    fn an_update_plan_runs_from_what_was_shown() {
+        let plan = UpdatePlan {
+            from: Some(1),
+            to: 3,
+            steps: vec![Step { from: Some(1), to: 2, breaking: false, security: true }, Step { from: Some(2), to: 3, breaking: true, security: false }],
+            accepted_breaking: vec![2, 3, 9],
+            downtime_s: 60,
+        };
+        let r = plan.request("jellyfin");
+        assert_eq!(r, crate::update::UpdateRequest { id: "jellyfin".into(), to: 3, accepted_breaking: vec![3], expected_from: Some(1) });
+        let unknown = UpdatePlan { from: None, ..plan };
+        assert_eq!(unknown.request("jellyfin").expected_from, None);
     }
 
     #[test]
