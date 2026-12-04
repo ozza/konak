@@ -9,6 +9,7 @@ pub mod installer;
 pub mod mcp;
 pub mod paths;
 pub mod pipe;
+pub mod records;
 pub mod redact;
 pub mod restore;
 pub mod services;

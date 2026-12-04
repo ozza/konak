@@ -38,6 +38,7 @@ impl Paths {
         Paths { home, distro, bin: plain(resource_dir).join("bin"), media, photos }
     }
     pub fn state_file(&self) -> PathBuf { self.home.join("state.json") }
+    pub fn records_dir(&self) -> PathBuf { self.home.join("records") }
     pub fn log_dir(&self) -> PathBuf { self.home.join("logs") }
     pub fn install_log(&self) -> PathBuf { self.log_dir().join("install.log") }
     pub fn distro_dir(&self) -> PathBuf { self.home.join("wsl") }
