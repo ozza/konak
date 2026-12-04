@@ -253,6 +253,24 @@ mod tests {
         paths.records_dir().join(format!("{}.json", id()))
     }
 
+    /// Pins the field names of a FORMAT 1 record. Changing them (or adding a catalog field) requires
+    /// bumping `FORMAT` and a migration: older Konaks read records with `deny_unknown_fields`.
+    #[test]
+    fn format_1_field_names_are_pinned() {
+        assert_eq!(FORMAT, 1);
+        let mut r = from_catalog(&crate::catalog::all()[0]);
+        // Every optional field present, so none is skipped in the output.
+        r.definition.claimed_env.insert("A".into(), "1".into());
+        r.definition.post_rename = Some("true".into());
+        let v = serde_json::to_value(&r).unwrap();
+        let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&v), ["definition", "format", "revision"]);
+        assert_eq!(
+            keys(&v["definition"]),
+            ["claim_at_install", "claimed_env", "compose", "default_name", "env", "health_path", "https", "id", "min_ram_mb", "mounts", "port", "post_rename", "revision", "secrets"]
+        );
+    }
+
     #[test]
     fn missing_record_loads_as_missing() {
         let paths = temp_paths("rec-missing");
