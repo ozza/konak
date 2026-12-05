@@ -208,7 +208,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
             return err("the app port must bind 127.0.0.1");
         }
     }
-    check_images_pinned(&m.compose)
+    check_images_and_ports(&m.compose)
 }
 
 /// The shape of each storage entry: relative paths without `.`/`..` steps, a known library, a mode
@@ -298,24 +298,53 @@ fn compose_services(top: &yaml_rust2::yaml::Hash) -> Result<Vec<(&str, &yaml_rus
         .collect()
 }
 
-/// Every service runs an image pinned by digest (`@sha256:`), read from the parsed compose file.
-fn check_images_pinned(compose: &str) -> Result<(), String> {
+/// Every service runs an image pinned by digest (`<repo>[:tag]@sha256:<64 hex>`, no `$`, space or
+/// `#`) and publishes ports on 127.0.0.1 only (the LAN reaches apps through Caddy); read from the
+/// parsed compose file.
+fn check_images_and_ports(compose: &str) -> Result<(), String> {
     use yaml_rust2::Yaml;
+    static PINNED: OnceLock<regex::Regex> = OnceLock::new();
+    let pinned = PINNED.get_or_init(|| regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$").expect("a valid pattern"));
     let top = parse_compose(compose)?;
     for (name, service) in compose_services(&top)? {
         match service.get(&Yaml::String("image".into())) {
-            Some(Yaml::String(image)) if image.contains("@sha256:") => {}
+            Some(Yaml::String(image)) if pinned.is_match(image) => {}
             Some(Yaml::String(image)) => return Err(format!("image not pinned by digest: {image}")),
             _ => return Err(format!("service {name} needs an image pinned by digest")),
+        }
+        match service.get(&Yaml::String("ports".into())) {
+            None => {}
+            Some(Yaml::Array(ports)) => {
+                for port in ports {
+                    if !loopback_port(port) {
+                        return Err(format!("service {name}: port {port:?} must bind 127.0.0.1"));
+                    }
+                }
+            }
+            Some(_) => return Err(format!("service {name}: ports must be a list")),
         }
     }
     Ok(())
 }
 
+/// Whether a `ports` entry publishes on 127.0.0.1 only: `127.0.0.1:host:container[/proto]`, or a
+/// long-syntax mapping with `host_ip: 127.0.0.1` and only the keys compose defines for it.
+fn loopback_port(port: &yaml_rust2::Yaml) -> bool {
+    use yaml_rust2::Yaml;
+    match port {
+        Yaml::String(p) => p.strip_prefix("127.0.0.1:").is_some_and(|rest| rest.contains(':')),
+        Yaml::Hash(h) => {
+            h.get(&Yaml::String("host_ip".into())).and_then(Yaml::as_str) == Some("127.0.0.1")
+                && h.keys().all(|k| matches!(k.as_str(), Some("target" | "published" | "host_ip" | "protocol" | "mode" | "name" | "app_protocol")))
+        }
+        _ => false,
+    }
+}
+
 /// The service keys a catalog compose file may use (and any `x-*`); everything else is refused,
 /// so nothing reaches the host except through a declared bind (no build context, label file,
 /// device, host namespace or extra privilege).
-const SERVICE_KEYS: [&str; 29] = [
+const SERVICE_KEYS: [&str; 28] = [
     "image",
     "container_name",
     "hostname",
@@ -336,7 +365,6 @@ const SERVICE_KEYS: [&str; 29] = [
     "working_dir",
     "networks",
     "labels",
-    "logging",
     "ulimits",
     "mem_limit",
     "cpus",
@@ -350,7 +378,8 @@ const SERVICE_KEYS: [&str; 29] = [
 /// The bind sources of a compose file, read the way compose reads it (`parse_compose`): the source
 /// of every service `volumes` entry, short (`src:dst[:mode]`) or long (`type: bind`, `source:`).
 /// Fails closed: a top-level key other than `services`, `networks`, `name`, `version` and `x-*`; a
-/// network other than a plain bridge (`name`, `driver: bridge`, `external: false`); a service key
+/// network other than a plain bridge (`driver: bridge`, `external: false`; no `name`, which could
+/// join another app's network); a `sysctls` key outside `net.*`; a service key
 /// outside `SERVICE_KEYS`; the `host` network; an `env_file` other than `.env`; a named, anonymous
 /// or image volume; and any item or key the walk does not know are errors.
 pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
@@ -387,6 +416,16 @@ pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
                         return Err(format!("service {name}: env_file may only be .env (others are not allowed)"));
                     }
                 }
+                "sysctls" => {
+                    let names: Vec<Option<&str>> = match v {
+                        Yaml::Hash(h) => h.keys().map(Yaml::as_str).collect(),
+                        Yaml::Array(a) => a.iter().map(|e| e.as_str().map(|e| e.split('=').next().unwrap_or_default())).collect(),
+                        _ => vec![None],
+                    };
+                    if let Some(bad) = names.iter().find(|n| !n.is_some_and(|n| n.starts_with("net."))) {
+                        return Err(format!("service {name}: sysctl {bad:?} is not allowed (net.* only)"));
+                    }
+                }
                 "networks" => {
                     let host = match v {
                         Yaml::Array(names) => names.iter().any(|n| n.as_str() == Some("host")),
@@ -405,7 +444,8 @@ pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Top-level networks: plain bridges only (`name`, `driver: bridge`, `external: false`).
+/// Top-level networks: plain bridges only (`driver: bridge`, `external: false`). No `name`:
+/// compose derives it from the project, and a chosen one could join another app's network.
 fn check_networks(v: &yaml_rust2::Yaml) -> Result<(), String> {
     use yaml_rust2::Yaml;
     let Yaml::Hash(networks) = v else { return Err("compose networks must be a mapping".into()) };
@@ -419,7 +459,6 @@ fn check_networks(v: &yaml_rust2::Yaml) -> Result<(), String> {
         };
         for (k, v) in net {
             let ok = match yaml_key(k)? {
-                "name" => v.as_str().is_some(),
                 "driver" => v.as_str() == Some("bridge"),
                 "external" => v.as_bool() == Some(false),
                 _ => false,
@@ -797,7 +836,7 @@ mod tests {
 
     const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,
         "secrets":["DB_PASSWORD"],"storage":{"DATA":{"role":"state","path":"data"},"MEDIA_DIR":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}},"env":{"URL":"${KONAK_URL}"}}"#;
-    const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:abc\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
+    const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
 
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
@@ -895,7 +934,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(claimed(r#""KONAK_X":"x""#), "claimed_env name reserved");
         assert!(claimed(r#""CLOSED":"a\nb""#), "claimed_env value multi-line");
         assert!(parse("demo", GOOD, "image: x/y:latest\n").is_err(), "unpinned image");
-        assert!(parse("demo", GOOD, "image: x@sha256:a\nports:\n  - ${KONAK_PORT}:80\n").is_err(), "port on all interfaces");
+        assert!(parse("demo", GOOD, "image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nports:\n  - ${KONAK_PORT}:80\n").is_err(), "port on all interfaces");
     }
 
     #[test]
@@ -1049,13 +1088,13 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for db in ["postgres", "mariadb", "mysql", "mongo"] {
             let mut m = demo.clone();
             m.migration_probe = None;
-            m.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:abc\n");
+            m.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
             m.images = [(format!("example.test/{db}"), "1".to_string())].into();
             assert!(validate(&m).unwrap_err().contains("migration_probe"), "{db}");
         }
         let mut m = demo.clone();
         m.migration_probe = None;
-        m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:abc\n".into();
+        m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".into();
         assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
     }
@@ -1194,7 +1233,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let removed = swap(&new, "docker.io/library/postgres:", "docker.io/library/nginx:");
         assert_eq!(diff_requires_breaking(&old, &removed).len(), 1);
         let mut added = old.clone();
-        added.compose.push_str("  cache:\n    image: docker.io/library/mariadb:11@sha256:aa\n");
+        added.compose.push_str("  cache:\n    image: docker.io/library/mariadb:11@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
         let r = diff_requires_breaking(&old, &added);
         assert_eq!(r.len(), 1, "{r:?}");
         // A non-database image changing repository is not knowable and not flagged.
@@ -1223,7 +1262,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let mut flat = new.clone();
         flat.compose = "services:
   web:
-    image: x/y:1@sha256:aa
+    image: x/y:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     ports:
     - 127.0.0.1:${KONAK_PORT}:80
 ".into();
@@ -1287,11 +1326,11 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// The smallest compose `validate` accepts.
     const MIN: &str = "services:
   a:
-    image: x@sha256:a
+    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ";
 
     fn svc(volumes: &str) -> String {
-        format!("services:\n  a:\n    image: x/y@sha256:abc\n    volumes:\n{volumes}")
+        format!("services:\n  a:\n    image: x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    volumes:\n{volumes}")
     }
 
     #[test]
@@ -1325,7 +1364,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let compose = svc("      - type: bind\n        source: ${DATA}/db\n        target: /db\n      - type: bind\n        source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
         assert_eq!(compose_bind_sources(&compose), Ok(vec!["${DATA}/db".to_string(), "${DATA}".into()]));
         assert_eq!(check_contract(&with_storage(STATE, "", &compose)), Ok(()));
-        let inline = "services:\n  a:\n    image: x@sha256:a\n    volumes: [\"${DATA}:/a\", ./b:/b]\n";
+        let inline = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    volumes: [\"${DATA}:/a\", ./b:/b]\n";
         assert_eq!(compose_bind_sources(inline), Ok(vec!["${DATA}".to_string(), "./b".into()]));
         let tmpfs = svc("      - type: tmpfs\n        target: /tmp\n        tmpfs:\n          size: 1000\n");
         assert_eq!(compose_bind_sources(&tmpfs), Ok(vec![]));
@@ -1338,13 +1377,13 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// and anything the walk does not understand is refused.
     #[test]
     fn hidden_host_binds_rejected() {
-        let head = "services:\n  a:\n    image: x@sha256:a\n";
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
         let cases = [
             ("comment after volumes:", format!("{head}    volumes: # c\n      - /etc:/x\n")),
             ("tag", format!("{head}    volumes:\n      - !!str /etc:/x\n")),
             ("multi-line flow list", format!("{head}    volumes: [\n      \"${{DATA}}:/a\",\n      /etc:/x\n    ]\n")),
             ("quoted key", format!("{head}    \"volumes\":\n      - /etc:/x\n")),
-            ("flow-mapping service", "services:\n  a: {image: x@sha256:a, volumes: [/etc:/x]}\n".to_string()),
+            ("flow-mapping service", "services:\n  a: {image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, volumes: [/etc:/x]}\n".to_string()),
             ("flow-mapping long volume", format!("{head}    volumes:\n      - {{type: bind, source: /etc, target: /x}}\n")),
             ("source with a space before the colon", format!("{head}    volumes:\n      - type: bind\n        source : /etc\n        target: /x\n")),
             ("single-quoted key", format!("{head}    volumes:\n      - type: bind\n        'source': /etc\n        target: /x\n")),
@@ -1358,7 +1397,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
 
     #[test]
     fn what_the_walk_does_not_understand_is_rejected() {
-        let head = "services:\n  a:\n    image: x@sha256:a\n";
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
         let cases = [
             ("parse error", format!("{head}    volumes: [\n")),
             ("two documents", format!("{head}---\n{head}")),
@@ -1398,7 +1437,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// bind (a build context, a label file, host namespaces, privileges) is refused.
     #[test]
     fn service_keys_outside_the_allowlist_are_rejected() {
-        let head = "services:\n  a:\n    image: x@sha256:a\n";
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
         let cases = [
             ("build", format!("{head}    build:\n      context: /\n      dockerfile_inline: FROM x\n")),
             ("label_file", format!("{head}    label_file: /etc/shadow\n")),
@@ -1413,13 +1452,17 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             ("network driver_opts", format!("{head}networks:\n  n:\n    driver_opts:\n      com.docker.network.bridge.name: eth0\n")),
             ("external network", format!("{head}networks:\n  n:\n    external: true\n")),
             ("other network driver", format!("{head}networks:\n  n:\n    driver: host\n")),
+            ("network name", format!("{head}networks:\n  n:\n    name: other_default\n")),
+            ("k8s-file logging", format!("{head}    logging:\n      driver: k8s-file\n      options:\n        path: /etc/x\n")),
+            ("kernel sysctl", format!("{head}    sysctls:\n      kernel.core_pattern: \"|/tmp/x\"\n")),
+            ("kernel sysctl in a list", format!("{head}    sysctls:\n      - kernel.core_pattern=|/tmp/x\n")),
         ];
         for (what, compose) in cases {
             let e = check_contract(&with_storage(STATE, "", &compose)).unwrap_err();
             assert!(e.contains("not allowed"), "{what}: {e}");
         }
         let fine = format!(
-            "networks:\n  n:\n    name: n\n    driver: bridge\n    external: false\n{head}    container_name: a\n    hostname: a\n    networks: [n]\n    restart: always\n    x-note: 1\n    shm_size: 128mb\n    stop_signal: SIGKILL\n    entrypoint: /x.sh\n"
+            "networks:\n  n:\n    driver: bridge\n    external: false\n{head}    sysctls:\n      net.core.somaxconn: 1024\n    container_name: a\n    hostname: a\n    networks: [n]\n    restart: always\n    x-note: 1\n    shm_size: 128mb\n    stop_signal: SIGKILL\n    entrypoint: /x.sh\n"
         );
         assert_eq!(check_contract(&with_storage(STATE, "", &fine)), Ok(()));
     }
@@ -1428,7 +1471,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// is a file over the size cap; a leading byte order mark is not an error.
     #[test]
     fn anchors_aliases_and_oversize_are_rejected() {
-        let head = "services:\n  a:\n    image: x@sha256:a\n";
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
         let cases = [
             ("alias", format!("x-v: &v /etc:/x\n{head}    volumes:\n      - *v\n")),
             ("anchor alone", format!("x-v: &v /etc:/x\n{head}")),
@@ -1455,13 +1498,40 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for (what, compose) in [
             ("flow-mapping service", "services:\n  a: {image: x/y:latest}\n"),
             ("quoted key", "services:\n  a:\n    \"image\": x/y:latest\n"),
-            ("digest in a comment", "services:\n  a:\n    image: x/y:latest # @sha256:abc\n"),
+            ("digest in a comment", "services:\n  a:\n    image: x/y:latest # @sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+            ("short digest", "services:\n  a:\n    image: x/y:1@sha256:abc\n"),
+            ("interpolated repository", "services:\n  a:\n    image: ${IMG}@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+            ("hash in the reference", "services:\n  a:\n    image: \"x#@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"),
+            ("space in the reference", "services:\n  a:\n    image: \"x y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"),
         ] {
             assert!(validate(&with_storage(STATE, "", compose)).unwrap_err().contains("not pinned"), "{what}");
         }
         let e = validate(&with_storage(STATE, "", "services:\n  a:\n    build: .\n")).unwrap_err();
         assert!(e.contains("image"), "{e}");
-        assert_eq!(validate(&with_storage(STATE, "", "services:\n  a: {image: \"x/y:1@sha256:abc\"}\n")), Ok(()));
+        assert_eq!(validate(&with_storage(STATE, "", "services:\n  a: {image: \"x/y:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n")), Ok(()));
+    }
+
+    /// Published ports bind 127.0.0.1 only: the LAN reaches apps through Caddy.
+    #[test]
+    fn published_ports_bind_loopback() {
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        for (what, ports) in [
+            ("all interfaces", "      - 0.0.0.0:22:22\n"),
+            ("no host ip", "      - 22:22\n"),
+            ("container port only", "      - 22\n"),
+            ("number", "      - 8080\n"),
+            ("ipv6 any", "      - \"[::]:22:22\"\n"),
+            ("long without host_ip", "      - target: 80\n        published: 8080\n"),
+            ("long on all interfaces", "      - target: 80\n        published: 8080\n        host_ip: 0.0.0.0\n"),
+            ("long with an unknown key", "      - target: 80\n        host_ip: 127.0.0.1\n        x: 1\n"),
+        ] {
+            let e = validate(&with_storage(STATE, "", &format!("{head}    ports:\n{ports}"))).unwrap_err();
+            assert!(e.contains("127.0.0.1"), "{what}: {e}");
+        }
+        assert!(validate(&with_storage(STATE, "", &format!("{head}    ports: 80\n"))).is_err(), "not a list");
+        for ports in ["      - 127.0.0.1:${KONAK_PORT}:80/tcp\n", "      - '127.0.0.1:9000:9000'\n", "      - target: 80\n        published: 8080\n        host_ip: 127.0.0.1\n        protocol: tcp\n"] {
+            assert_eq!(validate(&with_storage(STATE, "", &format!("{head}    ports:\n{ports}"))), Ok(()), "{ports}");
+        }
     }
 
     #[test]
