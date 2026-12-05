@@ -373,7 +373,11 @@ pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool
     let mut mounts = String::new();
     for (var, s) in &m.storage {
         let catalog::Storage::Library { library, .. } = s else { continue };
-        let dir = if library == "photos" { &paths.photos } else { &paths.media };
+        let dir = match library.as_str() {
+            "photos" => &paths.photos,
+            "media" => &paths.media,
+            other => return Err(format!("unknown library {other}")),
+        };
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         mounts += &format!("{var}\t{}\n", dir.display());
     }

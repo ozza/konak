@@ -242,50 +242,106 @@ pub fn storage_vars(m: &Manifest) -> Vec<&str> {
     m.storage.keys().map(String::as_str).collect()
 }
 
-/// The left side of every service `volumes:` entry of a compose file, short syntax (`- src:dst[:ro]`,
-/// block or one-line `[a, b]` lists) and long syntax (`source:` of an item), quotes and trailing
-/// comments stripped. Line-based like `published_ports`; the top-level `volumes:` key (indent 0) is
-/// not a service list.
-pub fn compose_bind_sources(compose: &str) -> Vec<String> {
-    let clean = |s: &str| s.split(" #").next().unwrap_or_default().trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+/// The bind sources of a compose file, read the way compose reads it (a YAML parse, aliases
+/// resolved): the source of every service `volumes` entry, short (`src:dst[:mode]`) or long
+/// (`type: bind`, `source:`). Fails closed: a parse error, more than one document, a merge key
+/// (`<<`, which the parser does not resolve), a top-level key other than `services`, `networks`,
+/// `name`, `version` and `x-*`, a service with `devices`, `volumes_from`, `extends` or an `env_file`
+/// other than `.env`, a named, anonymous or image volume, and any item or key the walk does not
+/// know are errors.
+pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
+    use yaml_rust2::{Yaml, YamlLoader};
+    let docs = YamlLoader::load_from_str(compose).map_err(|e| format!("compose does not parse: {e}"))?;
+    let [doc] = docs.as_slice() else { return Err("compose must be one YAML document".into()) };
+    reject_merge_keys(doc)?;
+    let Yaml::Hash(top) = doc else { return Err("compose must be a mapping".into()) };
+    let key = |k: &Yaml| k.as_str().map(str::to_string).ok_or_else(|| format!("compose key {k:?} is not a string"));
+    let mut services = None;
+    for (k, v) in top {
+        match key(k)?.as_str() {
+            "services" => services = Some(v),
+            "networks" | "name" | "version" => {}
+            "volumes" => return Err("no top-level volumes: key (named volumes are not allowed)".into()),
+            k if k.starts_with("x-") => {}
+            k => return Err(format!("top-level key {k} is not allowed")),
+        }
+    }
+    let Some(Yaml::Hash(services)) = services else { return Err("compose services must be a mapping".into()) };
     let mut out = vec![];
-    let mut block_indent: Option<usize> = None;
-    for line in compose.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if let Some(parent) = block_indent {
-            if (indent >= parent && t.starts_with("- ")) || indent > parent {
-                let item = t.strip_prefix("- ").unwrap_or(t);
-                if let Some(source) = item.strip_prefix("source:") {
-                    out.push(clean(source));
-                } else if t.starts_with("- ") && !is_long_key(item) {
-                    out.push(short_source(&clean(item)));
+    for (name, service) in services {
+        let name = key(name)?;
+        let Yaml::Hash(service) = service else { return Err(format!("service {name} must be a mapping")) };
+        for (k, v) in service {
+            match key(k)?.as_str() {
+                "volumes" => {
+                    let Yaml::Array(items) = v else { return Err(format!("service {name}: volumes must be a list")) };
+                    for item in items {
+                        if let Some(source) = volume_source(item).map_err(|e| format!("service {name}: {e}"))? {
+                            out.push(source);
+                        }
+                    }
                 }
-                continue;
-            }
-            block_indent = None;
-        }
-        if indent == 0 {
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("volumes:") {
-            let rest = rest.trim();
-            if rest.is_empty() {
-                block_indent = Some(indent);
-            } else if let Some(list) = rest.strip_prefix('[').and_then(|r| r.split(']').next()) {
-                out.extend(list.split(',').map(clean).filter(|v| !v.is_empty()).map(|v| short_source(&v)));
+                "env_file" => {
+                    let ok = match v {
+                        Yaml::String(f) => f == ".env",
+                        Yaml::Array(files) => files.iter().all(|f| f.as_str() == Some(".env")),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(format!("service {name}: env_file may only be .env"));
+                    }
+                }
+                k @ ("devices" | "volumes_from" | "extends") => return Err(format!("service {name}: {k} is not allowed")),
+                _ => {}
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// Whether a list item opens a long-syntax volume (`type: bind`, `target: /x`, ...).
-fn is_long_key(item: &str) -> bool {
-    ["type:", "target:", "read_only:", "bind:", "volume:", "tmpfs:", "consistency:"].iter().any(|k| item.starts_with(k))
+/// Any `<<` key anywhere: compose merges it, this parser does not, so what it merges is unseen.
+fn reject_merge_keys(y: &yaml_rust2::Yaml) -> Result<(), String> {
+    use yaml_rust2::Yaml;
+    match y {
+        Yaml::Hash(h) => h.iter().try_for_each(|(k, v)| if k.as_str() == Some("<<") { Err("compose merge keys (<<) are not allowed".to_string()) } else { reject_merge_keys(v) }),
+        Yaml::Array(a) => a.iter().try_for_each(reject_merge_keys),
+        _ => Ok(()),
+    }
+}
+
+/// The source of one service `volumes` entry; `None` for a tmpfs. A named or image volume, an
+/// anonymous one (no source), a key the walk does not know and an item that is neither a string
+/// nor a mapping are errors.
+fn volume_source(item: &yaml_rust2::Yaml) -> Result<Option<String>, String> {
+    use yaml_rust2::Yaml;
+    match item {
+        Yaml::String(entry) => {
+            let source = short_source(entry);
+            if source.len() == entry.len() {
+                return Err(format!("volume {entry}: anonymous volumes are not allowed"));
+            }
+            Ok(Some(source))
+        }
+        Yaml::Hash(h) => {
+            let field = |k: &str| h.get(&Yaml::String(k.into()));
+            for k in h.keys() {
+                if !matches!(k.as_str(), Some("type" | "source" | "target" | "read_only" | "consistency" | "bind" | "tmpfs")) {
+                    return Err(format!("volume key {k:?} is not allowed"));
+                }
+            }
+            match field("type").and_then(Yaml::as_str) {
+                Some("bind") => match field("source") {
+                    Some(Yaml::String(s)) => Ok(Some(s.clone())),
+                    _ => Err("a bind volume needs a string source".into()),
+                },
+                Some("tmpfs") if field("source").is_none() => Ok(None),
+                Some("volume") => Err("named volumes are not allowed".into()),
+                Some(t) => Err(format!("volume type {t} is not allowed")),
+                None => Err("a long-syntax volume needs a type".into()),
+            }
+        }
+        other => Err(format!("volume entry {other:?} is not a string or a mapping")),
+    }
 }
 
 /// The source of a short-syntax volume (`src:dst[:mode]`): up to the first `:` outside `${...}`,
@@ -306,14 +362,11 @@ fn short_source(entry: &str) -> String {
 }
 
 /// The storage contract a definition's compose file must meet: it binds only `${VAR}` or
-/// `${VAR}/sub` of a declared storage variable (no named volume, no `./` folder, no host path, no
-/// top-level `volumes:`), and content or a writable library comes with `runs_as` and
-/// `after_state_rewind`. Kept out of `validate` until the catalog is rewritten under it (Task 6).
+/// `${VAR}/sub` of a declared storage variable (no named volume, no `./` folder, no host path,
+/// nothing `compose_bind_sources` refuses), and content or a writable library comes with `runs_as`
+/// and `after_state_rewind`. Kept out of `validate` until the catalog is rewritten under it (Task 6).
 pub fn check_contract(m: &Manifest) -> Result<(), String> {
-    if m.compose.lines().any(|l| l.starts_with("volumes:")) {
-        return Err("no top-level volumes: key (named volumes are not allowed)".into());
-    }
-    for source in compose_bind_sources(&m.compose) {
+    for source in compose_bind_sources(&m.compose)? {
         let s = source.as_str();
         if s.starts_with("./") || s.starts_with("../") || s == "." || s == ".." {
             return Err(format!("bind source {s}: ./ paths are not allowed"));
@@ -324,7 +377,8 @@ pub fn check_contract(m: &Manifest) -> Result<(), String> {
         }
         let form = || format!("bind source {s} must be ${{VAR}} or ${{VAR}}/sub of a declared storage variable");
         let (var, sub) = s.strip_prefix("${").and_then(|r| r.split_once('}')).ok_or_else(form)?;
-        let sub_ok = sub.is_empty() || sub.strip_prefix('/').is_some_and(|p| p.split('/').all(|c| !c.is_empty() && c != "." && c != ".."));
+        let segment_ok = |c: &str| !c.is_empty() && c != "." && c != ".." && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        let sub_ok = sub.is_empty() || sub.strip_prefix('/').is_some_and(|p| p.split('/').all(segment_ok));
         if !valid_env_name(var) || !sub_ok {
             return Err(form());
         }
@@ -1119,19 +1173,85 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn var_subpath_allowed() {
         let m = with_storage(STATE, "", &svc("      - ${DATA}:/data\n      - ${DATA}/db:/var/lib/db:rw\n      - \"${DATA}/x/y:/y\"\n"));
-        assert_eq!(compose_bind_sources(&m.compose), ["${DATA}", "${DATA}/db", "${DATA}/x/y"]);
+        assert_eq!(compose_bind_sources(&m.compose), Ok(vec!["${DATA}".to_string(), "${DATA}/db".into(), "${DATA}/x/y".into()]));
         assert_eq!(check_contract(&m), Ok(()));
-        let up = with_storage(STATE, "", &svc("      - ${DATA}/../x:/data\n"));
-        assert!(check_contract(&up).unwrap_err().contains("${VAR}/sub"));
+        for sub in ["/../x", "/a/../x", "/$X", "/${X}", "/a b", "//a", "/./a", "/a:b"] {
+            let m = with_storage(STATE, "", &svc(&format!("      - type: bind\n        source: ${{DATA}}{sub}\n        target: /x\n")));
+            assert!(check_contract(&m).unwrap_err().contains("${VAR}/sub"), "{sub}");
+        }
     }
 
     #[test]
     fn long_syntax_bind_parsed() {
-        let compose = svc("      - type: bind\n        source: ${DATA}/db\n        target: /db\n      - source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
-        assert_eq!(compose_bind_sources(&compose), ["${DATA}/db", "${DATA}"]);
+        let compose = svc("      - type: bind\n        source: ${DATA}/db\n        target: /db\n      - type: bind\n        source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
+        assert_eq!(compose_bind_sources(&compose), Ok(vec!["${DATA}/db".to_string(), "${DATA}".into()]));
         assert_eq!(check_contract(&with_storage(STATE, "", &compose)), Ok(()));
         let inline = "services:\n  a:\n    image: x@sha256:a\n    volumes: [\"${DATA}:/a\", ./b:/b]\n";
-        assert_eq!(compose_bind_sources(inline), ["${DATA}", "./b"]);
+        assert_eq!(compose_bind_sources(inline), Ok(vec!["${DATA}".to_string(), "./b".into()]));
+        let tmpfs = svc("      - type: tmpfs\n        target: /tmp\n        tmpfs:\n          size: 1000\n");
+        assert_eq!(compose_bind_sources(&tmpfs), Ok(vec![]));
+        assert_eq!(check_contract(&with_storage(STATE, "", &tmpfs)), Ok(()));
+        let env = format!("{}    env_file:\n      - .env\n", svc("      - ${DATA}:/a\n"));
+        assert_eq!(check_contract(&with_storage(STATE, "", &env)), Ok(()), "env_file .env is allowed");
+    }
+
+    /// Forms a line reader misses, each hiding a host bind: the YAML parse sees what compose sees,
+    /// and anything the walk does not understand is refused.
+    #[test]
+    fn hidden_host_binds_rejected() {
+        let head = "services:\n  a:\n    image: x@sha256:a\n";
+        let cases = [
+            ("comment after volumes:", format!("{head}    volumes: # c\n      - /etc:/x\n")),
+            ("anchor and alias", format!("x-v: &v /etc:/x\n{head}    volumes:\n      - *v\n")),
+            ("anchored list", format!("x-v: &v\n  - /etc:/x\n{head}    volumes: *v\n")),
+            ("tag", format!("{head}    volumes:\n      - !!str /etc:/x\n")),
+            ("multi-line flow list", format!("{head}    volumes: [\n      \"${{DATA}}:/a\",\n      /etc:/x\n    ]\n")),
+            ("quoted key", format!("{head}    \"volumes\":\n      - /etc:/x\n")),
+            ("flow-mapping service", "services:\n  a: {image: x@sha256:a, volumes: [/etc:/x]}\n".to_string()),
+            ("flow-mapping long volume", format!("{head}    volumes:\n      - {{type: bind, source: /etc, target: /x}}\n")),
+            ("source with a space before the colon", format!("{head}    volumes:\n      - type: bind\n        source : /etc\n        target: /x\n")),
+            ("single-quoted key", format!("{head}    volumes:\n      - type: bind\n        'source': /etc\n        target: /x\n")),
+            ("services at indent 0 after a document marker", format!("---\n{head}    volumes:\n      - /etc:/x\n")),
+        ];
+        for (what, compose) in cases {
+            let e = check_contract(&with_storage(STATE, "", &compose)).unwrap_err();
+            assert!(e.contains("host path"), "{what}: {e}");
+        }
+    }
+
+    #[test]
+    fn what_the_walk_does_not_understand_is_rejected() {
+        let head = "services:\n  a:\n    image: x@sha256:a\n";
+        let cases = [
+            ("parse error", format!("{head}    volumes: [\n")),
+            ("two documents", format!("{head}---\n{head}")),
+            ("merge key", "x-b: &b\n  volumes: [/etc:/x]\nservices:\n  a:\n    <<: *b\n    image: x@sha256:a\n".to_string()),
+            ("non-string item", format!("{head}    volumes:\n      - 5\n")),
+            ("nested list item", format!("{head}    volumes:\n      - [/etc, /x]\n")),
+            ("unknown long key", format!("{head}    volumes:\n      - type: bind\n        source: ${{DATA}}\n        target: /x\n        path: /etc\n")),
+            ("long without type", format!("{head}    volumes:\n      - source: ${{DATA}}\n        target: /x\n")),
+            ("long named volume", format!("{head}    volumes:\n      - type: volume\n        source: ${{DATA}}\n        target: /x\n")),
+            ("long bind without source", format!("{head}    volumes:\n      - type: bind\n        target: /x\n")),
+            ("image mount", format!("{head}    volumes:\n      - type: image\n        source: x\n        target: /x\n")),
+            ("anonymous volume", format!("{head}    volumes:\n      - /data\n")),
+            ("volumes not a list", format!("{head}    volumes: /etc:/x\n")),
+            ("top-level secrets", format!("{head}secrets:\n  s:\n    file: /etc/shadow\n")),
+            ("top-level configs", format!("{head}configs:\n  c:\n    file: /etc/passwd\n")),
+            ("include", format!("include:\n  - /etc/other.yml\n{head}")),
+            ("unknown top-level key", format!("{head}models:\n  m: {{}}\n")),
+            ("devices", format!("{head}    devices:\n      - /dev/sda:/dev/sda\n")),
+            ("volumes_from", format!("{head}    volumes_from:\n      - other\n")),
+            ("extends", format!("{head}    extends:\n      file: /etc/x.yml\n      service: b\n")),
+            ("env_file elsewhere", format!("{head}    env_file:\n      - /etc/environment\n")),
+            ("env_file long form", format!("{head}    env_file:\n      - path: /etc/environment\n")),
+            ("services not a mapping", "services: [a]\n".to_string()),
+            ("service not a mapping", "services:\n  a: x\n".to_string()),
+        ];
+        for (what, compose) in cases {
+            assert!(check_contract(&with_storage(STATE, "", &compose)).is_err(), "{what}");
+        }
+        assert!(check_contract(&with_storage(STATE, "", &format!("{head}    env_file: .env\n"))).is_ok(), "env_file as one string");
+        assert!(check_contract(&with_storage(STATE, "", &format!("name: x\nnetworks:\n  n: {{}}\nx-note: 1\n{head}"))).is_ok(), "name, networks and x- keys");
     }
 
     #[test]

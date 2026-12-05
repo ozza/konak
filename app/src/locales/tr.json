@@ -59,7 +59,7 @@
     "name_taken_on_lan": "Ağınızdaki başka bir cihaz bu adı kullanıyor.",
     "record_newer": "Bu uygulama Konak'ın daha yeni bir sürümüyle kurulmuş. Ayarlarını değiştirmek için Konak'ı güncelleyin.",
     "record_unreadable": "Konak bu uygulamanın kurulum kaydını okuyamıyor. Uygulama çalışmaya devam ediyor; ayrıntılar günlükte.",
-    "record_legacy": "Bu uygulama, Konak'ın uygulama depolaması değişmeden önce kurulmuş. Yedeğini alın, yedekleri koruyarak Konak'ı kaldırın, Konak'ı yeniden kurun ve uygulamayı geri yükleyin.",
+    "record_legacy": "Bu uygulama, Konak'ın uygulama depolaması değişmeden önce kurulmuş ve bu Konak onu yedeklere almıyor. Yedeğini uygulamayı kuran Konak sürümüyle alın, ardından yedekleri koruyarak Konak'ı kaldırın, bu sürümü kurun ve uygulamayı geri yükleyin.",
     "no_lan_ip": "Bu bilgisayar bir ağa bağlı değil.",
     "busy": "Bu uygulamada başka bir işlem sürüyor. Bittiğinde tekrar deneyin.",
     "unknown_app": "Bu uygulama katalogda yok.",
