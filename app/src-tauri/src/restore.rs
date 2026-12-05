@@ -804,7 +804,7 @@ impl Order {
     fn folders_late(&self, req: &Request) -> bool {
         let late = |kind: &str, first: Option<usize>| {
             first.is_some_and(|f| {
-                self.apps.iter().any(|(id, i)| *i < f && req.apps.contains(id) && catalog::get(id).is_some_and(|m| m.mounts.values().any(|k| k == kind)))
+                self.apps.iter().any(|(id, i)| *i < f && req.apps.contains(id) && catalog::get(id).is_some_and(|m| m.uses_library(kind)))
             })
         };
         (req.photos && late("photos", self.photos)) || (req.media && late("media", self.media))
@@ -1577,7 +1577,8 @@ fn stage_name(s: &Stage) -> String {
 }
 
 /// The definition an app is restored from and the record to save for it: the backup's record,
-/// or for a backup made before records the catalog's entry. A record of a newer format
+/// or for a backup made before records or with a legacy record (`records::legacy`) the catalog's
+/// entry. A record of a newer format
 /// (`restore_record_newer`) or of a revision above this catalog's newest
 /// (`restore_update_konak_first`) is refused; one that does not hold together is damage.
 ///
@@ -1607,6 +1608,12 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     if format > u64::from(records::FORMAT) {
         return Err("restore_record_newer".into());
     }
+    // A record of the layout before storage roles (a backup of an older Konak) describes nothing
+    // this Konak runs: the app is restored from the catalog's entry, as from a file without a record.
+    if records::legacy(format) {
+        let m = newest.ok_or("unknown_app")?;
+        return Ok((m.clone(), records::from_catalog(m)));
+    }
     // Made with a newer catalog than this Konak's: this Konak cannot tell what it runs, nor judge
     // the record's definition (a newer revision may use what this Konak's checks refuse). Read
     // before the record is decoded or validated.
@@ -1615,7 +1622,6 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
             return Err("restore_update_konak_first".into());
         }
     }
-    // A record of an older backup (format 1) is converted like a local one.
     let rec: InstallRecord = records::decode(value.clone())
         .map_err(|e| if e.starts_with("unknown format") { damaged("has an unknown format") } else { damaged(&format!("cannot be read: {e}")) })?;
     if rec.definition.id != am.id {
@@ -2357,48 +2363,25 @@ mod tests {
         assert!(low.starts_with("backup_damaged") && low.contains("unknown format"), "{low}");
     }
 
+    /// A backup of an older Konak holds records of the layout before storage roles (format 1, 2):
+    /// the app is restored from the catalog's newest entry, as from a file without a record, own
+    /// backup or not, whatever revision the record names.
     #[test]
-    fn a_format_1_record_from_an_older_backup_is_converted() {
-        // A real format-1 record (testdata/records/format1), as a backup made before format 2 holds it.
-        let v: serde_json::Value = serde_json::from_str(include_str!("testdata/records/format1/forgejo.json")).unwrap();
-        let mut am = app("forgejo", "git", false, &[]);
-        am.record = Some(v.clone());
-        let (def, rec) = restore_definition(&am, true).unwrap();
-        assert_eq!(rec.format, records::FORMAT);
-        assert_eq!(def.compose, v["definition"]["compose"].as_str().unwrap());
-        assert_eq!(def.health_timeout_s, 300);
-    }
-
-    #[test]
-    fn a_format_1_record_matches_its_definition_now_that_it_authors_images() {
-        // Format-1 records carry no `images`; the embedded revision-1 definitions author them now.
-        // A foreign (or unproven) backup's record equal to that definition apart from them is still
-        // trusted, and the record saved is the catalog's, images included.
-        let mut matched = 0;
-        for (id, text) in [("jellyfin", include_str!("testdata/records/format1/jellyfin.json")), ("forgejo", include_str!("testdata/records/format1/forgejo.json"))] {
-            let v: serde_json::Value = serde_json::from_str(text).unwrap();
-            let r1 = catalog::definition(id, 1).unwrap();
-            assert!(!r1.images.is_empty(), "{id} r1 authors images");
-            let converted = records::decode(v.clone()).unwrap();
-            assert!(converted.definition.images.is_empty());
-            if !catalog::same_definition(&converted.definition, r1) {
-                continue;
+    fn a_legacy_record_from_an_older_backup_restores_the_catalog_entry() {
+        let text = include_str!("testdata/records/format1/jellyfin.json");
+        let newest = catalog::get("jellyfin").unwrap();
+        for format in [1, 2] {
+            for own in [true, false] {
+                let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+                v["format"] = format.into();
+                v["revision"] = 999.into();
+                v["definition"]["post_rename"] = "touch /root/x".into();
+                let mut am = app("jellyfin", "films", false, &[]);
+                am.record = Some(v);
+                let (def, rec) = restore_definition(&am, own).unwrap();
+                assert_eq!((&def, rec), (newest, records::from_catalog(newest)), "format {format} own {own}");
             }
-            matched += 1;
-            let mut am = app(id, id, false, &[]);
-            am.record = Some(v);
-            let (def, rec) = restore_definition(&am, false).unwrap();
-            assert_eq!((&def, rec), (r1, records::from_catalog(r1)), "{id}: trusted by equality");
         }
-        assert!(matched > 0, "a fixture equal to its revision-1 definition apart from images");
-        // A record that differs elsewhere still is not trusted.
-        let r1 = catalog::definition("jellyfin", 1).unwrap();
-        let mut other = records::from_catalog(r1);
-        other.definition.images.clear();
-        other.definition.post_rename = Some("touch /root/x".into());
-        let mut am = app("jellyfin", "films", false, &[]);
-        am.record = Some(serde_json::to_value(&other).unwrap());
-        assert_eq!(restore_definition(&am, false).unwrap_err(), "restore_record_not_trusted");
     }
 
     #[test]

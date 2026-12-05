@@ -13,5 +13,6 @@
   "port": 17150,
   "health_path": "/",
   "secrets": ["DB_PASSWORD"],
+  "storage": { "STATE_DIR": { "role": "state", "path": "state" } },
   "min_ram_mb": 256
 }

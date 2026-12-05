@@ -59,6 +59,7 @@
     "name_taken_on_lan": "Another device on your network already uses this name.",
     "record_newer": "This app was set up by a newer Konak. Update Konak to change its settings.",
     "record_unreadable": "Konak cannot read this app's install record. The app keeps running; see the log.",
+    "record_legacy": "This app was installed before Konak's app storage changed. Back it up, uninstall Konak keeping the backups, install Konak again and restore it.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",

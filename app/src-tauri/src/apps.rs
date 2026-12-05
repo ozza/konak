@@ -340,7 +340,7 @@ fn b64(s: &str) -> String {
 /// overwrites that header with the real client address.
 pub const PROXY_NET: &str = "10.234.0.0/16";
 
-/// Values written to the app's `.env` by Konak (secrets and mounts are added by the script).
+/// Values written to the app's `.env` by Konak (secrets and library folders are added by the script).
 /// `claimed_env` is added only once the app is claimed. `ports` are the web ports Caddy serves on:
 /// `KONAK_URL` and `KONAK_HOSTPORT` carry the port on the fallback and drop it on 80/443, while
 /// `KONAK_HOST` is always the bare name (trusted domains, Forgejo's DOMAIN).
@@ -371,8 +371,9 @@ fn redacted(paths: &Paths, text: &str) -> String {
 /// stays stopped) and `hook` is not run.
 pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     let mut mounts = String::new();
-    for (var, kind) in &m.mounts {
-        let dir = if kind == "photos" { &paths.photos } else { &paths.media };
+    for (var, s) in &m.storage {
+        let catalog::Storage::Library { library, .. } = s else { continue };
+        let dir = if library == "photos" { &paths.photos } else { &paths.media };
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         mounts += &format!("{var}\t{}\n", dir.display());
     }
@@ -453,6 +454,7 @@ fn definition_with(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Resul
     match records::load(paths, id)? {
         Loaded::Known(r) => Ok(r.definition),
         Loaded::Newer { .. } => Err("record_newer".into()),
+        Loaded::Legacy { .. } => Err("record_legacy".into()),
         Loaded::Missing => match backfill_now(paths, id, read_compose)? {
             Some(m) => Ok(m),
             None => manifest(id).cloned(),
@@ -487,6 +489,7 @@ fn backfill_now(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<S
         Ok(false) => match records::load(paths, id)? {
             Loaded::Known(r) => Ok(Some(r.definition)),
             Loaded::Newer { .. } => Err("record_newer".into()),
+            Loaded::Legacy { .. } => Err("record_legacy".into()),
             Loaded::Missing => Ok(Some(rec.definition)),
         },
         Err(e) => {
@@ -496,12 +499,14 @@ fn backfill_now(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<S
     }
 }
 
-/// What routing and health checks need of an installed app. A newer record still serves; a missing
-/// or unreadable one falls back to the catalog's entry (`None` when the catalog lacks it too).
+/// What routing and health checks need of an installed app. A newer record still serves; a legacy
+/// one does not (its layout is refused); a missing or unreadable one falls back to the catalog's
+/// entry (`None` when the catalog lacks it too).
 pub fn serve(paths: &Paths, id: &str) -> Option<Serve> {
     match records::load(paths, id) {
         Ok(Loaded::Known(r)) => Some(Serve::from(&r.definition)),
         Ok(Loaded::Newer { serve, .. }) => Some(serve),
+        Ok(Loaded::Legacy { .. }) => None,
         Ok(Loaded::Missing) | Err(_) => catalog::get(id).map(Serve::from),
     }
 }
@@ -523,6 +528,7 @@ fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifes
     match records::load(paths, id)? {
         Loaded::Known(rec) => Ok((rec.definition, None)),
         Loaded::Newer { .. } => Err("record_newer".into()),
+        Loaded::Legacy { .. } => Err("record_legacy".into()),
         Loaded::Missing => {
             let m = manifest(id)?.clone();
             let rec = records::from_catalog(&m);

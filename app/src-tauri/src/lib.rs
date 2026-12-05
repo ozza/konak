@@ -614,6 +614,7 @@ impl confirm::Host for PipeHost<'_> {
         let revision = |id: &str| match records::load(p, id)? {
             records::Loaded::Known(r) => Ok(r.revision),
             records::Loaded::Newer { .. } => Err("record_newer".to_string()),
+            records::Loaded::Legacy { .. } => Err("record_legacy".to_string()),
             records::Loaded::Missing => Err("update_no_record".to_string()),
         };
         State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
@@ -1237,10 +1238,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         // its committed record overwritten by these. Without a recovery the guard is taken only
         // now, and only when they have something to do (a cheap look at the files, no distro call),
         // and waited for when an operation already holds it.
-        if guard.is_some() || records::migrate_or_backfill_due(&paths) || update::copies_to_prune(&paths, installer::now()) {
+        if guard.is_some() || records::backfill_due(&paths) || update::copies_to_prune(&paths, installer::now()) {
             let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
-            // Records an older Konak wrote move to the current format, keeping the original as `.prev`.
-            records::migrate_all(&paths);
             // Apps installed before install records existed get one from the compose file they run.
             records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
             // Copies kept for Undo expire after `update::UNDO_DAYS`.

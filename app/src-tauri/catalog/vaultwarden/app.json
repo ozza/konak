@@ -7,7 +7,9 @@
   "claim_at_install": true,
   "health_path": "/alive",
   "secrets": [],
-  "mounts": {},
+  "storage": {
+    "STATE_DIR": { "role": "state", "path": "state" }
+  },
   "min_ram_mb": 256,
   "env": {},
   "images": { "docker.io/vaultwarden/server": "1.37.5" }

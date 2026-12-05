@@ -18,14 +18,16 @@ export type AppInfo = {
   status: AppStatus;
   containers: { name: string; state: string; health: string | null }[];
 };
-export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; mounts?: Record<string, string> };
+/** A catalog storage entry (`catalog::Storage`); only library entries matter to the panel. */
+export type Storage = { role: "state" | "cache" | "content" | "library"; library?: string };
+export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; storage?: Record<string, Storage> };
 
-/** Konak's shared Windows folders (`catalog::MOUNT_KINDS`); apps mount them by kind, none owns them. */
+/** Konak's shared Windows folders (`catalog::LIBRARIES`); apps mount them as library storage, none owns them. */
 export type FolderKind = "photos" | "media";
 
 /** The apps among `ids` whose catalog entry mounts the `kind` folder, in catalog order. */
 export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
-  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.mounts ?? {}).includes(kind)).map((m) => m.id);
+  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "library" && s.library === kind)).map((m) => m.id);
 }
 export type CaInfo = { path: string; fingerprint: string };
 export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";

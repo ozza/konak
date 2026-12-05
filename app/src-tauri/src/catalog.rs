@@ -23,8 +23,29 @@ pub type Entry<'a> = (&'a str, Option<u32>, &'a str, &'a str);
 /// and from ports other software commonly holds (3000, 8080, 8096, ...).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 
-/// Windows folders an app may mount. Keys are what manifests write in `mounts`.
-pub const MOUNT_KINDS: [&str; 2] = ["media", "photos"];
+/// Collections the user owns and several apps may use: what a `library` storage entry names.
+pub const LIBRARIES: [&str; 2] = ["media", "photos"];
+
+/// What an app keeps at one declared path; see `.audit/app-updates/storage-design.md`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Storage {
+    /// Settings and databases the app cannot rebuild; `path` is relative to the app's state store.
+    State { path: String },
+    /// What the app rebuilds (thumbnails, transcodes, models); `path` is relative to its cache dir.
+    Cache { path: String },
+    /// Files the user puts into this one app: a Windows folder, mounted with this owner and mode.
+    Content { owner: u32, mode: String },
+    /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode.
+    Library { library: String, access: Access, owner: u32, mode: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Ro,
+    Rw,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -44,9 +65,18 @@ pub struct Manifest {
     pub health_path: String,
     #[serde(default)]
     pub secrets: Vec<String>,
-    /// Env var name -> Windows folder kind (one of `MOUNT_KINDS`).
+    /// Env var name -> what the app keeps at that path. The compose file binds only these
+    /// (`check_contract`).
     #[serde(default)]
-    pub mounts: BTreeMap<String, String>,
+    pub storage: BTreeMap<String, Storage>,
+    /// The uid/gid the app's processes run as; required with content or a writable library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_as: Option<(u32, u32)>,
+    /// Bash run in the app directory (like `post_rename`) after its state went back in time while
+    /// its content did not (rollback, Undo, restore of state only); required with content or a
+    /// writable library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_state_rewind: Option<String>,
     pub min_ram_mb: u32,
     /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
     /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
@@ -138,7 +168,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         return err("health_timeout_s must be 1-86400");
     }
     // KONAK_* names are set by Konak itself.
-    let mut names: Vec<&String> = m.secrets.iter().chain(m.mounts.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
+    let mut names: Vec<&String> = m.secrets.iter().chain(m.storage.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
     if let Some(bad) = names.iter().find(|n| !valid_env_name(n) || n.starts_with("KONAK_")) {
         return err(&format!("bad env var name {bad}"));
     }
@@ -146,12 +176,10 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     names.sort();
     names.dedup();
     if names.len() != total {
-        // Duplicates across secrets/mounts/env/claimed_env would silently override each other in .env.
+        // Duplicates across secrets/storage/env/claimed_env would silently override each other in .env.
         return err("an env var name is used twice");
     }
-    if let Some((_, kind)) = m.mounts.iter().find(|(_, k)| !MOUNT_KINDS.contains(&k.as_str())) {
-        return err(&format!("unknown mount kind {kind}"));
-    }
+    validate_storage(m)?;
     if m.env.values().chain(m.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
@@ -182,6 +210,134 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         if line.contains("${KONAK_PORT}") && !line.contains("127.0.0.1:${KONAK_PORT}") {
             return err("the app port must bind 127.0.0.1");
         }
+    }
+    Ok(())
+}
+
+/// The shape of each storage entry: relative paths without `.`/`..` steps, a known library, a mode
+/// of 0700-0777; and at least one state entry (an app without one would have nothing to snapshot).
+fn validate_storage(m: &Manifest) -> Result<(), String> {
+    let mode_ok = |mode: &str| mode.len() == 4 && mode.starts_with("07") && mode.bytes().skip(2).all(|b| (b'0'..=b'7').contains(&b));
+    let path_ok = |p: &str| !p.is_empty() && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
+    for (var, s) in &m.storage {
+        match s {
+            Storage::State { path } | Storage::Cache { path } if !path_ok(path) => {
+                return Err(format!("storage {var}: path must be relative, of A-Z a-z 0-9 . _ - and /, without . or .. steps"));
+            }
+            Storage::Library { library, .. } if !LIBRARIES.contains(&library.as_str()) => return Err(format!("storage {var}: unknown library {library}")),
+            Storage::Content { mode, .. } | Storage::Library { mode, .. } if !mode_ok(mode) => {
+                return Err(format!("storage {var}: mode {mode} must be octal 0700-0777"));
+            }
+            _ => {}
+        }
+    }
+    if !m.storage.values().any(|s| matches!(s, Storage::State { .. })) {
+        return Err("storage needs at least one state entry".into());
+    }
+    Ok(())
+}
+
+/// The declared storage variables, sorted.
+pub fn storage_vars(m: &Manifest) -> Vec<&str> {
+    m.storage.keys().map(String::as_str).collect()
+}
+
+/// The left side of every service `volumes:` entry of a compose file, short syntax (`- src:dst[:ro]`,
+/// block or one-line `[a, b]` lists) and long syntax (`source:` of an item), quotes and trailing
+/// comments stripped. Line-based like `published_ports`; the top-level `volumes:` key (indent 0) is
+/// not a service list.
+pub fn compose_bind_sources(compose: &str) -> Vec<String> {
+    let clean = |s: &str| s.split(" #").next().unwrap_or_default().trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+    let mut out = vec![];
+    let mut block_indent: Option<usize> = None;
+    for line in compose.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(parent) = block_indent {
+            if (indent >= parent && t.starts_with("- ")) || indent > parent {
+                let item = t.strip_prefix("- ").unwrap_or(t);
+                if let Some(source) = item.strip_prefix("source:") {
+                    out.push(clean(source));
+                } else if t.starts_with("- ") && !is_long_key(item) {
+                    out.push(short_source(&clean(item)));
+                }
+                continue;
+            }
+            block_indent = None;
+        }
+        if indent == 0 {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("volumes:") {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                block_indent = Some(indent);
+            } else if let Some(list) = rest.strip_prefix('[').and_then(|r| r.split(']').next()) {
+                out.extend(list.split(',').map(clean).filter(|v| !v.is_empty()).map(|v| short_source(&v)));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a list item opens a long-syntax volume (`type: bind`, `target: /x`, ...).
+fn is_long_key(item: &str) -> bool {
+    ["type:", "target:", "read_only:", "bind:", "volume:", "tmpfs:", "consistency:"].iter().any(|k| item.starts_with(k))
+}
+
+/// The source of a short-syntax volume (`src:dst[:mode]`): up to the first `:` outside `${...}`,
+/// a Windows drive letter (`C:\x`) kept whole. An entry without `:` (an anonymous volume) is all source.
+fn short_source(entry: &str) -> String {
+    let b = entry.as_bytes();
+    let start = if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') { 2 } else { 0 };
+    let mut depth = 0;
+    for (i, c) in entry.char_indices().skip(start) {
+        match c {
+            '{' if i > 0 && b[i - 1] == b'$' => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => return entry[..i].to_string(),
+            _ => {}
+        }
+    }
+    entry.to_string()
+}
+
+/// The storage contract a definition's compose file must meet: it binds only `${VAR}` or
+/// `${VAR}/sub` of a declared storage variable (no named volume, no `./` folder, no host path, no
+/// top-level `volumes:`), and content or a writable library comes with `runs_as` and
+/// `after_state_rewind`. Kept out of `validate` until the catalog is rewritten under it (Task 6).
+pub fn check_contract(m: &Manifest) -> Result<(), String> {
+    if m.compose.lines().any(|l| l.starts_with("volumes:")) {
+        return Err("no top-level volumes: key (named volumes are not allowed)".into());
+    }
+    for source in compose_bind_sources(&m.compose) {
+        let s = source.as_str();
+        if s.starts_with("./") || s.starts_with("../") || s == "." || s == ".." {
+            return Err(format!("bind source {s}: ./ paths are not allowed"));
+        }
+        let b = s.as_bytes();
+        if s.starts_with('/') || s.starts_with('~') || s.contains('\\') || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+            return Err(format!("bind source {s}: host paths are not allowed"));
+        }
+        let form = || format!("bind source {s} must be ${{VAR}} or ${{VAR}}/sub of a declared storage variable");
+        let (var, sub) = s.strip_prefix("${").and_then(|r| r.split_once('}')).ok_or_else(form)?;
+        let sub_ok = sub.is_empty() || sub.strip_prefix('/').is_some_and(|p| p.split('/').all(|c| !c.is_empty() && c != "." && c != ".."));
+        if !valid_env_name(var) || !sub_ok {
+            return Err(form());
+        }
+        if !m.storage.contains_key(var) {
+            return Err(format!("bind source {s}: {var} is not a declared storage variable"));
+        }
+    }
+    let user_files = m.storage.values().any(|s| matches!(s, Storage::Content { .. } | Storage::Library { access: Access::Rw, .. }));
+    if user_files && m.runs_as.is_none() {
+        return Err("content or a writable library needs runs_as".into());
+    }
+    if user_files && m.after_state_rewind.is_none() {
+        return Err("content or a writable library needs after_state_rewind".into());
     }
     Ok(())
 }
@@ -287,6 +443,11 @@ pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
 }
 
 impl Manifest {
+    /// Whether a storage entry mounts the `library` folder.
+    pub fn uses_library(&self, library: &str) -> bool {
+        self.storage.values().any(|s| matches!(s, Storage::Library { library: l, .. } if l == library))
+    }
+
     /// The named volumes compose.yml declares at its top level (`volumes:` / `  db:`).
     pub fn named_volumes(&self) -> Vec<String> {
         let mut out = vec![];
@@ -447,7 +608,7 @@ mod tests {
     use super::*;
 
     const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,
-        "secrets":["DB_PASSWORD"],"mounts":{"MEDIA_DIR":"media"},"env":{"URL":"${KONAK_URL}"}}"#;
+        "secrets":["DB_PASSWORD"],"storage":{"DATA":{"role":"state","path":"data"},"MEDIA_DIR":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}},"env":{"URL":"${KONAK_URL}"}}"#;
     const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:abc\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
 
     #[test]
@@ -505,7 +666,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let m = parse("demo", GOOD, COMPOSE).unwrap();
         assert_eq!(m.port, 17150);
         assert!(!m.https);
-        assert_eq!(m.mounts["MEDIA_DIR"], "media");
+        assert_eq!(m.storage["MEDIA_DIR"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
         assert!(m.claimed_env.is_empty());
         let closed = parse("demo", &GOOD.replace(r#""min_ram_mb""#, r#""claimed_env":{"CLOSED":"true"},"min_ram_mb""#), COMPOSE).unwrap();
         assert_eq!(closed.claimed_env["CLOSED"], "true");
@@ -536,7 +697,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             assert!(bad(r#""health_path":"/""#, &format!(r#""health_path":"{path}""#)), "{path}");
         }
         assert!(!bad(r#""health_path":"/""#, r#""health_path":"/api/v1.0/health_check-x""#));
-        assert!(bad("\"media\"", "\"desktop\""), "unknown mount kind");
+        assert!(bad("\"media\"", "\"desktop\""), "unknown library");
         assert!(bad("DB_PASSWORD", "KONAK_HOST"), "reserved env name");
         assert!(bad("DB_PASSWORD", "MEDIA_DIR"), "duplicate env name");
         assert!(bad("\"min_ram_mb\"", "\"typo\":1,\"min_ram_mb\""), "unknown field");
@@ -922,6 +1083,144 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
                     );
                 }
             }
+        }
+    }
+
+    /// A manifest with `storage` (JSON object text) and the given compose, plus extra top-level
+    /// fields (`"runs_as":[1,1],` ...), built without `parse` so contract checks see it unvalidated.
+    fn with_storage(storage: &str, extra: &str, compose: &str) -> Manifest {
+        let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,{extra}"storage":{storage}}}"#);
+        let mut m: Manifest = serde_json::from_str(&json).unwrap();
+        m.compose = compose.to_string();
+        m
+    }
+
+    const STATE: &str = r#"{"DATA":{"role":"state","path":"data"}}"#;
+
+    fn svc(volumes: &str) -> String {
+        format!("services:\n  a:\n    image: x/y@sha256:abc\n    volumes:\n{volumes}")
+    }
+
+    #[test]
+    fn storage_roles_round_trip() {
+        let storage = r#"{"CACHE":{"role":"cache","path":"cache/x"},"DATA":{"role":"state","path":"data"},"FILES":{"role":"content","owner":33,"mode":"0770"},"MEDIA":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}}"#;
+        let m = with_storage(storage, "", "");
+        assert_eq!(m.storage["DATA"], Storage::State { path: "data".into() });
+        assert_eq!(m.storage["CACHE"], Storage::Cache { path: "cache/x".into() });
+        assert_eq!(m.storage["FILES"], Storage::Content { owner: 33, mode: "0770".into() });
+        assert_eq!(m.storage["MEDIA"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
+        let back = serde_json::to_value(&m.storage).unwrap();
+        assert_eq!(back, serde_json::from_str::<serde_json::Value>(storage).unwrap());
+        assert_eq!(storage_vars(&m), ["CACHE", "DATA", "FILES", "MEDIA"]);
+        assert!(serde_json::from_str::<Storage>(r#"{"role":"state","path":"a","owner":1}"#).is_err(), "unknown field");
+        assert!(serde_json::from_str::<Storage>(r#"{"role":"other","path":"a"}"#).is_err(), "unknown role");
+    }
+
+    #[test]
+    fn var_subpath_allowed() {
+        let m = with_storage(STATE, "", &svc("      - ${DATA}:/data\n      - ${DATA}/db:/var/lib/db:rw\n      - \"${DATA}/x/y:/y\"\n"));
+        assert_eq!(compose_bind_sources(&m.compose), ["${DATA}", "${DATA}/db", "${DATA}/x/y"]);
+        assert_eq!(check_contract(&m), Ok(()));
+        let up = with_storage(STATE, "", &svc("      - ${DATA}/../x:/data\n"));
+        assert!(check_contract(&up).unwrap_err().contains("${VAR}/sub"));
+    }
+
+    #[test]
+    fn long_syntax_bind_parsed() {
+        let compose = svc("      - type: bind\n        source: ${DATA}/db\n        target: /db\n      - source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
+        assert_eq!(compose_bind_sources(&compose), ["${DATA}/db", "${DATA}"]);
+        assert_eq!(check_contract(&with_storage(STATE, "", &compose)), Ok(()));
+        let inline = "services:\n  a:\n    image: x@sha256:a\n    volumes: [\"${DATA}:/a\", ./b:/b]\n";
+        assert_eq!(compose_bind_sources(inline), ["${DATA}", "./b"]);
+    }
+
+    #[test]
+    fn named_volume_rejected() {
+        let short = with_storage(STATE, "", &svc("      - db:/var/lib/db\n"));
+        assert!(check_contract(&short).unwrap_err().contains("${VAR}"), "a named volume is not a ${{VAR}} bind");
+        let top = with_storage(STATE, "", &format!("{}volumes:\n  db:\n", svc("      - ${DATA}:/a\n")));
+        assert!(check_contract(&top).unwrap_err().contains("top-level volumes"));
+    }
+
+    #[test]
+    fn dot_path_rejected() {
+        for src in ["./data", "../data"] {
+            let m = with_storage(STATE, "", &svc(&format!("      - {src}:/data\n")));
+            assert!(check_contract(&m).unwrap_err().contains("./ path"), "{src}");
+        }
+    }
+
+    #[test]
+    fn host_path_rejected() {
+        for src in ["/srv/data", "~/data", "C:\\data", "/mnt/c/x"] {
+            let m = with_storage(STATE, "", &svc(&format!("      - {src}:/data\n")));
+            assert!(check_contract(&m).unwrap_err().contains("host path"), "{src}");
+        }
+        let long = with_storage(STATE, "", &svc("      - type: bind\n        source: /etc\n        target: /x\n"));
+        assert!(check_contract(&long).unwrap_err().contains("host path"));
+    }
+
+    #[test]
+    fn undeclared_var_rejected() {
+        let m = with_storage(STATE, "", &svc("      - ${OTHER}:/data\n"));
+        let e = check_contract(&m).unwrap_err();
+        assert!(e.contains("OTHER") && e.contains("not a declared storage variable"), "{e}");
+        let default = with_storage(STATE, "", &svc("      - ${DATA:-./x}:/data\n"));
+        assert!(check_contract(&default).is_err(), "a default is not a declared variable");
+    }
+
+    #[test]
+    fn content_needs_runs_as_and_after_state_rewind() {
+        let content = r#"{"DATA":{"role":"state","path":"data"},"FILES":{"role":"content","owner":33,"mode":"0770"}}"#;
+        let rw = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"media","access":"rw","owner":0,"mode":"0777"}}"#;
+        let ro = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}}"#;
+        let compose = svc("      - ${DATA}:/a\n");
+        for storage in [content, rw] {
+            assert!(check_contract(&with_storage(storage, "", &compose)).unwrap_err().contains("runs_as"));
+            assert!(check_contract(&with_storage(storage, r#""runs_as":[33,33],"#, &compose)).unwrap_err().contains("after_state_rewind"));
+            assert!(check_contract(&with_storage(storage, r#""after_state_rewind":"true","#, &compose)).unwrap_err().contains("runs_as"));
+            assert_eq!(check_contract(&with_storage(storage, r#""runs_as":[33,33],"after_state_rewind":"true","#, &compose)), Ok(()));
+        }
+        assert_eq!(check_contract(&with_storage(ro, "", &compose)), Ok(()), "a read-only library needs neither");
+        // Schema-level validation does not ask for them (until the catalog is rewritten, Task 6).
+        assert_eq!(validate(&with_storage(rw, "", &compose)), Ok(()));
+    }
+
+    #[test]
+    fn bad_mode_rejected() {
+        for (mode, ok) in [("0700", true), ("0777", true), ("0750", true), ("0600", false), ("777", false), ("0778", false), ("01777", false), ("abc", false), ("", false)] {
+            let storage = format!(r#"{{"DATA":{{"role":"state","path":"data"}},"F":{{"role":"content","owner":1,"mode":"{mode}"}}}}"#);
+            let r = validate(&with_storage(&storage, "", ""));
+            assert_eq!(r.is_ok(), ok, "{mode}: {r:?}");
+            if !ok {
+                assert!(r.unwrap_err().contains("mode"), "{mode}");
+            }
+        }
+        let lib = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0644"}}"#;
+        assert!(validate(&with_storage(lib, "", "")).unwrap_err().contains("mode"));
+        let unknown = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"desktop","access":"ro","owner":0,"mode":"0755"}}"#;
+        assert!(validate(&with_storage(unknown, "", "")).unwrap_err().contains("library"));
+        for path in ["", "/abs", "../x", "a/../b", "a b", "a/./b", "a//b"] {
+            let storage = format!(r#"{{"DATA":{{"role":"state","path":"{path}"}}}}"#);
+            assert!(validate(&with_storage(&storage, "", "")).unwrap_err().contains("path"), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn needs_a_state_entry() {
+        let cache_only = r#"{"C":{"role":"cache","path":"c"}}"#;
+        assert!(validate(&with_storage(cache_only, "", "")).unwrap_err().contains("state"));
+        assert!(validate(&with_storage("{}", "", "")).unwrap_err().contains("state"));
+        assert_eq!(validate(&with_storage(STATE, "", "")), Ok(()));
+    }
+
+    /// Every catalog definition binds only its declared storage. Today's apps are translated
+    /// mechanically from `mounts` and still bind named volumes and `./` folders: Task 6 rewrites them.
+    #[test]
+    #[ignore = "Task 6"]
+    fn catalog_meets_storage_contract() {
+        for m in every_definition() {
+            assert_eq!(check_contract(m), Ok(()), "{} {}", m.id, m.revision);
         }
     }
 

@@ -67,6 +67,7 @@ pub fn secret_names(paths: &Paths) -> Vec<String> {
             match records::load(paths, id) {
                 Ok(Loaded::Known(r)) => names.extend(r.definition.secrets),
                 Ok(Loaded::Newer { serve, .. }) => names.extend(serve.secrets),
+                Ok(Loaded::Legacy { secrets, .. }) => names.extend(secrets),
                 _ => {}
             }
         }

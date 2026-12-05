@@ -76,7 +76,7 @@ impl Default for Schedule {
 
 impl Default for Include {
     /// Both shared folders are out until the user picks them: no app owns them, and which apps use them
-    /// (the catalog's `mounts`) is shown next to each choice.
+    /// (the catalog's library storage) is shown next to each choice.
     fn default() -> Self {
         Include { apps: vec![], photos: false, media: false }
     }

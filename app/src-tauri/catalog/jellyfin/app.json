@@ -9,7 +9,10 @@
   "https": false,
   "health_path": "/health",
   "secrets": [],
-  "mounts": { "MEDIA_DIR": "media" },
+  "storage": {
+    "STATE_DIR": { "role": "state", "path": "state" },
+    "MEDIA_DIR": { "role": "library", "library": "media", "access": "rw", "owner": 0, "mode": "0777" }
+  },
   "min_ram_mb": 2048,
   "env": {},
   "images": { "docker.io/jellyfin/jellyfin": "12.4" }

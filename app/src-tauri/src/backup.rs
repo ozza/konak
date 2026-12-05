@@ -2543,7 +2543,7 @@ pub(crate) mod tests {
         assert_eq!(only, ["ghost"]);
     }
 
-    // The floor over real install records captured on the clean-PC VM (see testdata/records/format1).
+    // Real install records captured on the clean-PC VM (see testdata/records/format1).
     const FIXTURES: [(&str, &str); 4] = [
         ("jellyfin", include_str!("testdata/records/format1/jellyfin.json")),
         ("nextcloud", include_str!("testdata/records/format1/nextcloud.json")),
@@ -2572,33 +2572,29 @@ pub(crate) mod tests {
         routes.iter().find(|r| r.id == id).map(|r| r.port)
     }
 
+    /// Records of the layout before storage roles (the captured format-1 ones, and format 2) keep
+    /// nothing of the floor: the layout they describe is refused at start. Not served or routed, not
+    /// rendered, not in a backup, and the file is left as it is.
     #[test]
-    fn floor_holds_for_every_captured_record() {
+    fn legacy_records_keep_no_floor() {
         use crate::records::{self, Loaded};
         for (id, text) in FIXTURES {
-            let paths = crate::settings::tests::temp_paths(&format!("floor-{id}"));
-            put(&paths, id, text);
-            let on_disk = std::fs::read(paths.records_dir().join(format!("{id}.json"))).unwrap();
-            assert_eq!(on_disk, text.as_bytes());
-
-            let Ok(Loaded::Known(rec)) = records::load(&paths, id) else { panic!("{id}: not Known") };
-            assert_eq!(rec.definition.id, id);
-            assert_eq!(crate::apps::serve(&paths, id).map(|s| s.port), Some(rec.definition.port), "{id}: serve");
-            let state = state_of(&[id]);
-            assert_eq!(routed_port(&state, &paths, id), Some(rec.definition.port), "{id}: route");
-            assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: backup");
-            assert_eq!(crate::apps::definition(&paths, id), Ok(rec.definition.clone()), "{id}: definition");
-
-            // The same record under an id the catalog lacks: the record alone keeps it.
-            let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
-            v["definition"]["id"] = "gone-app".into();
-            put(&paths, "gone-app", &v.to_string());
-            assert!(crate::catalog::get("gone-app").is_none());
-            let state = state_of(&["gone-app"]);
-            assert_eq!(crate::apps::serve(&paths, "gone-app").map(|s| s.port), Some(rec.definition.port), "{id}: gone serve");
-            assert_eq!(routed_port(&state, &paths, "gone-app"), Some(rec.definition.port), "{id}: gone route");
-            assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: gone backup");
-            let _ = std::fs::remove_dir_all(&paths.home);
+            for format in [1, 2] {
+                let paths = crate::settings::tests::temp_paths(&format!("floor-legacy-{id}-{format}"));
+                let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+                v["format"] = format.into();
+                let text = v.to_string();
+                put(&paths, id, &text);
+                assert!(matches!(records::load(&paths, id), Ok(Loaded::Legacy { .. })), "{id} {format}");
+                assert_eq!(crate::apps::serve(&paths, id), None, "{id} {format}: serve");
+                let state = state_of(&[id]);
+                assert_eq!(routed_port(&state, &paths, id), None, "{id} {format}: route");
+                assert!(included(&paths, &state, &[]).is_empty(), "{id} {format}: backup");
+                assert_eq!(record_of(&paths, id).0, None, "{id} {format}: no record in a backup");
+                assert_eq!(crate::apps::definition(&paths, id), Err("record_legacy".to_string()), "{id} {format}: definition");
+                assert_eq!(std::fs::read_to_string(paths.records_dir().join(format!("{id}.json"))).unwrap(), text, "{id} {format}");
+                let _ = std::fs::remove_dir_all(&paths.home);
+            }
         }
     }
 

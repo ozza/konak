@@ -6,7 +6,10 @@
   "https": false,
   "health_path": "/api/server/ping",
   "secrets": ["DB_PASSWORD"],
-  "mounts": { "UPLOAD_LOCATION": "photos" },
+  "storage": {
+    "STATE_DIR": { "role": "state", "path": "state" },
+    "UPLOAD_LOCATION": { "role": "library", "library": "photos", "access": "rw", "owner": 0, "mode": "0777" }
+  },
   "min_ram_mb": 6144,
   "env": {
     "DB_DATA_LOCATION": "./postgres",

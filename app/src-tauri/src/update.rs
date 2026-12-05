@@ -260,6 +260,7 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     let rec = match records::load(paths, &req.id) {
         Ok(Loaded::Known(r)) => r,
         Ok(Loaded::Newer { .. }) => return Err(refuse("record_newer")),
+        Ok(Loaded::Legacy { .. }) => return Err(refuse("record_legacy")),
         Ok(Loaded::Missing) => return Err(refuse("update_no_record")),
         Err(e) => return Err(refuse(&e)),
     };
