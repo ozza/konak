@@ -327,7 +327,7 @@ fn the_extract_rules_stay_in_the_script() {
         "bad=$(find \"$staging/$id\" \\( -type l -o ! \\( -type f -o -type d \\) \\) -print -quit </dev/null)",
         "bad=$(find \"$staging/$id\" -type f -links +1 -printf '%i %n\\n' </dev/null | sort | uniq -c | awk '$1 != $3 { print $2; exit }')",
         "find \"$staging/$id\" -type f -perm /6000 -exec chmod ug-s {} + </dev/null",
-        "[ ! -e \"$dir\" ] || { echo \"$dir exists\" >&2; exit 3; }",
+        "[ -d \"$dir\" ] && [ ! -L \"$dir\" ] && [ -z \"$(ls -A -- \"$dir\")\" ] || { echo \"$dir is not the empty app folder storage.sh app-create makes\" >&2; exit 3; }",
     ] {
         assert!(RESTORE_SH.contains(rule), "{rule}");
     }
@@ -371,16 +371,18 @@ fn extract_keeps_files_and_folders_and_refuses_the_rest() {
     for (tag, members, want_code, want_text) in cases {
         let base = temp(&format!("extract-{tag}"));
         let root = base.join("root");
+        // The app's subvolume, made by storage.sh app-create before the extract.
+        std::fs::create_dir_all(root.join("apps").join("forgejo")).unwrap();
         let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &archive(members));
         let dir = root.join("apps").join("forgejo");
-        let placed = dir.is_dir();
+        let placed = !names(&dir).is_empty();
         let staging_left = root.join("restore-staging").join("forgejo").exists();
         let b = std::fs::read(dir.join("forgejo").join("b")).ok();
         let top = if placed { names(&dir) } else { vec![] };
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(code, want_code, "{tag}: {text}");
         assert!(text.contains(want_text), "{tag}: {text}");
-        assert_eq!(placed, want_code == 0, "{tag}: the folder is moved into place only when it passes");
+        assert_eq!(placed, want_code == 0, "{tag}: the folder's content is moved into place only when it passes");
         assert!(!staging_left, "{tag}: no staging folder is left");
         if want_code == 0 {
             assert_eq!(b.as_deref(), Some(&b"data"[..]));
@@ -393,11 +395,29 @@ fn extract_keeps_files_and_folders_and_refuses_the_rest() {
         std::fs::create_dir_all(base.join("outside")).unwrap();
         std::fs::write(base.join("outside").join("victim"), b"victim").unwrap();
         let members = [M::Dir("forgejo"), M::Dir("forgejo/forgejo"), M::Link("forgejo/forgejo/b", target)];
+        std::fs::create_dir_all(base.join("root").join("apps").join("forgejo")).unwrap();
         let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &archive(&members));
-        let placed = base.join("root").join("apps").join("forgejo").exists();
+        let placed = !names(&base.join("root").join("apps").join("forgejo")).is_empty();
         let _ = std::fs::remove_dir_all(&base);
         assert_ne!(code, 0, "{tag}: {text}");
         assert!(!placed, "{tag}: {text}");
+    }
+    // Without the app's (empty) subvolume nothing is extracted: no plain folder is made, and an app
+    // folder that holds anything is never extracted into.
+    let good_archive = archive(good);
+    for (tag, prepare) in [("no-subvolume", None), ("not-empty", Some("left.txt"))] {
+        let base = temp(&format!("extract-{tag}"));
+        let dir = base.join("root").join("apps").join("forgejo");
+        if let Some(f) = prepare {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &good_archive);
+        let after = names(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(code, 3, "{tag}: {text}");
+        assert!(text.contains("is not the empty app folder storage.sh app-create makes"), "{tag}: {text}");
+        assert_eq!(after, prepare.map(|f| vec![f.to_string()]).unwrap_or_default(), "{tag}");
     }
     // Bind source names are checked like volume names.
     let base = temp("extract-badbind");
@@ -463,7 +483,8 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
 fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let distro = std::env::var("KONAK_TEST_DISTRO").expect("set KONAK_TEST_DISTRO");
     assert!(distro.starts_with("konak-") && distro != "konak", "only a throwaway Konak distro");
-    let script = format!("export KONAK_ROOT=/tmp/konak-extract-test KONAK_RUN_DIR=/tmp\nrm -rf /tmp/konak-extract-test\n{RESTORE_SH}");
+    // The app folder stands for the subvolume storage.sh app-create makes.
+    let script = format!("export KONAK_ROOT=/tmp/konak-extract-test KONAK_RUN_DIR=/tmp\nrm -rf /tmp/konak-extract-test\nmkdir -p /tmp/konak-extract-test/apps/vaultwarden\n{RESTORE_SH}");
     let header = |kind: tar::EntryType, mode: u32, size: u64| {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(kind);
@@ -523,7 +544,7 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let stop = shell::distro_script(&distro, &script, &["stop", "vaultwarden"]);
     assert!(stop.ok && stop.text.contains("stopped"), "{}", stop.text);
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let out = shell::distro_script(&distro, "test -e /tmp/konak-extract-test/apps/vaultwarden && echo placed || echo absent; rm -rf /tmp/konak-extract-test\n", &[]);
+    let out = shell::distro_script(&distro, "test -e /tmp/konak-extract-test/apps/vaultwarden/a && echo placed || echo absent; rm -rf /tmp/konak-extract-test\n", &[]);
     assert_eq!(out.text.trim(), "absent");
 }
 
@@ -545,6 +566,8 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
         std::fs::write(stubs.join(tool), "#!/bin/bash\nexit 0\n").unwrap();
     }
     let apps_dir = base.join("apps");
+    // The app's subvolume, made by storage.sh app-create.
+    std::fs::create_dir_all(apps_dir.join("forgejo")).unwrap();
     // Git's bash puts its own folders first in PATH, so the stubs go first inside the script.
     let stub_dir = slash(&stubs);
     let stub_dir = match stub_dir.split_once(":/") {

@@ -244,7 +244,8 @@
       "body": "The app stops and disappears from your network.",
       "keep_note": "Its settings and data are kept, so installing it again brings them back.",
       "delete_label": "Also delete the app's data",
-      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its files, passwords, repositories, accounts, settings and database. For example, all files stored in Nextcloud and every password in Vaultwarden. It cannot be undone. Only your Media and Photos folders are kept.",
+      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its settings, accounts, passwords, repositories and database. It cannot be undone. The files in its Windows folders are kept.",
+      "folders": "These Windows folders stay where they are, with everything in them:",
       "confirm": "Remove",
       "confirm_delete": "Remove and delete data",
       "cancel": "Cancel"
@@ -507,7 +508,7 @@
       "effect": {
         "install": "Konak downloads {app} and starts it. Only this PC can open it until you finish its setup.",
         "remove": "{app} stops and disappears from your network. Its settings and data are kept.",
-        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its files, passwords, repositories, accounts, settings and database. This cannot be undone. Your Media and Photos folders are kept.",
+        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its settings, accounts, passwords, repositories and database. This cannot be undone. The files in its Windows folders are kept.",
         "start": "{app} starts again and becomes reachable.",
         "stop": "{app} stops. Nobody can use it until it is started again. Its data is kept.",
         "restart": "{app} restarts and is unavailable for a short time.",

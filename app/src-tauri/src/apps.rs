@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 const INSTALL_SH: &str = include_str!("../scripts/app-install.sh");
-const REMOVE_SH: &str = include_str!("../scripts/app-remove.sh");
+pub(crate) const REMOVE_SH: &str = include_str!("../scripts/app-remove.sh");
 pub const MAX_LOG_LINES: u32 = 1000;
 
 /// Serializes read-modify-write of `state.json` between app operations in this process.
@@ -60,6 +60,8 @@ pub struct AppInfo {
     /// running | starting | unhealthy | stopped | missing (no containers) | unknown (distro unreadable)
     pub status: &'static str,
     pub containers: Vec<Container>,
+    /// The Windows folders the app uses (`windows_folders`), which no removal deletes.
+    pub folders: Vec<String>,
 }
 
 /// The fields of `podman ps -a --format json` that Konak reads.
@@ -250,9 +252,34 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 stopped: a.stopped,
                 status,
                 containers: containers.unwrap_or_default(),
+                folders: windows_folders(paths, &a.id),
             })
         })
         .collect()
+}
+
+/// The Windows folders app `id` uses: its content folders (from its record, else this PC's
+/// defaults), then the libraries it mounts. Konak never deletes them, whatever the removal mode.
+pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<String> {
+    let (m, saved) = match records::load(paths, id) {
+        Ok(Loaded::Known(r)) => (r.definition, r.storage_paths),
+        _ => match catalog::get(id) {
+            Some(m) => (m.clone(), BTreeMap::new()),
+            None => return vec![],
+        },
+    };
+    let content = records::content_folders(paths, &m, &saved);
+    let libraries = m.storage.values().filter_map(|s| match s {
+        Storage::Library { library, .. } => paths.library(library).map(|p| p.to_string_lossy().into_owned()),
+        _ => None,
+    });
+    let mut folders: Vec<String> = vec![];
+    for f in content.into_values().chain(libraries) {
+        if !folders.contains(&f) {
+            folders.push(f);
+        }
+    }
+    folders
 }
 
 /// Local checks for a new name of app `id`: syntax, reserved, unique among installed apps.
@@ -625,17 +652,27 @@ fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifes
 
 /// Installs an app, or re-renders and restarts an installed one under its current name (repair).
 pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
-    install_with(paths, id, &|state, base| pick_name(paths, state, id, base), &|m, name, claimed, ports| run_install(paths, m, name, claimed, None, ports, true))
+    install_with(paths, id, &|state, base| pick_name(paths, state, id, base), &|m, name, claimed, ports| run_install(paths, m, name, claimed, None, ports, true), &|script, args| {
+        shell::distro_script(&paths.distro, script, args)
+    })
 }
 
 /// Picks and reserves a name from a base (`pick_name`, which asks the LAN).
 type PickName<'a> = dyn Fn(&State, &str) -> Result<(String, Reservation), String> + 'a;
 /// Renders and starts an app: definition, name, claimed, web ports (`run_install`).
 type Render<'a> = dyn Fn(&Manifest, &str, bool, WebPorts) -> Result<(), String> + 'a;
+/// Runs a script in the distro with its arguments (`shell::distro_script`).
+type Run<'a> = dyn Fn(&str, &[&str]) -> shell::Out + 'a;
 
-/// `install` with the name pick (a LAN check) and the render passed in, so it is tested without a
-/// network or a distro.
-fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render) -> Result<InstalledApp, String> {
+/// `install` with the name pick (a LAN check), the render and the distro script runner passed in,
+/// so it is tested without a network or a distro.
+///
+/// A new install first makes the app's subvolume and cache folder (`storage.sh app-create`); a
+/// repair keeps them. When a new install fails, what it made goes again: everything (containers,
+/// volumes, mount units, subvolume, cache) for a fresh app; for an app removed with its data kept,
+/// only what the reinstall started, so the kept data stays. A failed repair changes nothing.
+/// Windows folders are never deleted.
+fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: &Run) -> Result<InstalledApp, String> {
     refuse_unfinished_update(paths, id)?;
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id)?;
@@ -648,6 +685,13 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render) -> Re
         }
     };
     let repair = reservation.is_none();
+    if !repair {
+        let out = run(crate::installer::STORAGE_SH, &["app-create", id]);
+        crate::log(paths, &format!("install {id}: app storage: {}", tail(&out.text, 2)));
+        if !out.ok {
+            return Err(format!("install of {id} failed: its app storage could not be made: {}", tail(&out.text, 4)));
+        }
+    }
     let rendered = render(m, &name, claimed, render_ports(paths)?).and_then(|()| {
         // Freeze the definition once the app is up, before it is listed as installed.
         match &new_record {
@@ -658,9 +702,12 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render) -> Re
     if let Err(e) = rendered {
         if !repair {
             // The containers may already run, holding the port and RAM, while the panel shows the app
-            // as not installed. Stop them; the data stays, so a retry reuses its secrets.
-            let out = shell::distro_script(&paths.distro, REMOVE_SH, &[id, "keep"]);
-            crate::log(paths, &format!("install of {id} failed; containers removed, data kept: {}", redacted(paths, &tail(&out.text, 1))));
+            // as not installed. A fresh app (no record) loses what this install made; kept data stays.
+            let fresh = new_record.is_some();
+            match run_remove_steps(paths, id, fresh, run, "failed install cleanup") {
+                Ok(()) => crate::log(paths, &format!("install of {id} failed; {}", if fresh { "what it made is removed" } else { "containers removed, kept data stays" })),
+                Err(c) => crate::log(paths, &format!("install of {id} failed, and so did its cleanup: {c}")),
+            }
         }
         return Err(e);
     }
@@ -706,25 +753,48 @@ fn refuse_unfinished_update(paths: &Paths, id: &str) -> Result<(), String> {
     }
 }
 
-/// Removes the app's containers; `delete_data` also deletes its data in the distro. Windows folders
-/// (media, photos) are never deleted. An update or Undo of the app that did not finish is cancelled
+/// Removes the app's containers (`remove_steps`); `delete_data` also deletes its data in the distro.
+/// Windows folders (content and libraries) are never deleted. An update or Undo of the app that did not finish is cancelled
 /// once it is removed (`update::cancel_for_removal`): the way out when its recovery keeps failing.
 /// The caller resumes its route.
 pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> {
-    remove_with(paths, id, delete_data, &|mode| shell::distro_script(&paths.distro, REMOVE_SH, &[id, mode]))
+    remove_with(paths, id, delete_data, &|script, args| shell::distro_script(&paths.distro, script, args))
 }
 
-/// `remove` with the removal script's runner passed in (its mode argument), so it is tested without a distro.
-fn remove_with(paths: &Paths, id: &str, delete_data: bool, run_remove: &dyn Fn(&str) -> shell::Out) -> Result<(), String> {
+/// The scripts that remove app `id`, in order, with their arguments. Keep data: the containers go
+/// and the mount units are disabled (kept on disk); the subvolume and cache stay. Delete data:
+/// containers and volumes go, the mount units are removed (unmounted first), then the subvolume,
+/// its snapshots and the cache (`app-delete`). Neither deletes anything in a Windows folder.
+pub(crate) fn remove_steps(id: &str, delete_data: bool) -> Vec<(&'static str, Vec<String>)> {
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let storage = crate::installer::STORAGE_SH;
+    if delete_data {
+        vec![(REMOVE_SH, args(&[id, "--delete-data"])), (storage, args(&["mounts-remove", id])), (storage, args(&["app-delete", id]))]
+    } else {
+        vec![(REMOVE_SH, args(&[id, "keep"])), (storage, args(&["mounts-disable", id]))]
+    }
+}
+
+/// Runs `remove_steps`; the first that fails stops the rest (no subvolume is deleted while its
+/// mount units could not be removed) and is the error.
+fn run_remove_steps(paths: &Paths, id: &str, delete_data: bool, run: &Run, what: &str) -> Result<(), String> {
+    for (script, args) in remove_steps(id, delete_data) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(script, &args);
+        crate::log(paths, &format!("{what} {id} ({}): {}", args.join(" "), redacted(paths, &tail(&out.text, 2))));
+        if !out.ok {
+            return Err(redacted(paths, &format!("{what} of {id} failed: {}", tail(&out.text, 6))));
+        }
+    }
+    Ok(())
+}
+
+/// `remove` with the distro script runner passed in, so it is tested without a distro.
+fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run) -> Result<(), String> {
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
-    let mode = if delete_data { "--delete-data" } else { "keep" };
-    let out = run_remove(mode);
-    crate::log(paths, &format!("remove {id} ({mode}): {}", redacted(paths, &tail(&out.text, 2))));
-    if !out.ok {
-        return Err(redacted(paths, &format!("remove of {id} failed: {}", tail(&out.text, 6))));
-    }
+    run_remove_steps(paths, id, delete_data, run, "remove")?;
     update_state(paths, |s| {
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
@@ -1047,8 +1117,39 @@ mod tests {
         shell::Out { ok: true, code: Some(0), text: String::new() }
     }
 
+    /// What a script runner was asked to run: "remove", "storage" or "install", and its arguments.
+    type Calls = std::cell::RefCell<Vec<(String, Vec<String>)>>;
+
+    fn script_name(script: &str) -> &'static str {
+        if script == REMOVE_SH {
+            "remove"
+        } else if script == crate::installer::STORAGE_SH {
+            "storage"
+        } else if script == INSTALL_SH {
+            "install"
+        } else {
+            "other"
+        }
+    }
+
+    /// A runner that records each call and answers with `answer(name, args)`.
+    fn recorder<'a>(calls: &'a Calls, answer: &'a dyn Fn(&str, &[&str]) -> shell::Out) -> impl Fn(&str, &[&str]) -> shell::Out + 'a {
+        move |script, args| {
+            let name = script_name(script);
+            calls.borrow_mut().push((name.to_string(), args.iter().map(|a| a.to_string()).collect()));
+            answer(name, args)
+        }
+    }
+
+    fn call(name: &str, args: &[&str]) -> (String, Vec<String>) {
+        (name.to_string(), args.iter().map(|a| a.to_string()).collect())
+    }
+
+    /// Keep data: containers down and the mount units disabled; the subvolume, the cache and the
+    /// record stay. Delete data: containers and volumes down, units removed, then the subvolume, its
+    /// snapshots and the cache (`app-delete`), and the record. A failed step stops the rest.
     #[test]
-    fn remove_keep_data_keeps_record() {
+    fn remove_keep_data_keeps_subvolume_and_record() {
         for (tag, delete_data) in [("keep", false), ("delete", true)] {
             let paths = crate::settings::tests::temp_paths(&format!("remove-record-{tag}"));
             state_with(&[("jellyfin", "media")]).save(&paths);
@@ -1058,26 +1159,106 @@ mod tests {
             crate::records::save(&paths, &rec).unwrap();
             let file = paths.records_dir().join("jellyfin.json");
             let prev = paths.records_dir().join("jellyfin.json.prev");
-            let modes = std::cell::RefCell::new(vec![]);
-            let r = remove_with(&paths, "jellyfin", delete_data, &|mode| {
-                modes.borrow_mut().push(mode.to_string());
-                ran_ok()
-            });
+            let calls = Calls::default();
+            let r = remove_with(&paths, "jellyfin", delete_data, &recorder(&calls, &|_, _| ran_ok()));
             let (left, prev_left) = (crate::records::load(&paths, "jellyfin"), prev.is_file());
             let still_listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(r, Ok(()), "{tag}");
             assert!(!still_listed, "{tag}");
             if delete_data {
-                assert_eq!(*modes.borrow(), ["--delete-data"]);
+                assert_eq!(*calls.borrow(), [call("remove", &["jellyfin", "--delete-data"]), call("storage", &["mounts-remove", "jellyfin"]), call("storage", &["app-delete", "jellyfin"])]);
                 assert_eq!(left, Ok(Loaded::Missing), "the record goes with the data");
                 assert!(!prev_left && !file.exists());
             } else {
-                assert_eq!(*modes.borrow(), ["keep"]);
+                assert_eq!(*calls.borrow(), [call("remove", &["jellyfin", "keep"]), call("storage", &["mounts-disable", "jellyfin"])], "the subvolume and cache are kept");
                 assert_eq!(left, Ok(Loaded::Known(rec)), "the record stays with the data");
                 assert!(prev_left);
             }
         }
+        // Units that cannot be removed (a folder still in use): the subvolume is not deleted, the
+        // app stays listed with its record.
+        let paths = crate::settings::tests::temp_paths("remove-units-fail");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
+        let calls = Calls::default();
+        let fail = |name: &str, args: &[&str]| if name == "storage" && args[0] == "mounts-remove" { shell::Out { ok: false, code: Some(1), text: "busy".into() } } else { ran_ok() };
+        let r = remove_with(&paths, "jellyfin", true, &recorder(&calls, &fail));
+        let listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
+        let record = crate::records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.as_ref().is_err_and(|e| e.contains("busy")), "{r:?}");
+        assert!(!calls.borrow().iter().any(|(_, a)| a[0] == "app-delete"), "{:?}", calls.borrow());
+        assert!(listed && matches!(record, Ok(Loaded::Known(_))));
+    }
+
+    /// A failed new install removes what it made: containers and volumes, mount units, subvolume and
+    /// cache; never a Windows folder. A failed reinstall over kept data only takes it back to the
+    /// removed-with-kept-data state, and a failed repair changes nothing.
+    #[test]
+    fn a_failed_new_install_removes_only_what_it_made() {
+        let paths = crate::settings::tests::temp_paths("install-failed-cleanup");
+        let mut st = state_with(&[("immich", "photos")]);
+        st.done = true;
+        st.save(&paths);
+        // jellyfin was removed with its data kept.
+        crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
+        let p = &paths;
+        let pick = |id: &'static str| move |_: &State, base: &str| Ok((base.to_string(), reserve(p, id, base)?));
+        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> { Err("forgejo did not answer on / within 300 seconds".into()) };
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> { Ok(()) };
+        let run_ok = |_: &str, _: &[&str]| ran_ok();
+
+        let fresh = Calls::default();
+        let r_fresh = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&fresh, &run_ok));
+        let fresh_record = crate::records::load(&paths, "forgejo");
+        let kept = Calls::default();
+        let r_kept = install_with(&paths, "jellyfin", &pick("jellyfin"), &failing, &recorder(&kept, &run_ok));
+        let kept_record = crate::records::load(&paths, "jellyfin");
+        let repair = Calls::default();
+        let r_repair = install_with(&paths, "immich", &pick("immich"), &failing, &recorder(&repair, &run_ok));
+        // The subvolume cannot be made: nothing renders, nothing is deleted.
+        let refused = Calls::default();
+        let rendered = std::cell::Cell::new(false);
+        let r_refused = install_with(&paths, "vaultwarden", &pick("vaultwarden"), &|_, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted".into() }));
+        let good = Calls::default();
+        let r_good = install_with(&paths, "forgejo", &pick("forgejo"), &ok, &recorder(&good, &run_ok));
+        let listed: Vec<String> = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect();
+        let _ = std::fs::remove_dir_all(&paths.home);
+
+        assert!(r_fresh.is_err());
+        assert_eq!(
+            *fresh.borrow(),
+            [call("storage", &["app-create", "forgejo"]), call("remove", &["forgejo", "--delete-data"]), call("storage", &["mounts-remove", "forgejo"]), call("storage", &["app-delete", "forgejo"])]
+        );
+        assert_eq!(fresh_record, Ok(Loaded::Missing));
+        assert!(r_kept.is_err());
+        assert_eq!(*kept.borrow(), [call("storage", &["app-create", "jellyfin"]), call("remove", &["jellyfin", "keep"]), call("storage", &["mounts-disable", "jellyfin"])], "kept data is never deleted");
+        assert!(matches!(kept_record, Ok(Loaded::Known(_))));
+        assert!(r_repair.is_err());
+        assert!(repair.borrow().is_empty(), "a repair deletes nothing: {:?}", repair.borrow());
+        assert!(r_refused.as_ref().is_err_and(|e| e.contains("not mounted")), "{r_refused:?}");
+        assert!(!rendered.get());
+        assert_eq!(*refused.borrow(), [call("storage", &["app-create", "vaultwarden"])]);
+        assert!(r_good.is_ok(), "{r_good:?}");
+        assert_eq!(*good.borrow(), [call("storage", &["app-create", "forgejo"])]);
+        assert_eq!(listed, ["immich", "forgejo"]);
+    }
+
+    /// The Windows folders an app uses, which a removal (any mode) keeps: its content folders from
+    /// the record and the libraries it mounts.
+    #[test]
+    fn windows_folders_come_from_the_record_and_libraries() {
+        let paths = crate::settings::tests::temp_paths("windows-folders");
+        let m = with_all_roles();
+        let mut rec = crate::records::from_catalog(&m);
+        rec.storage_paths = [("NC_FILES".to_string(), r"E:\Cloud".to_string())].into_iter().collect();
+        crate::records::save(&paths, &rec).unwrap();
+        let got = windows_folders(&paths, "nextcloud");
+        let none = windows_folders(&paths, "no-such-app");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, [r"E:\Cloud".to_string(), paths.media.to_string_lossy().into_owned()]);
+        assert!(none.is_empty());
     }
 
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;
@@ -1100,13 +1281,13 @@ mod tests {
             ran.set(ran.get() + 1);
             Ok(())
         };
-        let install = |id: &str| install_with(&paths, id, &|_, base| Ok((base.to_string(), reserve(&paths, id, base)?)), &render);
+        let install = |id: &str| install_with(&paths, id, &|_, base| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok());
         let repaired = install("jellyfin");
         let other = install("forgejo");
         let ran_before_remove = ran.get();
-        let failed_remove = remove_with(&paths, "jellyfin", false, &|_| shell::Out { ok: false, code: Some(1), text: "no".into() });
+        let failed_remove = remove_with(&paths, "jellyfin", false, &|_, _| shell::Out { ok: false, code: Some(1), text: "no".into() });
         let left_after_failure = inflight.is_file();
-        let removed = remove_with(&paths, "jellyfin", false, &|_| ran_ok());
+        let removed = remove_with(&paths, "jellyfin", false, &|_, _| ran_ok());
         let (left, copy_kept) = (inflight.is_file(), copy.is_file());
         let reinstalled = install("jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -1155,7 +1336,7 @@ mod tests {
         let r = install_with(&paths, "jellyfin", &|_, base| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &|m, name, _, _| {
             rendered.borrow_mut().push((m.compose.clone(), name.to_string()));
             Ok(())
-        });
+        }, &|_, _| ran_ok());
         let after = std::fs::read(&file).unwrap();
         let prev = paths.records_dir().join("jellyfin.json.prev").exists();
         let listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");

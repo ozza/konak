@@ -8,7 +8,8 @@
 #   extract id [bind sources]        stdin: GNU tar of the app folder (members <id>/...), unpacked in
 #                                    a staging folder, checked (files and folders only; at the top
 #                                    only .env and the catalog's bind sources, which must be folders)
-#                                    and moved into place. The archive's compose.yml is dropped:
+#                                    and its content moved into the app's empty subvolume, which
+#                                    storage.sh app-create made before. The archive's compose.yml is dropped:
 #                                    app-install.sh renders it from the restore definition (the
 #                                    backup's record when trusted, else the catalog's entry).
 #   import id compose_name podman_name   stdin: `podman volume export` output for that volume
@@ -126,10 +127,11 @@ case "$cmd" in
     shift 2
     for b in "$@"; do [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad bind source: $b" >&2; exit 2; }; done
     hold_lock
-    [ ! -e "$dir" ] || { echo "$dir exists" >&2; exit 3; }
+    # The app's subvolume (storage.sh app-create), empty: never a plain folder made here, and never
+    # a folder that holds anything.
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -z "$(ls -A -- "$dir")" ] || { echo "$dir is not the empty app folder storage.sh app-create makes" >&2; exit 3; }
     rm -rf --one-file-system "$staging"
-    # A fresh install has no app folder yet.
-    mkdir -p "$staging" "$apps"
+    mkdir -p "$staging"
     # A refused or failed extract leaves no staging folder behind.
     trap 'rm -rf --one-file-system "$staging"' EXIT
     # GNU tar refuses members with "..", strips leading "/", and creates symlinks only at the end, so
@@ -172,8 +174,8 @@ case "$cmd" in
       echo "the archive holds $n, which is not part of a Konak app folder" >&2
       exit 4
     done
-    mv "$staging/$id" "$dir"
-    rmdir "$staging"
+    move_content "$staging/$id" "$dir"
+    rmdir "$staging/$id" "$staging"
     trap - EXIT
     echo extracted
     ;;

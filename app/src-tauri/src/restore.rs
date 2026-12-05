@@ -359,6 +359,12 @@ impl Target for DistroTarget<'_> {
         self.script(&["commit", id]).map(|_| ())
     }
     fn folder(&self, id: &str, binds: &[String]) -> Result<Box<dyn Sink>, String> {
+        // The folder is extracted into the app's subvolume, made first (a no-op when it exists; the
+        // extract refuses one that holds anything).
+        let out = shell::distro_script(&self.0.distro, crate::installer::STORAGE_SH, &["app-create", id]);
+        if !out.ok {
+            return Err(format!("app storage for {id} could not be made: {}", shell::tail(&out.text, 4)));
+        }
         // The definition's bind sources must come back as real folders (or not at all).
         let mut args = vec!["extract", id];
         args.extend(binds.iter().map(String::as_str));

@@ -19,6 +19,9 @@
 #   mounts-disable <id> stops and disables the app's mount units (the unit files stay)
 #   mounts-remove <id>  stops and removes them, and their mount points when empty; never deletes
 #                   anything inside a mount point
+#   uninstall       Konak is uninstalled with its data: every app's mount units are stopped and
+#                   removed, then the store is unmounted and its unit and file deleted. Windows
+#                   folders are only unmounted; a unit that cannot be stopped stops the rest.
 # KONAK_ROOT, KONAK_ETC, KONAK_MNT and KONAK_PROC only exist so the script can be tested outside the distro.
 
 # systemd and Podman use PID 1's mount namespace; a `wsl -d` shell has its own, where a mount is
@@ -267,8 +270,24 @@ WantedBy=multi-user.target")
       rmdir -- "${mnt:?}/$id" 2>/dev/null || true
     fi
     ;;
+  uninstall)
+    names=()
+    for f in "$units"/konak-mount-*.service; do
+      if [ -f "$f" ]; then names+=("${f##*/}"); fi
+    done
+    if [ "${#names[@]}" -gt 0 ]; then
+      # Unmounted first; set -e ends here when one cannot be stopped.
+      systemctl disable --now "${names[@]}"
+      for n in "${names[@]}"; do rm -f -- "${units:?}/$n"; done
+    fi
+    if [ -f "$units/$unit" ]; then systemctl disable --now "$unit"; fi
+    ! is_store || { echo "the state store is still mounted at $apps" >&2; exit 1; }
+    rm -f -- "$units/$unit" "$img" "$img.new" "$etc/modules-load.d/konak-btrfs.conf"
+    systemctl daemon-reload
+    echo "app storage removed"
+    ;;
   *)
-    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove <id>" >&2
+    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove <id> | uninstall" >&2
     exit 64
     ;;
 esac

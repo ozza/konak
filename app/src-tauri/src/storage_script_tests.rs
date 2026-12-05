@@ -25,7 +25,7 @@ case "$1" in
   enable) [ "$*" != 'enable --now var-lib-konak-apps.mount' ] || [ -n "${FAKE_NO_MOUNT:-}" ] || : > "$FAKE_STATE/mounted" ;;
   start) for u in "${@:2}"; do case " ${FAKE_FAIL_UNITS:-} " in *" $u "*) exit 1 ;; esac; done ;;
   is-active) case " ${FAKE_ACTIVE:-} " in *" ${@: -1} "*) exit 0 ;; *) exit 3 ;; esac ;;
-  disable) for u in "${@:2}"; do case " ${FAKE_FAIL_STOP:-} " in *" $u "*) exit 1 ;; esac; done ;;
+  disable) for u in "${@:2}"; do case " ${FAKE_FAIL_STOP:-} " in *" $u "*) exit 1 ;; esac; done; [ "$*" != 'disable --now var-lib-konak-apps.mount' ] || rm -f "$FAKE_STATE/mounted" ;;
 esac
 exit 0
 "#,
@@ -576,7 +576,8 @@ fn mounts_disable_and_remove() {
 }
 
 /// app-install.sh writes each storage variable's path into `.env`, makes the state and cache folders
-/// (not the mount points), and refuses a path outside the app's own places.
+/// (not the mount points) inside the app's subvolume and cache folder, refuses a path outside the
+/// app's own places, and refuses to run when the app folder does not exist.
 #[test]
 fn install_writes_storage_paths_to_env() {
     let Some(bash) = git_bash() else {
@@ -589,6 +590,11 @@ fn install_writes_storage_paths_to_env() {
     let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache))];
     let storage = "STATE_DIR\t/var/lib/konak/apps/nextcloud/state\nTHUMBS\t/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES\t/mnt/konak/nextcloud/nc_files\n";
     let args = ["nextcloud", "17103", "/", &b64("services: {}"), &b64("KONAK_HOST=nc.local"), "-", &b64(storage), "-", "render"];
+    // The app folder is the subvolume storage.sh app-create makes; the script never makes it.
+    let (missing, missing_text) = run(&bash, &base, install_sh, &args, &env, &[]);
+    let made_without = apps.join("nextcloud").exists() || cache.join("nextcloud").exists();
+    std::fs::create_dir_all(apps.join("nextcloud")).unwrap();
+    std::fs::create_dir_all(cache.join("nextcloud")).unwrap();
     let (code, text) = run(&bash, &base, install_sh, &args, &env, &[]);
     let dotenv = std::fs::read_to_string(apps.join("nextcloud").join(".env")).unwrap_or_default();
     let made = apps.join("nextcloud").join("state").is_dir() && cache.join("nextcloud").join("thumbs").join("x").is_dir();
@@ -607,6 +613,9 @@ fn install_writes_storage_paths_to_env() {
         refused.push((line, run(&bash, &base, install_sh, &args, &env, &[])));
     }
     let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(missing, 3, "{missing_text}");
+    assert!(missing_text.contains("storage.sh app-create"), "{missing_text}");
+    assert!(!made_without, "no plain app folder is made");
     assert_eq!(code, 0, "{text}");
     assert_eq!(dotenv, "KONAK_HOST=nc.local\nSTATE_DIR=/var/lib/konak/apps/nextcloud/state\nTHUMBS=/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES=/mnt/konak/nextcloud/nc_files\n");
     assert!(made);
@@ -671,4 +680,160 @@ fn changed_units_remount_while_stopped_and_unstoppable_units_stay() {
     assert!(!running_log.contains("try-restart"), "{running_log}");
     assert!(t3.contains("applies at its next start: konak-mount-app-files.service"), "{t3}");
     assert!(media_kept && t4.contains("kept konak-mount-app-media.service"), "{t4}");
+}
+
+/// Logging fakes of the tools that could touch a folder: each call goes to the fake log, then the
+/// real tool runs (mount, umount and docker-compose only log).
+fn trace_file_tools(base: &Path) {
+    let shim = base.join("shim");
+    for tool in ["rm", "rmdir", "mv", "cp", "find", "chown", "chmod"] {
+        std::fs::write(shim.join(tool), format!("#!/bin/bash\necho \"{tool} $*\" >> \"$FAKE_LOG\"\nexec /usr/bin/{tool} \"$@\"\n")).unwrap();
+    }
+    for tool in ["mount", "umount", "docker-compose"] {
+        std::fs::write(shim.join(tool), format!("#!/bin/bash\necho \"{tool} $*\" >> \"$FAKE_LOG\"\nexit 0\n")).unwrap();
+    }
+}
+
+/// The logged commands that name a Windows folder's mount point, a drvfs path (`/mnt/<drive>`) or
+/// Konak's mount root, other than unmounting it or removing it when empty.
+fn touches_windows_folders(log: &str, mnt: &Path) -> Vec<String> {
+    let mnt = slash(mnt);
+    log.lines()
+        .filter(|l| l.contains(&mnt) || l.contains("/mnt/"))
+        .filter(|l| !l.starts_with("umount ") && !l.starts_with("rmdir "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A removal with "delete data" runs exactly `apps::remove_steps`: containers and volumes down,
+/// the app's mount units removed, then its subvolume, snapshots and cache. No command names a
+/// Windows folder (only `umount` and an empty mount point's `rmdir` may), and a file in a mount
+/// point that is still mounted survives. "Keep data" keeps the subvolume, the cache and the units.
+#[test]
+fn remove_delete_data_never_touches_windows_folders() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-remove");
+    let mnt = base.join("mnt");
+    env.push(("KONAK_MNT", slash(&mnt)));
+    let root = base.join("root");
+    let apps = slash(&root.join("apps"));
+    let spec = b64("FILES\t33\t0770\trw\tC:\\Users\\u\\Konak\\Data\\cloud\nMEDIA\t0\t0755\tro\tC:\\Users\\u\\Konak\\Media\n");
+    for args in [vec!["ensure"], vec!["app-create", "nextcloud"], vec!["mounts-write", "nextcloud", &spec], vec!["app-create", "jellyfin"], vec!["mounts-write", "jellyfin", &spec]] {
+        let (code, text) = run(&bash, &base, STORAGE_SH, &args, &env, &[]);
+        assert_eq!(code, 0, "{args:?}: {text}");
+    }
+    std::fs::write(root.join("apps").join("nextcloud").join(".env"), "A=1").unwrap();
+    std::fs::create_dir_all(root.join("apps").join("nextcloud@pre-update")).unwrap();
+    let subvols = base.join("fake").join("subvols");
+    let list = std::fs::read_to_string(&subvols).unwrap() + &format!("{apps}/nextcloud@pre-update\n");
+    std::fs::write(&subvols, list).unwrap();
+    // A mount point whose folder is still mounted (its content is the user's), and an empty one.
+    std::fs::create_dir_all(mnt.join("nextcloud").join("files")).unwrap();
+    std::fs::write(mnt.join("nextcloud").join("files").join("doc.txt"), "mine").unwrap();
+    std::fs::create_dir_all(mnt.join("nextcloud").join("media")).unwrap();
+    trace_file_tools(&base);
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let run_steps = |id: &str, delete_data: bool| {
+        let mut results = vec![];
+        for (script, args) in crate::apps::remove_steps(id, delete_data) {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            results.push(run(&bash, &base, script, &args, &env, &[]));
+        }
+        results
+    };
+    let deleted = run_steps("nextcloud", true);
+    let delete_log = log(&base);
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let kept = run_steps("jellyfin", false);
+    let keep_log = log(&base);
+    let left: Vec<String> = std::fs::read_dir(root.join("apps")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let cache = (root.join("cache").join("nextcloud").exists(), root.join("cache").join("jellyfin").is_dir());
+    let units = (mount_unit(&base, "konak-mount-nextcloud-files.service").is_empty(), mount_unit(&base, "konak-mount-jellyfin-files.service").is_empty());
+    let doc = std::fs::read_to_string(mnt.join("nextcloud").join("files").join("doc.txt")).ok();
+    let empty_point = mnt.join("nextcloud").join("media").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    for (code, text) in deleted.iter().chain(&kept) {
+        assert_eq!(*code, 0, "{text}");
+    }
+    assert_eq!(deleted.len(), 3);
+    assert!(delete_log.contains("docker-compose -p nextcloud down --remove-orphans --volumes"), "{delete_log}");
+    assert!(delete_log.contains("systemctl disable --now konak-mount-nextcloud-files.service konak-mount-nextcloud-media.service\n"), "{delete_log}");
+    assert!(delete_log.contains(&format!("btrfs subvolume delete {apps}/nextcloud\n")) && delete_log.contains(&format!("btrfs subvolume delete {apps}/nextcloud@pre-update\n")), "{delete_log}");
+    assert_eq!(touches_windows_folders(&delete_log, &mnt), Vec::<String>::new());
+    assert!(!delete_log.contains("/var/lib/konak/apps"), "the app folder goes only through app-delete: {delete_log}");
+    assert_eq!(touches_windows_folders(&keep_log, &mnt), Vec::<String>::new());
+    assert_eq!(left, ["jellyfin"], "keep data keeps the subvolume");
+    assert_eq!(cache, (false, true), "the cache goes only with the data");
+    assert_eq!(units, (true, false), "keep data leaves the units on disk");
+    assert!(keep_log.contains("systemctl disable --now konak-mount-jellyfin-files.service konak-mount-jellyfin-media.service\n"), "{keep_log}");
+    assert!(!keep_log.contains("subvolume delete") && !keep_log.contains("--volumes"), "{keep_log}");
+    assert_eq!(doc.as_deref(), Some("mine"), "a file in a Windows folder is never deleted");
+    assert!(!empty_point, "an empty mount point is removed");
+}
+
+/// Uninstalling Konak with its data: every app's mount units are stopped and removed, the store is
+/// unmounted and its unit and file deleted. Windows folders are only unmounted: no command names
+/// one, and what a still-mounted folder holds survives. A unit that cannot be stopped stops the
+/// rest, with the store left in place.
+#[test]
+fn uninstall_keeps_windows_folders() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-uninstall");
+    let mnt = base.join("mnt");
+    env.push(("KONAK_MNT", slash(&mnt)));
+    let root = base.join("root");
+    let spec = b64("FILES\t33\t0770\trw\tD:\\Cloud\nMEDIA\t0\t0755\tro\tC:\\Users\\u\\Konak\\Media\n");
+    for args in [vec!["ensure"], vec!["app-create", "nextcloud"], vec!["mounts-write", "nextcloud", &spec], vec!["app-create", "jellyfin"], vec!["mounts-write", "jellyfin", &b64("MEDIA\t0\t0755\tro\tC:\\Users\\u\\Konak\\Media\n")]] {
+        let (code, text) = run(&bash, &base, STORAGE_SH, &args, &env, &[]);
+        assert_eq!(code, 0, "{args:?}: {text}");
+    }
+    std::fs::create_dir_all(mnt.join("nextcloud").join("files")).unwrap();
+    std::fs::write(mnt.join("nextcloud").join("files").join("doc.txt"), "mine").unwrap();
+    trace_file_tools(&base);
+    // A unit that cannot be stopped: nothing of the store is removed.
+    let mut busy = env.clone();
+    busy.push(("FAKE_FAIL_STOP", "konak-mount-nextcloud-files.service".to_string()));
+    let (busy_code, busy_text) = run(&bash, &base, STORAGE_SH, &["uninstall"], &busy, &[]);
+    let busy_store = root.join("state.img").is_file() && unit(&base).is_file();
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (code, text) = run(&bash, &base, STORAGE_SH, &["uninstall"], &env, &[]);
+    let log = log(&base);
+    let units: Vec<String> = std::fs::read_dir(base.join("etc").join("systemd").join("system")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let img = root.join("state.img").exists();
+    let doc = std::fs::read_to_string(mnt.join("nextcloud").join("files").join("doc.txt")).ok();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_ne!(busy_code, 0, "{busy_text}");
+    assert!(busy_store, "{busy_text}");
+    assert_eq!(code, 0, "{text}");
+    assert!(log.contains("systemctl disable --now konak-mount-jellyfin-media.service konak-mount-nextcloud-files.service konak-mount-nextcloud-media.service\n"), "{log}");
+    assert!(log.contains("systemctl disable --now var-lib-konak-apps.mount\n"), "{log}");
+    assert!(units.is_empty(), "{units:?}");
+    assert!(!img, "the store's file is deleted");
+    assert_eq!(touches_windows_folders(&log, &mnt), Vec::<String>::new());
+    assert_eq!(doc.as_deref(), Some("mine"));
+}
+
+/// A remount waiting for its app to stop is void after a boot (every unit mounted afresh with its
+/// current owner and mode): konak-boot clears the markers before it starts the apps.
+#[test]
+fn boot_clears_pending_remounts() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-boot-pending");
+    let pending = base.join("root").join("mounts-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(pending.join("konak-mount-app-files.service"), "").unwrap();
+    let (code, text) = run(&bash, &base, BOOT_SH, &[], &env, &[]);
+    let left = pending.join("konak-mount-app-files.service").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(!left);
 }

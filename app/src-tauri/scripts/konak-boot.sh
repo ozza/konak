@@ -3,9 +3,12 @@
 # restart policy (Podman does not restart them itself), then rebuilds their netavark rules. An app
 # whose mount units (storage.sh mounts-write) are not active is skipped and named in the journal:
 # its containers never start on empty mount points, and the other apps start.
-# KONAK_ETC only exists so the script can be tested outside the distro.
+# KONAK_ETC and KONAK_ROOT only exist so the script can be tested outside the distro.
 set -uo pipefail
 units=${KONAK_ETC:-/etc}/systemd/system
+# A remount storage.sh left for an app's next start (its owner or mode changed while it ran) is
+# void: every mount unit was started afresh at this boot, with its current owner and mode.
+rm -rf -- "${KONAK_ROOT:-/var/lib/konak}/mounts-pending"
 
 # Whether every mount unit of app $1 is active; names the first that is not.
 app_ready() {

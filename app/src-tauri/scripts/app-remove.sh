@@ -1,5 +1,6 @@
-# Stops and removes one app's containers. Data under /var/lib/konak/apps/<id>/ is kept unless the
-# second argument is --delete-data. Windows folders (media, photos) are never touched.
+# Stops and removes one app's containers; with --delete-data as the second argument also its
+# volumes. The app's subvolume, cache and mount units are storage.sh's (app-delete, mounts-remove,
+# mounts-disable; apps::remove_steps runs them in order). Windows folders are never touched.
 set -euo pipefail
 id="$1" mode="${2:-keep}"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
@@ -13,8 +14,5 @@ if [ -f "$dir/compose.yml" ]; then
 else
   # By project name alone, from a folder that holds no compose file.
   (cd / && docker-compose -p "$id" down --remove-orphans "${volumes[@]}") || true
-fi
-if [ "$mode" = "--delete-data" ]; then
-  rm -rf --one-file-system "$dir"
 fi
 echo removed

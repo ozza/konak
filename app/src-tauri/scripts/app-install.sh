@@ -6,7 +6,9 @@
 #   env_b64:    KEY=VALUE lines, already templated by Konak (KONAK_HOST, KONAK_URL, KONAK_PORT, ...)
 #   secrets:    space-separated var names; a missing one gets `openssl rand -hex 32`
 #   storage_b64: "VAR<TAB>path" lines, written to .env: /var/lib/konak/apps/<id>/<path> (state) and
-#               /var/lib/konak/cache/<id>/<path> (cache), both made here; /mnt/konak/<id>/<var
+#               /var/lib/konak/cache/<id>/<path> (cache), both made here inside the app's subvolume
+#               and cache folder (storage.sh app-create makes those; this script refuses to run
+#               without the app folder, so it never makes a plain one); /mnt/konak/<id>/<var
 #               lowercased> (content, library), the mount point of the app's storage.sh unit, which
 #               Konak starts before an `up`
 #   mode:       up (default) starts the app; render only writes compose.yml and .env, so a stopped
@@ -52,7 +54,9 @@ while IFS=$'\t' read -r var path extra; do
   storage_env+="$var=$path"$'\n'
 done <<< "$storage"
 
-mkdir -p "$dir"
+# The app folder is the app's subvolume in the state store; a plain folder made here would hold
+# state no snapshot covers.
+[ -d "$dir" ] || { echo "the app folder $dir does not exist (storage.sh app-create makes it)" >&2; exit 3; }
 # State and cache folders, owned by root; the app's containers set their own owners inside.
 for d in "${made[@]}"; do mkdir -p -- "$d"; done
 cd "$dir"
