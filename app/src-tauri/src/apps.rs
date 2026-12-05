@@ -8,7 +8,7 @@
 use crate::catalog::{self, Access, Manifest, Storage};
 use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
-use crate::records::{self, Loaded, Serve};
+use crate::records::{self, windows_folder_ok, Loaded, Serve};
 use crate::redact::Redactor;
 use crate::services::{active_ports, lan_ip, render_ports, WebPorts, HOME_NAME};
 use crate::shell::{self, tail};
@@ -393,36 +393,47 @@ fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>
     m.storage
         .iter()
         .filter(|(_, s)| matches!(s, Storage::Content { .. }))
-        .map(|(var, _)| (var.clone(), saved.get(var).cloned().unwrap_or_else(|| paths.data.join(&m.default_name).to_string_lossy().into_owned())))
+        .map(|(var, _)| (var.clone(), saved.get(var).cloned().unwrap_or_else(|| default_content_folder(paths, m, var))))
         .collect()
 }
 
-/// An absolute drive path (`C:\...`) without double quotes or control characters: the only user
-/// text that reaches a mount unit (storage.sh escapes it for systemd and checks it again).
-pub(crate) fn windows_folder_ok(p: &str) -> bool {
-    let b = p.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !p.chars().any(|c| c == '"' || c.is_control())
+/// `<content root>\<default name>`, or `<content root>\<default name>\<var lowercased>` when the app
+/// has more than one content entry, so two entries never share a folder.
+fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
+    let app = paths.data.join(&m.default_name);
+    let several = m.storage.values().filter(|s| matches!(s, Storage::Content { .. })).count() > 1;
+    let folder = if several { app.join(var.to_lowercase()) } else { app };
+    folder.to_string_lossy().into_owned()
 }
 
 /// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
-/// ro|rw<TAB>folder" lines), each Windows folder checked and created first. Content folders come from
-/// `saved` (the install record) or the default; libraries from their folder on this PC.
-pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> Result<String, String> {
-    let content = content_folders(paths, m, saved);
+/// ro|rw<TAB>folder" lines), each Windows folder checked first. Content folders come from `saved`
+/// (the install record) or the default; libraries from their folder on this PC. `saved` is `None`
+/// for a new install (no record yet): it makes every folder. Otherwise only a content folder that
+/// has no saved path yet is made; any other missing folder is `storage_folder_missing: <folder>`
+/// (a deleted folder or a disk that is gone is never replaced by an empty one).
+pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>) -> Result<String, String> {
+    let none = BTreeMap::new();
+    let content = content_folders(paths, m, saved.unwrap_or(&none));
     let mut spec = String::new();
     for (var, s) in &m.storage {
-        let (folder, owner, mode, access) = match s {
-            Storage::Content { owner, mode } => (content[var].clone(), owner, mode, "rw"),
+        let (folder, owner, mode, access, make) = match s {
+            Storage::Content { owner, mode } => (content[var].clone(), owner, mode, "rw", saved.is_none_or(|p| !p.contains_key(var))),
             Storage::Library { library, access, owner, mode } => {
                 let dir = paths.library(library).ok_or_else(|| format!("unknown library {library}"))?;
-                (dir.to_string_lossy().into_owned(), owner, mode, if *access == Access::Ro { "ro" } else { "rw" })
+                (dir.to_string_lossy().into_owned(), owner, mode, if *access == Access::Ro { "ro" } else { "rw" }, saved.is_none())
             }
             Storage::State { .. } | Storage::Cache { .. } => continue,
         };
         if !windows_folder_ok(&folder) {
-            return Err(format!("storage {var}: {folder} is not a folder Konak can mount (a drive path without quotes)"));
+            return Err(format!("storage {var}: {folder} is not a folder Konak can mount (a drive path without quotes or . and .. steps)"));
         }
-        std::fs::create_dir_all(&folder).map_err(|_| format!("storage_folder_missing: {folder}"))?;
+        let missing = || format!("storage_folder_missing: {folder}");
+        if make {
+            std::fs::create_dir_all(&folder).map_err(|_| missing())?;
+        } else if !std::path::Path::new(&folder).is_dir() {
+            return Err(missing());
+        }
         spec += &format!("{var}\t{owner}\t{mode}\t{access}\t{folder}\n");
     }
     Ok(spec)
@@ -444,11 +455,13 @@ pub(crate) fn mounts_result(out: &shell::Out) -> Result<(), String> {
 /// Writes the app's mount units from its definition and record (`mounts-write`) and, with `start`,
 /// starts them.
 fn write_mounts(paths: &Paths, m: &Manifest, start: bool) -> Result<(), String> {
+    // No record yet is a new install; any other record keeps the folders it has (none made again).
     let saved = match records::load(paths, &m.id) {
-        Ok(Loaded::Known(r)) => r.storage_paths,
-        _ => BTreeMap::new(),
+        Ok(Loaded::Missing) => None,
+        Ok(Loaded::Known(r)) => Some(r.storage_paths),
+        _ => Some(BTreeMap::new()),
     };
-    let spec = b64(&mount_spec(paths, m, &saved)?);
+    let spec = b64(&mount_spec(paths, m, saved.as_ref())?);
     let mut args = vec!["mounts-write", m.id.as_str(), spec.as_str()];
     if start {
         args.push("start");
@@ -1772,32 +1785,56 @@ time="2026-11-24" level=warning msg="something""#;
         records::save(&paths, &rec).unwrap();
         let Ok(Loaded::Known(loaded)) = records::load(&paths, "nextcloud") else { panic!("record not loaded") };
         assert_eq!(loaded.storage_paths, rec.storage_paths);
-        // The content root moves later: the app keeps its folder; libraries follow the settings.
+        // A new install (no record yet) makes its folders.
+        let media = paths.media.to_string_lossy().to_string();
+        let spec = mount_spec(&paths, &m, None).unwrap();
+        assert_eq!(spec, format!("MEDIA_DIR\t1000\t0750\tro\t{media}\nNC_FILES\t33\t0770\trw\t{default}\n"));
+        assert!(std::path::Path::new(&default).is_dir() && paths.media.is_dir(), "a new install makes the Windows folders");
+        // The content root moves later: the app keeps its folder; libraries follow this PC's folders.
         let mut moved = paths.clone();
         moved.data = paths.home.join("elsewhere");
-        let spec = mount_spec(&moved, &m, &loaded.storage_paths).unwrap();
-        let media = moved.media.to_string_lossy().to_string();
-        assert_eq!(spec, format!("MEDIA_DIR\t1000\t0750\tro\t{media}\nNC_FILES\t33\t0770\trw\t{default}\n"));
-        assert!(std::path::Path::new(&default).is_dir() && moved.media.is_dir(), "the Windows folders are made");
-        // A content entry the record does not name yet gets the default under the current root.
-        let spec = mount_spec(&moved, &m, &std::collections::BTreeMap::new()).unwrap();
+        moved.media = paths.home.join("Media2");
+        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths)), Err(format!("storage_folder_missing: {}", moved.media.display())), "an installed app's folders are never made again");
+        std::fs::create_dir_all(&moved.media).unwrap();
+        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths)).unwrap();
+        assert!(spec.ends_with(&format!("NC_FILES\t33\t0770\trw\t{default}\n")), "{spec}");
+        // A content folder gone since: refused, not made empty.
+        std::fs::remove_dir_all(&default).unwrap();
+        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths)), Err(format!("storage_folder_missing: {default}")));
+        assert!(!std::path::Path::new(&default).exists());
+        // A content entry the record does not name yet (no saved path) gets the default under the current root.
+        let spec = mount_spec(&moved, &m, Some(&std::collections::BTreeMap::new())).unwrap();
         assert!(spec.contains(&format!("NC_FILES\t33\t0770\trw\t{}\n", moved.data.join("nextcloud").display())), "{spec}");
         let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    /// With more than one content entry, each gets its own folder under the app's default one.
+    #[test]
+    fn two_content_entries_get_their_own_folders() {
+        let paths = crate::settings::tests::temp_paths("storage-paths-two");
+        let mut m = with_all_roles();
+        m.storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        let rec = new_record(&paths, &m);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let app = paths.data.join("nextcloud");
+        let want: BTreeMap<String, String> = [("NC_FILES", "nc_files"), ("UPLOADS", "uploads")].into_iter().map(|(v, f)| (v.to_string(), app.join(f).to_string_lossy().into_owned())).collect();
+        assert_eq!(rec.storage_paths, want);
     }
 
     /// Only an absolute drive path without quotes or control characters goes into a mount unit.
     #[test]
     fn windows_folders_are_checked_before_mounting() {
-        for ok in [r"C:\Users\u\Konak\Data\nextcloud", r"D:\Konak Data\it's 100%"] {
+        for ok in [r"C:\Users\u\Konak\Data\nextcloud", r"D:\Konak Data\it's 100%", r"C:\.hidden\a..b", r"E:\"] {
             assert!(windows_folder_ok(ok), "{ok}");
         }
-        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", ""] {
+        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\."] {
             assert!(!windows_folder_ok(bad), "{bad:?}");
         }
         let paths = crate::settings::tests::temp_paths("storage-paths-bad");
         let m = with_all_roles();
         let saved = [("NC_FILES".to_string(), "C:\\a\"b".to_string())].into_iter().collect();
-        assert!(mount_spec(&paths, &m, &saved).unwrap_err().contains("NC_FILES"));
+        std::fs::create_dir_all(&paths.media).unwrap();
+        assert!(mount_spec(&paths, &m, Some(&saved)).unwrap_err().contains("NC_FILES"));
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 

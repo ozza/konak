@@ -38,7 +38,14 @@ pub(crate) fn legacy(format: u64) -> bool {
 pub fn decode(value: serde_json::Value) -> Result<InstallRecord, String> {
     match value.get("format").and_then(|f| f.as_u64()) {
         Some(f) if legacy(f) => Err("record_legacy".into()),
-        Some(f) if f == u64::from(FORMAT) => serde_json::from_value::<InstallRecord>(value).map_err(|e| e.to_string()),
+        Some(f) if f == u64::from(FORMAT) => {
+            let rec = serde_json::from_value::<InstallRecord>(value).map_err(|e| e.to_string())?;
+            // Each folder reaches a mount unit.
+            match rec.storage_paths.iter().find(|(var, folder)| !crate::catalog::valid_env_name(var) || !windows_folder_ok(folder)) {
+                Some((var, _)) => Err(format!("storage path of {var} is not a drive folder")),
+                None => Ok(rec),
+            }
+        }
         Some(f) => Err(format!("unknown format {f}")),
         None => Err("no format".into()),
     }
@@ -94,6 +101,28 @@ fn prev_file(path: &std::path::Path) -> PathBuf {
 
 pub fn from_catalog(m: &Manifest) -> InstallRecord {
     InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone(), storage_paths: BTreeMap::new() }
+}
+
+/// An absolute drive path (`C:\...`) without double quotes, control characters or `.` and `..`
+/// steps: the only user text that reaches a mount unit (storage.sh escapes it for systemd and checks
+/// it again).
+pub fn windows_folder_ok(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && !p.chars().any(|c| c == '"' || c.is_control())
+        && !p[3..].split('\\').any(|s| s == "." || s == "..")
+}
+
+impl InstallRecord {
+    /// This record with the content folders of `previous`, the app's record before it: an update
+    /// or restore of an installed app never forgets where its content lives.
+    pub fn keeping(mut self, previous: &InstallRecord) -> InstallRecord {
+        self.storage_paths = previous.storage_paths.clone();
+        self
+    }
 }
 
 pub const COMPOSE_BEGIN: &str = "KONAK-COMPOSE-BEGIN";
@@ -358,6 +387,28 @@ mod tests {
     /// Records of the storage layout before roles (formats 1 and 2) are not converted: the app they
     /// describe lives in a layout this Konak refuses. Loading leaves the file as it is; saving over it
     /// (a restore into the new layout) keeps it as `.prev`.
+    /// A content folder in a record reaches a mount unit: one that is not a plain drive path (or is
+    /// named by a variable that cannot be one) makes the record unreadable.
+    #[test]
+    fn storage_paths_are_checked_when_a_record_is_read() {
+        let paths = temp_paths("rec-storage-paths");
+        let with = |var: &str, folder: &str| {
+            let mut r = rec(1);
+            r.storage_paths.insert(var.into(), folder.into());
+            serde_json::to_value(r).unwrap()
+        };
+        assert!(decode(with("NC_FILES", r"D:\Files")).is_ok());
+        for (var, folder) in [("NC_FILES", r"C:\a\..\b"), ("NC_FILES", "C:\\a\"b"), ("NC_FILES", r"\\nas\x"), ("nc_files", r"D:\Files"), ("NC-FILES", r"D:\Files")] {
+            assert!(decode(with(var, folder)).is_err(), "{var} {folder}");
+        }
+        let id = crate::catalog::all()[0].id.clone();
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(super::path(&paths, &id).unwrap(), serde_json::to_vec(&with("NC_FILES", "C:\\a\nb")).unwrap()).unwrap();
+        let loaded = load(&paths, &id);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(loaded, Err("record_unreadable".to_string()));
+    }
+
     #[test]
     fn format2_record_is_legacy() {
         assert_eq!(FORMAT, 3);

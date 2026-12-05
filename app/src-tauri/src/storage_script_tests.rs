@@ -25,12 +25,17 @@ case "$1" in
   enable) [ "$*" != 'enable --now var-lib-konak-apps.mount' ] || [ -n "${FAKE_NO_MOUNT:-}" ] || : > "$FAKE_STATE/mounted" ;;
   start) for u in "${@:2}"; do case " ${FAKE_FAIL_UNITS:-} " in *" $u "*) exit 1 ;; esac; done ;;
   is-active) case " ${FAKE_ACTIVE:-} " in *" ${@: -1} "*) exit 0 ;; *) exit 3 ;; esac ;;
+  disable) for u in "${@:2}"; do case " ${FAKE_FAIL_STOP:-} " in *" $u "*) exit 1 ;; esac; done ;;
 esac
 exit 0
 "#,
     ),
-    // `ps` prints `<fake>/ps`: one "<container> <compose project>" line per container.
-    ("podman", "echo \"podman $*\" >> \"$FAKE_LOG\"\n[ \"$1\" != ps ] || cat \"$FAKE_STATE/ps\" 2>/dev/null\nexit 0\n"),
+    // `ps -q` prints FAKE_RUNNING (the app's running containers); `ps` otherwise prints `<fake>/ps`:
+    // one "<container> <compose project>" line per container.
+    (
+        "podman",
+        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nexit 0\n",
+    ),
     ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\nesac\n"),
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\nexit 0\n"),
     (
@@ -443,6 +448,9 @@ fn mount_specs_are_validated() {
         "FILES\t33\t0770\trw\tC:\\a\u{1}b",
         "FILES\t33\t0770\trw\tC:\\a\tb",
         "FILES\t33\t0770\trw\tC:\\a\rb",
+        "FILES\t33\t0770\trw\tC:\\a\\..\\b",
+        "FILES\t33\t0770\trw\tC:\\a\\..",
+        "FILES\t33\t0770\trw\tC:\\.\\b",
         "FILES\t33\t0770\trw",
     ] {
         bad.push(("nextcloud", b64(&format!("{good}\n{line}\n"))));
@@ -605,4 +613,38 @@ fn install_writes_storage_paths_to_env() {
     for (line, (code, text)) in refused {
         assert_eq!(code, 2, "{line}: {text}");
     }
+}
+
+/// A unit whose owner or mode changed is mounted again only while the app has no running container
+/// (an update or repair stopped it); an unchanged one is left alone. A dropped unit that cannot be
+/// stopped stays on disk and is named. A trailing backslash never continues the comment line.
+#[test]
+fn changed_units_remount_while_stopped_and_unstoppable_units_stay() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-units-changed");
+    let first = b64("FILES\t33\t0770\trw\tC:\\Files\nMEDIA\t0\t0777\tro\tE:\\\n");
+    let (c1, t1) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &first], &env, &[]);
+    let media = mount_unit(&base, "konak-mount-app-media.service");
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let changed = b64("FILES\t999\t0770\trw\tC:\\Files\nMEDIA\t0\t0777\tro\tE:\\\n");
+    let (c2, t2) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &changed], &env, &[]);
+    let stopped_log = log(&base);
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    env.push(("FAKE_RUNNING", "c1\n".to_string()));
+    let (c3, t3) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &first], &env, &[]);
+    let running_log = log(&base);
+    env.push(("FAKE_FAIL_STOP", "konak-mount-app-media.service".to_string()));
+    let (c4, t4) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("FILES\t33\t0770\trw\tC:\\Files\n")], &env, &[]);
+    let media_kept = !mount_unit(&base, "konak-mount-app-media.service").is_empty();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((c1, c2, c3, c4), (0, 0, 0, 0), "{t1}\n{t2}\n{t3}\n{t4}");
+    assert!(has_line(&media, "# Windows folder: E:"), "{media}");
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,umask=000,ro"#), "{media}");
+    assert!(stopped_log.contains("systemctl try-restart konak-mount-app-files.service\n"), "{stopped_log}");
+    assert!(!running_log.contains("try-restart"), "{running_log}");
+    assert!(t3.contains("applies at its next start: konak-mount-app-files.service"), "{t3}");
+    assert!(media_kept && t4.contains("kept konak-mount-app-media.service"), "{t4}");
 }

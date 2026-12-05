@@ -384,7 +384,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     m.phase = "commit".into();
     let last = plan.last().expect("a chain has a step");
     // The record is what every later render reads: an update whose record cannot be saved is undone.
-    if let Err(e) = mark(paths, &m).and_then(|()| records::save(paths, &records::from_catalog(last))) {
+    if let Err(e) = mark(paths, &m).and_then(|()| records::save(paths, &records::from_catalog(last).keeping(&old))) {
         // Back to a phase the next start rolls back, should this rollback fail too: a commit
         // mark would be finished as a success.
         m.phase = "rendered".into();
@@ -770,7 +770,15 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
     match (m.phase.as_str(), &m.copy) {
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
-            let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| records::save(paths, &records::from_catalog(&d)));
+            let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| {
+                // The content folders of the record from before the update stay the app's.
+                let rec = records::from_catalog(&d);
+                let rec = match records::decode(m.old_record.clone()) {
+                    Ok(old) => rec.keeping(&old),
+                    Err(_) => rec,
+                };
+                records::save(paths, &rec)
+            });
             match &saved {
                 Ok(()) => {
                     if let Some(copy) = &m.copy {
@@ -1167,6 +1175,37 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The record an update commits, at once or at the next start, keeps the app's content folders.
+    #[test]
+    fn an_update_keeps_the_content_folders() {
+        let folders: std::collections::BTreeMap<String, String> = [("FILES".to_string(), r"D:\Films".to_string())].into_iter().collect();
+        let with_folders = || {
+            let mut rec = records::from_catalog(&chain()[0]);
+            rec.storage_paths = folders.clone();
+            rec
+        };
+        let paths = konak("keeps-folders");
+        records::save(&paths, &with_folders()).unwrap();
+        let r = go(&paths, &Fake::new(), &req(3, &[3]));
+        let after = records::load(&paths, ID);
+        // At the next start, from the operation record's old record (the file may hold either).
+        let paths2 = konak("keeps-folders-recover");
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let old = serde_json::to_value(with_folders()).unwrap();
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "commit".into(), copy: None, old_record: old };
+        settings::write_atomic(&inflight_file(&paths2), &serde_json::to_vec(&m).unwrap()).unwrap();
+        recover_with(&paths2, &Quiet, &Fake::new(), &def_of);
+        let recovered = records::load(&paths2, ID);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&paths2.home);
+        assert!(r.is_ok(), "{r:?}");
+        let Ok(Loaded::Known(after)) = after else { panic!("{after:?}") };
+        assert_eq!((after.revision, &after.storage_paths), (Some(3), &folders));
+        let Ok(Loaded::Known(recovered)) = recovered else { panic!("{recovered:?}") };
+        assert_eq!((recovered.revision, &recovered.storage_paths), (Some(3), &folders));
     }
 
     #[test]

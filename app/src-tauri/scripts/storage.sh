@@ -156,7 +156,8 @@ EOF
     spec=""
     if [ "${3:--}" != - ]; then spec=$(printf '%s' "$3" | base64 -d) || { echo "bad mount spec" >&2; exit 2; }; fi
     # Every line is checked before any unit is written. Only the Windows path is user text: an
-    # absolute drive path without double quotes or control characters, escaped for systemd below.
+    # absolute drive path without double quotes, control characters or . and .. steps, escaped for
+    # systemd below.
     names=() texts=()
     while IFS= read -r line; do
       [ -n "$line" ] || continue
@@ -166,7 +167,10 @@ EOF
       [[ "$mode" =~ ^07[0-7][0-7]$ ]] || { echo "bad mode for $var" >&2; exit 2; }
       [[ "$access" = ro || "$access" = rw ]] || { echo "bad access for $var" >&2; exit 2; }
       [ -z "$extra" ] || { echo "bad mount spec line for $var" >&2; exit 2; }
-      [[ "$win" =~ ^[A-Za-z]:\\ && "$win" != *[\"[:cntrl:]]* ]] || { echo "bad Windows folder for $var" >&2; exit 2; }
+      [[ "$win" =~ ^[A-Za-z]:\\ && "$win" != *[\"[:cntrl:]]* && "$win\\" != *'\.\'* && "$win\\" != *'\..\'* ]] || { echo "bad Windows folder for $var" >&2; exit 2; }
+      # A trailing backslash would continue the comment line onto the next.
+      note=$win
+      while [[ "$note" == *\\ ]]; do note=${note%\\}; done
       lc=${var,,}
       point=$mnt/$id/$lc
       esc=${win//\\/\\\\}
@@ -177,7 +181,7 @@ EOF
       names+=("konak-mount-$id-$lc.service")
       texts+=("[Unit]
 Description=Konak: $id folder $var
-# Windows folder: $win
+# Windows folder: $note
 Before=konak-boot.service
 [Service]
 Type=oneshot
@@ -189,19 +193,36 @@ ExecStop=/bin/umount $point
 WantedBy=multi-user.target")
     done <<< "$spec"
     mkdir -p "$units"
+    changed=()
     for i in "${!names[@]}"; do
-      printf '%s\n' "${texts[$i]}" > "$units/${names[$i]}.tmp"
-      mv -fT "$units/${names[$i]}.tmp" "$units/${names[$i]}"
+      f=$units/${names[$i]}
+      if [ -f "$f" ] && [ "$(cat -- "$f")" = "${texts[$i]}" ]; then continue; fi
+      if [ -f "$f" ]; then changed+=("${names[$i]}"); fi
+      printf '%s\n' "${texts[$i]}" > "$f.tmp"
+      mv -fT "$f.tmp" "$f"
     done
-    # A unit the spec no longer names (an update dropped the entry) goes.
+    # A unit the spec no longer names (an update dropped the entry) goes, once it is stopped; one
+    # that cannot be stopped (its folder is still in use) stays, and is named.
     for n in $(app_units "$id"); do
       if [[ " ${names[*]} " != *" $n "* ]]; then
-        systemctl disable --now "$n" || true
-        rm -f -- "${units:?}/$n"
+        if systemctl disable --now "$n"; then
+          rm -f -- "${units:?}/$n"
+        else
+          echo "kept $n: it could not be stopped" >&2
+        fi
       fi
     done
     systemctl daemon-reload
     if [ "${#names[@]}" -gt 0 ]; then systemctl enable "${names[@]}"; fi
+    # A changed unit (new owner or mode) is mounted again while the app has no running container;
+    # otherwise its new options apply at the next start of the distro.
+    if [ "${#changed[@]}" -gt 0 ]; then
+      if [ -z "$(podman ps -q --filter "label=com.docker.compose.project=$id")" ]; then
+        systemctl try-restart "${changed[@]}" || true
+      else
+        echo "changed while $id runs, applies at its next start: ${changed[*]}" >&2
+      fi
+    fi
     if [ "${4:-}" = start ]; then start_units "$id"; fi
     ;;
   mounts-start)

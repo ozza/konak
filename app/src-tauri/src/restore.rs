@@ -1637,7 +1637,7 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     // without a revision (backfilled before records had one) is matched the same way.
     newest.ok_or("unknown_app")?;
     let d = defs.iter().copied().filter(|d| catalog::same_definition(d, &rec.definition)).max_by_key(|d| d.revision).ok_or("restore_record_not_trusted")?;
-    Ok((d.clone(), records::from_catalog(d)))
+    Ok((d.clone(), records::from_catalog(d).keeping(&rec)))
 }
 
 /// An app whose local record a newer Konak wrote (`record_newer`) or that cannot be read
