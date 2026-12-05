@@ -36,8 +36,8 @@
 </script>
 
 {#if storageFailure}
-  <section class="flex items-start gap-4 rounded-xl border border-error-border bg-error-bg px-[18px] py-4" role="alert" aria-labelledby="storage-title">
-    <div class="flex min-w-0 flex-col gap-1.5">
+  <section class="flex flex-wrap items-start gap-4 rounded-xl border border-error-border bg-error-bg px-[18px] py-4" role="alert" aria-labelledby="storage-title">
+    <div class="flex min-w-0 flex-[1_1_320px] flex-col gap-1.5">
       <h2 id="storage-title" class="font-semibold text-error">{t("errors.title")}</h2>
       {#if storageFailure.message}
         <p class="text-[13px]">{storageFailure.message}</p>
@@ -48,6 +48,10 @@
         </details>
       {/if}
     </div>
+    <!-- An older Konak's layout does not change by trying again; the text says what to do. -->
+    {#if storageError !== "storage_legacy_layout"}
+      <button type="button" class="btn ml-auto shrink-0" onclick={() => invoke("retry_storage")}>{t("panel.storage.retry")}</button>
+    {/if}
   </section>
 {/if}
 

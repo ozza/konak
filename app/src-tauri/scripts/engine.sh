@@ -33,6 +33,8 @@ cat > /etc/systemd/system/konak-boot.service <<'EOF'
 [Unit]
 Description=Konak: start restartable containers, then rebuild their netavark rules
 After=network-online.target podman.socket
+# App folders live on the btrfs state store (storage.sh); never start containers on the bare mountpoint.
+RequiresMountsFor=/var/lib/konak/apps
 [Service]
 Type=oneshot
 RemainAfterExit=true

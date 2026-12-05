@@ -60,7 +60,9 @@
     "record_newer": "This app was set up by a newer Konak. Update Konak to change its settings.",
     "record_unreadable": "Konak cannot read this app's install record. The app keeps running; see the log.",
     "record_legacy": "This app was installed before Konak's app storage changed, and this Konak leaves it out of backups. Make its backup with the Konak version that set it up, then uninstall Konak keeping the backups, install this version and restore it.",
-    "storage_legacy_layout": "Konak's app storage changed. Back up your apps with the Konak version you have now, uninstall Konak keeping the backups, install this version and restore.",
+    "storage_legacy_layout": "Konak's app storage changed. To keep your apps, install the previous Konak version again, back up there, then uninstall keeping the backups, install this version and restore.",
+    "storage_stray_files": "Konak's app storage could not be mounted, and files were written in its place. Restart Konak. If this keeps happening, run diagnostics on the This PC page.",
+    "storage_not_ready": "Konak is still preparing its app storage, or preparing it failed. See the notice at the top.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",
@@ -150,6 +152,9 @@
     "cert_check": "Before you trust it, compare its SHA-256 fingerprint with the one shown in the Konak window on the PC. If you cannot see that window, do not install the certificate."
   },
   "panel": {
+    "storage": {
+      "retry": "Try again"
+    },
     "repair": {
       "title": "Other devices cannot reach Konak",
       "body": "Konak's firewall rules are missing, for example after Konak was reinstalled. Until they are back, Konak keeps your apps off the network, so Windows does not ask to open them on every network. Repairing needs administrator permission once.",

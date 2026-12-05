@@ -324,6 +324,19 @@ fn repair_network(app: AppHandle) {
     });
 }
 
+/// "Try again" on the app storage notice: the start sequence again (storage check, then services
+/// and recovery). Only while a storage failure is shown, so a second click does nothing; the
+/// result arrives as a `status` event.
+#[tauri::command]
+fn retry_storage(app: AppHandle) {
+    let k = app.state::<Konak>();
+    if k.rt.lock().unwrap().storage_error.take().is_none() {
+        return;
+    }
+    emit(&app);
+    start_services_and_recover(app.clone(), k.sup.clone());
+}
+
 /// Progress of a long app operation, emitted as `app-progress`: `state` is running, done or failed.
 #[derive(Serialize, Clone)]
 struct AppProgress {
@@ -347,6 +360,8 @@ fn spawn_op_notify(
     done: Option<mpsc::Sender<Result<(), String>>>,
     f: impl FnOnce(&Paths) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready()?;
     let k = app.state::<Konak>();
     if !k.busy.lock().unwrap().insert(id.clone()) {
         return Err("busy".into());
@@ -395,6 +410,8 @@ impl Drop for ReleaseBusy<'_> {
 /// an operation already running on one of them postpones the whole re-render (the supervisor
 /// retries a minute later), so two renders of one app never overlap.
 fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready()?;
     let k = app.try_state::<Konak>().ok_or("not ready")?;
     let state = State::try_load(&k.paths)?;
     if state.rendered_ports == ports {
@@ -901,6 +918,8 @@ impl backup::Host for BackupHost {
 /// Starts a backup on its own thread; `why` is for the log (`manual`, `scheduled`). A scheduled
 /// run marks its slot as done only here, once it has passed the checks and holds the run guard.
 fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready()?;
     let paths = app.state::<Konak>().paths.clone();
     backup::precheck(&paths)?;
     let guard = backup::Guard::acquire("backup")?;
@@ -1024,6 +1043,8 @@ fn spawn_update_op(
     done: Option<mpsc::Sender<Result<(), String>>>,
     work: impl FnOnce(&Paths, &dyn update::UpdateHost, &dyn update::UpdateTarget, &backup::Guard) -> Result<(), update::Failed> + Send + 'static,
 ) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready()?;
     let guard = backup::Guard::acquire("update").map_err(|_| held_reason(backup::running_op().as_deref()).to_string())?;
     let handle = app.clone();
     let id2 = id.clone();
@@ -1131,6 +1152,8 @@ impl restore::Host for RestoreHost {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn restore_backup(app: AppHandle, path: String, password: String, apps: Vec<String>, replace: Vec<String>, photos: bool, media: bool, ca: Option<bool>) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready()?;
     let paths = app.state::<Konak>().paths.clone();
     let req = restore::Request { path, password, apps, replace, photos, media, ca: ca.unwrap_or(false), for_update: false };
     restore::precheck(&paths, &req)?;
@@ -1247,8 +1270,6 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         );
         if let Err(e) = &started {
             log(&paths, &format!("app storage: {e}; services not started"));
-            k.rt.lock().unwrap().storage_error = Some(e.clone());
-            emit(&app);
         }
         // Under the run guard, so an update (or a restore) started in the first seconds never has
         // its committed record overwritten by these. Without a recovery the guard is taken only
@@ -1268,6 +1289,22 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         drop(guard);
         if !held.is_empty() {
             k.sup.tick();
+        }
+        // Shown only now, with the run guard and the busy apps released, so "Try again" starts
+        // over from a clean slate.
+        if let Err(e) = started {
+            k.rt.lock().unwrap().storage_error = Some(e);
+            emit(&app);
+            return;
+        }
+        // Apps from before the catalog layout are re-rendered once (new port, env), as ordinary
+        // operations: the panel sees them as busy and cannot start another one on the same app.
+        // Only once the app storage is ready, which these operations need.
+        for id in State::load(&paths).rerender {
+            let id2 = id.clone();
+            if let Err(e) = spawn_op(app.clone(), id.clone(), "install", move |p| apps::install(p, &id2).map(|_| ())) {
+                log(&paths, &format!("re-render of {id} not started: {e}"));
+            }
         }
     });
 }
@@ -1384,16 +1421,6 @@ pub fn run() {
             // MCP write requests; each one waits for the user's answer in the window.
             let handle = app.handle().clone();
             std::thread::spawn(move || serve_pipe(handle));
-            // Apps from before the catalog layout are re-rendered once (new port, env), as ordinary
-            // operations: the panel sees them as busy and cannot start another one on the same app.
-            if state.done {
-                for id in state.rerender.clone() {
-                    let id2 = id.clone();
-                    if let Err(e) = spawn_op(app.handle().clone(), id.clone(), "install", move |p| apps::install(p, &id2).map(|_| ())) {
-                        log(&paths, &format!("re-render of {id} not started: {e}"));
-                    }
-                }
-            }
 
             let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
@@ -1456,6 +1483,7 @@ pub fn run() {
             refresh_network,
             firewall_programs,
             repair_network,
+            retry_storage,
             restart_pc,
             list_catalog,
             list_apps,
@@ -1519,12 +1547,26 @@ mod tests {
         assert_eq!(*calls.borrow(), ["leftovers", "storage", "services", "recover"]);
     }
 
+    /// Every path that starts an app, backup, restore or update operation (panel commands, the MCP
+    /// pipe through `start_action`, the scheduler, the port re-render) passes the storage gate first.
+    #[test]
+    fn every_operation_entry_checks_the_storage() {
+        let src = include_str!("lib.rs");
+        for f in ["fn spawn_op_notify(", "fn start_backup(", "fn restore_backup(", "fn spawn_update_op(", "fn rerender_for_ports("] {
+            let body = &src[src.find(f).unwrap_or_else(|| panic!("{f}"))..];
+            let body = &body[..body.find("
+}
+").unwrap()];
+            assert!(body.contains("installer::storage_ready()?"), "{f} does not check the storage");
+        }
+    }
+
     /// App folders outside the btrfs store (an older Konak's distro): nothing starts, and the
     /// panel gets the code.
     #[test]
     fn startup_stops_at_a_legacy_storage_layout() {
         let calls = std::cell::RefCell::new(vec![]);
-        let out = shell::Out { ok: false, code: Some(2), text: "legacy layout".into() };
+        let out = shell::Out { ok: false, code: Some(3), text: "legacy layout: /var/lib/konak/apps".into() };
         let storage = || {
             calls.borrow_mut().push("storage");
             installer::storage_result(&out)

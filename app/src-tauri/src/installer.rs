@@ -571,18 +571,40 @@ fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
     String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1)?.parse().ok()
 }
 
+/// The last `storage.sh ensure` result in this process; `None` until one ran.
+static STORAGE: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
+
 /// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
-/// later start. Idempotent.
+/// later start. Idempotent. The result opens or closes `storage_ready`.
 pub fn storage_ensure(distro: &str) -> Result<(), String> {
-    storage_result(&shell::distro_script(distro, STORAGE_SH, &["ensure"]))
+    let r = storage_result(&shell::distro_script(distro, STORAGE_SH, &["ensure"]));
+    *STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r.clone());
+    r
 }
 
-/// storage.sh's exit 2: `/var/lib/konak/apps` holds data but is not the btrfs store (a distro an
-/// older Konak set up), which this Konak refuses to run on.
+/// Whether app, backup, restore and update operations may run: only after `ensure` succeeded in
+/// this process.
+pub fn storage_ready() -> Result<(), String> {
+    storage_gate(&STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+fn storage_gate(last: &Option<Result<(), String>>) -> Result<(), String> {
+    match last {
+        Some(Ok(())) => Ok(()),
+        Some(Err(code)) if code.starts_with("storage_") => Err(code.clone()),
+        _ => Err("storage_not_ready".into()),
+    }
+}
+
+/// storage.sh's exit 3 is a distro an older Konak set up (app folders, no store image), which this
+/// Konak refuses to run on; exit 4 is files written under the store's mountpoint while it was not
+/// mounted. Each needs its marker line too: bash itself exits 2 on a syntax error, and a command
+/// could exit 3 or 4 on its own.
 pub fn storage_result(out: &shell::Out) -> Result<(), String> {
     match out.code {
         _ if out.ok => Ok(()),
-        Some(2) => Err("storage_legacy_layout".into()),
+        Some(3) if out.text.contains("legacy layout") => Err("storage_legacy_layout".into()),
+        Some(4) if out.text.contains("stray files") => Err("storage_stray_files".into()),
         _ => Err(format!("app storage setup failed: {}", tail(&out.text, 5))),
     }
 }
@@ -703,15 +725,31 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 mod tests {
     use super::*;
 
-    /// storage.sh's exit 2 (app folders outside the btrfs store) is a code with a text in the
-    /// panel; any other failure is technical detail.
+    /// storage.sh's exits 3 (an older Konak's layout) and 4 (files under the unmounted store) are
+    /// codes with a text in the panel, each only with its marker line; anything else is technical
+    /// detail (bash itself exits 2 on a syntax error).
     #[test]
-    fn storage_exit_2_is_the_legacy_layout() {
+    fn storage_exits_map_to_codes() {
         let out = |ok, code, text: &str| shell::Out { ok, code: Some(code), text: text.into() };
         assert_eq!(storage_result(&out(true, 0, "")), Ok(()));
-        assert_eq!(storage_result(&out(false, 2, "legacy layout: /var/lib/konak/apps")), Err("storage_legacy_layout".to_string()));
-        let other = storage_result(&out(false, 1, "mkfs.btrfs: no space")).unwrap_err();
-        assert!(other.contains("app storage") && other.contains("no space"), "{other}");
+        assert_eq!(storage_result(&out(false, 3, "legacy layout: /var/lib/konak/apps")), Err("storage_legacy_layout".to_string()));
+        assert_eq!(storage_result(&out(false, 4, "stray files: /var/lib/konak/apps")), Err("storage_stray_files".to_string()));
+        for (code, text) in [(3, "something else"), (4, "legacy layout"), (2, "legacy layout: syntax error"), (1, "mkfs.btrfs: no space")] {
+            let e = storage_result(&out(false, code, text)).unwrap_err();
+            assert!(e.starts_with("app storage setup failed") && e.contains(text), "{code}: {e}");
+        }
+    }
+
+    /// Until `ensure` succeeded in this process, app, backup, restore and update operations are
+    /// refused: with the failure's code when it has one, else `storage_not_ready`.
+    #[test]
+    fn operations_wait_for_the_storage() {
+        assert_eq!(storage_gate(&None), Err("storage_not_ready".to_string()));
+        assert_eq!(storage_gate(&Some(Ok(()))), Ok(()));
+        for code in ["storage_legacy_layout", "storage_stray_files"] {
+            assert_eq!(storage_gate(&Some(Err(code.to_string()))), Err(code.to_string()));
+        }
+        assert_eq!(storage_gate(&Some(Err("app storage setup failed: x".into()))), Err("storage_not_ready".to_string()));
     }
 
     #[test]

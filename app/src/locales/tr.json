@@ -60,7 +60,9 @@
     "record_newer": "Bu uygulama Konak'ın daha yeni bir sürümüyle kurulmuş. Ayarlarını değiştirmek için Konak'ı güncelleyin.",
     "record_unreadable": "Konak bu uygulamanın kurulum kaydını okuyamıyor. Uygulama çalışmaya devam ediyor; ayrıntılar günlükte.",
     "record_legacy": "Bu uygulama, Konak'ın uygulama depolaması değişmeden önce kurulmuş ve bu Konak onu yedeklere almıyor. Yedeğini uygulamayı kuran Konak sürümüyle alın, ardından yedekleri koruyarak Konak'ı kaldırın, bu sürümü kurun ve uygulamayı geri yükleyin.",
-    "storage_legacy_layout": "Konak'ın uygulama depolaması değişti. Uygulamalarınızı şu an kullandığınız Konak sürümüyle yedekleyin, yedekleri koruyarak Konak'ı kaldırın, bu sürümü kurun ve geri yükleyin.",
+    "storage_legacy_layout": "Konak'ın uygulama depolaması değişti. Uygulamalarınızı korumak için önceki Konak sürümünü yeniden kurun, orada yedek alın, ardından yedekleri koruyarak Konak'ı kaldırın, bu sürümü kurun ve geri yükleyin.",
+    "storage_stray_files": "Konak'ın uygulama depolaması bağlanamadı ve onun yerine dosyalar yazıldı. Konak'ı yeniden başlatın. Sorun sürerse Bu bilgisayar sayfasında tanılamayı çalıştırın.",
+    "storage_not_ready": "Konak uygulama depolamasını hâlâ hazırlıyor ya da hazırlayamadı. Üstteki bildirime bakın.",
     "no_lan_ip": "Bu bilgisayar bir ağa bağlı değil.",
     "busy": "Bu uygulamada başka bir işlem sürüyor. Bittiğinde tekrar deneyin.",
     "unknown_app": "Bu uygulama katalogda yok.",
@@ -150,6 +152,9 @@
     "cert_check": "Güvenmeden önce SHA-256 parmak izini bilgisayardaki Konak penceresinde gösterilenle karşılaştırın. O pencereyi göremiyorsanız sertifikayı kurmayın."
   },
   "panel": {
+    "storage": {
+      "retry": "Tekrar dene"
+    },
     "repair": {
       "title": "Diğer cihazlar Konak'a ulaşamıyor",
       "body": "Konak'ın güvenlik duvarı kuralları eksik; örneğin Konak yeniden kurulduğunda bu olur. Kurallar geri gelene kadar Konak uygulamalarınızı ağa açmaz; böylece Windows onları her ağda açmak için izin istemez. Onarmak için bir kez yönetici izni gerekir.",
