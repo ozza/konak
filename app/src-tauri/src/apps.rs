@@ -5,7 +5,7 @@
 //! Errors that the UI can explain are short codes (`invalid_name`, `name_in_use`, ...; see the
 //! `errors.*` locale keys). Other errors are technical text, already passed through the redactor.
 
-use crate::catalog::{self, Manifest};
+use crate::catalog::{self, Access, Manifest, Storage};
 use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
 use crate::records::{self, Loaded, Serve};
@@ -14,7 +14,7 @@ use crate::services::{active_ports, lan_ip, render_ports, WebPorts, HOME_NAME};
 use crate::shell::{self, tail};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 const INSTALL_SH: &str = include_str!("../scripts/app-install.sh");
@@ -340,7 +340,7 @@ fn b64(s: &str) -> String {
 /// overwrites that header with the real client address.
 pub const PROXY_NET: &str = "10.234.0.0/16";
 
-/// Values written to the app's `.env` by Konak (secrets and library folders are added by the script).
+/// Values written to the app's `.env` by Konak (secrets and storage paths are added by the script).
 /// `claimed_env` is added only once the app is claimed. `ports` are the web ports Caddy serves on:
 /// `KONAK_URL` and `KONAK_HOSTPORT` carry the port on the fallback and drop it on 80/443, while
 /// `KONAK_HOST` is always the bare name (trusted domains, Forgejo's DOMAIN).
@@ -362,6 +362,102 @@ pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts) -> St
     lines.join("\n")
 }
 
+/// Each storage variable and the path inside the distro it stands for: state under the app's state
+/// store folder, cache under its cache folder, content and libraries at their mount points
+/// (`storage.sh mounts-write`).
+pub(crate) fn storage_env(m: &Manifest) -> Vec<(&str, String)> {
+    let id = &m.id;
+    m.storage
+        .iter()
+        .map(|(var, s)| {
+            let path = match s {
+                Storage::State { path } => format!("/var/lib/konak/apps/{id}/{path}"),
+                Storage::Cache { path } => format!("/var/lib/konak/cache/{id}/{path}"),
+                Storage::Content { .. } | Storage::Library { .. } => format!("/mnt/konak/{id}/{}", var.to_lowercase()),
+            };
+            (var.as_str(), path)
+        })
+        .collect()
+}
+
+/// The record of a new install: the definition, and the content folders it gets.
+pub(crate) fn new_record(paths: &Paths, m: &Manifest) -> records::InstallRecord {
+    let mut rec = records::from_catalog(m);
+    rec.storage_paths = content_folders(paths, m, &BTreeMap::new());
+    rec
+}
+
+/// The Windows folder of each content entry: the one `saved` in the install record, else
+/// `<content root>\<default name>`.
+fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    m.storage
+        .iter()
+        .filter(|(_, s)| matches!(s, Storage::Content { .. }))
+        .map(|(var, _)| (var.clone(), saved.get(var).cloned().unwrap_or_else(|| paths.data.join(&m.default_name).to_string_lossy().into_owned())))
+        .collect()
+}
+
+/// An absolute drive path (`C:\...`) without double quotes or control characters: the only user
+/// text that reaches a mount unit (storage.sh escapes it for systemd and checks it again).
+pub(crate) fn windows_folder_ok(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !p.chars().any(|c| c == '"' || c.is_control())
+}
+
+/// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
+/// ro|rw<TAB>folder" lines), each Windows folder checked and created first. Content folders come from
+/// `saved` (the install record) or the default; libraries from their folder on this PC.
+pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> Result<String, String> {
+    let content = content_folders(paths, m, saved);
+    let mut spec = String::new();
+    for (var, s) in &m.storage {
+        let (folder, owner, mode, access) = match s {
+            Storage::Content { owner, mode } => (content[var].clone(), owner, mode, "rw"),
+            Storage::Library { library, access, owner, mode } => {
+                let dir = paths.library(library).ok_or_else(|| format!("unknown library {library}"))?;
+                (dir.to_string_lossy().into_owned(), owner, mode, if *access == Access::Ro { "ro" } else { "rw" })
+            }
+            Storage::State { .. } | Storage::Cache { .. } => continue,
+        };
+        if !windows_folder_ok(&folder) {
+            return Err(format!("storage {var}: {folder} is not a folder Konak can mount (a drive path without quotes)"));
+        }
+        std::fs::create_dir_all(&folder).map_err(|_| format!("storage_folder_missing: {folder}"))?;
+        spec += &format!("{var}\t{owner}\t{mode}\t{access}\t{folder}\n");
+    }
+    Ok(spec)
+}
+
+/// storage.sh's exit 5 with its marker line: a mount unit failed, so its Windows folder is missing
+/// (or its disk is gone). The marker is needed too, since a command could exit 5 on its own.
+pub(crate) fn mounts_result(out: &shell::Out) -> Result<(), String> {
+    const MARKER: &str = "storage_folder_missing: ";
+    if out.ok {
+        return Ok(());
+    }
+    match out.text.lines().map(str::trim).find(|l| l.starts_with(MARKER)) {
+        Some(line) if out.code == Some(5) => Err(line.to_string()),
+        _ => Err(format!("app storage mounts failed: {}", tail(&out.text, 5))),
+    }
+}
+
+/// Writes the app's mount units from its definition and record (`mounts-write`) and, with `start`,
+/// starts them.
+fn write_mounts(paths: &Paths, m: &Manifest, start: bool) -> Result<(), String> {
+    let saved = match records::load(paths, &m.id) {
+        Ok(Loaded::Known(r)) => r.storage_paths,
+        _ => BTreeMap::new(),
+    };
+    let spec = b64(&mount_spec(paths, m, &saved)?);
+    let mut args = vec!["mounts-write", m.id.as_str(), spec.as_str()];
+    if start {
+        args.push("start");
+    }
+    let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
+    crate::log(paths, &format!("mounts of {}: {}", m.id, tail(&out.text, 2)));
+    mounts_result(&out)
+}
+
 fn redacted(paths: &Paths, text: &str) -> String {
     Redactor::load(paths).apply(text)
 }
@@ -370,17 +466,9 @@ fn redacted(paths: &Paths, text: &str) -> String {
 /// `hook`, runs it after the app is healthy. Without `up` only the files are written (a stopped app
 /// stays stopped) and `hook` is not run.
 pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
-    let mut mounts = String::new();
-    for (var, s) in &m.storage {
-        let catalog::Storage::Library { library, .. } = s else { continue };
-        let dir = match library.as_str() {
-            "photos" => &paths.photos,
-            "media" => &paths.media,
-            other => return Err(format!("unknown library {other}")),
-        };
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        mounts += &format!("{var}\t{}\n", dir.display());
-    }
+    // Mount units first: they are started before the containers, and a missing folder stops here.
+    write_mounts(paths, m, up)?;
+    let storage: String = storage_env(m).iter().map(|(var, path)| format!("{var}\t{path}\n")).collect();
     let port = m.port.to_string();
     let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
@@ -389,7 +477,7 @@ pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool
     // steps need them; an install, rename or claim of a definition without a probe gets 300 s).
     let timeout = m.health_timeout_s.to_string();
     let probe = m.migration_probe.as_deref().unwrap_or("");
-    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&mounts), &b64(hook), mode, &timeout, &b64(probe)];
+    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
     crate::log(paths, &format!("install {} as {name}: {}", m.id, redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
@@ -535,7 +623,7 @@ fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifes
         Loaded::Legacy { .. } => Err("record_legacy".into()),
         Loaded::Missing => {
             let m = manifest(id)?.clone();
-            let rec = records::from_catalog(&m);
+            let rec = new_record(paths, &m);
             Ok((m, Some(rec)))
         }
     }
@@ -875,6 +963,9 @@ pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
 /// Recreates a stopped app's containers from its rendered compose file and `.env`.
 pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
     installed(paths, id)?;
+    // Never on empty mount points: a missing folder refuses the start with its name.
+    let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]);
+    mounts_result(&out).map_err(|e| if e.starts_with("storage_folder_missing: ") { e } else { redacted(paths, &format!("start of {id} failed: {e}")) })?;
     let out = compose(paths, id, "up -d --remove-orphans");
     if !out.ok {
         return Err(redacted(paths, &format!("start of {id} failed: {}", tail(&out.text, 6))));
@@ -1163,7 +1254,7 @@ mod tests {
     #[test]
     fn claim_is_not_recorded_when_the_rerender_fails() {
         let home = std::env::temp_dir().join(format!("konak-claim-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
@@ -1187,7 +1278,7 @@ mod tests {
         // 02 finding 2: rendered for 18080, the supervisor switches to 80/443 meanwhile and skips
         // the still unclaimed app.
         let home = std::env::temp_dir().join(format!("konak-claim-switch-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.rendered_ports = WebPorts::FALLBACKS[0];
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
@@ -1252,7 +1343,7 @@ mod tests {
     #[test]
     fn an_unreadable_heartbeat_never_renders_as_80_and_443() {
         let home = std::env::temp_dir().join(format!("konak-torn-hb-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
@@ -1276,7 +1367,7 @@ mod tests {
     #[test]
     fn stop_and_start_change_the_flag_only_when_they_succeed() {
         let home = std::env::temp_dir().join(format!("konak-stop-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None });
@@ -1297,7 +1388,7 @@ mod tests {
     #[test]
     fn a_reserved_name_cannot_be_taken_by_another_app() {
         let home = std::env::temp_dir().join(format!("konak-reserve-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
@@ -1326,7 +1417,7 @@ mod tests {
         assert!(distro.starts_with("konak-") && distro != "konak-podman", "only a throwaway Konak distro");
         let home = std::env::temp_dir().join(format!("konak-live-{distro}"));
         let res = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
-        let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let app = install(&paths, "forgejo").unwrap();
         println!("installed as {}", app.name);
         let script = "for n in $(podman inspect forgejo --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
@@ -1467,7 +1558,7 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn rerender_for_ports_is_a_no_op_when_already_rendered_and_records_only_on_success() {
         let home = std::env::temp_dir().join(format!("konak-rerender-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let read = |_: &str| -> Result<String, String> { Err("no distro in a unit test".into()) };
         let render = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Err("render failed".into()) };
         let rerender_for_ports = |paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)| rerender_for_ports_with(paths, ports, on_app, &read, &render);
@@ -1637,5 +1728,88 @@ time="2026-11-24" level=warning msg="something""#;
         let after = env_lines(m, "cloud", true, WebPorts::STANDARD);
         assert!(after.lines().any(|l| l == "OVERWRITEHOST=cloud.local"));
         assert!(after.lines().any(|l| l == "OVERWRITECLIURL=http://cloud.local"));
+    }
+
+    /// A definition with one entry of each role.
+    fn with_all_roles() -> Manifest {
+        use catalog::{Access, Storage};
+        let mut m = catalog::get("nextcloud").unwrap().clone();
+        m.storage = [
+            ("STATE_DIR", Storage::State { path: "state".into() }),
+            ("THUMBS", Storage::Cache { path: "thumbs/x".into() }),
+            ("NC_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
+            ("MEDIA_DIR", Storage::Library { library: "media".into(), access: Access::Ro, owner: 1000, mode: "0750".into() }),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        m
+    }
+
+    #[test]
+    fn env_maps_each_role_to_its_path() {
+        let m = with_all_roles();
+        assert_eq!(
+            storage_env(&m),
+            [
+                ("MEDIA_DIR", "/mnt/konak/nextcloud/media_dir".to_string()),
+                ("NC_FILES", "/mnt/konak/nextcloud/nc_files".to_string()),
+                ("STATE_DIR", "/var/lib/konak/apps/nextcloud/state".to_string()),
+                ("THUMBS", "/var/lib/konak/cache/nextcloud/thumbs/x".to_string()),
+            ]
+        );
+    }
+
+    /// A new install's record keeps the content folder it was given (`<content root>\<default
+    /// name>`), so a rename or a moved content root never moves it; the mounts read it from there.
+    #[test]
+    fn storage_paths_saved_in_record() {
+        let paths = crate::settings::tests::temp_paths("storage-paths");
+        let m = with_all_roles();
+        let rec = new_record(&paths, &m);
+        let default = paths.data.join("nextcloud").to_string_lossy().to_string();
+        assert_eq!(rec.storage_paths, [("NC_FILES".to_string(), default.clone())].into_iter().collect());
+        records::save(&paths, &rec).unwrap();
+        let Ok(Loaded::Known(loaded)) = records::load(&paths, "nextcloud") else { panic!("record not loaded") };
+        assert_eq!(loaded.storage_paths, rec.storage_paths);
+        // The content root moves later: the app keeps its folder; libraries follow the settings.
+        let mut moved = paths.clone();
+        moved.data = paths.home.join("elsewhere");
+        let spec = mount_spec(&moved, &m, &loaded.storage_paths).unwrap();
+        let media = moved.media.to_string_lossy().to_string();
+        assert_eq!(spec, format!("MEDIA_DIR\t1000\t0750\tro\t{media}\nNC_FILES\t33\t0770\trw\t{default}\n"));
+        assert!(std::path::Path::new(&default).is_dir() && moved.media.is_dir(), "the Windows folders are made");
+        // A content entry the record does not name yet gets the default under the current root.
+        let spec = mount_spec(&moved, &m, &std::collections::BTreeMap::new()).unwrap();
+        assert!(spec.contains(&format!("NC_FILES\t33\t0770\trw\t{}\n", moved.data.join("nextcloud").display())), "{spec}");
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    /// Only an absolute drive path without quotes or control characters goes into a mount unit.
+    #[test]
+    fn windows_folders_are_checked_before_mounting() {
+        for ok in [r"C:\Users\u\Konak\Data\nextcloud", r"D:\Konak Data\it's 100%"] {
+            assert!(windows_folder_ok(ok), "{ok}");
+        }
+        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", ""] {
+            assert!(!windows_folder_ok(bad), "{bad:?}");
+        }
+        let paths = crate::settings::tests::temp_paths("storage-paths-bad");
+        let m = with_all_roles();
+        let saved = [("NC_FILES".to_string(), "C:\\a\"b".to_string())].into_iter().collect();
+        assert!(mount_spec(&paths, &m, &saved).unwrap_err().contains("NC_FILES"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    /// storage.sh's exit 5 with its marker line is the folder the user must bring back.
+    #[test]
+    fn folder_missing_is_read_from_storage_output() {
+        let out = |ok, code, text: &str| shell::Out { ok, code: Some(code), text: text.into() };
+        assert_eq!(mounts_result(&out(true, 0, "")), Ok(()));
+        assert_eq!(mounts_result(&out(false, 5, "Job failed\nstorage_folder_missing: E:\\Gone\\files\n")), Err(r"storage_folder_missing: E:\Gone\files".to_string()));
+        for (code, text) in [(5, "no marker"), (1, r"storage_folder_missing: E:\x")] {
+            let e = mounts_result(&out(false, code, text)).unwrap_err();
+            assert!(e.starts_with("app storage mounts failed"), "{e}");
+        }
     }
 }

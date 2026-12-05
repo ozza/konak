@@ -325,8 +325,9 @@ fn repair_network(app: AppHandle) {
 }
 
 /// "Try again" on the app storage notice: the start sequence again (storage check, then services
-/// and recovery). Only while a storage failure is shown, so a second click does nothing; the
-/// result arrives as a `status` event.
+/// and recovery), mounting the store over stray files this time (`storage.sh ensure --retry`).
+/// Only while a storage failure is shown, so a second click does nothing; the result arrives as a
+/// `status` event.
 #[tauri::command]
 fn retry_storage(app: AppHandle) {
     let k = app.state::<Konak>();
@@ -334,7 +335,7 @@ fn retry_storage(app: AppHandle) {
         return;
     }
     emit(&app);
-    start_services_and_recover(app.clone(), k.sup.clone());
+    start_services_and_recover(app.clone(), k.sup.clone(), true);
 }
 
 /// Progress of a long app operation, emitted as `app-progress`: `state` is running, done or failed.
@@ -1223,7 +1224,7 @@ fn startup_sequence(stop_leftovers: impl FnOnce(), ensure_storage: impl FnOnce()
 /// and with the apps it touches held busy (no panel, MCP or re-render operation on them). The
 /// guard and the busy entries are taken here, before the window and the MCP pipe can ask for
 /// anything.
-fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
+fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool) {
     let k = app.state::<Konak>();
     let paths = k.paths.clone();
     // Only with something to recover: otherwise Quit and "Back up now" would be refused meanwhile
@@ -1242,7 +1243,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 r => log(&paths, &format!("leftover processes: {r:?}")),
             },
             // App folders must be on the btrfs store before any app, backup or update touches them.
-            || installer::storage_ensure(&paths.distro),
+            || installer::storage_ensure(&paths, retry),
             || {
                 // Without Konak's firewall rules (a reinstall that kept the data, a moved install),
                 // Caddy and mDNS wait for Repair instead of triggering Windows' firewall prompt.
@@ -1416,7 +1417,7 @@ pub fn run() {
                 confirm: Mutex::new(confirm::Slot::default()),
             });
             if state.done {
-                start_services_and_recover(app.handle().clone(), sup);
+                start_services_and_recover(app.handle().clone(), sup, false);
             }
             // MCP write requests; each one waits for the user's answer in the window.
             let handle = app.handle().clone();

@@ -2,6 +2,7 @@
 //! catalog changes never silently change a running app. A record file is never overwritten by a
 //! Konak that does not understand its format, and never replaced when it cannot be read.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,10 @@ pub struct InstallRecord {
     /// The catalog revision the definition was taken from; `None` for records made without one.
     pub revision: Option<u32>,
     pub definition: Manifest,
+    /// Content storage variable -> the Windows folder chosen at install, so a rename or a moved
+    /// content root never moves it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_paths: BTreeMap<String, String>,
 }
 
 /// Whether a record format is one of the layout before storage roles (1, 2).
@@ -88,7 +93,7 @@ fn prev_file(path: &std::path::Path) -> PathBuf {
 }
 
 pub fn from_catalog(m: &Manifest) -> InstallRecord {
-    InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone() }
+    InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone(), storage_paths: BTreeMap::new() }
 }
 
 pub const COMPOSE_BEGIN: &str = "KONAK-COMPOSE-BEGIN";
@@ -139,7 +144,7 @@ pub fn backfill(catalog: Option<&Manifest>, installed_compose: &str) -> Option<I
     }
     let mut definition = m.clone();
     definition.compose = installed_compose.to_string();
-    Some(InstallRecord { format: FORMAT, revision: None, definition })
+    Some(InstallRecord { format: FORMAT, revision: None, definition, storage_paths: BTreeMap::new() })
 }
 
 /// Gives every installed app that has no record one, from the compose file it runs. Creates only,

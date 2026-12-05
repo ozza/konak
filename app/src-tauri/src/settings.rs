@@ -457,7 +457,7 @@ pub(crate) mod tests {
         let home = std::env::temp_dir().join(format!("konak-settings-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("Media"), photos: home.join("Photos") }
+        Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("Media"), photos: home.join("Photos"), data: home.join("Data") }
     }
 
     #[test]

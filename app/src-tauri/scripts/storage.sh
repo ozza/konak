@@ -1,12 +1,25 @@
 # Konak's state store: a btrfs filesystem in a sparse file, mounted at /var/lib/konak/apps by a
-# systemd mount unit, with one subvolume per app so its state can be snapshotted.
-#   ensure          set the store up once and mount it; idempotent. Exit 3 ("legacy layout") when the
-#                   apps folder holds data and there is no store image (a distro an older Konak set
-#                   up); exit 4 ("stray files") when the image exists but files sit in the unmounted
-#                   mountpoint. Nothing is changed in either case.
+# systemd mount unit, with one subvolume per app so its state can be snapshotted; and the owned
+# drvfs mounts of each app's content and library folders.
+#   ensure [--retry] set the store up once and mount it; idempotent. Exit 3 ("legacy layout") when
+#                   the apps folder holds data and there is no store image (a distro an older Konak
+#                   set up); exit 4 ("stray files") when the image exists but files sit in the
+#                   unmounted mountpoint. Nothing is changed in either case. With --retry (the panel's
+#                   Retry) the store is mounted over stray files anyway: they are hidden, not deleted,
+#                   and their names are printed for Konak's log.
 #   app-create <id> the app's subvolume (a no-op when it is one) and its cache folder
 #   app-delete <id> the app's subvolume, its snapshots (<id>@*) and its cache folder
-# KONAK_ROOT, KONAK_ETC and KONAK_PROC only exist so the script can be tested outside the distro.
+#   mounts-write <id> <spec_b64> [start]
+#                   one oneshot unit per "VAR<TAB>owner<TAB>mode<TAB>ro|rw<TAB>C:\folder" line of the
+#                   spec, mounting the folder at /mnt/konak/<id>/<var lowercased> with that owner as uid
+#                   and gid and the umask the mode leaves; enabled for boot. The app's units the spec
+#                   no longer names are stopped and removed. With `start`, then `mounts-start`.
+#   mounts-start <id> starts the app's mount units; exit 5 with "storage_folder_missing: <folder>"
+#                   when one fails (its Windows folder is missing, or its disk is gone)
+#   mounts-disable <id> stops and disables the app's mount units (the unit files stay)
+#   mounts-remove <id>  stops and removes them, and their mount points when empty; never deletes
+#                   anything inside a mount point
+# KONAK_ROOT, KONAK_ETC, KONAK_MNT and KONAK_PROC only exist so the script can be tested outside the distro.
 
 # systemd and Podman use PID 1's mount namespace; a `wsl -d` shell has its own, where a mount is
 # not seen by them. So the script re-enters PID 1's namespace first, once. Fed through stdin
@@ -19,10 +32,14 @@ if [ -z "${KONAK_IN_PID1_NS:-}" ] && [ "$(stat -Lc %i "$proc/self/ns/mnt" 2>/dev
   exec nsenter --target 1 --mount -- bash -s -- "$@"
 fi
 set -euo pipefail
+# [[:cntrl:]] and the ranges below in the C locale's meaning.
+export LC_ALL=C
 root=${KONAK_ROOT:-/var/lib/konak}
 etc=${KONAK_ETC:-/etc}
+mnt=${KONAK_MNT:-/mnt/konak}
 apps=$root/apps img=$root/state.img
 unit=var-lib-konak-apps.mount
+units=$etc/systemd/system
 
 # The store is mounted when the apps folder is a btrfs mount whose source is the loop device of
 # Konak's image (not just any btrfs).
@@ -37,9 +54,32 @@ app_id() {
   [[ "${1:-}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: ${1:-}" >&2; exit 2; }
   echo "$1"
 }
+# The app's mount unit names, one per line. A variable name has no hyphen, so app `a` never takes
+# the units of app `a-b`.
+app_units() {
+  local f n rest
+  for f in "$units/konak-mount-$1-"*.service; do
+    [ -f "$f" ] || continue
+    n=${f##*/} rest=${f##*/konak-mount-"$1"-}
+    rest=${rest%.service}
+    if [[ "$rest" =~ ^[a-z][a-z0-9_]*$ ]]; then echo "$n"; fi
+  done
+}
+# Starts the app's mount units; the first that fails names its Windows folder, with exit 5.
+start_units() {
+  local n win
+  for n in $(app_units "$1"); do
+    systemctl start "$n" && continue
+    win=$(sed -n 's/^# Windows folder: //p' "$units/$n" | head -n 1)
+    echo "storage_folder_missing: $win" >&2
+    exit 5
+  done
+}
 
 case "${1:-}" in
   ensure)
+    retry=""
+    if [ "${2:-}" = --retry ]; then retry=1; fi
     mkdir -p "$root"
     # One ensure at a time (Konak's start and an install step could overlap).
     exec 9> "$root/.storage.lock"
@@ -52,8 +92,11 @@ case "${1:-}" in
           echo "legacy layout: $apps holds app folders but Konak's btrfs state store does not exist" >&2
           exit 3
         fi
-        echo "stray files: $apps holds files but Konak's state store is not mounted there" >&2
-        exit 4
+        if [ -z "$retry" ]; then
+          echo "stray files: $apps holds files but Konak's state store is not mounted there" >&2
+          exit 4
+        fi
+        echo "stray files hidden under the state store: ${entries//$'\n'/ }"
       fi
     fi
     mkdir -p "$etc/modules-load.d" "$etc/systemd/system" "$root/cache"
@@ -108,8 +151,86 @@ EOF
     done
     rm -rf -- "${root:?}/cache/$id"
     ;;
+  mounts-write)
+    id=$(app_id "${2:-}")
+    spec=""
+    if [ "${3:--}" != - ]; then spec=$(printf '%s' "$3" | base64 -d) || { echo "bad mount spec" >&2; exit 2; }; fi
+    # Every line is checked before any unit is written. Only the Windows path is user text: an
+    # absolute drive path without double quotes or control characters, escaped for systemd below.
+    names=() texts=()
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      IFS=$'\t' read -r var owner mode access win extra <<< "$line"
+      [[ "$var" =~ ^[A-Z][A-Z0-9_]*$ ]] || { echo "bad variable: $var" >&2; exit 2; }
+      [[ "$owner" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "bad owner for $var" >&2; exit 2; }
+      [[ "$mode" =~ ^07[0-7][0-7]$ ]] || { echo "bad mode for $var" >&2; exit 2; }
+      [[ "$access" = ro || "$access" = rw ]] || { echo "bad access for $var" >&2; exit 2; }
+      [ -z "$extra" ] || { echo "bad mount spec line for $var" >&2; exit 2; }
+      [[ "$win" =~ ^[A-Za-z]:\\ && "$win" != *[\"[:cntrl:]]* ]] || { echo "bad Windows folder for $var" >&2; exit 2; }
+      lc=${var,,}
+      point=$mnt/$id/$lc
+      esc=${win//\\/\\\\}
+      esc=${esc//%/%%}
+      esc=${esc//\$/\$\$}
+      opts=uid=$owner,gid=$owner,metadata,umask=$(printf '%03o' $((8#777 & ~8#$mode)))
+      if [ "$access" = ro ]; then opts=$opts,ro; fi
+      names+=("konak-mount-$id-$lc.service")
+      texts+=("[Unit]
+Description=Konak: $id folder $var
+# Windows folder: $win
+Before=konak-boot.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/mkdir -p $point
+ExecStart=/bin/mount -t drvfs \"$esc\" $point -o $opts
+ExecStop=/bin/umount $point
+[Install]
+WantedBy=multi-user.target")
+    done <<< "$spec"
+    mkdir -p "$units"
+    for i in "${!names[@]}"; do
+      printf '%s\n' "${texts[$i]}" > "$units/${names[$i]}.tmp"
+      mv -fT "$units/${names[$i]}.tmp" "$units/${names[$i]}"
+    done
+    # A unit the spec no longer names (an update dropped the entry) goes.
+    for n in $(app_units "$id"); do
+      if [[ " ${names[*]} " != *" $n "* ]]; then
+        systemctl disable --now "$n" || true
+        rm -f -- "${units:?}/$n"
+      fi
+    done
+    systemctl daemon-reload
+    if [ "${#names[@]}" -gt 0 ]; then systemctl enable "${names[@]}"; fi
+    if [ "${4:-}" = start ]; then start_units "$id"; fi
+    ;;
+  mounts-start)
+    id=$(app_id "${2:-}")
+    start_units "$id"
+    ;;
+  mounts-disable)
+    id=$(app_id "${2:-}")
+    mapfile -t names < <(app_units "$id")
+    if [ "${#names[@]}" -gt 0 ]; then systemctl disable --now "${names[@]}"; fi
+    ;;
+  mounts-remove)
+    id=$(app_id "${2:-}")
+    mapfile -t names < <(app_units "$id")
+    if [ "${#names[@]}" -gt 0 ]; then
+      # Stopped first (unmounted); a unit that cannot be stopped stops the removal.
+      systemctl disable --now "${names[@]}"
+      for n in "${names[@]}"; do rm -f -- "${units:?}/$n"; done
+      systemctl daemon-reload
+      # Only empty folders: rmdir never deletes what a still-mounted folder holds.
+      for n in "${names[@]}"; do
+        lc=${n#konak-mount-"$id"-}
+        rmdir -- "$mnt/$id/${lc%.service}" 2>/dev/null || true
+      done
+      rmdir -- "${mnt:?}/$id" 2>/dev/null || true
+    fi
+    ;;
   *)
-    echo "usage: storage.sh ensure | app-create <id> | app-delete <id>" >&2
+    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove <id>" >&2
     exit 64
     ;;
 esac

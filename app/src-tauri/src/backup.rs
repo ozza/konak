@@ -1923,7 +1923,7 @@ pub(crate) mod tests {
         let out = PathBuf::from(env("KONAK_TEST_OUT"));
         let photos = PathBuf::from(env("KONAK_TEST_PHOTOS"));
         let res = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
-        let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: photos.with_file_name("media"), photos: photos.clone() };
+        let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: photos.with_file_name("media"), photos: photos.clone(), data: photos.with_file_name("data") };
         std::fs::create_dir_all(&out).unwrap();
         std::fs::create_dir_all(&photos).unwrap();
         std::fs::write(photos.join("p1.jpg"), vec![7u8; 300_000]).unwrap();

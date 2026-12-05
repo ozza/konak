@@ -14,6 +14,8 @@ pub struct Paths {
     pub media: PathBuf,
     /// Visible photo library folder (Immich uploads), under the user's profile.
     pub photos: PathBuf,
+    /// The content root: an app's content folder defaults to `<data>\<app default name>`.
+    pub data: PathBuf,
 }
 
 impl Paths {
@@ -35,7 +37,16 @@ impl Paths {
         let distro = var("KONAK_DISTRO").unwrap_or_else(|| "konak".into());
         let media = var("KONAK_MEDIA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&profile).join("Konak").join("Media"));
         let photos = var("KONAK_PHOTOS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&profile).join("Konak").join("Photos"));
-        Paths { home, distro, bin: plain(resource_dir).join("bin"), media, photos }
+        let data = var("KONAK_DATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&profile).join("Konak").join("Data"));
+        Paths { home, distro, bin: plain(resource_dir).join("bin"), media, photos, data }
+    }
+    /// The Windows folder of a library (`catalog::LIBRARIES`).
+    pub fn library(&self, library: &str) -> Option<&PathBuf> {
+        match library {
+            "media" => Some(&self.media),
+            "photos" => Some(&self.photos),
+            _ => None,
+        }
     }
     pub fn state_file(&self) -> PathBuf { self.home.join("state.json") }
     pub fn records_dir(&self) -> PathBuf { self.home.join("records") }
@@ -73,7 +84,7 @@ pub fn skip_elevation() -> bool {
     std::env::var("KONAK_SKIP_ELEVATION").is_ok_and(|v| v == "1")
 }
 
-const OVERRIDES: [&str; 4] = ["KONAK_HOME", "KONAK_DISTRO", "KONAK_MEDIA", "KONAK_PHOTOS"];
+const OVERRIDES: [&str; 5] = ["KONAK_HOME", "KONAK_DISTRO", "KONAK_MEDIA", "KONAK_PHOTOS", "KONAK_DATA"];
 
 /// The environment as `--uninstall` sees it: without `KONAK_SKIP_ELEVATION=1`, the path overrides
 /// read as unset.
@@ -105,6 +116,7 @@ mod tests {
                 "KONAK_DISTRO" => Some("konak-podman".to_string()),
                 "KONAK_MEDIA" => Some(r"D:\m".to_string()),
                 "KONAK_PHOTOS" => Some(r"D:\p".to_string()),
+                "KONAK_DATA" => Some(r"D:\d".to_string()),
                 "KONAK_SKIP_ELEVATION" => skip.map(String::from),
                 _ => None,
             }
@@ -114,6 +126,7 @@ mod tests {
         assert_eq!(real.distro, "konak");
         assert_eq!(real.media, PathBuf::from(r"C:\Users\u\Konak\Media"));
         assert_eq!(real.photos, PathBuf::from(r"C:\Users\u\Konak\Photos"));
+        assert_eq!(real.data, PathBuf::from(r"C:\Users\u\Konak\Data"));
         assert_eq!(Paths::from_env(PathBuf::from("res"), &uninstall_env(&env(Some("0")))).distro, "konak");
 
         let dev = Paths::from_env(PathBuf::from("res"), &uninstall_env(&env(Some("1"))));

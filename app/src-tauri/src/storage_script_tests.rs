@@ -16,10 +16,21 @@ const FAKES: &[(&str, &str)] = &[
     ("flock", "exit 0\n"),
     ("truncate", "echo \"truncate $*\" >> \"$FAKE_LOG\"\n: > \"${@: -1}\"\n"),
     ("mkfs.btrfs", "echo \"mkfs.btrfs $*\" >> \"$FAKE_LOG\"\n[ -f \"${@: -1}\" ]\n"),
+    // `start` fails for the units named in FAKE_FAIL_UNITS (a missing Windows folder); `is-active`
+    // succeeds only for the units named in FAKE_ACTIVE.
     (
         "systemctl",
-        "echo \"systemctl $*\" >> \"$FAKE_LOG\"\n[ \"$*\" != 'enable --now var-lib-konak-apps.mount' ] || [ -n \"${FAKE_NO_MOUNT:-}\" ] || : > \"$FAKE_STATE/mounted\"\n",
+        r#"echo "systemctl $*" >> "$FAKE_LOG"
+case "$1" in
+  enable) [ "$*" != 'enable --now var-lib-konak-apps.mount' ] || [ -n "${FAKE_NO_MOUNT:-}" ] || : > "$FAKE_STATE/mounted" ;;
+  start) for u in "${@:2}"; do case " ${FAKE_FAIL_UNITS:-} " in *" $u "*) exit 1 ;; esac; done ;;
+  is-active) case " ${FAKE_ACTIVE:-} " in *" ${@: -1} "*) exit 0 ;; *) exit 3 ;; esac ;;
+esac
+exit 0
+"#,
     ),
+    // `ps` prints `<fake>/ps`: one "<container> <compose project>" line per container.
+    ("podman", "echo \"podman $*\" >> \"$FAKE_LOG\"\n[ \"$1\" != ps ] || cat \"$FAKE_STATE/ps\" 2>/dev/null\nexit 0\n"),
     ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\nesac\n"),
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\nexit 0\n"),
     (
@@ -325,4 +336,273 @@ fn runs_in_pid1_mount_namespace() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(count(&from_stdin, "nsenter --target 1 --mount -- bash -s -- app-create forgejo"), 1, "{from_stdin}");
     assert!(created && from_stdin.contains("btrfs subvolume create"), "{from_stdin}");
+}
+
+/// Retry on the panel's storage notice: the store is mounted even over stray files (they are only
+/// hidden, nothing is deleted), and their names are printed for Konak's log.
+#[test]
+fn ensure_retry_mounts_over_stray_files() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-retry");
+    let (code, text) = run(&bash, &base, STORAGE_SH, &["ensure"], &env, &[]);
+    assert_eq!(code, 0, "{text}");
+    unmount(&base);
+    let apps = base.join("root").join("apps");
+    std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    std::fs::write(apps.join("stray.txt"), "x").unwrap();
+    let (code, text) = run(&bash, &base, STORAGE_SH, &["ensure", "--retry"], &env, &[]);
+    let log = log(&base);
+    let mounted = base.join("fake").join("mounted").is_file();
+    let kept = apps.join("stray.txt").is_file() && apps.join("forgejo").is_dir();
+    // Retry never turns a legacy layout (no store image) into a new store.
+    let (base2, env2) = setup(&bash, "storage-retry-legacy");
+    std::fs::create_dir_all(base2.join("root").join("apps").join("forgejo")).unwrap();
+    let (legacy, legacy_text) = run(&bash, &base2, STORAGE_SH, &["ensure", "--retry"], &env2, &[]);
+    let legacy_img = base2.join("root").join("state.img").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&base2);
+    assert_eq!(code, 0, "{text}");
+    assert!(mounted && kept);
+    assert!(text.contains("stray files hidden under the state store: forgejo stray.txt"), "{text}");
+    assert_eq!(count(&log, "mkfs.btrfs "), 1, "the existing image is never formatted again: {log}");
+    assert_eq!(legacy, 3, "{legacy_text}");
+    assert!(!legacy_img);
+}
+
+fn b64(s: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+fn mount_unit(base: &Path, name: &str) -> String {
+    std::fs::read_to_string(base.join("etc").join("systemd").join("system").join(name)).unwrap_or_default()
+}
+
+fn has_line(text: &str, line: &str) -> bool {
+    text.lines().any(|l| l == line)
+}
+
+/// One oneshot unit per content or library entry: drvfs with the declared owner as uid and gid,
+/// metadata, the umask the mode leaves, `ro` for a read-only library; enabled for boot, not started.
+#[test]
+fn mount_units_written_with_owner_mode_ro() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-units");
+    // Backslashes, `%` and `$` are escaped for systemd; a quote-free path needs nothing else.
+    let spec = b64("FILES\t33\t0770\trw\tD:\\Konak Data\\100%\\$HOME\\it's\n\nMEDIA\t1000\t0755\tro\tC:\\Users\\u\\Konak\\Media\n");
+    let (code, text) = run(&bash, &base, STORAGE_SH, &["mounts-write", "nextcloud", &spec], &env, &[]);
+    let files = mount_unit(&base, "konak-mount-nextcloud-files.service");
+    let media = mount_unit(&base, "konak-mount-nextcloud-media.service");
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    for line in [
+        "Before=konak-boot.service",
+        "Type=oneshot",
+        "RemainAfterExit=yes",
+        "ExecStartPre=/bin/mkdir -p /mnt/konak/nextcloud/files",
+        r#"ExecStart=/bin/mount -t drvfs "D:\\Konak Data\\100%%\\$$HOME\\it's" /mnt/konak/nextcloud/files -o uid=33,gid=33,metadata,umask=007"#,
+        "ExecStop=/bin/umount /mnt/konak/nextcloud/files",
+        "WantedBy=multi-user.target",
+        r"# Windows folder: D:\Konak Data\100%\$HOME\it's",
+    ] {
+        assert!(has_line(&files, line), "{line} in\n{files}");
+    }
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "C:\\Users\\u\\Konak\\Media" /mnt/konak/nextcloud/media -o uid=1000,gid=1000,metadata,umask=022,ro"#), "{media}");
+    assert!(log.contains("systemctl daemon-reload\n"), "{log}");
+    assert!(log.contains("systemctl enable konak-mount-nextcloud-files.service konak-mount-nextcloud-media.service\n"), "{log}");
+    assert!(!log.contains("systemctl start"), "written only: {log}");
+}
+
+/// Nothing but a validated spec reaches a unit file: a bad id, name, owner, mode, access or Windows
+/// path (relative, a share, a quote, a control character, a tab that adds a field) writes nothing.
+#[test]
+fn mount_specs_are_validated() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-units-bad");
+    let good = "FILES\t33\t0770\trw\tC:\\Data";
+    let mut bad: Vec<(&str, String)> = vec![("../x", b64(good)), ("Nextcloud", b64(good))];
+    for line in [
+        "files\t33\t0770\trw\tC:\\Data",
+        "FILES\t-1\t0770\trw\tC:\\Data",
+        "FILES\t33\t0870\trw\tC:\\Data",
+        "FILES\t33\t770\trw\tC:\\Data",
+        "FILES\t33\t0770\trx\tC:\\Data",
+        "FILES\t33\t0770\trw\tData",
+        "FILES\t33\t0770\trw\t\\\\server\\share",
+        "FILES\t33\t0770\trw\tC:\\a\"b",
+        "FILES\t33\t0770\trw\tC:\\a\u{1}b",
+        "FILES\t33\t0770\trw\tC:\\a\tb",
+        "FILES\t33\t0770\trw\tC:\\a\rb",
+        "FILES\t33\t0770\trw",
+    ] {
+        bad.push(("nextcloud", b64(&format!("{good}\n{line}\n"))));
+    }
+    let mut results = vec![];
+    for (id, spec) in &bad {
+        results.push(run(&bash, &base, STORAGE_SH, &["mounts-write", id, spec], &env, &[]));
+    }
+    let units = std::fs::read_dir(base.join("etc").join("systemd").join("system")).map(|d| d.count()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&base);
+    for ((id, _), (code, text)) in bad.iter().zip(&results) {
+        assert_eq!(*code, 2, "{id}: {text}");
+    }
+    assert_eq!(units, 0, "no unit written");
+}
+
+/// The same Windows folder for two apps, each with its own owner: two units, two mount points.
+/// Writing one app's units never touches another's, also when one id is a prefix of the other.
+#[test]
+fn same_folder_two_owners() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-two-owners");
+    let (c1, t1) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app-two", &b64("FILES\t999\t0770\trw\tC:\\Shared\n")], &env, &[]);
+    let (c2, t2) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("FILES\t33\t0770\trw\tC:\\Shared\n")], &env, &[]);
+    let one = mount_unit(&base, "konak-mount-app-files.service");
+    let two = mount_unit(&base, "konak-mount-app-two-files.service");
+    // An update drops an entry: its unit goes, the other app's stays.
+    let (c3, t3) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", "-"], &env, &[]);
+    let one_after = base.join("etc").join("systemd").join("system").join("konak-mount-app-files.service").exists();
+    let two_after = mount_unit(&base, "konak-mount-app-two-files.service");
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
+    assert!(has_line(&one, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app/files -o uid=33,gid=33,metadata,umask=007"#), "{one}");
+    assert!(has_line(&two, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app-two/files -o uid=999,gid=999,metadata,umask=007"#), "{two}");
+    assert!(!one_after);
+    assert_eq!(two_after, two);
+    assert!(log.contains("systemctl disable --now konak-mount-app-files.service\n"), "{log}");
+    assert!(!log.contains("disable --now konak-mount-app-two-files.service"), "{log}");
+}
+
+/// A missing Windows folder fails its own unit: the app's install or start is refused with the
+/// folder named, another app's mounts start, and konak-boot starts every app but that one.
+#[test]
+fn missing_folder_fails_only_that_app() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-missing");
+    let (c1, t1) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("FILES\t33\t0770\trw\tE:\\Gone\\files\n")], &env, &[]);
+    let (c2, t2) = run(&bash, &base, STORAGE_SH, &["mounts-write", "other", &b64("MEDIA\t0\t0777\tro\tC:\\Media\n")], &env, &[]);
+    assert_eq!((c1, c2), (0, 0), "{t1}\n{t2}");
+    env.push(("FAKE_FAIL_UNITS", "konak-mount-app-files.service".to_string()));
+    let (write_start, write_text) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("FILES\t33\t0770\trw\tE:\\Gone\\files\n"), "start"], &env, &[]);
+    let (start, start_text) = run(&bash, &base, STORAGE_SH, &["mounts-start", "app"], &env, &[]);
+    let (other, other_text) = run(&bash, &base, STORAGE_SH, &["mounts-start", "other"], &env, &[]);
+    // At boot: app's unit failed, other's is active; a container outside any app has no units.
+    env.push(("FAKE_ACTIVE", "konak-mount-other-media.service".to_string()));
+    std::fs::write(base.join("fake").join("ps"), "c1 app\nc2 other\nc3 \nc4 app\n").unwrap();
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (boot, boot_text) = run(&bash, &base, BOOT_SH, &[], &env, &[]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(write_start, 5, "{write_text}");
+    assert!(write_text.contains(r"storage_folder_missing: E:\Gone\files"), "{write_text}");
+    assert_eq!(start, 5, "{start_text}");
+    assert!(start_text.contains(r"storage_folder_missing: E:\Gone\files"), "{start_text}");
+    assert_eq!(other, 0, "{other_text}");
+    assert_eq!(boot, 0, "{boot_text}");
+    assert!(boot_text.contains("app not started: konak-mount-app-files.service is not active"), "{boot_text}");
+    assert!(log.contains("podman ps -a --filter restart-policy=always --filter restart-policy=unless-stopped"), "{log}");
+    let started: Vec<&str> = log.lines().filter(|l| l.starts_with("podman start")).collect();
+    assert_eq!(started, ["podman start c2 c3"], "{log}");
+    assert!(log.contains("podman network reload --all"), "{log}");
+    // The unit runs the script; no blanket start of every container is left.
+    assert!(has_line(ENGINE_SH, "ExecStart=/usr/local/lib/konak/boot.sh"), "{ENGINE_SH}");
+    assert!(!ENGINE_SH.contains("podman start --all"));
+}
+
+/// Keep-data removal disables an app's units (stopped, kept on disk); delete-data removes them and
+/// their empty mount points. Neither ever deletes inside a mount point, nor another app's units.
+#[test]
+fn mounts_disable_and_remove() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-mounts-rm");
+    let mnt = base.join("mnt");
+    env.push(("KONAK_MNT", slash(&mnt)));
+    let spec = b64("FILES\t33\t0770\trw\tC:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n");
+    let (c1, t1) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &spec], &env, &[]);
+    let (c2, t2) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app-two", &spec], &env, &[]);
+    std::fs::create_dir_all(mnt.join("app").join("files")).unwrap();
+    // Still mounted (umount failed): what is inside is the user's folder.
+    std::fs::create_dir_all(mnt.join("app").join("media")).unwrap();
+    std::fs::write(mnt.join("app").join("media").join("film.mkv"), "x").unwrap();
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (d, dt) = run(&bash, &base, STORAGE_SH, &["mounts-disable", "app"], &env, &[]);
+    let disabled_log = log(&base);
+    let kept = !mount_unit(&base, "konak-mount-app-files.service").is_empty();
+    let (r, rt) = run(&bash, &base, STORAGE_SH, &["mounts-remove", "app"], &env, &[]);
+    let removed_log = log(&base);
+    let gone = mount_unit(&base, "konak-mount-app-files.service").is_empty() && mount_unit(&base, "konak-mount-app-media.service").is_empty();
+    let other = !mount_unit(&base, "konak-mount-app-two-files.service").is_empty();
+    let (files_dir, film) = (mnt.join("app").join("files").exists(), mnt.join("app").join("media").join("film.mkv").is_file());
+    let (bad, _) = run(&bash, &base, STORAGE_SH, &["mounts-remove", "../x"], &env, &[]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((c1, c2, d, r), (0, 0, 0, 0), "{t1}\n{t2}\n{dt}\n{rt}");
+    assert!(disabled_log.contains("systemctl disable --now konak-mount-app-files.service konak-mount-app-media.service\n"), "{disabled_log}");
+    assert!(kept, "keep-data leaves the units on disk");
+    assert!(gone && other);
+    assert!(removed_log.contains("systemctl daemon-reload"), "{removed_log}");
+    assert!(!removed_log.contains("app-two"), "{removed_log}");
+    assert!(!files_dir, "an empty mount point is removed");
+    assert!(film, "never deletes inside a mount point");
+    assert_eq!(bad, 2);
+}
+
+/// app-install.sh writes each storage variable's path into `.env`, makes the state and cache folders
+/// (not the mount points), and refuses a path outside the app's own places.
+#[test]
+fn install_writes_storage_paths_to_env() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let install_sh = include_str!("../scripts/app-install.sh");
+    let base = temp("install-storage");
+    let (apps, cache) = (base.join("apps"), base.join("cache"));
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache))];
+    let storage = "STATE_DIR\t/var/lib/konak/apps/nextcloud/state\nTHUMBS\t/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES\t/mnt/konak/nextcloud/nc_files\n";
+    let args = ["nextcloud", "17103", "/", &b64("services: {}"), &b64("KONAK_HOST=nc.local"), "-", &b64(storage), "-", "render"];
+    let (code, text) = run(&bash, &base, install_sh, &args, &env, &[]);
+    let dotenv = std::fs::read_to_string(apps.join("nextcloud").join(".env")).unwrap_or_default();
+    let made = apps.join("nextcloud").join("state").is_dir() && cache.join("nextcloud").join("thumbs").join("x").is_dir();
+    let mut refused = vec![];
+    for line in [
+        "X\t/var/lib/konak/apps/other/state",
+        "X\t/var/lib/konak/apps/nextcloud/../other",
+        "X\t/var/lib/konak/apps/nextcloud",
+        "X\t/mnt/konak/nextcloud/y",
+        "X\t/mnt/konak/other/x",
+        "X\t/mnt/c/Users",
+        "x\t/var/lib/konak/apps/nextcloud/state",
+        "X\t/var/lib/konak/cache/nextcloud/a b",
+    ] {
+        let args = ["nextcloud", "17103", "/", &b64("services: {}"), "-", "-", &b64(line), "-", "render"];
+        refused.push((line, run(&bash, &base, install_sh, &args, &env, &[])));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dotenv, "KONAK_HOST=nc.local\nSTATE_DIR=/var/lib/konak/apps/nextcloud/state\nTHUMBS=/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES=/mnt/konak/nextcloud/nc_files\n");
+    assert!(made);
+    assert!(!install_sh.contains("wslpath"), "no Windows path reaches the install script");
+    for (line, (code, text)) in refused {
+        assert_eq!(code, 2, "{line}: {text}");
+    }
 }

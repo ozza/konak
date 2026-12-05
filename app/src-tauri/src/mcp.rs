@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn write_without_konak_running_says_so() {
         let home = std::env::temp_dir().join("konak-mcp-nopipe");
-        let paths = Paths { home: home.clone(), distro: format!("konak-nopipe-{}", std::process::id()), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: format!("konak-nopipe-{}", std::process::id()), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let err = forward(&paths, Request { op: Op::Start, app: "jellyfin".into(), name: None, delete_data: None, to: None, accept_breaking: None }).unwrap_err();
         assert_eq!(err, pipe::NOT_RUNNING);
     }
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn status_without_distro_does_not_list_containers() {
         let home = std::env::temp_dir().join(format!("konak-mcp-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.done = true;
         s.completed = vec!["preflight".into(), "network".into()];
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn status_urls_follow_the_fallback_ports() {
         let home = std::env::temp_dir().join(format!("konak-mcp-ports-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "vaultwarden".into(), name: "vault".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
@@ -508,7 +508,7 @@ mod tests {
         use crate::backup::{AppSize, VolumeSize};
         let home = std::env::temp_dir().join(format!("konak-mcp-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.done = true;
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: Some(7) });

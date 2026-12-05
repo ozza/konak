@@ -184,7 +184,11 @@ export function hostProblems(host: HostInfo | null, checks: Check[] | null): num
 
 export function errorText(error: unknown): ErrorText {
   const e = String(error);
-  return has(`errors.${e}`) ? { message: t(`errors.${e}`), details: null } : { message: null, details: e };
+  if (has(`errors.${e}`)) return { message: t(`errors.${e}`), details: null };
+  // A code with the folder it is about: `storage_folder_missing: C:\...`.
+  const m = /^(storage_folder_missing): (.+)$/s.exec(e);
+  if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
+  return { message: null, details: e };
 }
 
 // Same rule as catalog::valid_label, used by apps::validate_name: a lower-case DNS label.

@@ -18,7 +18,8 @@ const PREFLIGHT_PS1: &str = include_str!("../scripts/preflight.ps1");
 const ELEVATED_PS1: &str = include_str!("../scripts/elevated.ps1");
 const BASE_SH: &str = include_str!("../scripts/base.sh");
 const ENGINE_SH: &str = include_str!("../scripts/engine.sh");
-const STORAGE_SH: &str = include_str!("../scripts/storage.sh");
+pub(crate) const STORAGE_SH: &str = include_str!("../scripts/storage.sh");
+const BOOT_SH: &str = include_str!("../scripts/konak-boot.sh");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InstalledApp {
@@ -575,9 +576,15 @@ fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
 static STORAGE: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
 
 /// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
-/// later start. Idempotent. The result opens or closes `storage_ready`.
-pub fn storage_ensure(distro: &str) -> Result<(), String> {
-    let r = storage_result(&shell::distro_script(distro, STORAGE_SH, &["ensure"]));
+/// later start. Idempotent. The result opens or closes `storage_ready`. `retry` is the panel's
+/// Retry: the store is then mounted over stray files (hidden, not deleted), whose names are logged.
+pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
+    let args: &[&str] = if retry { &["ensure", "--retry"] } else { &["ensure"] };
+    let out = shell::distro_script(&paths.distro, STORAGE_SH, args);
+    if let Some(line) = out.text.lines().find(|l| l.starts_with("stray files hidden under the state store:")) {
+        crate::log(paths, line);
+    }
+    let r = storage_result(&out);
     *STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r.clone());
     r
 }
@@ -674,12 +681,16 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             }
         }
         "engine" => {
-            let out = shell::distro_script(distro, ENGINE_SH, &[]);
+            let boot = {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(BOOT_SH)
+            };
+            let out = shell::distro_script(distro, ENGINE_SH, &[&boot]);
             crate::log(paths, &format!("engine: {}", tail(&out.text, 3)));
             if !out.ok {
                 return Err(format!("container engine install failed: {}", tail(&out.text, 6)));
             }
-            storage_ensure(distro)?;
+            storage_ensure(paths, false)?;
         }
         "network" => {
             let ip = lan_ip().ok_or("no LAN IP address")?;
@@ -806,7 +817,7 @@ mod tests {
     fn temp_paths(tag: &str) -> Paths {
         let home = std::env::temp_dir().join(format!("konak-state-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") }
+        Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") }
     }
 
     #[test]

@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn owned_processes_match_path_and_command_line() {
         let base = PathBuf::from(r"C:\Users\u\AppData\Local\Konak");
-        let paths = Paths { home: base.clone(), distro: "konak".into(), bin: base.join("bin"), media: base.join("m"), photos: base.join("p") };
+        let paths = Paths { home: base.clone(), distro: "konak".into(), bin: base.join("bin"), media: base.join("m"), photos: base.join("p"), data: base.join("d") };
         let exe = base.join("konak.exe");
         let wsl = Path::new(r"C:\Windows\System32\wsl.exe");
         let proc_ = |pid, path: &str, cmd: &str| Proc { process_id: pid, executable_path: Some(path.into()), command_line: Some(cmd.into()) };
@@ -689,7 +689,7 @@ mod tests {
         assert!(own_distro("konak") && own_distro("konak-nonexistent"));
         assert!(!own_distro("Ubuntu-24.04") && !own_distro("docker-desktop") && !own_distro("konakx") && !own_distro(""));
         // Refused before any wsl.exe call.
-        let p = |d: &str| Paths { home: PathBuf::from(r"C:\k"), distro: d.into(), bin: PathBuf::from(r"C:\k\bin"), media: PathBuf::new(), photos: PathBuf::new() };
+        let p = |d: &str| Paths { home: PathBuf::from(r"C:\k"), distro: d.into(), bin: PathBuf::from(r"C:\k\bin"), media: PathBuf::new(), photos: PathBuf::new(), data: PathBuf::new() };
         assert!(stop_containers(&p("Ubuntu-24.04")).unwrap_err().contains("not a Konak distro"));
     }
 }

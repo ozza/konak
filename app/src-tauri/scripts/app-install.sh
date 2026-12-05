@@ -1,11 +1,14 @@
 # Installs one catalog app, or re-renders it. Idempotent: generated secrets are kept, and
 # `up -d` recreates only containers whose config changed (a rename re-renders KONAK_HOST/KONAK_URL
 # this way). Empty arguments are passed as "-" because wsl.exe may drop empty strings.
-# Args: id port health_path compose_b64 env_b64 secrets mounts_b64 [post_hook_b64] [mode]
+# Args: id port health_path compose_b64 env_b64 secrets storage_b64 [post_hook_b64] [mode]
 #       [health_timeout_s] [migration_probe_b64]
 #   env_b64:    KEY=VALUE lines, already templated by Konak (KONAK_HOST, KONAK_URL, KONAK_PORT, ...)
 #   secrets:    space-separated var names; a missing one gets `openssl rand -hex 32`
-#   mounts_b64: "VAR<TAB>C:\Windows\path" lines, turned into Linux paths with wslpath
+#   storage_b64: "VAR<TAB>path" lines, written to .env: /var/lib/konak/apps/<id>/<path> (state) and
+#               /var/lib/konak/cache/<id>/<path> (cache), both made here; /mnt/konak/<id>/<var
+#               lowercased> (content, library), the mount point of the app's storage.sh unit, which
+#               Konak starts before an `up`
 #   mode:       up (default) starts the app; render only writes compose.yml and .env, so a stopped
 #               app stays stopped (its next `up -d` uses them)
 #   health_timeout_s: how long the app may take to answer, and its migration probe to pass (300)
@@ -14,16 +17,44 @@ set -euo pipefail
 dash() { [ "$1" = "-" ] && echo "" || echo "$1"; }
 id="$1" port="$2" health="$3"
 compose=$(dash "$4" | base64 -d) env=$(dash "$5" | base64 -d) secrets=$(dash "$6")
-mounts=$(dash "$7" | base64 -d) hook=$(dash "${8:--}" | base64 -d) mode="${9:-up}"
+storage=$(dash "$7" | base64 -d) hook=$(dash "${8:--}" | base64 -d) mode="${9:-up}"
 timeout="${10:-300}" probe=$(dash "${11:--}" | base64 -d)
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
 [[ "$port" =~ ^[0-9]+$ ]] || { echo "bad port: $port" >&2; exit 2; }
 [[ "$mode" = up || "$mode" = render ]] || { echo "bad mode: $mode" >&2; exit 2; }
 [[ "$timeout" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "bad health timeout: $timeout" >&2; exit 2; }
 
-# KONAK_APPS_DIR only exists so the script can be tested outside the distro.
+# KONAK_APPS_DIR and KONAK_CACHE_DIR only exist so the script can be tested outside the distro.
 dir=${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id
+cache=${KONAK_CACHE_DIR:-/var/lib/konak/cache}/$id
+
+# Each storage path must be one of the app's own places; checked before anything is written.
+storage_env="" made=()
+bad_path() { echo "bad storage path for $1: $2" >&2; exit 2; }
+while IFS=$'\t' read -r var path extra; do
+  [ -n "$var$path" ] || continue
+  [[ "$var" =~ ^[A-Z][A-Z0-9_]*$ && -z "$extra" ]] || bad_path "$var" "$path"
+  case "$path" in
+    /var/lib/konak/apps/"$id"/*) rel=${path#/var/lib/konak/apps/"$id"/} base=$dir ;;
+    /var/lib/konak/cache/"$id"/*) rel=${path#/var/lib/konak/cache/"$id"/} base=$cache ;;
+    /mnt/konak/"$id"/*) rel=${path#/mnt/konak/"$id"/} base="" ;;
+    *) bad_path "$var" "$path" ;;
+  esac
+  if [ -z "$base" ]; then
+    # A mount point is the variable's own name.
+    [ "$rel" = "${var,,}" ] || bad_path "$var" "$path"
+  else
+    [[ "$rel" != */ ]] || bad_path "$var" "$path"
+    IFS=/ read -ra parts <<< "$rel"
+    for p in "${parts[@]}"; do [[ "$p" =~ ^[A-Za-z0-9._-]+$ && "$p" != . && "$p" != .. ]] || bad_path "$var" "$path"; done
+    made+=("$base/$rel")
+  fi
+  storage_env+="$var=$path"$'\n'
+done <<< "$storage"
+
 mkdir -p "$dir"
+# State and cache folders, owned by root; the app's containers set their own owners inside.
+for d in "${made[@]}"; do mkdir -p -- "$d"; done
 cd "$dir"
 # compose.yml and .env are written to fresh temp files and renamed over the old ones, so no write
 # ever follows a link that sits at those names (`mv -T` also refuses a folder there).
@@ -40,10 +71,7 @@ envtmp=$(mktemp "$dir/.env.XXXXXX")
   umask 077
   {
     if [ -n "$env" ]; then printf '%s\n' "$env"; fi
-    while IFS=$'\t' read -r var win; do
-      # A plain assignment, so a wslpath failure stops the script (errexit skips printf arguments).
-      if [ -n "$var" ]; then linux=$(wslpath -u "$win"); printf '%s=%s\n' "$var" "$linux"; fi
-    done <<< "$mounts"
+    printf '%s' "$storage_env"
     for s in $secrets; do
       val=$(grep -m1 "^$s=" .env 2>/dev/null | cut -d= -f2- || true)
       if [ -z "$val" ]; then
