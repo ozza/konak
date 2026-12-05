@@ -384,7 +384,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     m.phase = "commit".into();
     let last = plan.last().expect("a chain has a step");
     // The record is what every later render reads: an update whose record cannot be saved is undone.
-    if let Err(e) = mark(paths, &m).and_then(|()| records::save(paths, &records::from_catalog(last).keeping(&old))) {
+    if let Err(e) = mark(paths, &m).and_then(|()| records::save(paths, &records::from_catalog(last).keeping(paths, &old))) {
         // Back to a phase the next start rolls back, should this rollback fail too: a commit
         // mark would be finished as a success.
         m.phase = "rendered".into();
@@ -774,8 +774,11 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 // The content folders of the record from before the update stay the app's.
                 let rec = records::from_catalog(&d);
                 let rec = match records::decode(m.old_record.clone()) {
-                    Ok(old) => rec.keeping(&old),
-                    Err(_) => rec,
+                    Ok(old) => rec.keeping(paths, &old),
+                    Err(e) => {
+                        crate::log(paths, &format!("update {id}: the old install record in the operation record is unreadable ({e}); the content folders start from the defaults"));
+                        rec
+                    }
                 };
                 records::save(paths, &rec)
             });
@@ -1133,6 +1136,8 @@ mod tests {
         m.revision = revision;
         m.from = from;
         m.breaking = breaking;
+        // A content entry, whose folder an update must keep.
+        m.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 1000, mode: "0770".into() });
         m
     }
 

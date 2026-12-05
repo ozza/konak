@@ -65,10 +65,32 @@ app_units() {
     if [[ "$rest" =~ ^[a-z][a-z0-9_]*$ ]]; then echo "$n"; fi
   done
 }
+# Whether app $1 has no running container. A failed `podman ps` counts as running.
+app_stopped() {
+  local running
+  running=$(podman ps -q --filter "label=com.docker.compose.project=$1") || return 1
+  [ -z "$running" ]
+}
+# A unit rewritten (new owner or mode) while its app ran: mounted again once the app is stopped.
+pending=$root/mounts-pending
+remount_pending() {
+  local n
+  for n in "$@"; do
+    if app_stopped "$id"; then
+      systemctl try-restart "$n" || true
+      rm -f -- "$pending/$n"
+    else
+      mkdir -p "$pending"
+      : > "$pending/$n"
+      echo "changed while $id runs, applies at its next start: $n" >&2
+    fi
+  done
+}
 # Starts the app's mount units; the first that fails names its Windows folder, with exit 5.
 start_units() {
   local n win
   for n in $(app_units "$1"); do
+    if [ -e "$pending/$n" ]; then remount_pending "$n"; fi
     systemctl start "$n" && continue
     win=$(sed -n 's/^# Windows folder: //p' "$units/$n" | head -n 1)
     echo "storage_folder_missing: $win" >&2
@@ -156,7 +178,7 @@ EOF
     spec=""
     if [ "${3:--}" != - ]; then spec=$(printf '%s' "$3" | base64 -d) || { echo "bad mount spec" >&2; exit 2; }; fi
     # Every line is checked before any unit is written. Only the Windows path is user text: an
-    # absolute drive path without double quotes, control characters or . and .. steps, escaped for
+    # absolute drive path without double quotes, /, control characters or . and .. steps, escaped for
     # systemd below.
     names=() texts=()
     while IFS= read -r line; do
@@ -167,7 +189,7 @@ EOF
       [[ "$mode" =~ ^07[0-7][0-7]$ ]] || { echo "bad mode for $var" >&2; exit 2; }
       [[ "$access" = ro || "$access" = rw ]] || { echo "bad access for $var" >&2; exit 2; }
       [ -z "$extra" ] || { echo "bad mount spec line for $var" >&2; exit 2; }
-      [[ "$win" =~ ^[A-Za-z]:\\ && "$win" != *[\"[:cntrl:]]* && "$win\\" != *'\.\'* && "$win\\" != *'\..\'* ]] || { echo "bad Windows folder for $var" >&2; exit 2; }
+      [[ "$win" =~ ^[A-Za-z]:\\ && "$win" != *[\"/[:cntrl:]]* && "$win\\" != *'\.\'* && "$win\\" != *'\..\'* ]] || { echo "bad Windows folder for $var" >&2; exit 2; }
       # A trailing backslash would continue the comment line onto the next.
       note=$win
       while [[ "$note" == *\\ ]]; do note=${note%\\}; done
@@ -215,18 +237,13 @@ WantedBy=multi-user.target")
     systemctl daemon-reload
     if [ "${#names[@]}" -gt 0 ]; then systemctl enable "${names[@]}"; fi
     # A changed unit (new owner or mode) is mounted again while the app has no running container;
-    # otherwise its new options apply at the next start of the distro.
-    if [ "${#changed[@]}" -gt 0 ]; then
-      if [ -z "$(podman ps -q --filter "label=com.docker.compose.project=$id")" ]; then
-        systemctl try-restart "${changed[@]}" || true
-      else
-        echo "changed while $id runs, applies at its next start: ${changed[*]}" >&2
-      fi
-    fi
+    # otherwise at the app's next start (mounts-start) or the distro's next boot.
+    if [ "${#changed[@]}" -gt 0 ]; then remount_pending "${changed[@]}"; fi
     if [ "${4:-}" = start ]; then start_units "$id"; fi
     ;;
   mounts-start)
     id=$(app_id "${2:-}")
+    # remount_pending reads $id.
     start_units "$id"
     ;;
   mounts-disable)

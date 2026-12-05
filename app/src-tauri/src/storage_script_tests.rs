@@ -34,7 +34,7 @@ exit 0
     // one "<container> <compose project>" line per container.
     (
         "podman",
-        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nexit 0\n",
+        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nexit 0\n",
     ),
     ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\nesac\n"),
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\nexit 0\n"),
@@ -451,6 +451,7 @@ fn mount_specs_are_validated() {
         "FILES\t33\t0770\trw\tC:\\a\\..\\b",
         "FILES\t33\t0770\trw\tC:\\a\\..",
         "FILES\t33\t0770\trw\tC:\\.\\b",
+        "FILES\t33\t0770\trw\tC:\\a/b",
         "FILES\t33\t0770\trw",
     ] {
         bad.push(("nextcloud", b64(&format!("{good}\n{line}\n"))));
@@ -639,7 +640,30 @@ fn changed_units_remount_while_stopped_and_unstoppable_units_stay() {
     env.push(("FAKE_FAIL_STOP", "konak-mount-app-media.service".to_string()));
     let (c4, t4) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("FILES\t33\t0770\trw\tC:\\Files\n")], &env, &[]);
     let media_kept = !mount_unit(&base, "konak-mount-app-media.service").is_empty();
+    // The change made while the app ran (c3) is applied by the next mounts-start once it is stopped.
+    let pending = base.join("root").join("mounts-pending").join("konak-mount-app-files.service");
+    let pending_after_write = pending.is_file();
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (s1, st1) = run(&bash, &base, STORAGE_SH, &["mounts-start", "app"], &env, &[]);
+    let start_running_log = log(&base);
+    env.retain(|(k, _)| *k != "FAKE_RUNNING");
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (s2, st2) = run(&bash, &base, STORAGE_SH, &["mounts-start", "app"], &env, &[]);
+    let start_stopped_log = log(&base);
+    let pending_after_start = pending.exists();
+    // `podman ps` failing counts as running: no remount, the change waits.
+    env.push(("FAKE_PS_FAIL", "1".to_string()));
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (c5, t5) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("FILES\t1000\t0770\trw\tC:\\Files\n")], &env, &[]);
+    let ps_failed_log = log(&base);
+    let pending_after_ps_fail = pending.is_file();
     let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((s1, s2, c5), (0, 0, 0), "{st1}\n{st2}\n{t5}");
+    assert!(pending_after_write, "a change made while the app runs is remembered");
+    assert!(!start_running_log.contains("try-restart"), "{start_running_log}");
+    assert!(start_stopped_log.contains("systemctl try-restart konak-mount-app-files.service\n"), "{start_stopped_log}");
+    assert!(!pending_after_start);
+    assert!(!ps_failed_log.contains("try-restart") && pending_after_ps_fail, "{ps_failed_log}");
     assert_eq!((c1, c2, c3, c4), (0, 0, 0, 0), "{t1}\n{t2}\n{t3}\n{t4}");
     assert!(has_line(&media, "# Windows folder: E:"), "{media}");
     assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,umask=000,ro"#), "{media}");

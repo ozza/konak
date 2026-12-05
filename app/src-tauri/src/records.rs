@@ -103,7 +103,7 @@ pub fn from_catalog(m: &Manifest) -> InstallRecord {
     InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone(), storage_paths: BTreeMap::new() }
 }
 
-/// An absolute drive path (`C:\...`) without double quotes, control characters or `.` and `..`
+/// An absolute drive path (`C:\...`) without double quotes, `/`, control characters or `.` and `..`
 /// steps: the only user text that reaches a mount unit (storage.sh escapes it for systemd and checks
 /// it again).
 pub fn windows_folder_ok(p: &str) -> bool {
@@ -112,15 +112,45 @@ pub fn windows_folder_ok(p: &str) -> bool {
         && b[0].is_ascii_alphabetic()
         && b[1] == b':'
         && b[2] == b'\\'
-        && !p.chars().any(|c| c == '"' || c.is_control())
+        && !p.chars().any(|c| c == '"' || c == '/' || c.is_control())
         && !p[3..].split('\\').any(|s| s == "." || s == "..")
 }
 
+/// The Windows folder of each content entry: the one `saved` in the install record, else
+/// `<content root>\<default name>`.
+pub fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    m.storage
+        .iter()
+        .filter(|(_, s)| matches!(s, crate::catalog::Storage::Content { .. }))
+        .map(|(var, _)| (var.clone(), saved.get(var).cloned().unwrap_or_else(|| default_content_folder(paths, m, var))))
+        .collect()
+}
+
+/// `<content root>\<default name>`, or `<content root>\<default name>\<var lowercased>` when the app
+/// has more than one content entry, so two entries never share a folder.
+fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
+    let app = paths.data.join(&m.default_name);
+    let several = m.storage.values().filter(|s| matches!(s, crate::catalog::Storage::Content { .. })).count() > 1;
+    let folder = if several { app.join(var.to_lowercase()) } else { app };
+    folder.to_string_lossy().into_owned()
+}
+
+/// The content folders on this PC for definition `m` of an installed or restored app: the app's
+/// own record here when it has one (its folders kept), else this PC's defaults. Never another PC's.
+pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, String> {
+    let here = match load(paths, &m.id) {
+        Ok(Loaded::Known(r)) => r.storage_paths,
+        _ => BTreeMap::new(),
+    };
+    content_folders(paths, m, &here)
+}
+
 impl InstallRecord {
-    /// This record with the content folders of `previous`, the app's record before it: an update
-    /// or restore of an installed app never forgets where its content lives.
-    pub fn keeping(mut self, previous: &InstallRecord) -> InstallRecord {
-        self.storage_paths = previous.storage_paths.clone();
+    /// This record with the content folders of `previous`, the app's record before it (an update
+    /// never forgets where its content lives); a content entry `previous` lacks (a new revision
+    /// added it) gets its default.
+    pub fn keeping(mut self, paths: &Paths, previous: &InstallRecord) -> InstallRecord {
+        self.storage_paths = content_folders(paths, &self.definition, &previous.storage_paths);
         self
     }
 }
@@ -389,6 +419,22 @@ mod tests {
     /// (a restore into the new layout) keeps it as `.prev`.
     /// A content folder in a record reaches a mount unit: one that is not a plain drive path (or is
     /// named by a variable that cannot be one) makes the record unreadable.
+    /// A new revision that adds a content entry: the folders kept, the new entry gets its default.
+    #[test]
+    fn keeping_adds_defaults_for_new_content_entries() {
+        use crate::catalog::Storage;
+        let paths = temp_paths("rec-keeping");
+        let mut old = rec(1);
+        old.definition.storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        old.storage_paths.insert("FILES".into(), r"D:\Files".into());
+        let mut newer = old.definition.clone();
+        newer.storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        let kept = from_catalog(&newer).keeping(&paths, &old);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let uploads = paths.data.join(&newer.default_name).join("uploads").to_string_lossy().into_owned();
+        assert_eq!(kept.storage_paths, [("FILES".to_string(), r"D:\Files".to_string()), ("UPLOADS".to_string(), uploads)].into_iter().collect());
+    }
+
     #[test]
     fn storage_paths_are_checked_when_a_record_is_read() {
         let paths = temp_paths("rec-storage-paths");

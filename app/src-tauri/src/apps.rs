@@ -383,27 +383,8 @@ pub(crate) fn storage_env(m: &Manifest) -> Vec<(&str, String)> {
 /// The record of a new install: the definition, and the content folders it gets.
 pub(crate) fn new_record(paths: &Paths, m: &Manifest) -> records::InstallRecord {
     let mut rec = records::from_catalog(m);
-    rec.storage_paths = content_folders(paths, m, &BTreeMap::new());
+    rec.storage_paths = records::content_folders(paths, m, &BTreeMap::new());
     rec
-}
-
-/// The Windows folder of each content entry: the one `saved` in the install record, else
-/// `<content root>\<default name>`.
-fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    m.storage
-        .iter()
-        .filter(|(_, s)| matches!(s, Storage::Content { .. }))
-        .map(|(var, _)| (var.clone(), saved.get(var).cloned().unwrap_or_else(|| default_content_folder(paths, m, var))))
-        .collect()
-}
-
-/// `<content root>\<default name>`, or `<content root>\<default name>\<var lowercased>` when the app
-/// has more than one content entry, so two entries never share a folder.
-fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
-    let app = paths.data.join(&m.default_name);
-    let several = m.storage.values().filter(|s| matches!(s, Storage::Content { .. })).count() > 1;
-    let folder = if several { app.join(var.to_lowercase()) } else { app };
-    folder.to_string_lossy().into_owned()
 }
 
 /// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
@@ -414,7 +395,7 @@ fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
 /// (a deleted folder or a disk that is gone is never replaced by an empty one).
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>) -> Result<String, String> {
     let none = BTreeMap::new();
-    let content = content_folders(paths, m, saved.unwrap_or(&none));
+    let content = records::content_folders(paths, m, saved.unwrap_or(&none));
     let mut spec = String::new();
     for (var, s) in &m.storage {
         let (folder, owner, mode, access, make) = match s {
@@ -1827,7 +1808,7 @@ time="2026-11-24" level=warning msg="something""#;
         for ok in [r"C:\Users\u\Konak\Data\nextcloud", r"D:\Konak Data\it's 100%", r"C:\.hidden\a..b", r"E:\"] {
             assert!(windows_folder_ok(ok), "{ok}");
         }
-        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\."] {
+        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\.", r"C:\a/b", r"C:\a/../b"] {
             assert!(!windows_folder_ok(bad), "{bad:?}");
         }
         let paths = crate::settings::tests::temp_paths("storage-paths-bad");

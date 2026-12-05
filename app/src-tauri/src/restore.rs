@@ -1342,6 +1342,10 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
+        // The content folders are this PC's (the render mounts them the same way), never the
+        // backup's: those name another PC's folders.
+        let mut record = record;
+        record.storage_paths = records::local_storage_paths(self.ctx.paths, &def);
         let (ignored_volumes, missing_volumes) = catalog_volumes(&def, &mut am);
         if !ignored_volumes.is_empty() {
             log(self.ctx.paths, &format!("restore {id}: volumes {ignored_volumes:?} of the backup are not the catalog's; ignored"));
@@ -1637,7 +1641,7 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     // without a revision (backfilled before records had one) is matched the same way.
     newest.ok_or("unknown_app")?;
     let d = defs.iter().copied().filter(|d| catalog::same_definition(d, &rec.definition)).max_by_key(|d| d.revision).ok_or("restore_record_not_trusted")?;
-    Ok((d.clone(), records::from_catalog(d).keeping(&rec)))
+    Ok((d.clone(), records::from_catalog(d)))
 }
 
 /// An app whose local record a newer Konak wrote (`record_newer`) or that cannot be read
@@ -2193,6 +2197,41 @@ mod tests {
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)));
+    }
+
+    /// A restore never saves the other PC's content folders: on a PC without the app the record gets
+    /// this PC's default folder, over an installed app it keeps that app's own folder here.
+    #[test]
+    fn a_restored_record_names_this_pcs_content_folders() {
+        let backup_rec = || {
+            let mut rec = foreign_record();
+            rec.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+            rec.storage_paths.insert("FILES".into(), r"Z:\OtherPC\files".into());
+            rec
+        };
+        let run = |tag: &str, installed: &[(&str, &str, bool)], local: Option<&str>| {
+            let (paths, file) = setup(tag, installed);
+            if let Some(folder) = local {
+                let mut here = backup_rec();
+                here.storage_paths.insert("FILES".into(), folder.into());
+                crate::records::save(&paths, &here).unwrap();
+            }
+            let mut a = app("vaultwarden", "vault-own", false, &[]);
+            a.record = Some(serde_json::to_value(backup_rec()).unwrap());
+            write_own_backup(&paths, &file, &[a]);
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], local.is_some(), false)).unwrap();
+            let saved = crate::records::load(&paths, "vaultwarden");
+            let default = paths.data.join(&backup_rec().definition.default_name).to_string_lossy().into_owned();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
+            let Ok(crate::records::Loaded::Known(saved)) = saved else { panic!("{tag}: {saved:?}") };
+            (saved.storage_paths, default)
+        };
+        let (new_pc, default) = run("folders-new-pc", &[], None);
+        assert_eq!(new_pc, [("FILES".to_string(), default)].into_iter().collect());
+        let (over, _) = run("folders-over", &[("vaultwarden", "vault-own", false)], Some(r"D:\Here\files"));
+        assert_eq!(over, [("FILES".to_string(), r"D:\Here\files".to_string())].into_iter().collect());
     }
 
     #[test]
