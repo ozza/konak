@@ -3459,4 +3459,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "restore_script_tests.rs"]
-mod script_tests;
+pub(crate) mod script_tests;

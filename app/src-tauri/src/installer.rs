@@ -18,6 +18,7 @@ const PREFLIGHT_PS1: &str = include_str!("../scripts/preflight.ps1");
 const ELEVATED_PS1: &str = include_str!("../scripts/elevated.ps1");
 const BASE_SH: &str = include_str!("../scripts/base.sh");
 const ENGINE_SH: &str = include_str!("../scripts/engine.sh");
+const STORAGE_SH: &str = include_str!("../scripts/storage.sh");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InstalledApp {
@@ -570,6 +571,22 @@ fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
     String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
+/// later start. Idempotent.
+pub fn storage_ensure(distro: &str) -> Result<(), String> {
+    storage_result(&shell::distro_script(distro, STORAGE_SH, &["ensure"]))
+}
+
+/// storage.sh's exit 2: `/var/lib/konak/apps` holds data but is not the btrfs store (a distro an
+/// older Konak set up), which this Konak refuses to run on.
+pub fn storage_result(out: &shell::Out) -> Result<(), String> {
+    match out.code {
+        _ if out.ok => Ok(()),
+        Some(2) => Err("storage_legacy_layout".into()),
+        _ => Err(format!("app storage setup failed: {}", tail(&out.text, 5))),
+    }
+}
+
 /// Runs one step. `set_private` is the user's choice on the Public-network notice.
 pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, set_private: bool, sup: &Arc<Supervisor>) -> Result<Flow, String> {
     let distro = paths.distro.as_str();
@@ -640,6 +657,7 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             if !out.ok {
                 return Err(format!("container engine install failed: {}", tail(&out.text, 6)));
             }
+            storage_ensure(distro)?;
         }
         "network" => {
             let ip = lan_ip().ok_or("no LAN IP address")?;
@@ -684,6 +702,17 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// storage.sh's exit 2 (app folders outside the btrfs store) is a code with a text in the
+    /// panel; any other failure is technical detail.
+    #[test]
+    fn storage_exit_2_is_the_legacy_layout() {
+        let out = |ok, code, text: &str| shell::Out { ok, code: Some(code), text: text.into() };
+        assert_eq!(storage_result(&out(true, 0, "")), Ok(()));
+        assert_eq!(storage_result(&out(false, 2, "legacy layout: /var/lib/konak/apps")), Err("storage_legacy_layout".to_string()));
+        let other = storage_result(&out(false, 1, "mkfs.btrfs: no space")).unwrap_err();
+        assert!(other.contains("app storage") && other.contains("no space"), "{other}");
+    }
 
     #[test]
     fn restart_only_while_a_reboot_is_pending() {
@@ -906,3 +935,7 @@ mod tests {
         assert!(!rules_missing(&[prog(vec![rule("Allow", "Private"), rule("Block", "Public")]), prog(vec![rule("Allow", "Private")])]));
     }
 }
+
+#[cfg(test)]
+#[path = "storage_script_tests.rs"]
+mod storage_script_tests;

@@ -52,6 +52,9 @@ struct Runtime {
     firewall_missing: bool,
     repairing: bool,
     repair_error: Option<String>,
+    /// Set at start when the app storage cannot be used (`storage_legacy_layout`, or technical
+    /// text); services stay off.
+    storage_error: Option<String>,
 }
 
 struct Konak {
@@ -90,6 +93,8 @@ struct Status {
     firewall_missing: bool,
     repairing: bool,
     repair_error: Option<String>,
+    /// The app storage cannot be used, so nothing started: `storage_legacy_layout` or technical text.
+    storage_error: Option<String>,
     summary: Option<Summary>,
     /// `{http, https, port80_owner}`: 80/443, or a fallback pair such as 18080/18443 while another program holds port 80
     /// (then `port80_owner` names it when known, e.g. `httpd.exe (pid 1234)`).
@@ -131,6 +136,7 @@ fn build_status(k: &Konak) -> Status {
         firewall_missing: rt.firewall_missing,
         repairing: rt.repairing,
         repair_error: rt.repair_error.clone(),
+        storage_error: rt.storage_error.clone(),
         summary: s.done.then(|| Summary {
             minutes: (s.finished_unix.saturating_sub(s.started_unix)) as f64 / 60.0,
             uac_prompts: s.uac_prompts,
@@ -1178,12 +1184,15 @@ fn hold_busy(busy: &Mutex<HashSet<String>>, ids: &[(String, &'static str)]) -> V
     ids.iter().filter(|(id, _)| set.insert(id.clone())).cloned().collect()
 }
 
-/// The startup order: leftover processes stopped, then the web stack started (the LAN reaches the
-/// apps at once), then the recovery of an unfinished backup or restore, which can take minutes.
-fn startup_sequence(stop_leftovers: impl FnOnce(), start_services: impl FnOnce(), recover: impl FnOnce()) {
+/// The startup order: leftover processes stopped, then the app storage checked (nothing else
+/// starts when that fails), then the web stack started (the LAN reaches the apps at once), then the
+/// recovery of an unfinished backup or restore, which can take minutes.
+fn startup_sequence(stop_leftovers: impl FnOnce(), ensure_storage: impl FnOnce() -> Result<(), String>, start_services: impl FnOnce(), recover: impl FnOnce()) -> Result<(), String> {
     stop_leftovers();
+    ensure_storage()?;
     start_services();
     recover();
+    Ok(())
 }
 
 /// At start of a set-up Konak: Caddy, mDNS and the keepalive first, then the recovery of an
@@ -1203,12 +1212,14 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         for (id, op) in &held {
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "running", error: None });
         }
-        startup_sequence(
+        let started = startup_sequence(
             // A Caddy left from an earlier run would keep port 80 and serve its old config.
             || match uninstall::stop_leftovers(&paths) {
                 Ok(s) if s == "nothing running" => {}
                 r => log(&paths, &format!("leftover processes: {r:?}")),
             },
+            // App folders must be on the btrfs store before any app, backup or update touches them.
+            || installer::storage_ensure(&paths.distro),
             || {
                 // Without Konak's firewall rules (a reinstall that kept the data, a moved install),
                 // Caddy and mDNS wait for Repair instead of triggering Windows' firewall prompt.
@@ -1234,11 +1245,16 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone(), guard));
             },
         );
+        if let Err(e) = &started {
+            log(&paths, &format!("app storage: {e}; services not started"));
+            k.rt.lock().unwrap().storage_error = Some(e.clone());
+            emit(&app);
+        }
         // Under the run guard, so an update (or a restore) started in the first seconds never has
         // its committed record overwritten by these. Without a recovery the guard is taken only
         // now, and only when they have something to do (a cheap look at the files, no distro call),
         // and waited for when an operation already holds it.
-        if guard.is_some() || records::backfill_due(&paths) || update::copies_to_prune(&paths, installer::now()) {
+        if started.is_ok() && (guard.is_some() || records::backfill_due(&paths) || update::copies_to_prune(&paths, installer::now())) {
             let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
             // Apps installed before install records existed get one from the compose file they run.
             records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
@@ -1494,8 +1510,28 @@ mod tests {
     #[test]
     fn startup_starts_the_web_stack_before_the_recovery() {
         let calls = std::cell::RefCell::new(vec![]);
-        startup_sequence(|| calls.borrow_mut().push("leftovers"), || calls.borrow_mut().push("services"), || calls.borrow_mut().push("recover"));
-        assert_eq!(*calls.borrow(), ["leftovers", "services", "recover"]);
+        let storage = || {
+            calls.borrow_mut().push("storage");
+            Ok(())
+        };
+        let r = startup_sequence(|| calls.borrow_mut().push("leftovers"), storage, || calls.borrow_mut().push("services"), || calls.borrow_mut().push("recover"));
+        assert_eq!(r, Ok(()));
+        assert_eq!(*calls.borrow(), ["leftovers", "storage", "services", "recover"]);
+    }
+
+    /// App folders outside the btrfs store (an older Konak's distro): nothing starts, and the
+    /// panel gets the code.
+    #[test]
+    fn startup_stops_at_a_legacy_storage_layout() {
+        let calls = std::cell::RefCell::new(vec![]);
+        let out = shell::Out { ok: false, code: Some(2), text: "legacy layout".into() };
+        let storage = || {
+            calls.borrow_mut().push("storage");
+            installer::storage_result(&out)
+        };
+        let r = startup_sequence(|| calls.borrow_mut().push("leftovers"), storage, || calls.borrow_mut().push("services"), || calls.borrow_mut().push("recover"));
+        assert_eq!(r, Err("storage_legacy_layout".to_string()));
+        assert_eq!(*calls.borrow(), ["leftovers", "storage"]);
     }
 
     #[test]
@@ -1545,6 +1581,7 @@ mod tests {
             include_str!("redact.rs"),
             include_str!("update.rs"),
             include_str!("updates.rs"),
+            include_str!("installer.rs"),
         ];
         let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let has_text = |code: &str| {
@@ -1552,7 +1589,7 @@ mod tests {
                 [&l["errors"][code], &l["panel"]["restore"]["note"][code], &l["panel"]["backup"]["step"][code]].iter().any(|v| v.is_string())
             })
         };
-        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo)_[a-z_]+)""#).unwrap();
+        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage)_[a-z_]+)""#).unwrap();
         // Literals of that shape that are not codes (a settings field in tests).
         const NOT_CODES: &[&str] = &["password_set"];
         let mut missing: Vec<&str> = sources

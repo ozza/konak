@@ -7,19 +7,19 @@ use std::process::{Command, Stdio};
 
 /// Git for Windows' bash, never System32's bash.exe (that one is WSL); `None` when Git is not
 /// installed. `KONAK_TEST_BASH` overrides the path.
-fn git_bash() -> Option<PathBuf> {
+pub(crate) fn git_bash() -> Option<PathBuf> {
     let p = std::env::var_os("KONAK_TEST_BASH").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"));
     let low = p.to_string_lossy().to_lowercase();
     assert!(!low.contains("system32") && !low.contains("windowsapps"), "{low} is WSL's bash");
     p.is_file().then_some(p)
 }
 
-fn slash(p: &Path) -> String {
+pub(crate) fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
 /// Runs `script` with `args`, `stdin` as its input and `env`; the exit code and the output.
-fn run(bash: &Path, dir: &Path, script: &str, args: &[&str], env: &[(&str, String)], stdin: &[u8]) -> (i32, String) {
+pub(crate) fn run(bash: &Path, dir: &Path, script: &str, args: &[&str], env: &[(&str, String)], stdin: &[u8]) -> (i32, String) {
     let file = dir.join("script.sh");
     std::fs::write(&file, script.replace("\r\n", "\n")).unwrap();
     let mut cmd = Command::new(bash);
@@ -75,7 +75,7 @@ fn archive(members: &[M]) -> Vec<u8> {
     b.into_inner().unwrap()
 }
 
-fn temp(tag: &str) -> PathBuf {
+pub(crate) fn temp(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("konak-script-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();

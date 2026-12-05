@@ -60,6 +60,7 @@
     "record_newer": "This app was set up by a newer Konak. Update Konak to change its settings.",
     "record_unreadable": "Konak cannot read this app's install record. The app keeps running; see the log.",
     "record_legacy": "This app was installed before Konak's app storage changed, and this Konak leaves it out of backups. Make its backup with the Konak version that set it up, then uninstall Konak keeping the backups, install this version and restore it.",
+    "storage_legacy_layout": "Konak's app storage changed. Back up your apps with the Konak version you have now, uninstall Konak keeping the backups, install this version and restore.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",

@@ -5,7 +5,7 @@ export DEBIAN_FRONTEND=noninteractive
 COMPOSE_VERSION=v5.7.1
 
 apt-get update -qq
-apt-get install -y -qq podman curl ca-certificates >/dev/null
+apt-get install -y -qq podman curl ca-certificates btrfs-progs >/dev/null
 systemctl enable --now podman.socket
 
 # Konak's own subnet pool for compose networks. All WSL distros share one network namespace, so
