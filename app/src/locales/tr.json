@@ -773,7 +773,7 @@
         "button": "Güncellemeyi geri al",
         "title": "{app} güncellemesi geri alınsın mı?",
         "body": "{app}, güncellemeden hemen önceki haline, revizyon {from} sürümüne döner.",
-        "warning": "Güncellemeden bu yana uygulamada yapılan değişiklikler kaybolur. Fotoğraflar ve Medya klasörleriniz geri sarılmaz.",
+        "warning": "Güncellemeden bu yana uygulamada yapılan değişiklikler kaybolur. Fotoğraflar ve Medya klasörleriniz ile uygulamanın Windows klasörleri geri sarılmaz.",
         "stopped": "Uygulama şu an durdurulmuş; geri almadan sonra yeniden çalışır.",
         "cancel": "Vazgeç",
         "confirm": "Güncellemeyi geri al"

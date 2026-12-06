@@ -507,6 +507,8 @@ pub fn run(opts: Opts) -> i32 {
     if let Some(code) = refuse_while_busy(&paths, &exe, BACKUP_WAIT, &mut r) {
         return code;
     }
+    // Read before a purge deletes the home, which holds the install records.
+    let kept = kept_folders(&paths);
     let o = stop_processes(&paths, &exe);
     r.step("processes", o);
     let o = stop_containers(&paths);
@@ -545,11 +547,14 @@ pub fn run(opts: Opts) -> i32 {
     } else {
         r.step("konak home", Ok(format!("kept {}", paths.home.display())));
     }
-    let folders: Vec<String> = [&paths.media, &paths.photos]
-        .iter()
-        .map(|p| format!("{} {}", if p.exists() { "kept" } else { "not present:" }, p.display()))
-        .collect();
-    r.step("media and photos", Ok(folders.join("; ")));
+    let mut folders: Vec<String> = vec![];
+    for p in &kept {
+        let line = format!("{} {}", if p.exists() { "kept" } else { "not present:" }, p.display());
+        if !folders.contains(&line) {
+            folders.push(line);
+        }
+    }
+    r.step("user folders (libraries, app folders)", Ok(folders.join("; ")));
 
     let summary = format!("Konak uninstall {}\n{}\nlog: {}", if r.failed { "finished with errors" } else { "done" }, r.summary.join("\n"), r.log_path.display());
     r.log("done");

@@ -773,7 +773,7 @@
         "button": "Undo update",
         "title": "Undo the update of {app}?",
         "body": "{app} goes back to revision {from}, as it was just before the update.",
-        "warning": "Changes made in the app since the update are lost. Your Photos and Media folders are not rewound.",
+        "warning": "Changes made in the app since the update are lost. Your Photos and Media folders and the app's Windows folders are not rewound.",
         "stopped": "The app is stopped now; after the Undo it is running again.",
         "cancel": "Cancel",
         "confirm": "Undo update"
