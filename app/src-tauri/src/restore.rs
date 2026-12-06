@@ -426,10 +426,14 @@ impl Target for DistroTarget<'_> {
     }
     /// An app new to this PC (`had_old` false) also loses the mount units and cache folder its
     /// render made, as after a failed install (`apps::remove_steps`); Windows folders are never
-    /// touched. The first step that fails stops the rest.
+    /// touched. An app that was here gets its mount units back from its own record (the render
+    /// wrote the backup definition's), so `start_old` mounts its folders, not the backup's. The
+    /// first step that fails stops the rest.
     fn roll_back(&self, id: &str, had_old: bool) -> Result<(), String> {
         self.script(&["rollback", id, if had_old { "1" } else { "0" }])?;
-        if !had_old {
+        if had_old {
+            apps::rewrite_mounts(self.0, id).map_err(|e| format!("rollback of {id} failed at its mount units: {e}"))?;
+        } else {
             for step in ["mounts-remove", "app-delete"] {
                 let out = shell::distro_script(&self.0.distro, crate::installer::STORAGE_SH, &[step, id]);
                 log(self.0, &format!("restore rollback {id} ({step}): {}", shell::tail(&out.text, 2)));
@@ -2711,7 +2715,8 @@ mod tests {
     }
 
     /// A rollback of an app new to this PC also removes its mount units, then its subvolume and
-    /// cache (`app-delete`); one with data from before only puts that back.
+    /// cache (`app-delete`); one with data from before puts that back and rewrites its mount units
+    /// from its own record (the failed render wrote the backup definition's), without starting them.
     #[test]
     fn a_rollback_of_a_new_app_removes_its_units_and_cache() {
         let paths = crate::settings::tests::temp_paths("restore-rollback-new");
@@ -2724,12 +2729,16 @@ mod tests {
         });
         let new = DistroTarget(&paths).roll_back("jellyfin", false);
         let new_calls = std::mem::take(&mut *calls.borrow_mut());
+        let rec = apps::new_record(&paths, catalog::get("jellyfin").unwrap());
+        crate::records::save(&paths, &rec).unwrap();
+        let spec = apps::mount_spec(&paths, &rec.definition, Some(&rec.storage_paths), false).unwrap();
         let old = DistroTarget(&paths).roll_back("jellyfin", true);
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((new, old), (Ok(()), Ok(())));
         assert_eq!(new_calls, ["restore rollback jellyfin 0", "storage mounts-remove jellyfin", "storage app-delete jellyfin"]);
-        assert_eq!(*calls.borrow(), ["restore rollback jellyfin 1"]);
+        assert!(spec.contains("MEDIA"), "{spec}");
+        assert_eq!(*calls.borrow(), ["restore rollback jellyfin 1".to_string(), format!("storage mounts-write jellyfin {}", apps::b64(&spec))]);
     }
 
     /// The extract of every catalog app is given the folders its state uses (`state_dirs`): what

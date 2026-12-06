@@ -382,7 +382,7 @@ fn pick_name(paths: &Paths, state: &State, id: &str, base: &str) -> Result<(Stri
     Err(format!("names {base} to {base}-5 are all taken on this network"))
 }
 
-fn b64(s: &str) -> String {
+pub(crate) fn b64(s: &str) -> String {
     if s.is_empty() {
         "-".into()
     } else {
@@ -527,6 +527,17 @@ fn write_mounts(paths: &Paths, m: &Manifest, start: bool) -> Result<(), String> 
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
     crate::log(paths, &format!("mounts of {}: {}", m.id, tail(&out.text, 2)));
     mounts_result(&out)
+}
+
+/// Rewrites app `id`'s mount units from its install record on disk (its definition and saved
+/// folders) without starting them. A failed restore over the app wrote the backup definition's
+/// units; once its old data is back, the units follow the old definition again before it starts.
+/// Nothing to do without a readable record (no units of Konak's own are then known).
+pub(crate) fn rewrite_mounts(paths: &Paths, id: &str) -> Result<(), String> {
+    match records::load(paths, id) {
+        Ok(Loaded::Known(r)) => write_mounts(paths, &r.definition, false),
+        _ => Ok(()),
+    }
 }
 
 fn redacted(paths: &Paths, text: &str) -> String {
