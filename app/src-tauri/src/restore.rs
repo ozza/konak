@@ -1087,7 +1087,7 @@ fn content_roots(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> BTree
     req.content
         .iter()
         .map(|id| {
-            let roots = m.apps.iter().find(|a| &a.id == id).ok_or_else(|| "restore_app_not_in_backup".to_string()).and_then(|am| restore_definition(am, own)).map(|(def, _)| records::local_storage_paths(paths, &def));
+            let roots = m.apps.iter().find(|a| &a.id == id).ok_or_else(|| "restore_app_not_in_backup".to_string()).and_then(|am| restore_definition(am, own, m.format)).map(|(def, _)| records::local_storage_paths(paths, &def));
             (id.clone(), roots)
         })
         .collect()
@@ -1104,7 +1104,8 @@ fn rewind_hook(def: &AppDef) -> Option<&str> {
 /// The chosen apps the restore would refuse, told from the manifest, the app's definition (the
 /// backup's record, or the catalog's entry for a backup without one), `state.json` and a probe of
 /// the distro, before the long read of the file: not in the backup, without a definition
-/// (`unknown_app`), a record that is not valid (`backup_damaged`), made with newer images than that
+/// (`unknown_app`), a record that is not valid (`backup_damaged`), an app backed up before Konak's
+/// storage change (`restore_legacy_app`), made with newer images than that
 /// definition's (`restore_app_newer`), or installed here
 /// (`restore_app_exists`) or data of it left in the distro (`restore_app_data_left`, after a
 /// removal that kept the data) without `replace`. A record of a newer format
@@ -1124,7 +1125,7 @@ fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request, own
         let Some(mut am) = m.apps.iter().find(|a| a.id == id).cloned() else { return Some("restore_app_not_in_backup".into()) };
         // A record of a newer format is that app's own failure, told in its turn: the other apps
         // of the request are still restored.
-        let cm = match restore_definition(&am, own) {
+        let cm = match restore_definition(&am, own, m.format) {
             Ok((def, ..)) => def,
             Err(e) if ["restore_record_newer", "restore_update_konak_first", "restore_record_not_trusted"].contains(&e.as_str()) => return None,
             Err(e) => return Some(e),
@@ -1184,7 +1185,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         return Err(fail(CHECK, code));
     }
     for am in backup.manifest.apps.iter().filter(|a| req.apps.contains(&a.id)) {
-        let older = restore_definition(am, own).map(|(def, ..)| image_versions(&def, am).older).unwrap_or_default();
+        let older = restore_definition(am, own, backup.manifest.format).map(|(def, ..)| image_versions(&def, am).older).unwrap_or_default();
         if !older.is_empty() {
             log(paths, &format!("restore {}: made with older images this Konak's cannot take over by themselves: {older:?}", am.id));
             if !summary.notes.contains(&"restore_app_older") {
@@ -1548,7 +1549,7 @@ impl Walk<'_> {
             self.record_failure(id, "backup_damaged: the app is not in the manifest".into());
             return skip;
         };
-        let (def, record) = match restore_definition(&am, own_backup(self.ctx.paths, self.manifest)) {
+        let (def, record) = match restore_definition(&am, own_backup(self.ctx.paths, self.manifest), self.manifest.format) {
             Ok(d) => d,
             Err(e) => {
                 self.record_failure(id, e);
@@ -1818,9 +1819,19 @@ fn stage_name(s: &Stage) -> String {
 /// then the record saved is made from that definition). Any other record is refused
 /// (`restore_record_not_trusted`, or `unknown_app` when the catalog lacks the app): rendering
 /// another definition over its data would be an update nobody asked for.
-fn restore_definition(am: &AppManifest, own: bool) -> Result<(AppDef, InstallRecord), String> {
+/// `file_format`: the backup file's format. An app of a file older than Konak's storage roles
+/// without a record (`STORAGE_ROLES_FORMAT`) was backed up from the layout before them: refused
+/// with `restore_legacy_app`, as a legacy record is.
+fn restore_definition(am: &AppManifest, own: bool, file_format: u32) -> Result<(AppDef, InstallRecord), String> {
+    if am.record.is_none() && file_format < fmt::STORAGE_ROLES_FORMAT {
+        return Err(LEGACY_APP.into());
+    }
     restore_definition_with(am, own, &catalog::definitions(&am.id))
 }
+
+/// An app backed up before Konak's storage change: its folder layout (and named volumes) is not
+/// what this Konak's definitions use, so it is never restored by this version.
+const LEGACY_APP: &str = "restore_legacy_app";
 
 /// `restore_definition` over `defs`, the app's definitions in ascending revision (the last is the newest).
 fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Result<(AppDef, InstallRecord), String> {
@@ -1838,11 +1849,10 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     if format > u64::from(records::FORMAT) {
         return Err("restore_record_newer".into());
     }
-    // A record of the layout before storage roles (a backup of an older Konak) describes nothing
-    // this Konak runs: the app is restored from the catalog's entry, as from a file without a record.
+    // A record of the layout before storage roles (a backup of an older Konak): its data is laid
+    // out for definitions this Konak no longer has.
     if records::legacy(format) {
-        let m = newest.ok_or("unknown_app")?;
-        return Ok((m.clone(), records::from_catalog(m)));
+        return Err(LEGACY_APP.into());
     }
     // Made with a newer catalog than this Konak's: this Konak cannot tell what it runs, nor judge
     // the record's definition (a newer revision may use what this Konak's checks refuse). Read
@@ -2789,7 +2799,7 @@ mod tests {
             let mut v = serde_json::to_value(frozen_record("vaultwarden")).unwrap();
             edit(&mut v);
             am.record = Some(v);
-            restore_definition(&am, true)
+            restore_definition(&am, true, fmt::FORMAT)
         };
         assert!(own_record(&|_| {}).is_ok(), "the unedited record is fine");
         let other = own_record(&|v| v["definition"]["id"] = "forgejo".into()).unwrap_err();
@@ -2798,31 +2808,52 @@ mod tests {
         assert!(low.starts_with("backup_damaged") && low.contains("unknown format"), "{low}");
     }
 
-    /// A backup of an older Konak holds records of the layout before storage roles (format 1, 2):
-    /// the app is restored from the catalog's newest entry, as from a file without a record, own
-    /// backup or not, whatever revision the record names.
+    /// A backup of an older Konak holds records of the layout before storage roles (format 1, 2), or
+    /// no record in a file older than the storage roles: the app is refused with
+    /// `restore_legacy_app`, own backup or not, whatever revision the record names. A file of this
+    /// format without a record is restored from the catalog's entry.
     #[test]
-    fn a_legacy_record_from_an_older_backup_restores_the_catalog_entry() {
+    fn an_app_backed_up_before_the_storage_change_is_refused() {
         let text = include_str!("testdata/records/format1/jellyfin.json");
-        let newest = catalog::get("jellyfin").unwrap();
         for format in [1, 2] {
             for own in [true, false] {
                 let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
                 v["format"] = format.into();
                 v["revision"] = 999.into();
-                v["definition"]["post_rename"] = "touch /root/x".into();
                 let mut am = app("jellyfin", "films", false, &[]);
                 am.record = Some(v);
-                let (def, rec) = restore_definition(&am, own).unwrap();
-                assert_eq!((&def, rec), (newest, records::from_catalog(newest)), "format {format} own {own}");
+                for file_format in [1, fmt::FORMAT] {
+                    assert_eq!(restore_definition(&am, own, file_format), Err("restore_legacy_app".into()), "format {format} own {own} file {file_format}");
+                }
             }
         }
+        let bare = app("jellyfin", "films", false, &[]);
+        assert_eq!(restore_definition(&bare, true, 1), Err("restore_legacy_app".into()));
+        let newest = catalog::get("jellyfin").unwrap();
+        assert_eq!(restore_definition(&bare, true, fmt::STORAGE_ROLES_FORMAT), Ok((newest.clone(), records::from_catalog(newest))));
+    }
+
+    /// The restore check refuses such an app before the file is read.
+    #[test]
+    fn a_restore_refuses_a_legacy_app_at_the_check() {
+        let (paths, file) = setup("legacy-app", &[]);
+        let mut am = app("jellyfin", "films", false, &[]);
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("testdata/records/format1/jellyfin.json")).unwrap();
+        v["format"] = 2.into();
+        am.record = Some(v);
+        write_own_backup(&paths, &file, &[am]);
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let r = restore(&paths, &host, &target, &request(&file, &["jellyfin"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let failed = r.unwrap_err();
+        assert_eq!(failed.error, "restore_legacy_app", "{failed:?}");
+        assert!(!target.calls.borrow().iter().any(|c| c.starts_with("folder") || c.starts_with("aside")), "{:?}", target.calls.borrow());
     }
 
     #[test]
     fn an_app_id_that_is_not_a_label_is_damage_even_without_a_record() {
         let bad = app("../x", "x", false, &[]);
-        let err = restore_definition(&bad, true).unwrap_err();
+        let err = restore_definition(&bad, true, fmt::FORMAT).unwrap_err();
         assert!(err.starts_with("backup_damaged"), "{err}");
     }
 

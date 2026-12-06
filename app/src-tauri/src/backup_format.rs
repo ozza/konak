@@ -45,6 +45,9 @@ pub const MAGIC: &[u8] = b"KONAK-BACKUP\n";
 /// The format this build writes and the newest it reads. 2: content entries, and the manifest lists
 /// user files as `libraries` and `content` (format 1 had `photos_bytes` and `media_bytes`).
 pub const FORMAT: u32 = 2;
+/// The first format of backups made with Konak's storage roles. An app in an older file was backed
+/// up from the folder layout before them, which this Konak cannot restore (`restore_legacy_app`).
+pub const STORAGE_ROLES_FORMAT: u32 = 2;
 /// Distro streams are cut into entries of at most this many bytes.
 pub const CHUNK: usize = 16 << 20;
 /// scrypt work factor for new files, `N = 2^18` (age's reference implementation uses the same).
