@@ -232,7 +232,10 @@ pub trait Apps {
     fn start(&self, id: &str) -> Result<(), String>;
     /// Folder and named-volume sizes of the given apps.
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String>;
-    /// Hands the tar stream of the app's folder to `read`.
+    /// What `read_folder` leaves out of the app's folder: entries that are neither a file nor a
+    /// folder (links, fifos, sockets, device nodes), as paths inside the folder.
+    fn not_files(&self, id: &str) -> Result<Vec<String>, String>;
+    /// Hands the tar stream of the app's folder to `read`: its files and folders only.
     fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String>;
     /// Hands `podman volume export <podman_name>` to `read`.
     fn read_volume(&self, podman_name: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String>;
@@ -265,6 +268,13 @@ impl Apps for DistroApps<'_> {
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
         let out = shell::distro_script(&self.0.distro, SIZES_SH, ids);
         parse_sizes(&out.text, ids)
+    }
+    fn not_files(&self, id: &str) -> Result<Vec<String>, String> {
+        let out = shell::distro_script(&self.0.distro, NOT_FILES_SH, &[id]);
+        if !out.ok {
+            return Err(format!("listing the folder of {id} failed: {}", shell::tail(&out.text, 4)));
+        }
+        Ok(out.text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
     }
     fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
         shell::distro_read(&self.0.distro, FOLDER_SH, &[id], |out| read(out))
@@ -1105,16 +1115,31 @@ impl Ctx<'_> {
     }
 }
 
-/// The app's state: its subvolume `/var/lib/konak/apps/<id>`, whole and nothing else (the cache
-/// folder `/var/lib/konak/cache/<id>` and the content mounts under `/mnt/konak` are elsewhere, and
-/// `--one-file-system` never crosses into another mount). KONAK_ROOT only exists for tests.
+/// The app's state: its subvolume `/var/lib/konak/apps/<id>`, and nothing else (the cache folder
+/// `/var/lib/konak/cache/<id>` and the content mounts under `/mnt/konak` are elsewhere, and
+/// `-xdev` never crosses into another mount). Files and folders only, the same rule as a restore's
+/// extract (app-restore.sh): a link, fifo, socket or device node would make the whole backup of the
+/// app unrestorable, so it is left out here and named by `NOT_FILES_SH`. KONAK_ROOT only exists for
+/// tests.
 pub(crate) const FOLDER_SH: &str = r#"set -euo pipefail
 id="$1"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
-exec tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --one-file-system -cpf - "$id" </dev/null
+find "$id" -xdev \( -type f -o -type d \) -print0 </dev/null | tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --null --no-recursion -T - -cpf -
 "#;
+
+/// The entries of the app's folder that `FOLDER_SH` leaves out, one path inside the folder per line.
+pub(crate) const NOT_FILES_SH: &str = r#"set -euo pipefail
+id="$1"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+cd "${KONAK_ROOT:-/var/lib/konak}/apps"
+[ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
+find "$id" -xdev ! \( -type f -o -type d \) -printf '%P\n' </dev/null
+"#;
+
+/// At most this many left-out entries of one app are named in a backup's notes.
+const NOT_FILES_NAMED: usize = 20;
 
 const VOLUME_SH: &str = r#"set -euo pipefail
 [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad volume name: $1" >&2; exit 2; }
@@ -1652,6 +1677,13 @@ fn changed_since(path: &Path, meta: &std::fs::Metadata) -> bool {
 /// Streams one app's folder and named volumes out of the distro into the archive.
 fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppSize, mtime: u64) -> Result<(), String> {
     let id = z.id.as_str();
+    let not_files = apps.not_files(id)?;
+    for entry in not_files.iter().take(NOT_FILES_NAMED) {
+        w.skip(format!("apps/{id}/{entry} (not a file or folder: left out)"));
+    }
+    if not_files.len() > NOT_FILES_NAMED {
+        w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));
+    }
     apps.read_folder(id, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
         .map_err(|e| format!("archiving the folder of {id} failed: {e}"))?;
     for v in &z.volumes {
@@ -1704,6 +1736,8 @@ pub(crate) mod tests {
         sizes: Vec<AppSize>,
         data: Vec<u8>,
         on_read: Option<ReadHook>,
+        /// What `not_files` names for every app.
+        not_files: Vec<String>,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -1712,7 +1746,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![] }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -1738,6 +1772,9 @@ pub(crate) mod tests {
         }
         fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
             Ok(self.sizes.iter().filter(|s| ids.contains(&s.id.as_str())).cloned().collect())
+        }
+        fn not_files(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(self.not_files.clone())
         }
         fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             self.read(format!("folder {id}"), read)
@@ -2237,6 +2274,34 @@ pub(crate) mod tests {
         assert_eq!((history[0].status.as_str(), history[0].skipped), ("ok", 0));
     }
 
+    /// An entry of an app's state that is neither a file nor a folder (a link, a socket) is left
+    /// out of the stream with a note naming it, and the run is partial: the app itself is backed up,
+    /// and its backup stays restorable (a restore takes files and folders only).
+    #[test]
+    fn links_and_special_files_are_left_out_with_a_note() {
+        let (paths, out) = konak_with_apps("run-not-files", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.not_files = vec!["data/current".into(), "run/db.sock".into()];
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let b = fmt::open(&file, &SecretString::from(PW.to_string())).unwrap();
+        let sums = b.for_each_entry(|_, _, _| Ok(())).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert!(sums.entries.iter().any(|e| e.path == "apps/nextcloud/folder/000000"), "the app is in the file");
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].skipped, 2);
+        assert_eq!(history[0].notes, ["apps/nextcloud/data/current (not a file or folder: left out)", "apps/nextcloud/run/db.sock (not a file or folder: left out)"]);
+        // The stream holds files and folders only, the rule a restore's extract keeps.
+        let restore_rule = include_str!("../scripts/app-restore.sh");
+        assert!(restore_rule.contains(r#"find "$staging/$id" \( -type l -o ! \( -type f -o -type d \) \)"#));
+        assert!(FOLDER_SH.contains(r#"find "$id" -xdev \( -type f -o -type d \) -print0"#) && FOLDER_SH.contains("--no-recursion -T -"));
+        assert!(NOT_FILES_SH.contains(r#"find "$id" -xdev ! \( -type f -o -type d \)"#));
+    }
+
     /// An app's state is its subvolume, read whole (`FOLDER_SH`); its cache folder
     /// (`/var/lib/konak/cache/<id>`) and other apps' folders are never in the stream.
     #[test]
@@ -2251,8 +2316,10 @@ pub(crate) mod tests {
             std::fs::write(f, body).unwrap();
         }
         let (code, out) = run(&bash, &base, FOLDER_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
+        let (listed, names) = run(&bash, &base, NOT_FILES_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
         let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(code, 0, "{out}");
+        assert_eq!((code, listed), (0, 0), "{out}{names}");
+        assert_eq!(names, "", "files and folders only");
         assert!(out.contains("nextcloud/state/db.sqlite") && out.contains("nextcloud/.env"), "the state is in: {out}");
         assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
     }
