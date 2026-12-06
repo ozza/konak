@@ -1450,6 +1450,7 @@ pub fn run() {
                 confirm: Mutex::new(confirm::Slot::default()),
             });
             if state.done {
+                installer::storage_ensure_pending();
                 start_services_and_recover(app.handle().clone(), sup, false);
             }
             // MCP write requests; each one waits for the user's answer in the window.

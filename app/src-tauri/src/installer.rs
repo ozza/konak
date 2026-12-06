@@ -578,12 +578,24 @@ fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
 /// The last `storage.sh ensure` result in this process; `None` until one ran.
 static STORAGE: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
 
+/// Set while Konak's startup sequence has an `ensure` still to finish.
+static STARTUP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Konak's startup sequence will run `storage_ensure`: until it has, `storage_ready` answers
+/// `storage_not_ready` instead of running one itself (on the caller's thread, which may be the
+/// window's, and twice). Called before the window or the MCP pipe can ask.
+pub fn storage_ensure_pending() {
+    STARTUP_ENSURE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
 /// later start. Idempotent. The result opens or closes `storage_ready`. `retry` is the panel's
 /// Retry: the store is then mounted over stray files (hidden, not deleted), whose names are logged.
 pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
     let r = ensure_run(paths, retry);
     *lock_storage(&STORAGE) = Some(r.clone());
+    // After the result is in place: the gate reads this flag first, then the result.
+    STARTUP_ENSURE.store(false, std::sync::atomic::Ordering::SeqCst);
     r
 }
 
@@ -601,15 +613,18 @@ fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::syn
 }
 
 /// Whether app, backup, restore and update operations may run: only after `ensure` succeeded in
-/// this process. When none ran yet in this process and setup is done (it finished in another
-/// process, whose ensure this one never saw), one runs now.
+/// this process. While the startup sequence's ensure is pending, not yet. When none ran yet in this
+/// process, none is pending and setup is done (it finished in another process, whose ensure this
+/// one never saw), one runs now.
 pub fn storage_ready(paths: &Paths) -> Result<(), String> {
-    ready_in(&STORAGE, || State::load(paths).done, || ensure_run(paths, false))
+    let pending = STARTUP_ENSURE.load(std::sync::atomic::Ordering::SeqCst);
+    ready_in(&STORAGE, pending, || State::load(paths).done, || ensure_run(paths, false))
 }
 
-/// `storage_ready` over `cell` (the last result), with the setup check and the ensure passed in.
-fn ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>, done: impl FnOnce() -> bool, ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    if lock_storage(cell).is_none() && done() {
+/// `storage_ready` over `cell` (the last result), with the pending flag, the setup check and the
+/// ensure passed in.
+fn ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>, pending: bool, done: impl FnOnce() -> bool, ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if lock_storage(cell).is_none() && !pending && done() {
         let r = ensure();
         // An ensure that finished meanwhile (Konak's start, a Retry) is the newer result.
         lock_storage(cell).get_or_insert(r);
@@ -757,7 +772,8 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 #[cfg(test)]
 mod tests {
     /// The gate runs `ensure` itself once when none ran in this process and setup is done; never
-    /// before setup is done, and never again after a result (a failure waits for Retry).
+    /// before setup is done, never while the startup sequence's ensure is pending (it answers
+    /// `storage_not_ready` then), and never again after a result (a failure waits for Retry).
     #[test]
     fn the_storage_gate_runs_ensure_once_when_none_ran() {
         use std::cell::Cell;
@@ -767,17 +783,18 @@ mod tests {
             Ok(())
         };
         let cell = std::sync::Mutex::new(None);
-        assert_eq!(ready_in(&cell, || false, ok), Err("storage_not_ready".into()), "setup not done");
+        assert_eq!(ready_in(&cell, false, || false, ok), Err("storage_not_ready".into()), "setup not done");
+        assert_eq!(ready_in(&cell, true, || true, ok), Err("storage_not_ready".into()), "the startup ensure is pending");
         assert_eq!(runs.get(), 0);
-        assert_eq!(ready_in(&cell, || true, ok), Ok(()));
-        assert_eq!(ready_in(&cell, || true, ok), Ok(()));
+        assert_eq!(ready_in(&cell, false, || true, ok), Ok(()));
+        assert_eq!(ready_in(&cell, false, || true, ok), Ok(()));
         assert_eq!(runs.get(), 1, "once");
         let failed = std::sync::Mutex::new(Some(Err("storage_stray_files".to_string())));
-        assert_eq!(ready_in(&failed, || true, ok), Err("storage_stray_files".into()));
+        assert_eq!(ready_in(&failed, false, || true, ok), Err("storage_stray_files".into()));
         assert_eq!(runs.get(), 1, "a failure is not run again by the gate");
         let fails = std::sync::Mutex::new(None);
-        assert_eq!(ready_in(&fails, || true, || Err("app storage setup failed: x".into())), Err("storage_not_ready".into()));
-        assert_eq!(ready_in(&fails, || true, ok), Err("storage_not_ready".into()));
+        assert_eq!(ready_in(&fails, false, || true, || Err("app storage setup failed: x".into())), Err("storage_not_ready".into()));
+        assert_eq!(ready_in(&fails, false, || true, ok), Err("storage_not_ready".into()));
         assert_eq!(runs.get(), 1);
     }
 
