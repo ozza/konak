@@ -1854,7 +1854,7 @@ mod tests {
             ran_ok()
         });
         let target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()));
-        let mut take = || std::mem::take(&mut *calls.borrow_mut()).into_iter().filter(|c| c != "other").collect::<Vec<_>>();
+        let take = || std::mem::take(&mut *calls.borrow_mut()).into_iter().filter(|c| c != "other").collect::<Vec<_>>();
         let up = target.rewind("jellyfin", "update-1", &old, "films", true, true);
         let up_calls = take();
         hook_fails.set(true);
