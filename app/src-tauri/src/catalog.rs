@@ -33,7 +33,13 @@ pub enum Storage {
     /// Settings and databases the app cannot rebuild; `path` is relative to the app's state store.
     State { path: String },
     /// What the app rebuilds (thumbnails, transcodes, models); `path` is relative to its cache dir.
-    Cache { path: String },
+    /// `seed`: empty files app-install.sh makes in that folder when missing, before the app starts
+    /// (marker files an app checks for at start, which an emptied cache would lack).
+    Cache {
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seed: Vec<String>,
+    },
     /// Files the user puts into this one app: a Windows folder, mounted with this owner and mode.
     Content { owner: u32, mode: String },
     /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode.
@@ -214,18 +220,22 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
 
 /// The shape of each storage entry: relative paths without `.`/`..` steps, a known library, a mode
 /// of 0700-0777; at least one state entry (an app without one would have nothing to snapshot); no
-/// state or cache path inside another of the same role.
+/// state or cache path inside another of the same role; cache seeds that are plain file names.
 fn validate_storage(m: &Manifest) -> Result<(), String> {
     let mode_ok = |mode: &str| mode.len() == 4 && mode.starts_with("07") && mode.bytes().skip(2).all(|b| (b'0'..=b'7').contains(&b));
     let path_ok = |p: &str| !p.is_empty() && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
     for (var, s) in &m.storage {
         match s {
-            Storage::State { path } | Storage::Cache { path } if !path_ok(path) => {
+            Storage::State { path } | Storage::Cache { path, .. } if !path_ok(path) => {
                 return Err(format!("storage {var}: path must be relative, of A-Z a-z 0-9 . _ - and /, without . or .. steps"));
             }
             Storage::Library { library, .. } if !LIBRARIES.contains(&library.as_str()) => return Err(format!("storage {var}: unknown library {library}")),
             Storage::Content { mode, .. } | Storage::Library { mode, .. } if !mode_ok(mode) => {
                 return Err(format!("storage {var}: mode {mode} must be octal 0700-0777"));
+            }
+            // Plain file names: app-install.sh makes them inside the cache folder, nowhere else.
+            Storage::Cache { seed, .. } if seed.iter().enumerate().any(|(i, f)| !path_ok(f) || f.contains('/') || seed[..i].contains(f)) => {
+                return Err(format!("storage {var}: seed names must be distinct file names of A-Z a-z 0-9 . _ - (not . or ..)"));
             }
             _ => {}
         }
@@ -239,7 +249,7 @@ fn validate_storage(m: &Manifest) -> Result<(), String> {
         .iter()
         .filter_map(|(var, s)| match s {
             Storage::State { path } => Some((var.as_str(), "state", path.as_str())),
-            Storage::Cache { path } => Some((var.as_str(), "cache", path.as_str())),
+            Storage::Cache { path, .. } => Some((var.as_str(), "cache", path.as_str())),
             _ => None,
         })
         .collect();
@@ -1338,7 +1348,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let storage = r#"{"CACHE":{"role":"cache","path":"cache/x"},"DATA":{"role":"state","path":"data"},"FILES":{"role":"content","owner":33,"mode":"0770"},"MEDIA":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}}"#;
         let m = with_storage(storage, "", "");
         assert_eq!(m.storage["DATA"], Storage::State { path: "data".into() });
-        assert_eq!(m.storage["CACHE"], Storage::Cache { path: "cache/x".into() });
+        assert_eq!(m.storage["CACHE"], Storage::Cache { path: "cache/x".into(), seed: vec![] });
         assert_eq!(m.storage["FILES"], Storage::Content { owner: 33, mode: "0770".into() });
         assert_eq!(m.storage["MEDIA"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
         let back = serde_json::to_value(&m.storage).unwrap();
@@ -1606,6 +1616,22 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert_eq!(validate(&with_storage(both, "", MIN)), Ok(()));
         let under_data = r#"{"DATA":{"role":"state","path":"data"},"DB":{"role":"state","path":"data/db"}}"#;
         assert!(validate(&with_storage(under_data, "", MIN)).unwrap_err().contains("nest"));
+    }
+
+    #[test]
+    fn cache_seed_names_are_plain_file_names() {
+        let with_seed = |seed: &str| format!(r#"{{"DATA":{{"role":"state","path":"data"}},"T":{{"role":"cache","path":"thumbs","seed":{seed}}}}}"#);
+        let m = with_storage(&with_seed(r#"[".immich","a_b-1.txt"]"#), "", MIN);
+        assert_eq!(m.storage["T"], Storage::Cache { path: "thumbs".into(), seed: vec![".immich".into(), "a_b-1.txt".into()] });
+        assert_eq!(validate(&m), Ok(()));
+        for bad in [r#"[""]"#, r#"["."]"#, r#"[".."]"#, r#"["a/b"]"#, r#"["/x"]"#, r#"["a b"]"#, r#"["a\\b"]"#, r#"["x","x"]"#] {
+            let e = validate(&with_storage(&with_seed(bad), "", MIN)).unwrap_err();
+            assert!(e.contains("seed"), "{bad}: {e}");
+        }
+        // Only a cache entry has seeds, and none is written out when it has none.
+        assert!(serde_json::from_str::<Storage>(r#"{"role":"state","path":"a","seed":["x"]}"#).is_err());
+        let plain = with_storage(r#"{"DATA":{"role":"state","path":"data"},"C":{"role":"cache","path":"c"}}"#, "", MIN);
+        assert_eq!(serde_json::to_value(&plain.storage["C"]).unwrap(), serde_json::json!({"role": "cache", "path": "c"}));
     }
 
     /// Container targets may nest (a cache bound inside a library's mount, as Immich's thumbnails

@@ -11,7 +11,8 @@
 #               and cache folder (storage.sh app-create makes those; this script refuses to run
 #               without the app folder, so it never makes a plain one); /mnt/konak/<id>/<var
 #               lowercased> (content, library), the mount point of the app's storage.sh unit, which
-#               Konak starts before an `up`
+#               Konak starts before an `up`. A cache line may end in "<TAB>name name": files made
+#               empty in that folder when missing (markers an app checks for at start)
 #   mode:       up (default) starts the app; render only writes compose.yml and .env, so a stopped
 #               app stays stopped (its next `up -d` uses them)
 #   health_timeout_s: how long the app may take to answer, and its migration probe to pass (300)
@@ -32,9 +33,9 @@ dir=${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id
 cache=${KONAK_CACHE_DIR:-/var/lib/konak/cache}/$id
 
 # Each storage path must be one of the app's own places; checked before anything is written.
-storage_env="" made=()
+storage_env="" made=() seeded=()
 bad_path() { echo "bad storage path for $1: $2" >&2; exit 2; }
-while IFS=$'\t' read -r var path extra; do
+while IFS=$'\t' read -r var path seeds extra; do
   [ -n "$var$path" ] || continue
   [[ "$var" =~ ^[A-Z][A-Z0-9_]*$ && -z "$extra" ]] || bad_path "$var" "$path"
   case "$path" in
@@ -51,6 +52,14 @@ while IFS=$'\t' read -r var path extra; do
     IFS=/ read -ra parts <<< "$rel"
     for p in "${parts[@]}"; do [[ "$p" =~ ^[A-Za-z0-9._-]+$ && "$p" != . && "$p" != .. ]] || bad_path "$var" "$path"; done
     made+=("$base/$rel")
+  fi
+  if [ -n "$seeds" ]; then
+    [ "$base" = "$cache" ] || bad_path "$var" "$path"
+    read -ra names <<< "$seeds"
+    for n in "${names[@]}"; do
+      [[ "$n" =~ ^[A-Za-z0-9._-]+$ && "$n" != . && "$n" != .. ]] || { echo "bad seed file for $var: $n" >&2; exit 2; }
+      seeded+=("$base/$rel/$n")
+    done
   fi
   storage_env+="$var=$path"$'\n'
 done <<< "$storage"
@@ -70,6 +79,11 @@ fi
 [ -d "$dir" ] || { echo "the app folder $dir does not exist (storage.sh app-create makes it)" >&2; exit 3; }
 # State and cache folders, owned by root; the app's containers set their own owners inside.
 for d in "${made[@]}"; do mkdir -p -- "$d"; done
+# Seed files: made empty only where nothing (not even a link) has the name; noclobber opens with
+# O_EXCL, so a link planted meanwhile is never followed. An existing file is never touched.
+for f in "${seeded[@]}"; do
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then (set -C; : > "$f"); fi
+done
 cd "$dir"
 # compose.yml and .env are written to fresh temp files and renamed over the old ones, so no write
 # ever follows a link that sits at those names (`mv -T` also refuses a folder there).

@@ -667,6 +667,7 @@
       "folder_result": "{written} eklendi, {identical} zaten vardı, {kept} için iki kopya tutuldu, {replaced} değiştirildi, {failed} başarısız",
       "content": "{app} dosyaları ({size})",
       "content_done": "{app} dosyaları",
+      "files_missing": "{app}, dosyaları da geri yüklenene kadar başlamayabilir. Bu klasör bu bilgisayarda boş ve içine bir şey geri yüklenmedi:",
       "content_not_chosen": "{apps} dosyaları geri yüklenmez; buradakiler olduğu gibi kalır. Geri yüklemeden sonra her uygulama dosyalarını geri gelen ayarlarına göre kontrol eder.",
       "replace_files": "Aynı adlı dosyaların yerine koy",
       "replace_files_hint": "Yedekteki dosya onun yerini alır; buradaki dosya yanında \"ad (geri yüklemeden önce)\" olarak tutulur. Hiçbir şey silinmez.",

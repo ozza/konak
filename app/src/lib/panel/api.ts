@@ -139,6 +139,8 @@ export type BackupProgress = {
     libraries: Record<string, FolderResult>;
     content: Record<string, FolderResult>;
     notes: string[];
+    /** Apps whose user folders here got nothing from the restore and are empty. */
+    files_missing: { id: string; folder: string }[];
   };
 };
 

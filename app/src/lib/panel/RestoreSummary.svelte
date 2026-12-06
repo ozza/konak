@@ -38,5 +38,6 @@
   {/if}
   {#each Object.entries(summary.libraries) as [l, r] (l)}<p>{has(`panel.restore.${l}_done`) ? t(`panel.restore.${l}_done`) : l}: {folder(r)}</p>{/each}
   {#each Object.entries(summary.content) as [a, r] (a)}<p>{t("panel.restore.content_done", { app: appName(a) })}: {folder(r)}</p>{/each}
+  {#each summary.files_missing ?? [] as m (m.id + m.folder)}<p class="text-xs">{t("panel.restore.files_missing", { app: appName(m.id) })} <span class="font-mono break-all select-all">{m.folder}</span></p>{/each}
   {#each summary.notes as n (n)}<p class="text-xs text-muted">{note(n)}</p>{/each}
 </div>

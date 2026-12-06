@@ -9,10 +9,10 @@
   "storage": {
     "BACKUP_LOCATION": { "role": "state", "path": "backups" },
     "DB_DATA_LOCATION": { "role": "state", "path": "postgres" },
-    "ENCODED_VIDEO_LOCATION": { "role": "cache", "path": "encoded-video" },
+    "ENCODED_VIDEO_LOCATION": { "role": "cache", "path": "encoded-video", "seed": [".immich"] },
     "MODEL_CACHE": { "role": "cache", "path": "model-cache" },
     "PROFILE_LOCATION": { "role": "state", "path": "profile" },
-    "THUMB_LOCATION": { "role": "cache", "path": "thumbs" },
+    "THUMB_LOCATION": { "role": "cache", "path": "thumbs", "seed": [".immich"] },
     "UPLOAD_LOCATION": { "role": "library", "library": "photos", "access": "rw", "owner": 0, "mode": "0770" },
     "VALKEY_DATA": { "role": "state", "path": "valkey" }
   },

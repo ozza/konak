@@ -2,7 +2,7 @@
 # A published definition never changes: add a revision instead. Regenerate lines with
 #   cargo test --lib print_lock_lines -- --ignored --nocapture
 forgejo 1 6a0414e41931b665c2a5594209eef0f4663d238a4b90e8355cff7e5ecb801a11
-immich 1 e940e48fcd965ee03bd757c499a00cfa2ef559b6b34c3cdf2b9dc7b854fdd9c2
+immich 1 b142771e5cdc5c51e5853c4ab94646fa0f6fd388c086ab4dafc208f95886c6ad
 jellyfin 1 09569fcf6ff11c9d15126ff4d925e7f1bd7d755d028d93cd91381a0e8fc0e84a
 nextcloud 1 4492499296d6d498f0247c50f3616f876abda835f5094aad017cf5c91f078cd4
 vaultwarden 1 67ed39cea7d6c6b2fc4b83c1292d35e449adbf0415b84ceac643cb9a4b193156

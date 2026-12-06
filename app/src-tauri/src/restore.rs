@@ -166,6 +166,36 @@ pub struct Summary {
     /// `restore_after_state_rewind_pending` (the app was restored stopped: the check runs when it
     /// next starts).
     pub notes: Vec<&'static str>,
+    /// Per restored app, its user folders (content, a library it writes to) that this run brought
+    /// nothing back into and that are empty on this PC: the app may not start until its files are
+    /// restored too.
+    pub files_missing: Vec<FilesMissing>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct FilesMissing {
+    pub id: String,
+    /// The folder on this PC (Windows path).
+    pub folder: String,
+}
+
+/// `Summary::files_missing` for a restored app: each content folder of its record here and each
+/// library it writes to that got no file in this run (`summary.content`, `summary.libraries`) and
+/// is empty or missing here.
+fn files_missing(paths: &Paths, def: &AppDef, record: &InstallRecord, summary: &Summary) -> Vec<FilesMissing> {
+    let empty = |p: &Path| std::fs::read_dir(p).map_or(true, |mut d| d.next().is_none());
+    let mut out = vec![];
+    for (var, s) in &def.storage {
+        let folder = match s {
+            catalog::Storage::Content { .. } if !summary.content.contains_key(&def.id) => record.storage_paths.get(var).map(PathBuf::from),
+            catalog::Storage::Library { library, access: catalog::Access::Rw, .. } if !summary.libraries.contains_key(library) => paths.library(library).cloned(),
+            _ => None,
+        };
+        if let Some(folder) = folder.filter(|f| empty(f)) {
+            out.push(FilesMissing { id: def.id.clone(), folder: folder.to_string_lossy().into_owned() });
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -1683,6 +1713,8 @@ impl Walk<'_> {
                 self.ctx.host.release(&id, &Ok(()));
                 self.ctx.host.apps_changed();
                 log(self.ctx.paths, &format!("restore {id}: restored as {}.local", t.name));
+                let missing = files_missing(paths, &t.def, &t.record, self.summary);
+                self.summary.files_missing.extend(missing);
                 self.summary.restored.push(Restored { id, name: t.name.clone(), renamed_from: t.renamed_from.clone() });
             }
             Err(e) => {
@@ -2471,6 +2503,40 @@ mod tests {
 
     /// A restore never saves the other PC's content folders: on a PC without the app the record gets
     /// this PC's default folder, over an installed app it keeps that app's own folder here.
+    /// An app whose state comes back while a folder of its user files (content, a library it writes
+    /// to) got nothing in this run and is empty here is named with that folder: it may not start
+    /// until its files are restored too. A folder that holds files here, a restored one, a
+    /// read-only library and an app without user files are not named.
+    #[test]
+    fn restored_apps_name_their_empty_user_folders_that_were_not_restored() {
+        let run = |tag: &str, photos_here: bool, photos_chosen: bool| {
+            let (paths, file) = setup(tag, &[]);
+            if photos_here {
+                std::fs::create_dir_all(&paths.photos).unwrap();
+                std::fs::write(paths.photos.join("here.jpg"), b"x").unwrap();
+            }
+            let apps = [app("immich", "pics", false, &[]), app("nextcloud", "files", false, &[]), app("jellyfin", "films", false, &[]), app("vaultwarden", "vault", false, &[])];
+            write_backup(&file, &apps, None, &[("a.jpg", b"photo")]);
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &request(&file, &["immich", "nextcloud", "jellyfin", "vaultwarden"], false, photos_chosen)).unwrap();
+            let nc_folder = match crate::records::load(&paths, "nextcloud") {
+                Ok(crate::records::Loaded::Known(r)) => r.storage_paths["NC_FILES"].clone(),
+                other => panic!("{tag}: {other:?}"),
+            };
+            let photos = paths.photos.to_string_lossy().into_owned();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(summary.failed.is_empty(), "{tag}: {:?}", summary.failed);
+            let got: Vec<(String, String)> = summary.files_missing.iter().map(|f| (f.id.clone(), f.folder.clone())).collect();
+            (got, photos, nc_folder)
+        };
+        let (none, photos, nc) = run("missing-none", false, false);
+        assert_eq!(none, [("immich".to_string(), photos), ("nextcloud".to_string(), nc.clone())]);
+        let (here, _, nc) = run("missing-here", true, false);
+        assert_eq!(here, [("nextcloud".to_string(), nc)], "the Photos folder holds files here");
+        let (chosen, _, nc) = run("missing-chosen", false, true);
+        assert_eq!(chosen, [("nextcloud".to_string(), nc)], "the Photos library was restored");
+    }
+
     #[test]
     fn a_restored_record_names_this_pcs_content_folders() {
         let backup_rec = || {

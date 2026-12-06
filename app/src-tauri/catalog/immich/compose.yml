@@ -5,7 +5,8 @@
 # as Immich's custom-locations guide documents, THUMB_LOCATION (/data/thumbs) and
 # ENCODED_VIDEO_LOCATION (/data/encoded-video) are cache, PROFILE_LOCATION (/data/profile, profile
 # pictures) and BACKUP_LOCATION (/data/backups, Immich's own database dumps) are state, so nothing
-# generated lands in the Photos folder. DB_DATA_LOCATION and VALKEY_DATA are state, MODEL_CACHE (the
+# generated lands in the Photos folder. Immich's mount check refuses to start when a `.immich` marker
+# it wrote is gone, which an emptied cache folder lacks: app.json seeds it (made empty when missing). DB_DATA_LOCATION and VALKEY_DATA are state, MODEL_CACHE (the
 # downloaded ML models, upstream's model-cache volume) is cache. The time zone comes from Konak's
 # KONAK_TZ instead of a bind of /etc/localtime.
 name: immich

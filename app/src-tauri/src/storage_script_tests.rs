@@ -628,6 +628,59 @@ fn install_writes_storage_paths_to_env() {
     }
 }
 
+/// app-install.sh makes a cache entry's seed files, empty, in its folder when they are missing, on
+/// every run; an existing file is never touched; a seed on a state or mount line, or one that is not
+/// a plain file name, is refused before anything is written.
+#[test]
+fn install_seeds_cache_files_only_when_missing() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let install_sh = include_str!("../scripts/app-install.sh");
+    let base = temp("install-seed");
+    let (apps, cache) = (base.join("apps"), base.join("cache"));
+    std::fs::create_dir_all(apps.join("immich")).unwrap();
+    std::fs::create_dir_all(cache.join("immich")).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache)), no_time_zone(&base)];
+    let render = |storage: &str| {
+        let args = ["immich", "17102", "/", &b64("services: {}"), "-", "-", &b64(storage), "-", "render"];
+        run(&bash, &base, install_sh, &args, &env, &[])
+    };
+    let seeded = "THUMBS\t/var/lib/konak/cache/immich/thumbs\t.immich other\nDB\t/var/lib/konak/apps/immich/postgres\n";
+    let (thumbs, marker) = (cache.join("immich").join("thumbs"), cache.join("immich").join("thumbs").join(".immich"));
+    let first = render(seeded);
+    let made = (std::fs::read(&marker).ok(), thumbs.join("other").is_file());
+    // The app wrote its marker; the next run leaves it as it is and makes only what is missing.
+    std::fs::write(&marker, b"1733400000000").unwrap();
+    std::fs::remove_file(thumbs.join("other")).unwrap();
+    let second = render(seeded);
+    let kept = std::fs::read(&marker).unwrap();
+    let remade = thumbs.join("other").is_file();
+    let mut refused = vec![];
+    for line in [
+        "S\t/var/lib/konak/apps/immich/x\t.immich",
+        "M\t/mnt/konak/immich/m\t.immich",
+        "C\t/var/lib/konak/cache/immich/c\t../x",
+        "C\t/var/lib/konak/cache/immich/c\ta/b",
+        "C\t/var/lib/konak/cache/immich/c\t..",
+        "C\t/var/lib/konak/cache/immich/c\t.immich\textra",
+    ] {
+        refused.push((line, render(line)));
+    }
+    let stray = cache.join("immich").join("c").exists() || cache.join("immich").join("x").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(first.0, 0, "{}", first.1);
+    assert_eq!(made, (Some(vec![]), true), "empty seed files are made");
+    assert_eq!(second.0, 0, "{}", second.1);
+    assert_eq!(kept, b"1733400000000", "an existing seed file is never touched");
+    assert!(remade, "a missing one is made again");
+    for (line, (code, text)) in refused {
+        assert_eq!(code, 2, "{line}: {text}");
+    }
+    assert!(!stray, "nothing made for a refused line");
+}
+
 /// app-install.sh writes the distro's time zone into `.env` as KONAK_TZ (composes read
 /// `${KONAK_TZ}` instead of binding /etc/localtime): timedatectl's answer, else the zone the
 /// /etc/localtime link names, else UTC; anything that is not a zone name is never written.

@@ -667,6 +667,7 @@
       "folder_result": "{written} added, {identical} already there, {kept} kept both copies, {replaced} replaced, {failed} failed",
       "content": "Files of {app} ({size})",
       "content_done": "Files of {app}",
+      "files_missing": "{app} may not start until its files are restored too. This folder is empty on this PC and nothing was restored into it:",
       "content_not_chosen": "The files of {apps} are not restored; the ones here stay as they are. After the restore, each app checks its files against its restored settings.",
       "replace_files": "Replace files that have the same name",
       "replace_files_hint": "The backed-up file takes its place; the one here is kept next to it as \"name (before restore)\". Nothing is deleted.",

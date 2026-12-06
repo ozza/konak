@@ -399,10 +399,22 @@ pub(crate) fn storage_env(m: &Manifest) -> Vec<(&str, String)> {
         .map(|(var, s)| {
             let path = match s {
                 Storage::State { path } => format!("/var/lib/konak/apps/{id}/{path}"),
-                Storage::Cache { path } => format!("/var/lib/konak/cache/{id}/{path}"),
+                Storage::Cache { path, .. } => format!("/var/lib/konak/cache/{id}/{path}"),
                 Storage::Content { .. } | Storage::Library { .. } => format!("/mnt/konak/{id}/{}", var.to_lowercase()),
             };
             (var.as_str(), path)
+        })
+        .collect()
+}
+
+/// `storage_env` as app-install.sh reads it: "VAR<TAB>path" lines, a cache entry's seed files
+/// following its path ("<TAB>name name").
+pub(crate) fn storage_lines(m: &Manifest) -> String {
+    storage_env(m)
+        .iter()
+        .map(|(var, path)| match &m.storage[*var] {
+            Storage::Cache { seed, .. } if !seed.is_empty() => format!("{var}\t{path}\t{}\n", seed.join(" ")),
+            _ => format!("{var}\t{path}\n"),
         })
         .collect()
 }
@@ -489,7 +501,7 @@ fn redacted(paths: &Paths, text: &str) -> String {
 pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     // Mount units first: they are started before the containers, and a missing folder stops here.
     write_mounts(paths, m, up)?;
-    let storage: String = storage_env(m).iter().map(|(var, path)| format!("{var}\t{path}\n")).collect();
+    let storage = storage_lines(m);
     let port = m.port.to_string();
     let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
@@ -2042,7 +2054,7 @@ time="2026-11-24" level=warning msg="something""#;
         let mut m = catalog::get("nextcloud").unwrap().clone();
         m.storage = [
             ("STATE_DIR", Storage::State { path: "state".into() }),
-            ("THUMBS", Storage::Cache { path: "thumbs/x".into() }),
+            ("THUMBS", Storage::Cache { path: "thumbs/x".into(), seed: vec![] }),
             ("NC_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
             ("MEDIA_DIR", Storage::Library { library: "media".into(), access: Access::Ro, owner: 1000, mode: "0750".into() }),
         ]
@@ -2064,6 +2076,14 @@ time="2026-11-24" level=warning msg="something""#;
                 ("THUMBS", "/var/lib/konak/cache/nextcloud/thumbs/x".to_string()),
             ]
         );
+        // app-install.sh's lines: a cache entry's seed files follow its path.
+        let mut seeded = m.clone();
+        seeded.storage.insert("THUMBS".into(), catalog::Storage::Cache { path: "thumbs/x".into(), seed: vec![".immich".into(), "b".into()] });
+        let lines = storage_lines(&seeded);
+        assert!(lines.contains("THUMBS\t/var/lib/konak/cache/nextcloud/thumbs/x\t.immich b\n"), "{lines}");
+        assert!(lines.contains("STATE_DIR\t/var/lib/konak/apps/nextcloud/state\n"), "{lines}");
+        assert_eq!(storage_lines(&m).lines().count(), 4);
+        assert!(storage_lines(&m).lines().all(|l| l.split('\t').count() == 2), "no seed field without seeds");
     }
 
     /// A new install's record keeps the content folder it was given (`<content root>\<default
