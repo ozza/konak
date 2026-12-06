@@ -566,6 +566,7 @@ fn short_source(entry: &str) -> String {
 
 /// The container path of one service `volumes` entry: the part after the source in the short syntax
 /// (`src:dst[:mode]`), `target` in the long one; `None` for a tmpfs or an entry the walk cannot place.
+#[cfg(test)]
 fn volume_target(item: &yaml_rust2::Yaml) -> Option<String> {
     use yaml_rust2::Yaml;
     match item {
@@ -584,6 +585,7 @@ fn volume_target(item: &yaml_rust2::Yaml) -> Option<String> {
 /// Per service of a definition: (service, image reference with digest, container paths of the binds of
 /// its declared storage variables), read from the parsed compose file. What the release check compares
 /// an image's `VOLUME` paths against.
+#[cfg(test)]
 pub(crate) fn service_storage_targets(m: &Manifest) -> Result<Vec<(String, String, Vec<String>)>, String> {
     use yaml_rust2::Yaml;
     let top = parse_compose(&m.compose)?;
@@ -1063,7 +1065,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let defs = cat.definitions("demo");
         assert_eq!(defs.iter().map(|m| m.revision).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(cat.get("demo"), Some(defs[1]));
-        assert_eq!(cat.definitions("demo").len(), 2, "an old definition is not a separate app");
+        assert_eq!(cat.all().iter().filter(|m| m.id == "demo").count(), 1, "an old definition is not a separate app");
         let (old, new) = (defs[0], defs[1]);
         assert!(old.compose.contains("demo:1.0") && new.compose.contains("demo:2.0"));
         assert_eq!((old.from, old.breaking, old.security, old.health_timeout_s), (None, false, false, 300));

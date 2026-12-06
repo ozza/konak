@@ -40,6 +40,8 @@ $rows = foreach ($line in $out) {
         [pscustomobject]@{ Id = $id; Rev = $rev; Service = $service; Targets = $targets; Ref = $ref; RepoRef = $repoRef; Digest = $digest; Version = $version }
     }
 }
+$unparsed = @($out | Where-Object { $_ -like 'KONAK-IMAGE *' -and $_ -notmatch '^KONAK-IMAGE (\S+) (\d+) (\S+) (\S+)@(sha256:[0-9a-f]{64}) (\S+) (\S+)$' })
+if ($unparsed) { throw "KONAK-IMAGE lines the script cannot parse (format drift):`n$($unparsed -join "`n")" }
 if (-not $rows) { throw 'no images found in the catalog output' }
 
 $tokens = @{}
@@ -135,7 +137,16 @@ function Test-VolumeCovered([string]$volume, [string[]]$targets) {
     return $false
 }
 
+# Self-test of the coverage rule, so a change to it cannot pass silently.
+foreach ($case in @(
+    @('/data', @('/data'), $true), @('/data', @('/database'), $false), @('/database', @('/data'), $false),
+    @('/data/x', @('/data'), $true), @('/data', @('/data/'), $true), @('/data', @('/'), $true), @('/data', @(), $false)
+)) {
+    if ((Test-VolumeCovered $case[0] $case[1]) -ne $case[2]) { throw "Test-VolumeCovered self-test failed for $($case[0]) vs $($case[1] -join ',')" }
+}
+
 $failed = 0
+$anonymous = @()
 $seen = @{}
 foreach ($row in $rows) {
     $key = "$($row.Id)|$($row.Rev)|$($row.Service)|$($row.Ref)|$($row.Digest)"
@@ -183,6 +194,7 @@ foreach ($row in $rows) {
         $note += "; user $user; volumes " + $(if ($volumes) { $volumes -join ',' } else { 'none' })
         if ($problems) {
             Write-Host "FAIL  $name : $($problems -join '; ') [$note]"
+            if ($problems -match '^anonymous volume') { $anonymous += $name }
             $failed++
         } else {
             Write-Host "OK    $name : $note"
@@ -191,6 +203,11 @@ foreach ($row in $rows) {
         Write-Host "FAIL  $name : $($_.Exception.Message)"
         $failed++
     }
+}
+if ($TestCatalog) {
+    Write-Host 'Test catalog: the demo rows are expected to fail (placeholder digests, example.test).'
+    Write-Host "Anonymous-volume failures: $(if ($anonymous) { $anonymous -join '; ' } else { 'NONE (the check is broken)' })"
+    if (-not $anonymous) { $failed++ }
 }
 if ($failed -gt 0) { Write-Host "$failed image(s) failed"; exit 1 }
 Write-Host 'all images ok'
