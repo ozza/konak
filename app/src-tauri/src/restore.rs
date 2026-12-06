@@ -3174,6 +3174,7 @@ mod tests {
         let name = Path::new(&log_file).file_name().unwrap().to_string_lossy().to_string();
         assert!(Path::new(&log_file).starts_with(paths.log_dir()) && name.starts_with("restore-vaultwarden-") && name.ends_with(".log"), "{log_file}");
         assert!(saved.contains("Failed to read /data/.immich") && saved.contains("password=[redacted]") && !saved.contains("hunter22"), "{saved}");
+        let rewind = format!("rewind nextcloud {}", catalog::get("nextcloud").unwrap().after_state_rewind.as_deref().unwrap());
         assert_eq!(
             *target.calls.borrow(),
             [
@@ -3192,7 +3193,7 @@ mod tests {
                 "folder nextcloud",
                 "up nextcloud files-a claimed=true up=true",
                 // Its state came back without its content (files): the rescan runs before the commit.
-                "rewind nextcloud occ() { docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nocc files:scan --all\nocc files:scan-app-data\n",
+                rewind.as_str(),
                 "commit nextcloud",
             ]
         );
