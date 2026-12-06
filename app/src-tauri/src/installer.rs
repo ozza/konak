@@ -583,9 +583,21 @@ static STARTUP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// Konak's startup sequence will run `storage_ensure`: until it has, `storage_ready` answers
 /// `storage_not_ready` instead of running one itself (on the caller's thread, which may be the
-/// window's, and twice). Called before the window or the MCP pipe can ask.
-pub fn storage_ensure_pending() {
+/// window's, and twice). Called before the window or the MCP pipe can ask. The startup thread
+/// owns the guard: when it ends without an ensure (a panic on the way), dropping it clears the
+/// flag, so the gate falls back to its own ensure instead of staying closed.
+pub fn storage_ensure_pending() -> PendingEnsure {
     STARTUP_ENSURE.store(true, std::sync::atomic::Ordering::SeqCst);
+    PendingEnsure(())
+}
+
+/// Clears the startup-ensure flag when dropped (`storage_ensure_pending`).
+pub struct PendingEnsure(());
+
+impl Drop for PendingEnsure {
+    fn drop(&mut self) {
+        STARTUP_ENSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
@@ -799,6 +811,21 @@ mod tests {
     }
 
     use super::*;
+
+    /// The startup thread's guard clears the pending flag also when the thread dies before its
+    /// ensure (a panic), so the gate never stays closed without a Retry.
+    #[test]
+    fn a_startup_thread_that_dies_releases_the_gate() {
+        let pending = storage_ensure_pending();
+        let set = STARTUP_ENSURE.load(std::sync::atomic::Ordering::SeqCst);
+        let died = std::thread::spawn(move || {
+            let _owned = pending;
+            panic!("stop_leftovers failed");
+        })
+        .join();
+        assert!(set && died.is_err());
+        assert!(!STARTUP_ENSURE.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     /// storage.sh's exits 3 (an older Konak's layout) and 4 (files under the unmounted store) are
     /// codes with a text in the panel, each only with its marker line; anything else is technical

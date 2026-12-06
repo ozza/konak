@@ -349,7 +349,7 @@ fn retry_storage(app: AppHandle) {
         return;
     }
     emit(&app);
-    start_services_and_recover(app.clone(), k.sup.clone(), true);
+    start_services_and_recover(app.clone(), k.sup.clone(), true, None);
 }
 
 /// Progress of a long app operation, emitted as `app-progress`: `state` is running, done or failed.
@@ -1257,7 +1257,8 @@ fn startup_sequence(stop_leftovers: impl FnOnce(), ensure_storage: impl FnOnce()
 /// and with the apps it touches held busy (no panel, MCP or re-render operation on them). The
 /// guard and the busy entries are taken here, before the window and the MCP pipe can ask for
 /// anything.
-fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool) {
+/// `pending` (the startup's own call) is held by the thread until it ends.
+fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool, pending: Option<installer::PendingEnsure>) {
     let k = app.state::<Konak>();
     let paths = k.paths.clone();
     // Only with something to recover: otherwise Quit and "Back up now" would be refused meanwhile
@@ -1265,6 +1266,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool)
     let guard = if has_unfinished_run(&paths) { backup::Guard::acquire("recover").ok() } else { None };
     let held = if guard.is_some() { hold_busy(&k.busy, &recovery_apps(&paths)) } else { vec![] };
     std::thread::spawn(move || {
+        let _pending = pending;
         let k = app.state::<Konak>();
         for (id, op) in &held {
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "running", error: None });
@@ -1450,8 +1452,8 @@ pub fn run() {
                 confirm: Mutex::new(confirm::Slot::default()),
             });
             if state.done {
-                installer::storage_ensure_pending();
-                start_services_and_recover(app.handle().clone(), sup, false);
+                let pending = installer::storage_ensure_pending();
+                start_services_and_recover(app.handle().clone(), sup, false, Some(pending));
             }
             // MCP write requests; each one waits for the user's answer in the window.
             let handle = app.handle().clone();
