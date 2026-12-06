@@ -46,6 +46,8 @@ exit 0
     ),
     // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
+    // Logs, then moves for real; a moved subvolume is renamed in the fake's list too.
+    ("mv", "echo \"mv $*\" >> \"$FAKE_LOG\"\n/usr/bin/mv \"$@\" || exit $?\nsrc=\"${@: -2:1}\"; dst=\"${@: -1}\"\nif grep -qxF \"$src\" \"$FAKE_STATE/subvols\" 2>/dev/null; then { grep -vxF \"$src\" \"$FAKE_STATE/subvols\"; echo \"$dst\"; } > \"$FAKE_STATE/s.tmp\"; /usr/bin/mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\"; fi\n"),
     // Runs the command after `--`, as nsenter does once it entered the namespace.
     ("nsenter", "echo \"nsenter $*\" >> \"$FAKE_LOG\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"),
 ];
@@ -282,9 +284,10 @@ fn app_create_and_delete() {
     std::fs::create_dir_all(root.join("apps").join("forgejo@pre")).unwrap();
     std::fs::create_dir_all(root.join("apps").join("forgejo@update-5")).unwrap();
     std::fs::create_dir_all(root.join("apps").join("forgejo@backup-6")).unwrap();
+    std::fs::create_dir_all(root.join("apps").join("forgejo.revert-new")).unwrap();
     let subvols = base.join("fake").join("subvols");
     let mut list = std::fs::read_to_string(&subvols).unwrap();
-    list.push_str(&format!("{apps}/forgejo@pre\n{apps}/forgejo@update-5\n{apps}/forgejo@backup-6\n"));
+    list.push_str(&format!("{apps}/forgejo@pre\n{apps}/forgejo@update-5\n{apps}/forgejo@backup-6\n{apps}/forgejo.revert-new\n"));
     // The copies a restore set aside and never committed: the old subvolume and its volumes folder.
     std::fs::create_dir_all(root.join("apps").join("forgejo.before-restore")).unwrap();
     list.push_str(&format!("{apps}/forgejo.before-restore\n"));
@@ -311,7 +314,7 @@ fn app_create_and_delete() {
     assert_eq!(d, 0, "{dt}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@pre\n")), "{log}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo.before-restore\n")), "{log}");
-    assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo@update-5\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@backup-6\n")), "{log}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo@update-5\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@backup-6\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo.revert-new\n")), "{log}");
     assert_eq!(left, ["immich"], "the other app is untouched");
     assert!(cache_gone);
     assert_eq!((bad, bad_del), (2, 2), "{bad_text}");
@@ -1218,10 +1221,10 @@ fn revert_swaps_and_keeps_the_snapshot() {
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(code, 0, "{text}");
     assert_eq!(content, "old");
+    let snap = log.find(&format!("btrfs subvolume snapshot {apps}/a@update-100 {apps}/a.revert-new\n")).expect(&log);
     let del = log.find(&format!("btrfs subvolume delete {apps}/a\n")).expect(&log);
-    let snap = log.find(&format!("btrfs subvolume snapshot {apps}/a@update-100 {apps}/a\n")).expect(&log);
-    assert!(del < snap, "{log}");
-    assert!(!log.contains("a@update-100\n") || !log.contains("delete {apps}/a@update-100"), "{log}");
+    let moved = log.find(&format!("mv -T -- {apps}/a.revert-new {apps}/a\n")).expect(&log);
+    assert!(snap < del && del < moved, "the copy is made first, then the live one goes, then the swap: {log}");
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@")), 0, "{log}");
 }
 
@@ -1285,11 +1288,15 @@ fn ensure_removes_stale_backup_snapshots_only() {
     let (base, env, apps) = store_with_app(&bash, "snap-stale");
     assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
     assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    // A copy an earlier failed revert left beside the live subvolume.
+    std::fs::create_dir(base.join("root").join("apps").join("a.revert-new")).unwrap();
     let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let stale_gone = !base.join("root").join("apps").join("a.revert-new").exists();
     let (_, rest) = store(&bash, &base, &env, &["snapshots", "a"]);
     let log = log(&base);
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(code, 0, "{text}");
+    assert!(stale_gone, "{text}");
     assert!(text.contains("removed stale backup snapshot: a@backup-2"), "{text}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/a@backup-2\n")), "{log}");
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@update-1")), 0, "{log}");
