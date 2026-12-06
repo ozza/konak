@@ -105,8 +105,8 @@ fn restore_env(base: &Path) -> Vec<(&'static str, String)> {
     let shim = base.join("shim");
     std::fs::create_dir_all(&shim).unwrap();
     std::fs::write(shim.join("flock"), "#!/bin/sh\nexit 0\n").unwrap();
-    // The state store is mounted at the apps folder unless FAKE_NO_STORE is set.
-    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -n \"$FAKE_NO_STORE\" ] || echo btrfs\n").unwrap();
+    // The state store is mounted at the apps folder (and only there) unless FAKE_NO_STORE is set.
+    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
     std::fs::create_dir_all(base.join("run")).unwrap();
     let path = format!("{};{}", shim.display(), std::env::var("PATH").unwrap_or_default());
     vec![("KONAK_ROOT", slash(&base.join("root"))), ("KONAK_RUN_DIR", slash(&base.join("run"))), ("PATH", path)]
@@ -765,7 +765,7 @@ fn an_unreadable_app_folder_is_not_taken_for_empty() {
     assert!(code != 0 && out.contains("cannot read"), "{code} {out}");
 }
 
-/// While the state store is not mounted at the apps folder, aside, extract and rollback refuse
+/// While the state store is not mounted at the apps folder, aside, extract, rollback and commit refuse
 /// (exit 8) and move nothing: they would write app data on the bare mountpoint, which the store
 /// hides once it mounts.
 #[test]
@@ -781,11 +781,14 @@ fn aside_extract_and_rollback_refuse_without_the_store() {
     write_tree(&apps, &[("nextcloud/.env", "A=1")]);
     write_tree(&base.join("vols"), &[("nextcloud_db/pg.txt", "old db")]);
     std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    // A set-aside copy a commit would delete.
+    std::fs::create_dir_all(apps.join("forgejo.before-restore")).unwrap();
     let tar = archive(&[M::Dir("forgejo/"), M::File("forgejo/.env", b"A=1")]);
     let results = [
         run(&bash, &base, RESTORE_SH, &["aside", "nextcloud"], &env, &[]),
         run(&bash, &base, RESTORE_SH, &["extract", "forgejo"], &env, &tar),
         run(&bash, &base, RESTORE_SH, &["rollback", "nextcloud", "0"], &env, &[]),
+        run(&bash, &base, RESTORE_SH, &["commit", "forgejo"], &env, &[]),
     ];
     let left = (names(&apps), tree(&apps.join("nextcloud")), tree(&base.join("vols")), names(&apps.join("forgejo")));
     let _ = std::fs::remove_dir_all(&base);
@@ -794,7 +797,7 @@ fn aside_extract_and_rollback_refuse_without_the_store() {
         assert!(text.contains("the state store is not mounted"), "{text}");
     }
     let s = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
-    assert_eq!(left.0, ["forgejo", "nextcloud"], "nothing set aside");
+    assert_eq!(left.0, ["forgejo", "forgejo.before-restore", "nextcloud"], "nothing set aside, nothing committed");
     assert_eq!(left.1, s(&[(".env", "A=1")]));
     assert_eq!(left.2, s(&[("nextcloud_db/pg.txt", "old db")]));
     assert!(left.3.is_empty(), "nothing extracted");

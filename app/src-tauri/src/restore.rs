@@ -330,7 +330,7 @@ impl Write for ScriptSink {
 
 impl Sink for ScriptSink {
     fn finish(self: Box<Self>) -> Result<(), String> {
-        self.w.finish().map(|_| ())
+        self.w.finish().map(|_| ()).map_err(|e| store_error(e.starts_with("exit Some(8):"), &e).unwrap_or(e))
     }
     fn abort(self: Box<Self>) -> String {
         let said = self.w.abort();
@@ -388,6 +388,12 @@ pub trait Target {
 
 pub struct DistroTarget<'a>(pub &'a Paths);
 
+/// app-restore.sh's exit 8 with its marker: the state store is not mounted (the distro restarted
+/// under Konak, or the store failed to mount), which the panel words as `storage_not_ready`.
+fn store_error(exit_8: bool, text: &str) -> Option<String> {
+    (exit_8 && text.contains("the state store is not mounted")).then(|| "storage_not_ready".to_string())
+}
+
 impl DistroTarget<'_> {
     fn sink(&self, id: &str, args: &[&str]) -> Result<Box<dyn Sink>, String> {
         let w = shell::DistroWriter::start(&self.0.distro, RESTORE_SH, args)?;
@@ -399,6 +405,8 @@ impl DistroTarget<'_> {
         log(self.0, &format!("restore {} {}: {}", args[0], args[1], shell::tail(&out.text, 2)));
         if out.ok {
             Ok(out.text)
+        } else if let Some(code) = store_error(out.code == Some(8), &out.text) {
+            Err(code)
         } else {
             Err(format!("{} of {} failed: {}", args[0], args[1], shell::tail(&out.text, 4)))
         }
@@ -2745,6 +2753,25 @@ mod tests {
         let cat = catalog::get("vaultwarden").unwrap();
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose.clone())]);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))));
+    }
+
+    /// app-restore.sh's exit 8 (the state store is not mounted) is `storage_not_ready`, with or
+    /// without the data stream; another exit 8 or failure keeps its text.
+    #[test]
+    fn a_step_without_the_store_is_storage_not_ready() {
+        let paths = crate::settings::tests::temp_paths("restore-no-store");
+        let fake = shell::fake::distro(|_, args| match args[0] {
+            "commit" => shell::Out { ok: false, code: Some(8), text: "the state store is not mounted at /var/lib/konak/apps\n".into() },
+            _ => shell::Out { ok: false, code: Some(8), text: "something else\n".into() },
+        });
+        let commit = DistroTarget(&paths).commit("jellyfin");
+        let other = DistroTarget(&paths).set_aside("jellyfin", &[]);
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(commit, Err("storage_not_ready".into()));
+        assert!(other.unwrap_err().starts_with("aside of jellyfin failed"));
+        assert_eq!(store_error(true, "exit Some(8): the state store is not mounted at /x"), Some("storage_not_ready".into()));
+        assert_eq!(store_error(false, "the state store is not mounted"), None);
     }
 
     /// A rollback of an app new to this PC also removes its mount units, then its subvolume and

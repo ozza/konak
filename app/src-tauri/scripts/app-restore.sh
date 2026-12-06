@@ -22,8 +22,9 @@
 #   commit id                        deletes the set-aside copies
 #   stop id                          ends a still running extract or import of the app (Konak cut
 #                                    its stream) and waits until it has ended
-# aside, extract and rollback refuse (exit 8) while Konak's state store is not mounted at the apps
-# folder: they would move or write app data on the bare mountpoint, where the store hides it.
+# aside, extract, rollback and commit refuse (exit 8) while Konak's state store is not mounted at
+# the apps folder: they would move, write or delete app data on the bare mountpoint, where the
+# store hides it.
 # Every command but extract and import keeps stdin closed; those two read the data from it, holding
 # the app's lock meanwhile. rollback and stop end such a step and wait for the lock first, so a
 # step whose wsl.exe was killed can never move a folder into place after a rollback.
@@ -262,6 +263,7 @@ case "$cmd" in
     echo rolled back
     ;;
   commit)
+    store_mounted
     rm -rf --one-file-system "$aside" "$vaside" "$vaside.new"
     echo committed
     ;;
