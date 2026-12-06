@@ -657,6 +657,8 @@ fn install_seeds_cache_files_only_when_missing() {
     let second = render(seeded);
     let kept = std::fs::read(&marker).unwrap();
     let remade = thumbs.join("other").is_file();
+    let mut left: Vec<String> = std::fs::read_dir(&thumbs).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
     let mut refused = vec![];
     for line in [
         "S\t/var/lib/konak/apps/immich/x\t.immich",
@@ -675,6 +677,7 @@ fn install_seeds_cache_files_only_when_missing() {
     assert_eq!(second.0, 0, "{}", second.1);
     assert_eq!(kept, b"1733400000000", "an existing seed file is never touched");
     assert!(remade, "a missing one is made again");
+    assert_eq!(left, [".immich", "other"], "no temp file is left");
     for (line, (code, text)) in refused {
         assert_eq!(code, 2, "{line}: {text}");
     }

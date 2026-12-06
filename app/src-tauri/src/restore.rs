@@ -166,9 +166,9 @@ pub struct Summary {
     /// `restore_after_state_rewind_pending` (the app was restored stopped: the check runs when it
     /// next starts).
     pub notes: Vec<&'static str>,
-    /// Per restored app, its user folders (content, a library it writes to) that this run brought
-    /// nothing back into and that are empty on this PC: the app may not start until its files are
-    /// restored too.
+    /// Per app whose turn ran (restored or failed), its user folders (content, a library it writes
+    /// to) that this run brought nothing back into and that hold no file on this PC: the app may not
+    /// start until its files are restored too.
     pub files_missing: Vec<FilesMissing>,
 }
 
@@ -179,11 +179,12 @@ pub struct FilesMissing {
     pub folder: String,
 }
 
-/// `Summary::files_missing` for a restored app: each content folder of its record here and each
-/// library it writes to that got no file in this run (`summary.content`, `summary.libraries`) and
-/// is empty or missing here.
+/// `Summary::files_missing` for an app at its folder step (before its mounts and start): each
+/// content folder of its record here and each library it writes to that got no file in this run
+/// (`summary.content`, `summary.libraries`: user files are restored before the app's turn) and
+/// holds no regular file at any depth here (folders only, or missing, count as empty).
 fn files_missing(paths: &Paths, def: &AppDef, record: &InstallRecord, summary: &Summary) -> Vec<FilesMissing> {
-    let empty = |p: &Path| std::fs::read_dir(p).map_or(true, |mut d| d.next().is_none());
+    let empty = |p: &Path| !holds_a_file(p);
     let mut out = vec![];
     for (var, s) in &def.storage {
         let folder = match s {
@@ -196,6 +197,17 @@ fn files_missing(paths: &Paths, def: &AppDef, record: &InstallRecord, summary: &
         }
     }
     out
+}
+
+/// Whether `dir` holds a regular file at any depth; links are not followed, and what cannot be
+/// read counts as holding nothing.
+fn holds_a_file(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| match e.file_type() {
+        Ok(t) if t.is_file() => true,
+        Ok(t) if t.is_dir() => holds_a_file(&e.path()),
+        _ => false,
+    })
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -1405,6 +1417,9 @@ struct Turn {
     ignored_volumes: Vec<String>,
     /// `bring_up` was called: a failure from here on saves the containers' logs.
     up_tried: bool,
+    /// Its user folders this run left empty, told at its folder step (`files_missing`); in the
+    /// summary whether the turn commits or fails.
+    files_missing: Vec<FilesMissing>,
 }
 
 enum Current {
@@ -1599,7 +1614,7 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -1634,7 +1649,11 @@ impl Walk<'_> {
             }
             let sink = match &stage {
                 Stage::Folder if t.folder_done || !t.volumes_done.is_empty() => return Err("backup_damaged: folder chunks out of order".into()),
-                Stage::Folder => self.target.folder(&id, &t.def.bind_sources())?,
+                Stage::Folder => {
+                    // Before the app's mounts and start, which make mount points inside its folders.
+                    t.files_missing = files_missing(self.ctx.paths, &t.def, &t.record, self.summary);
+                    self.target.folder(&id, &t.def.bind_sources())?
+                }
                 Stage::Volume(_) if !t.folder_done => return Err("backup_damaged: a volume before the folder".into()),
                 Stage::Volume(v) if t.volumes_done.contains(v) => return Err("backup_damaged: volume chunks out of order".into()),
                 Stage::Volume(v) => {
@@ -1713,8 +1732,7 @@ impl Walk<'_> {
                 self.ctx.host.release(&id, &Ok(()));
                 self.ctx.host.apps_changed();
                 log(self.ctx.paths, &format!("restore {id}: restored as {}.local", t.name));
-                let missing = files_missing(paths, &t.def, &t.record, self.summary);
-                self.summary.files_missing.extend(missing);
+                self.summary.files_missing.append(&mut t.files_missing);
                 self.summary.restored.push(Restored { id, name: t.name.clone(), renamed_from: t.renamed_from.clone() });
             }
             Err(e) => {
@@ -1756,6 +1774,7 @@ impl Walk<'_> {
         log(self.ctx.paths, &format!("restore {id} failed: {error}{logs}"));
         self.release_failed(&id, &error);
         self.summary.failed.push(app_failure(&id, &error, saved_log));
+        self.summary.files_missing.append(&mut t.files_missing);
     }
 
     fn record_failure(&mut self, id: &str, error: String) {
@@ -2511,9 +2530,10 @@ mod tests {
     fn restored_apps_name_their_empty_user_folders_that_were_not_restored() {
         let run = |tag: &str, photos_here: bool, photos_chosen: bool| {
             let (paths, file) = setup(tag, &[]);
+            // Folders only (the mount points a run of the app leaves) are still empty.
+            std::fs::create_dir_all(paths.photos.join("thumbs").join("x")).unwrap();
             if photos_here {
-                std::fs::create_dir_all(&paths.photos).unwrap();
-                std::fs::write(paths.photos.join("here.jpg"), b"x").unwrap();
+                std::fs::write(paths.photos.join("thumbs").join("x").join("here.jpg"), b"x").unwrap();
             }
             let apps = [app("immich", "pics", false, &[]), app("nextcloud", "files", false, &[]), app("jellyfin", "films", false, &[]), app("vaultwarden", "vault", false, &[])];
             write_backup(&file, &apps, None, &[("a.jpg", b"photo")]);
@@ -2535,6 +2555,23 @@ mod tests {
         assert_eq!(here, [("nextcloud".to_string(), nc)], "the Photos folder holds files here");
         let (chosen, _, nc) = run("missing-chosen", false, true);
         assert_eq!(chosen, [("nextcloud".to_string(), nc)], "the Photos library was restored");
+    }
+
+    /// An app that fails its health checks because its files are missing is named with the empty
+    /// folder too, next to its failure.
+    #[test]
+    fn a_failed_app_names_its_empty_user_folder() {
+        let (paths, file) = setup("missing-failed", &[]);
+        write_backup(&file, &[app("immich", "pics", false, &[])], None, &[]);
+        let host = FakeHost::default();
+        let target = FakeTarget { fail_up: vec!["immich".into()], ..Default::default() };
+        let summary = restore(&paths, &host, &target, &request(&file, &["immich"], false, false)).unwrap();
+        let photos = paths.photos.to_string_lossy().into_owned();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
+        assert_eq!(failed, [("immich", "restore_app_unhealthy")]);
+        assert!(summary.restored.is_empty());
+        assert_eq!(summary.files_missing, [FilesMissing { id: "immich".into(), folder: photos }]);
     }
 
     #[test]

@@ -79,10 +79,14 @@ fi
 [ -d "$dir" ] || { echo "the app folder $dir does not exist (storage.sh app-create makes it)" >&2; exit 3; }
 # State and cache folders, owned by root; the app's containers set their own owners inside.
 for d in "${made[@]}"; do mkdir -p -- "$d"; done
-# Seed files: made empty only where nothing (not even a link) has the name; noclobber opens with
-# O_EXCL, so a link planted meanwhile is never followed. An existing file is never touched.
+# Seed files: an empty temp file in the same folder (a hard link cannot cross filesystems) is
+# hard-linked to the name, which fails when anything, a link included, has that name: an existing
+# file is never touched and a link planted there is never followed.
 for f in "${seeded[@]}"; do
-  if [ ! -e "$f" ] && [ ! -L "$f" ]; then (set -C; : > "$f"); fi
+  t=$(mktemp -p "${f%/*}")
+  chmod 644 "$t"
+  ln -T -- "$t" "$f" 2>/dev/null || true
+  rm -f -- "$t"
 done
 cd "$dir"
 # compose.yml and .env are written to fresh temp files and renamed over the old ones, so no write
