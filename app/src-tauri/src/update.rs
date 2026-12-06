@@ -47,6 +47,13 @@ pub const IMAGE_ALLOWANCE: u64 = 2 << 30;
 /// while the snapshot holds the old blocks.
 const MARGIN: u64 = 1 << 30;
 
+/// The free room an update needs before its pull, as the panel and MCP show it: what `preflight`
+/// needs on the Windows volume of the distro's VHDX (`restore::short_of_space`). The distro's own
+/// disk needs the same without `backup::SPACE_MARGIN`.
+pub fn disk_needed() -> u64 {
+    crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN).saturating_add(crate::backup::SPACE_MARGIN)
+}
+
 /// The note a rewind gives when the app's `after_state_rewind` failed; the rewind itself is done.
 pub const REWIND_HOOK_FAILED: &str = "update_after_state_rewind_failed";
 
@@ -121,6 +128,12 @@ pub trait UpdateTarget {
     fn snapshots(&self, id: &str) -> Result<Vec<String>, String>;
     /// Bytes free on the distro's disk (`/var/lib/konak`).
     fn free_distro(&self) -> Result<u64, String>;
+    /// Bytes free for this user on the Windows volume that holds `dir` (or would: the nearest
+    /// folder that exists on the way).
+    fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
+        let existing = dir.ancestors().find(|a| a.is_dir()).ok_or_else(|| format!("no folder on the way to {}", dir.display()))?;
+        crate::backup::free_space(existing)
+    }
     /// Every image of the definition's compose is in the distro's store (`podman image exists`).
     fn images_present(&self, def: &Manifest) -> Result<bool, String>;
 }
@@ -188,17 +201,21 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     Ok((plan, rec, app))
 }
 
-/// Room in the distro for `images` bytes of images not pulled yet and `MARGIN` more. The snapshot
-/// shares the app's data, and its rewind needs no new room, so the app's size does not count.
-/// Checked before the pull and again after it (with the images in), before the app is stopped.
+/// Room for `images` bytes of images not pulled yet and `MARGIN` more, in the distro and on the
+/// Windows volume of its VHDX, with the margins a restore keeps (`restore::short_of_space`): a full
+/// volume under the VHDX stops every app's database. The snapshot shares the app's data, and its
+/// rewind needs no new room, so the app's size does not count. Checked before the pull and again
+/// after it (with the images in), before the app is stopped.
 fn preflight(paths: &Paths, t: &dyn UpdateTarget, images: u64) -> Result<(), Failed> {
-    let free = t.free_distro().map_err(|e| fail("preflight", e))?;
-    let need = images.saturating_add(MARGIN);
-    if free < need {
-        crate::log(paths, &format!("update: not enough room in the distro: {free} bytes free, {need} needed ({images} kept for images)"));
-        return Err(fail("preflight", "update_no_space"));
+    let writes = images.saturating_add(MARGIN);
+    match crate::restore::short_of_space(paths, writes, &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => {
+            crate::log(paths, &format!("update: not enough room: {why} ({images} kept for images)"));
+            Err(fail("preflight", "update_no_space"))
+        }
+        Err(e) => Err(fail("preflight", e)),
     }
-    Ok(())
 }
 
 /// The step a failed render is told as: its migration probe, its health checks, or the render.
@@ -877,6 +894,9 @@ mod tests {
         calls: RefCell<Vec<String>>,
         fail: Vec<String>,
         free_distro: u64,
+        /// What `free_windows` answers; every folder it was asked about.
+        free_windows: u64,
+        windows_dirs: RefCell<Vec<std::path::PathBuf>>,
         /// `render` of the last step writes a record of a newer format here, so the commit's save fails.
         spoil_record: Option<Paths>,
         /// `render` makes `state.json` in this home unreadable, so the commit's `last_update` save fails.
@@ -902,7 +922,7 @@ mod tests {
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
         }
         /// A fake whose `snapshots` lists `names` of the test app.
         fn holding(names: &[&str]) -> Self {
@@ -983,6 +1003,10 @@ mod tests {
         fn free_distro(&self) -> Result<u64, String> {
             let pulled = self.calls.borrow().iter().any(|c| c.starts_with("pull "));
             Ok(self.after_pull_distro.filter(|_| pulled).unwrap_or(self.free_distro))
+        }
+        fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
+            self.windows_dirs.borrow_mut().push(dir.to_path_buf());
+            Ok(self.free_windows)
         }
         fn images_present(&self, _def: &Manifest) -> Result<bool, String> {
             self.calls.borrow_mut().push("images".into());
@@ -1233,6 +1257,7 @@ mod tests {
             fn drop_snapshot(&self, id: &str, name: &str) { self.0.drop_snapshot(id, name) }
             fn snapshots(&self, id: &str) -> Result<Vec<String>, String> { self.0.snapshots(id) }
             fn free_distro(&self) -> Result<u64, String> { self.0.free_distro() }
+            fn free_windows(&self, d: &std::path::Path) -> Result<u64, String> { self.0.free_windows(d) }
             fn images_present(&self, d: &Manifest) -> Result<bool, String> { self.0.images_present(d) }
         }
         go_with(paths, &Quiet, &Saying(t, why), &req(2, &[]))
@@ -1351,33 +1376,45 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// Only the images need room in the distro (a snapshot shares the app's data): however large
-    /// the app, `images + MARGIN` free is enough, one byte less is not.
+    /// Only the images need room (a snapshot shares the app's data): however large the app,
+    /// `images + MARGIN` and the distro's margin free is enough in the distro, one byte less is not.
     #[test]
     fn preflight_counts_images_only() {
         let paths = konak("preflight");
         let at = |free: u64| preflight(&paths, &Fake { free_distro: free, ..Fake::new() }, GIB);
-        let (three, boundary, short, half) = (at(3 * GIB), at(GIB + MARGIN), at(GIB + MARGIN - 1), at(3 * GIB / 2));
+        let need = crate::restore::restore_bytes(GIB + MARGIN);
+        let (more, boundary, short) = (at(need + GIB), at(need), at(need - 1));
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(MARGIN, GIB);
-        assert_eq!((three, boundary), (Ok(()), Ok(())));
+        assert_eq!(need, 3 * GIB, "the images, MARGIN and the distro's margin");
+        assert_eq!((more, boundary), (Ok(()), Ok(())));
         assert_eq!(short, Err(fail("preflight", "update_no_space")));
-        assert_eq!(half, Err(fail("preflight", "update_no_space")));
     }
 
-    /// Before the pull, room for the images not pulled yet: nothing is pulled or stopped without it.
+    /// Before the pull, room for the images not pulled yet, in the distro and on the Windows volume
+    /// of its VHDX (which the pull and the new revision's writes grow): nothing is pulled or stopped
+    /// without it. What the panel and MCP show (`disk_needed`) is exactly what that volume needs.
     #[test]
     fn no_space_refused_before_anything() {
         let paths = konak("space");
-        let need = IMAGE_ALLOWANCE + MARGIN;
+        let need = crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN);
         let t = Fake { free_distro: need - 1, ..Fake::new() };
         let short = go(&paths, &t, &req(2, &[]));
         let t2 = Fake { free_distro: need, ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
+        let paths2 = konak("space-windows");
+        let w = Fake { free_windows: disk_needed() - 1, ..Fake::new() };
+        let short_windows = go(&paths2, &w, &req(2, &[]));
+        let w2 = Fake { free_windows: disk_needed(), ..Fake::new() };
+        let enough_windows = go(&paths2, &w2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&paths2.home);
         assert_eq!(short.unwrap_err(), fail("preflight", "update_no_space"));
         assert!(t.calls().is_empty(), "nothing pulled or stopped");
         assert!(enough.is_ok(), "exactly enough is enough: {enough:?}");
+        assert_eq!(short_windows.unwrap_err(), fail("preflight", "update_no_space"));
+        assert!(w.calls().is_empty(), "nothing pulled or stopped");
+        assert!(enough_windows.is_ok(), "exactly enough is enough: {enough_windows:?}");
+        assert_eq!(w2.windows_dirs.borrow()[0], paths2.distro_dir(), "the volume of the distro's VHDX");
     }
 
     /// After the pull the images are in: the margin must still be free, or the update stops there,
@@ -1385,10 +1422,11 @@ mod tests {
     #[test]
     fn no_space_after_the_pull_is_refused_before_the_stop() {
         let paths = konak("space-after-pull");
-        let t = Fake { after_pull_distro: Some(MARGIN - 1), ..Fake::new() };
+        let need = crate::restore::restore_bytes(MARGIN);
+        let t = Fake { after_pull_distro: Some(need - 1), ..Fake::new() };
         let r = go(&paths, &t, &req(2, &[]));
         let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
-        let t2 = Fake { after_pull_distro: Some(MARGIN), ..Fake::new() };
+        let t2 = Fake { after_pull_distro: Some(need), ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("preflight", "update_no_space"));

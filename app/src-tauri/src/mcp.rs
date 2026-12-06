@@ -91,7 +91,7 @@ fn update_request(args: UpdateArgs) -> Request {
 fn pending_updates(paths: &Paths) -> Value {
     json!({
         "apps": crate::updates::pending_apps(paths, &|_| false),
-        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is the free room the update keeps for the new images (null when there is no update). offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: the app's snapshot is kept; no_snapshot: none was taken); Konak tries again at its next start.",
+        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is the free room the update needs on the disk that holds Konak's Linux system (null when there is no update). offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: the app's snapshot is kept; no_snapshot: none was taken); Konak tries again at its next start.",
     })
 }
 
@@ -622,7 +622,7 @@ mod tests {
                 "pending": {"kind": "unknown_version", "steps": [step]},
                 "last_update": null,
                 "skipped_revision": 7,
-                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::IMAGE_ALLOWANCE},
+                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::disk_needed()},
                 "offline": false,
                 "offline_cause": null,
             })

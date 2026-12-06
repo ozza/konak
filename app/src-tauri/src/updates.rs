@@ -97,7 +97,7 @@ pub fn downtime_s(steps: &[Step], defs: &[&Manifest]) -> u64 {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Estimate {
     pub downtime_s: Option<u64>,
-    /// Free room in the distro the update keeps for the new images (`update::IMAGE_ALLOWANCE`); the app's own data is snapshotted, not copied.
+    /// The free room the update needs for the new images (`update::disk_needed`); the app's own data is snapshotted, not copied.
     pub disk_bytes: Option<u64>,
 }
 
@@ -141,7 +141,7 @@ pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool) -> Vec<Pending
         .map(|(id, pending)| {
             let app = state.apps.iter().find(|a| a.id == id);
             let estimate = match steps_of(&pending) {
-                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: Some(crate::update::IMAGE_ALLOWANCE) },
+                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: Some(crate::update::disk_needed()) },
                 None => Estimate { downtime_s: None, disk_bytes: None },
             };
             let offline_cause = inflight.as_ref().filter(|(i, _)| *i == id).map(|(_, c)| *c);

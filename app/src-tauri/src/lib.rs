@@ -659,7 +659,7 @@ impl confirm::Host for PipeHost<'_> {
     }
 
     fn disk_bytes(&self, _id: &str) -> Option<u64> {
-        Some(update::IMAGE_ALLOWANCE)
+        Some(update::disk_needed())
     }
 
     fn busy(&self, id: &str) -> bool {
