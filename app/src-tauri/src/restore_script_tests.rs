@@ -105,6 +105,8 @@ fn restore_env(base: &Path) -> Vec<(&'static str, String)> {
     let shim = base.join("shim");
     std::fs::create_dir_all(&shim).unwrap();
     std::fs::write(shim.join("flock"), "#!/bin/sh\nexit 0\n").unwrap();
+    // The state store is mounted at the apps folder unless FAKE_NO_STORE is set.
+    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -n \"$FAKE_NO_STORE\" ] || echo btrfs\n").unwrap();
     std::fs::create_dir_all(base.join("run")).unwrap();
     let path = format!("{};{}", shim.display(), std::env::var("PATH").unwrap_or_default());
     vec![("KONAK_ROOT", slash(&base.join("root"))), ("KONAK_RUN_DIR", slash(&base.join("run"))), ("PATH", path)]
@@ -559,7 +561,7 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let distro = std::env::var("KONAK_TEST_DISTRO").expect("set KONAK_TEST_DISTRO");
     assert!(distro.starts_with("konak-") && distro != "konak", "only a throwaway Konak distro");
     // The app folder stands for the subvolume storage.sh app-create makes.
-    let script = format!("export KONAK_ROOT=/tmp/konak-extract-test KONAK_RUN_DIR=/tmp\nrm -rf /tmp/konak-extract-test\nmkdir -p /tmp/konak-extract-test/apps/vaultwarden\n{RESTORE_SH}");
+    let script = format!("export KONAK_ROOT=/tmp/konak-extract-test KONAK_RUN_DIR=/tmp\nfindmnt() {{ echo btrfs; }}\nrm -rf /tmp/konak-extract-test\nmkdir -p /tmp/konak-extract-test/apps/vaultwarden\n{RESTORE_SH}");
     let header = |kind: tar::EntryType, mode: u32, size: u64| {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(kind);
@@ -761,4 +763,39 @@ fn an_unreadable_app_folder_is_not_taken_for_empty() {
     let (code, out) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(code != 0 && out.contains("cannot read"), "{code} {out}");
+}
+
+/// While the state store is not mounted at the apps folder, aside, extract and rollback refuse
+/// (exit 8) and move nothing: they would write app data on the bare mountpoint, which the store
+/// hides once it mounts.
+#[test]
+fn aside_extract_and_rollback_refuse_without_the_store() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("no-store");
+    let mut env = fake_env(&base, "-");
+    env.push(("FAKE_NO_STORE", "1".to_string()));
+    let apps = base.join("root").join("apps");
+    write_tree(&apps, &[("nextcloud/.env", "A=1")]);
+    write_tree(&base.join("vols"), &[("nextcloud_db/pg.txt", "old db")]);
+    std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    let tar = archive(&[M::Dir("forgejo/"), M::File("forgejo/.env", b"A=1")]);
+    let results = [
+        run(&bash, &base, RESTORE_SH, &["aside", "nextcloud"], &env, &[]),
+        run(&bash, &base, RESTORE_SH, &["extract", "forgejo"], &env, &tar),
+        run(&bash, &base, RESTORE_SH, &["rollback", "nextcloud", "0"], &env, &[]),
+    ];
+    let left = (names(&apps), tree(&apps.join("nextcloud")), tree(&base.join("vols")), names(&apps.join("forgejo")));
+    let _ = std::fs::remove_dir_all(&base);
+    for (code, text) in &results {
+        assert_eq!(*code, 8, "{text}");
+        assert!(text.contains("the state store is not mounted"), "{text}");
+    }
+    let s = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    assert_eq!(left.0, ["forgejo", "nextcloud"], "nothing set aside");
+    assert_eq!(left.1, s(&[(".env", "A=1")]));
+    assert_eq!(left.2, s(&[("nextcloud_db/pg.txt", "old db")]));
+    assert!(left.3.is_empty(), "nothing extracted");
 }

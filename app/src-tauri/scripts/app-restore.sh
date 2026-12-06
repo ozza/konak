@@ -22,6 +22,8 @@
 #   commit id                        deletes the set-aside copies
 #   stop id                          ends a still running extract or import of the app (Konak cut
 #                                    its stream) and waits until it has ended
+# aside, extract and rollback refuse (exit 8) while Konak's state store is not mounted at the apps
+# folder: they would move or write app data on the bare mountpoint, where the store hides it.
 # Every command but extract and import keeps stdin closed; those two read the data from it, holding
 # the app's lock meanwhile. rollback and stop end such a step and wait for the lock first, so a
 # step whose wsl.exe was killed can never move a folder into place after a rollback.
@@ -79,6 +81,11 @@ stop_running() {
   flock -w 120 8 || { echo "the running restore step of $id did not end" >&2; exit 6; }
 }
 
+# Konak's state store (storage.sh) is the btrfs filesystem mounted at the apps folder.
+store_mounted() {
+  [ "$(findmnt -n -o FSTYPE --mountpoint "$apps" 2>/dev/null </dev/null)" = btrfs ] || { echo "the state store is not mounted at $apps" >&2; exit 8; }
+}
+
 remove_containers() {
   if [ -f "$dir/compose.yml" ]; then
     # Up to a minute per container for a clean database shutdown, as a backup stops them.
@@ -114,6 +121,7 @@ case "$cmd" in
     # The volumes named after the id are kept in place: the backup has no data for them.
     shift 2
     for k in "$@"; do [[ "$k" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad volume name: $k" >&2; exit 2; }; done
+    store_mounted
     [ ! -e "$aside" ] && [ ! -e "$vaside" ] || { echo "an earlier restore left $aside" >&2; exit 3; }
     remove_containers
     # The app's volumes are recorded before anything moves, in a folder renamed into place whole:
@@ -137,6 +145,7 @@ case "$cmd" in
   extract)
     shift 2
     for b in "$@"; do [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad state folder: $b" >&2; exit 2; }; done
+    store_mounted
     hold_lock
     # The app's subvolume (storage.sh app-create), empty: never a plain folder made here, and never
     # a folder that holds anything.
@@ -207,6 +216,7 @@ case "$cmd" in
     ;;
   rollback)
     had_old="$3"
+    store_mounted
     stop_running
     # Without the record, which volumes the restore made is unknown: nothing is changed.
     if [ "$had_old" = 1 ] && [ -d "$vaside" ] && [ ! -f "$vaside/.volumes" ]; then
