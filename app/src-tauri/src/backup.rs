@@ -274,7 +274,7 @@ impl Apps for DistroApps<'_> {
         if !out.ok {
             return Err(format!("listing the folder of {id} failed: {}", shell::tail(&out.text, 4)));
         }
-        Ok(out.text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+        Ok(split_not_files(&out.text))
     }
     fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
         shell::distro_read(&self.0.distro, FOLDER_SH, &[id], |out| read(out))
@@ -1129,17 +1129,23 @@ cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 find "$id" -xdev \( -type f -o -type d \) -print0 </dev/null | tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --null --no-recursion -T - -cpf -
 "#;
 
-/// The entries of the app's folder that `FOLDER_SH` leaves out, one path inside the folder per line.
+/// The entries of the app's folder that `FOLDER_SH` leaves out, each path inside the folder ended by
+/// a NUL (a name may hold a newline: `split_not_files`).
 pub(crate) const NOT_FILES_SH: &str = r#"set -euo pipefail
 id="$1"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
-find "$id" -xdev ! \( -type f -o -type d \) -printf '%P\n' </dev/null
+find "$id" -xdev ! \( -type f -o -type d \) -printf '%P\0' </dev/null
 "#;
 
 /// The end of the note for an entry of an app's state that is neither a file nor a folder.
 pub(crate) const NOT_FILE_NOTE: &str = " (not a file or folder: left out)";
+
+/// `NOT_FILES_SH`'s output: one entry per NUL-ended path, a newline inside a name kept.
+fn split_not_files(text: &str) -> Vec<String> {
+    text.split('\0').filter(|e| !e.is_empty()).map(str::to_string).collect()
+}
 
 /// At most this many left-out entries of one app are named in a backup's notes.
 const NOT_FILES_NAMED: usize = 20;
@@ -2326,6 +2332,7 @@ pub(crate) mod tests {
         }
         let (code, out) = run(&bash, &base, FOLDER_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
         let (listed, names) = run(&bash, &base, NOT_FILES_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
+        assert_eq!(split_not_files("data/current\0odd\nname\0"), ["data/current", "odd\nname"]);
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!((code, listed), (0, 0), "{out}{names}");
         assert_eq!(names, "", "files and folders only");
