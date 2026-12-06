@@ -136,13 +136,14 @@ pub(crate) fn valid_env_name(s: &str) -> bool {
     !b.is_empty() && b[0].is_ascii_uppercase() && b.iter().all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
-/// Names special to bash, the dynamic linker, the docker CLI or docker-compose. `.env` is exported
+/// Names special to bash, glibc and the dynamic linker, temp files, the docker and podman CLIs or
+/// docker-compose. `.env` is exported
 /// into the root shells that run an app's hooks (after `DOCKER_HOST` is set), and docker-compose
 /// reads `COMPOSE_*` from it: a storage variable named `PATH` would make every hook command run
 /// from a folder the app's container writes.
 fn reserved_env_name(s: &str) -> bool {
-    const NAMES: [&str; 8] = ["PATH", "HOME", "IFS", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH"];
-    const PREFIXES: [&str; 4] = ["LD_", "BASH_", "DOCKER_", "COMPOSE_"];
+    const NAMES: [&str; 13] = ["PATH", "HOME", "IFS", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "TMPDIR", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH"];
+    const PREFIXES: [&str; 7] = ["LD_", "BASH_", "DOCKER_", "COMPOSE_", "MALLOC_", "PODMAN_", "CONTAINERS_"];
     NAMES.contains(&s) || PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
@@ -1450,7 +1451,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// Names special to bash, ld.so, docker or compose are refused for every kind of variable.
     #[test]
     fn reserved_env_names_refused() {
-        for name in ["PATH", "HOME", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "LD_PRELOAD", "DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES"] {
+        for name in ["PATH", "HOME", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "LD_PRELOAD", "DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES", "TMPDIR", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "MALLOC_ARENA_MAX", "PODMAN_IGNORE_CGROUPSV1_WARNING", "CONTAINERS_CONF"] {
             let storage = format!(r#"{{"{name}":{{"role":"state","path":"data"}}}}"#);
             let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
             let e = parse("demo", &json, MIN).unwrap_err();
@@ -1458,7 +1459,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"env":{{"{name}":"x"}}}}"#);
             assert!(parse("demo", &json, MIN).unwrap_err().contains("bad env var name"), "{name} in env");
         }
-        for ok in ["PATHS", "HOME_DIR", "DATA_PATH", "MY_LD_X"] {
+        for ok in ["PATHS", "HOME_DIR", "DATA_PATH", "MY_LD_X", "TMPDIR_X", "APP_TMPDIR"] {
             assert!(!reserved_env_name(ok), "{ok}");
         }
     }
