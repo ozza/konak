@@ -251,14 +251,22 @@ fn mdns(paths: &Paths, name: &str) -> Result<Value, String> {
     Ok(json!({"name": name, "valid": true, "konak_use": konak_use, "announced_by_konak": announced, "lan": lan, "evidence": tail(&out.text, 2)}))
 }
 
+/// The drive letter of `p` (`C:`), the only part of a Windows path MCP output names: the rest
+/// holds the user name.
+fn drive_of(p: &std::path::Path) -> Option<String> {
+    let root = p.ancestors().last()?.to_string_lossy().into_owned();
+    let b = root.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| root[..2].to_ascii_uppercase())
+}
+
 fn resources(paths: &Paths, d: &Distro) -> Value {
     let mb = |v: Option<(u64, u64)>| v.map(|(free, total)| json!({"free_mb": free, "total_mb": total}));
     let vhdx = paths.distro_dir().join("ext4.vhdx");
     let vhdx_mb = std::fs::metadata(&vhdx).ok().map(|m| m.len() / 1_048_576);
     let (mem, disk) = diag::distro_usage(paths, d);
     json!({
-        "home": {"path": paths.home, "drive": mb(diag::disk_space(&paths.home))},
-        "vhdx": {"path": vhdx, "size_mb": vhdx_mb},
+        "home": {"drive_letter": drive_of(&paths.home), "drive": mb(diag::disk_space(&paths.home))},
+        "vhdx": {"drive_letter": drive_of(&vhdx), "size_mb": vhdx_mb},
         "host_ram": diag::host_ram().map(|(avail, total)| json!({"available_mb": avail, "total_mb": total})),
         "distro": {"name": d.name, "running": d.running, "memory": mem, "root_disk": disk, "note": (!d.running).then(|| diag::not_running(d))},
     })
@@ -429,6 +437,19 @@ mod tests {
         for e in [r"x C:\a", r"x d:/b c", r"storage_folder_missing: E:\"] {
             assert!(!without_windows_paths(e).contains(":\\") && !without_windows_paths(e).contains(":/"), "{e}");
         }
+    }
+
+    /// The resources tool names the drives of the Konak home and the distro disk, never their paths.
+    #[test]
+    fn resources_carry_no_windows_folders() {
+        let paths = crate::settings::tests::temp_paths("mcp-resources");
+        let d = Distro { name: "konak-nonexistent".into(), exists: false, running: false, state: None, version: None };
+        let text = resources(&paths, &d).to_string();
+        let home = paths.home.to_string_lossy().replace('\\', "\\\\");
+        assert!(!text.contains(&home) && !text.contains(":\\\\") && !text.contains(":/"), "{text}");
+        assert_eq!(resources(&paths, &d)["home"]["drive_letter"], json!(drive_of(&paths.home)));
+        assert_eq!(drive_of(std::path::Path::new(r"d:\Users\Jane Doe\AppData")), Some("D:".to_string()));
+        assert_eq!(drive_of(std::path::Path::new("relative")), None);
     }
 
     /// Windows folder paths hold the user name and may reach a cloud model: never in MCP output.
