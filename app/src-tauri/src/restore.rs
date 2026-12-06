@@ -1298,12 +1298,12 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     walked.map_err(|e| fail(VERIFY, if e.code == "backup_restore_failed" { "backup_damaged" } else { e.code }))
 }
 
-/// What a restore writes, per destination: the distro (the chosen apps' folders and volumes, twice:
-/// `restore_bytes`) and the Windows folders of the chosen user files. The sizes are the archive's,
+/// What a restore writes, per destination: the distro (the chosen apps' folders and volumes, plus
+/// the largest app's once more: `restore_bytes` for one app) and the Windows folders of the chosen user files. The sizes are the archive's,
 /// so a merge that finds identical files needs less. `restore_no_space` when a destination lacks room for its part plus
 /// a margin; nothing has been changed then (`short_of_space`).
 fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeMap<String, Result<BTreeMap<String, String>, String>>, sizes: &[(String, u64)]) -> Result<(), String> {
-    let mut apps = 0u64;
+    let mut per_app: BTreeMap<String, u64> = BTreeMap::new();
     let mut folders: Vec<(PathBuf, u64)> = vec![];
     let mut add = |dir: PathBuf, size: u64| match folders.iter_mut().find(|(d, _)| *d == dir) {
         Some(f) => f.1 += size,
@@ -1311,7 +1311,7 @@ fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeM
     };
     for (path, size) in sizes {
         match fmt::parse_entry(path) {
-            Some(Entry::AppFolder { app, .. } | Entry::AppVolume { app, .. }) if req.apps.contains(&app) => apps += size,
+            Some(Entry::AppFolder { app, .. } | Entry::AppVolume { app, .. }) if req.apps.contains(&app) => *per_app.entry(app).or_default() += size,
             Some(Entry::Library { library, .. }) if req.libraries.contains(&library) => {
                 if let Some(dir) = paths.library(&library) {
                     add(dir.clone(), *size);
@@ -1328,7 +1328,10 @@ fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeM
         }
     }
     let others: Vec<(&Path, u64)> = folders.iter().map(|(d, n)| (d.as_path(), *n)).collect();
-    match short_of_space(paths, restore_bytes(apps), &others, &|| target.distro_free(), &|d| target.windows_free(d))? {
+    // Apps are restored one after another, each staging copy gone before the next: the peak is
+    // every app's data once plus the largest app's once more.
+    let apps = per_app.values().sum::<u64>().saturating_add(per_app.values().max().copied().unwrap_or(0));
+    match short_of_space(paths, apps, &others, &|| target.distro_free(), &|d| target.windows_free(d))? {
         None => Ok(()),
         Some(why) => {
             log(paths, &format!("restore: {why}"));
@@ -3252,6 +3255,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.failed.len(), 1, "{summary:?}");
         assert_eq!(summary.failed[0].error, r"storage_folder_missing: D:\Vault");
+    }
+
+    /// Several apps need every app's data once plus the largest app's again (one staging copy at a
+    /// time), not twice their sum.
+    #[test]
+    fn several_apps_need_their_sum_plus_the_largest() {
+        let (paths, file) = setup("space-two", &[]);
+        // nextcloud: 3000 + 2 * 5000; vaultwarden: 3000. Peak: 16_000 + 13_000.
+        write_backup(&file, &[app("nextcloud", "cloud-2", false, &["db", "nextcloud"]), app("vaultwarden", "vault-2", false, &[])], None, &[]);
+        let host = FakeHost::default();
+        let tight = FakeTarget { distro_free: Some(DISTRO_MARGIN + 28_999), ..Default::default() };
+        let refused = restore(&paths, &host, &tight, &request(&file, &["nextcloud", "vaultwarden"], false, false));
+        let enough = FakeTarget { distro_free: Some(DISTRO_MARGIN + 29_000), ..Default::default() };
+        let ok = restore(&paths, &host, &enough, &request(&file, &["nextcloud", "vaultwarden"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused.unwrap_err(), fail(CHECK, "restore_no_space"));
+        assert!(ok.unwrap().failed.is_empty());
     }
 
     #[test]
