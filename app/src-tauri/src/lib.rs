@@ -1028,7 +1028,7 @@ async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, Str
 }
 
 /// Progress of an update or an Undo, emitted as `update-progress`: `step` is the engine's (`check`,
-/// `pull`, `copy`, `render:<rev>`, `rollback`, ...), `state` running, done or failed.
+/// `pull`, `snapshot`, `render:<rev>`, `rollback`, ...), `state` running, done or failed.
 #[derive(Serialize, Clone)]
 struct UpdateProgress {
     id: String,
