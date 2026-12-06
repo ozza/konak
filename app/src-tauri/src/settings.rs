@@ -197,6 +197,11 @@ pub fn check_location(paths: &Paths, location: &str) -> Result<(), String> {
     if inside(dir, &paths.home) {
         return Err("settings_location_in_konak".into());
     }
+    // An app's content folder is backed up itself, and its app may write anywhere in it.
+    let installed = crate::installer::State::load(paths).apps;
+    if installed.iter().any(|a| crate::backup::content_folders(paths, &a.id).values().any(|f| inside(dir, Path::new(f)))) {
+        return Err("settings_location_in_app_files".into());
+    }
     let probe = dir.join(format!(".konak-write-test-{}", std::process::id()));
     std::fs::write(&probe, b"konak").map_err(|_| "settings_location_not_writable".to_string())?;
     let _ = std::fs::remove_file(&probe);
@@ -600,6 +605,27 @@ pub(crate) mod tests {
         // Local paths only here: resolving a UNC path would ask that host.
         assert!(!wsl_path(r"C:\wsl.localhost\x") && !wsl_path(r"D:\wsl$\x"));
         assert_eq!(parse_time("23:59"), Some((23, 59)));
+    }
+
+    /// A backup folder inside an installed app's content folder is refused.
+    #[test]
+    fn a_location_inside_an_apps_content_folder_is_refused() {
+        let paths = temp_paths("location-content");
+        let files = std::env::temp_dir().join(format!("konak-settings-files-{}", std::process::id()));
+        std::fs::create_dir_all(files.join("backups")).unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let before_install = check_location(&paths, &files.join("backups").to_string_lossy()).err();
+        let mut st = crate::installer::State::default();
+        st.apps = vec![serde_json::from_value(serde_json::json!({"id": "nextcloud", "name": "cloud", "installed_unix": 1})).unwrap()];
+        st.save(&paths);
+        let installed = check_location(&paths, &files.join("backups").to_string_lossy()).err();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&files);
+        assert_eq!(before_install, None, "only installed apps' folders count");
+        assert_eq!(installed.as_deref(), Some("settings_location_in_app_files"));
     }
 
     #[test]

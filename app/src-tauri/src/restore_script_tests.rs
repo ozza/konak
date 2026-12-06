@@ -633,3 +633,54 @@ fn an_empty_app_folder_is_no_data() {
     assert_eq!(parse_probe(&empty).map(|p| p.folder), Ok(false), "{empty}");
     assert_eq!(parse_probe(&full).map(|p| p.folder), Ok(true), "{full}");
 }
+
+/// `apps::HOOK_SH` (an app's `after_state_rewind`): a bad id is refused; the hook runs in the app
+/// folder with `.env` exported line by line, never run as shell code; its exit code and output come
+/// back; one that runs too long is ended with exit 124.
+#[test]
+fn the_hook_script_runs_in_the_app_folder_with_its_env_and_a_time_limit() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("hook");
+    let marker = base.join("pwned");
+    let app = base.join("apps").join("nextcloud");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join(".env"), format!("A=1\n\nB=two words\nX=$(touch {})\n", slash(&marker))).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&base.join("apps")))];
+    let b64 = |h: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, h);
+    let hook = |h: &str, limit: &str| run(&bash, &base, crate::apps::HOOK_SH, &["nextcloud", &b64(h), limit], &env, &[]);
+    let (code, out) = hook("basename \"$PWD\"; echo \"A=$A B=$B\"; echo \"X=$X\"; exit 3", "60");
+    let (bad_code, bad) = run(&bash, &base, crate::apps::HOOK_SH, &["../x", &b64("true"), "60"], &env, &[]);
+    let (bad_limit, _) = hook("true", "0");
+    let (slow_code, slow) = hook("sleep 5", "1");
+    let (ok_code, ok) = hook("echo scanned", "60");
+    let pwned = marker.exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 3, "the hook's exit code: {out}");
+    assert!(out.contains("nextcloud\n") && out.contains("A=1 B=two words") && out.contains("X=$(touch"), "{out}");
+    assert!(!pwned, ".env values are never run");
+    assert_eq!(bad_code, 2, "{bad}");
+    assert_eq!(bad_limit, 2);
+    assert!(slow_code == 124 && slow.contains("timed out after 1 seconds"), "{slow_code} {slow}");
+    assert_eq!((ok_code, ok.trim()), (0, "scanned"));
+}
+
+/// An app folder that cannot be listed counts as data (fails closed), never as empty.
+#[test]
+fn an_unreadable_app_folder_is_not_taken_for_empty() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("probe-unreadable");
+    let mut env = fake_env(&base, "");
+    std::fs::create_dir_all(base.join("root").join("apps").join("nextcloud")).unwrap();
+    // `ls` fails, as on a folder that cannot be read (a function: Git's bash puts /usr/bin first).
+    std::fs::write(base.join("ls-fails.sh"), "ls() { echo 'ls: cannot open directory' >&2; return 2; }\n").unwrap();
+    env.push(("BASH_ENV", slash(&base.join("ls-fails.sh"))));
+    let (code, out) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(code != 0 && out.contains("cannot read"), "{code} {out}");
+}

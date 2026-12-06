@@ -520,28 +520,68 @@ pub(crate) fn render_restored(paths: &Paths, m: &Manifest, name: &str, claimed: 
 }
 
 /// Runs a definition hook (`after_state_rewind`) for an app that is up, the way app-install.sh runs
-/// `post_rename`: bash in the app folder with its `.env` exported, docker-compose on Podman's socket.
-/// KONAK_APPS_DIR only exists so the script can be tested outside the distro.
+/// `post_rename`: bash in the app folder with its `.env` exported, docker-compose on Podman's socket,
+/// ended after `$3` seconds (exit 124). Args: id hook_b64 timeout_s. KONAK_APPS_DIR only exists so
+/// the script can be tested outside the distro.
 pub(crate) const HOOK_SH: &str = r#"set -euo pipefail
-id="$1" hook=$(printf '%s' "$2" | base64 -d)
+id="$1" hook=$(printf '%s' "$2" | base64 -d) limit="$3"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+[[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "bad timeout: $limit" >&2; exit 2; }
 cd "${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id"
 export DOCKER_HOST=unix:///run/podman/podman.sock
 unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
 # .env is exported line by line instead of sourced, so values are never run as shell code.
 while IFS= read -r line; do if [ -n "$line" ]; then export "$line"; fi; done < .env
-bash -euo pipefail -c "$hook" </dev/null 2>&1
+code=0
+timeout -k 10 "$limit" bash -euo pipefail -c "$hook" </dev/null 2>&1 || code=$?
+if [ "$code" = 124 ] || [ "$code" = 137 ]; then echo "hook timed out after $limit seconds" >&2; exit 124; fi
+exit "$code"
 "#;
 
-/// Runs `hook` for app `id` (`HOOK_SH`); its output, redacted, or why it failed.
+/// How long an `after_state_rewind` hook may run (a rescan of a large folder takes a while).
+pub(crate) const HOOK_TIMEOUT_S: u32 = 1800;
+
+/// The error of a hook that ran out of time starts with this.
+pub(crate) const HOOK_TIMEOUT: &str = "hook_timeout";
+
+/// Runs `hook` for app `id` (`HOOK_SH`); its output, redacted, or why it failed (`hook_timeout: ...`
+/// when it ran out of time).
 pub(crate) fn run_hook(paths: &Paths, id: &str, hook: &str) -> Result<String, String> {
-    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook)]);
+    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &HOOK_TIMEOUT_S.to_string()]);
     let text = redacted(paths, &tail(&out.text, 6));
-    if out.ok {
-        Ok(text)
-    } else {
-        Err(format!("the hook of {id} failed: {text}"))
+    match out.code {
+        _ if out.ok => Ok(text),
+        Some(124) => Err(format!("{HOOK_TIMEOUT}: the hook of {id}: {text}")),
+        _ => Err(format!("the hook of {id} failed: {text}")),
     }
+}
+
+/// Runs the pending `after_state_rewind` of app `a` (listed in `rewind`) as it starts: `up`
+/// renders and starts it with the install's health checks, then the hook runs, all before the app
+/// counts as running. A failed hook is logged and stays listed for the next start; the start
+/// itself goes on. `Ok(false)`: nothing was pending (the caller starts the app itself).
+fn start_with_pending_rewind(paths: &Paths, a: &InstalledApp, up: &dyn Fn(&Manifest) -> Result<(), String>, hook: &dyn Fn(&Manifest, &str) -> Result<String, String>) -> Result<bool, String> {
+    if !State::load(paths).rewind.contains(&a.id) {
+        return Ok(false);
+    }
+    let id = a.id.as_str();
+    let m = definition(paths, id)?;
+    up(&m)?;
+    let Some(h) = m.after_state_rewind.as_deref() else {
+        update_state(paths, |s| s.rewind.retain(|r| r != id))?;
+        return Ok(true);
+    };
+    match hook(&m, h) {
+        Ok(out) => {
+            crate::log(paths, &format!("start {id}: pending after_state_rewind done: {}", tail(&out, 3)));
+            if let Err(e) = update_state(paths, |s| s.rewind.retain(|r| r != id)) {
+                crate::log(paths, &format!("start {id}: after_state_rewind stays listed: {e}"));
+            }
+        }
+        // `hook` gives redacted text (`run_hook`).
+        Err(e) => crate::log(paths, &format!("start {id}: pending after_state_rewind failed, tried again at the next start: {e}")),
+    }
+    Ok(true)
 }
 
 /// How long the published port may take to answer from Windows once the app itself answered.
@@ -829,6 +869,7 @@ fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run) -> Result<
     update_state(paths, |s| {
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
+        s.rewind.retain(|r| r != id);
     })?;
     crate::update::cancel_for_removal(paths, id);
     // "Keep data" keeps the record too: the kept data belongs to that definition, and a reinstall
@@ -1055,15 +1096,20 @@ pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
     set_stopped(paths, id, true)
 }
 
-/// Recreates a stopped app's containers from its rendered compose file and `.env`.
+/// Recreates a stopped app's containers from its rendered compose file and `.env`. An app whose
+/// state went back in time while it was stopped (listed in `rewind`) is rendered and started with
+/// the health checks instead, and its `after_state_rewind` runs before it counts as running.
 pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
-    installed(paths, id)?;
+    let a = installed(paths, id)?;
     // Never on empty mount points: a missing folder refuses the start with its name.
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]);
     mounts_result(&out).map_err(|e| if e.starts_with("storage_folder_missing: ") { e } else { redacted(paths, &format!("start of {id} failed: {e}")) })?;
-    let out = compose(paths, id, "up -d --remove-orphans");
-    if !out.ok {
-        return Err(redacted(paths, &format!("start of {id} failed: {}", tail(&out.text, 6))));
+    let up = |m: &Manifest| run_install(paths, m, &a.name, a.claimed, None, render_ports(paths)?, true);
+    if !start_with_pending_rewind(paths, &a, &up, &|m, h| run_hook(paths, &m.id, h))? {
+        let out = compose(paths, id, "up -d --remove-orphans");
+        if !out.ok {
+            return Err(redacted(paths, &format!("start of {id} failed: {}", tail(&out.text, 6))));
+        }
     }
     set_stopped(paths, id, false)
 }
@@ -1838,6 +1884,44 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(*rendered.borrow(), ["forgejo", "forgejo"]);
         assert_eq!(failed, ["forgejo"]);
         assert!(done.is_empty());
+    }
+
+    /// A start of an app listed in `rewind` brings it up with the health checks, then runs its
+    /// `after_state_rewind`; it is unlisted only when the hook worked (a failure is retried at the
+    /// next start, and the start goes on). An app not listed starts as usual.
+    #[test]
+    fn a_pending_rewind_runs_at_the_next_start() {
+        let paths = crate::settings::tests::temp_paths("rewind-pending");
+        let mut s = state_with(&[("forgejo", "git"), ("jellyfin", "films")]);
+        s.rewind = vec!["forgejo".into()];
+        s.save(&paths);
+        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        rec.definition.storage.insert("FILES".into(), Storage::Content { owner: 1000, mode: "0770".into() });
+        rec.definition.after_state_rewind = Some("rescan".into());
+        crate::records::save(&paths, &rec).unwrap();
+        let calls = std::cell::RefCell::new(vec![]);
+        let up = |m: &Manifest| -> Result<(), String> {
+            calls.borrow_mut().push(format!("up {}", m.id));
+            Ok(())
+        };
+        let hook = |ok: bool| {
+            let calls = &calls;
+            move |m: &Manifest, h: &str| -> Result<String, String> {
+                calls.borrow_mut().push(format!("hook {} {h}", m.id));
+                if ok { Ok("done".into()) } else { Err("occ failed".into()) }
+            }
+        };
+        let app = |id: &str| State::load(&paths).apps.into_iter().find(|a| a.id == id).unwrap();
+        let not_listed = start_with_pending_rewind(&paths, &app("jellyfin"), &up, &hook(true));
+        let failed = start_with_pending_rewind(&paths, &app("forgejo"), &up, &hook(false));
+        let still = State::load(&paths).rewind;
+        let done = start_with_pending_rewind(&paths, &app("forgejo"), &up, &hook(true));
+        let after = State::load(&paths).rewind;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((not_listed, failed, done), (Ok(false), Ok(true), Ok(true)));
+        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan", "up forgejo", "hook forgejo rescan"]);
+        assert_eq!(still, ["forgejo"], "a failed hook is tried again");
+        assert!(after.is_empty());
     }
 
     #[test]

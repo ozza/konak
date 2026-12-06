@@ -659,6 +659,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     let history = load_history(paths);
     if let Some(h) = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, path)) {
         manifest.apps.retain(|a| h.apps.contains(&a.id));
+        manifest.content.retain(|id, _| h.apps.contains(id));
     }
     // The restore dialog warns when an app's data would go back to an older revision than the one here.
     for a in &mut manifest.apps {
@@ -1514,6 +1515,10 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     }
 
     for f in &files {
+        // An app left out of the file is left out with its files: they would come back without it.
+        if f.app.as_ref().is_some_and(|a| absent.contains(a)) {
+            continue;
+        }
         let (step, label, root, app) = (f.step, f.prefix.as_str(), &f.root, f.app.as_deref());
         ctx.step(step, app, w.bytes());
         let mut skipped = vec![];
@@ -2299,6 +2304,17 @@ pub(crate) mod tests {
     #[test]
     fn an_app_that_cannot_be_stopped_is_left_out_and_the_run_goes_on() {
         let (paths, out) = konak_with_apps("run-partial", &["nextcloud", "jellyfin"]);
+        // Its content was chosen: it is left out with the app.
+        let files = paths.home.join("nextcloud-files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("doc.txt"), b"doc").unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let mut s = settings::load(&paths);
+        s.backup.include.content = vec!["nextcloud".into()];
+        settings::save(&paths, &s).unwrap();
         let mut apps = FakeApps::new(true);
         apps.sizes = vec![size("nextcloud", &["db"]), size("jellyfin", &[])];
         apps.fail_stop_of = Some("nextcloud");
@@ -2311,14 +2327,16 @@ pub(crate) mod tests {
         let (_, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
         let listed = list(&paths);
         let history = load_history(&paths);
-        let offered: Vec<String> = inspect(&paths, &file.to_string_lossy(), PW).unwrap().manifest.apps.iter().map(|a| a.id.clone()).collect();
+        let inspected = inspect(&paths, &file.to_string_lossy(), PW).unwrap().manifest;
+        let offered: Vec<String> = inspected.apps.iter().map(|a| a.id.clone()).collect();
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         cleanup(&paths, &out);
         assert!(!log.contains(FAKE_SECRET) && log.contains("nextcloud left out: stop failed: .env line 3: [redacted]"), "{log}");
         assert_eq!(history[0].apps, ["jellyfin"], "the history lists only the apps in the file");
         assert_eq!(listed[0].apps, ["jellyfin"]);
         assert_eq!(offered, ["jellyfin"], "a restore does not offer the left-out app");
-        assert!(sums.entries.iter().all(|e| !e.path.starts_with("apps/nextcloud/")));
+        assert!(sums.entries.iter().all(|e| !e.path.starts_with("apps/nextcloud/") && !e.path.starts_with("content/nextcloud/")));
+        assert!(inspected.content.is_empty(), "its files are not offered either: {:?}", inspected.content);
         assert!(sums.entries.iter().any(|e| e.path == "apps/jellyfin/folder/000000"));
         assert_eq!(sums.skipped, ["apps/nextcloud (left out: stop failed: .env line 3: [redacted])"]);
         assert_eq!((history[0].status.as_str(), history[0].skipped, history[0].notes.as_slice()), ("partial", 1, &["apps/nextcloud (left out: stop failed: .env line 3: [redacted])".to_string()][..]));

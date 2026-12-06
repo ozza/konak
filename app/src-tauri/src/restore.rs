@@ -23,9 +23,10 @@
 //!      (or `-2`, `-3`, ... when that name is taken), started with the install's health checks
 //!      unless it was stopped, and added to `state.json`. Only then is the set-aside copy deleted;
 //!      a failure saves the containers' logs, puts the old data back and starts the old app again.
-//!      One app's failure never stops the others. An app whose state comes back without all of its
-//!      user files (its content or a writable library not in the backup or not chosen) runs its
-//!      `after_state_rewind` hook once it is up, before it is reachable; a failed hook is a note.
+//!      One app's failure never stops the others. An app with user files of its own (content, a
+//!      writable library) runs its `after_state_rewind` hook (a rescan; idempotent) whenever its state
+//!      comes back, once it is up and before it is reachable; a failed hook is a note. An app
+//!      restored stopped gets it at its next start (`state.json` `rewind`, `apps::start`).
 //!
 //!    An app must find its chosen user files restored before it starts (some check their folders at
 //!    start). When they come after the app in the file (backups write the apps' data first, so a
@@ -160,9 +161,10 @@ pub struct Summary {
     /// this Konak has apps), `restore_ca_invalid` (not a root as Konak makes it), `restore_ca_failed`
     /// (also: this PC still trusts the current root), `restore_settings_kept`,
     /// `restore_record_not_saved` (the app was restored, but its install record could not be written),
-    /// `restore_after_state_rewind_failed` (the app's state came back without its files and its
-    /// check of them failed; see the log), `restore_after_state_rewind_not_run` (the same for an
-    /// app restored stopped: it cannot run until the app starts).
+    /// `restore_after_state_rewind_failed` (the app's check of its files after its state came back
+    /// failed; see the log), `restore_after_state_rewind_timed_out` (that check ran out of time),
+    /// `restore_after_state_rewind_pending` (the app was restored stopped: the check runs when it
+    /// next starts).
     pub notes: Vec<&'static str>,
 }
 
@@ -1049,14 +1051,12 @@ fn content_roots(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> BTree
         .collect()
 }
 
-/// Whether app `def` comes back without some of its user files: a content folder, or a library it
-/// writes to, not in `req` (not chosen, or not in the backup). Then its `after_state_rewind` runs.
-fn files_left_behind(def: &AppDef, req: &Request) -> bool {
-    def.storage.values().any(|s| match s {
-        catalog::Storage::Content { .. } => !req.content.contains(&def.id),
-        catalog::Storage::Library { library, access: catalog::Access::Rw, .. } => !req.libraries.contains(library),
-        _ => false,
-    })
+/// The `after_state_rewind` hook of an app with user files of its own (a content folder, a library
+/// it writes to): whenever its state comes back, its database may describe files that changed
+/// meanwhile, whatever this restore brought back with it (a rescan is idempotent).
+fn rewind_hook(def: &AppDef) -> Option<&str> {
+    let user_files = def.storage.values().any(|s| matches!(s, catalog::Storage::Content { .. } | catalog::Storage::Library { access: catalog::Access::Rw, .. }));
+    def.after_state_rewind.as_deref().filter(|_| user_files)
 }
 
 /// The chosen apps the restore would refuse, told from the manifest, the app's definition (the
@@ -1197,7 +1197,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = fmt::open(file, &pw).map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, whole: req, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary };
+        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary };
         walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
@@ -1375,8 +1375,6 @@ struct Turn {
     ignored_volumes: Vec<String>,
     /// `bring_up` was called: a failure from here on saves the containers' logs.
     up_tried: bool,
-    /// The app comes back without some of its user files: its `after_state_rewind` runs once it is up.
-    rewind: bool,
 }
 
 enum Current {
@@ -1389,10 +1387,7 @@ enum Current {
 struct Walk<'a> {
     ctx: &'a Ctx<'a>,
     target: &'a dyn Target,
-    /// This pass's part of the request.
     req: &'a Request,
-    /// The whole request: which user files come back in this run, whatever the pass.
-    whole: &'a Request,
     /// This PC's content folders of each chosen app (`content_roots`).
     roots: &'a BTreeMap<String, Result<BTreeMap<String, String>, String>>,
     manifest: &'a Manifest,
@@ -1574,8 +1569,7 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
-        let rewind = files_left_behind(&def, self.whole);
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, rewind }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -1910,9 +1904,9 @@ fn image_versions(cm: &catalog::Manifest, am: &AppManifest) -> ImageVersions {
     out
 }
 
-/// The app's data is all in: render, start, check, run its `after_state_rewind` when its state came
-/// back without its files (before `state.json` lists it, so before it is reachable), and record
-/// it. A note for the summary when that hook failed or could not run.
+/// The app's data is all in: render, start, check, run its `after_state_rewind` (`rewind_hook`;
+/// before `state.json` lists it, so before it is reachable; for an app restored stopped, listed in
+/// `rewind` for its next start), and record it. A note for the summary about that hook.
 fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'static str>, String> {
     let id = t.am.id.clone();
     if let Some((s, sink)) = t.sink.take() {
@@ -1933,11 +1927,13 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
     // backup's definition names too (its record is not on disk yet).
     load_redactor(target, &t.def.secrets);
     target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped).map_err(|e| format!("{}: {e}", if apps::health_failed(&e) { "restore_app_unhealthy" } else { "restore_app_failed" }))?;
-    let note = match t.def.after_state_rewind.as_deref().filter(|_| t.rewind) {
+    let hook = rewind_hook(&t.def);
+    let pending = hook.is_some() && t.am.stopped;
+    let note = match hook {
         None => None,
-        Some(_) if t.am.stopped => {
-            log(ctx.paths, &format!("restore {id}: after_state_rewind not run: the app was restored stopped"));
-            Some("restore_after_state_rewind_not_run")
+        Some(_) if pending => {
+            log(ctx.paths, &format!("restore {id}: restored stopped; its after_state_rewind runs when it next starts"));
+            Some("restore_after_state_rewind_pending")
         }
         Some(hook) => match target.after_state_rewind(&t.def, hook) {
             Ok(out) => {
@@ -1946,13 +1942,17 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
             }
             Err(e) => {
                 log(ctx.paths, &format!("restore {id}: after_state_rewind failed: {e}"));
-                Some("restore_after_state_rewind_failed")
+                Some(if e.starts_with(apps::HOOK_TIMEOUT) { "restore_after_state_rewind_timed_out" } else { "restore_after_state_rewind_failed" })
             }
         },
     };
     let (name, claimed, stopped) = (t.name.clone(), t.am.claimed, t.am.stopped);
     apps::update_state(ctx.paths, |s| {
         s.rerender.retain(|r| *r != id);
+        s.rewind.retain(|r| *r != id);
+        if pending {
+            s.rewind.push(id.clone());
+        }
         match s.apps.iter_mut().find(|a| a.id == id) {
             Some(a) => {
                 a.name = name;
@@ -2024,8 +2024,8 @@ mod tests {
         commit_view: Option<(PathBuf, PathBuf)>,
         /// `bring_up` makes a directory here (a record save that then fails).
         block_record: Option<PathBuf>,
-        /// `after_state_rewind` fails.
-        fail_rewind: bool,
+        /// `after_state_rewind` fails with this text.
+        rewind_error: Option<String>,
     }
 
     struct FakeSink {
@@ -2123,8 +2123,8 @@ mod tests {
         }
         fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
             self.call(format!("rewind {} {hook}", def.id));
-            if self.fail_rewind {
-                return Err("occ: database locked".into());
+            if let Some(e) = &self.rewind_error {
+                return Err(e.clone());
             }
             Ok("scanned".into())
         }
@@ -3482,40 +3482,60 @@ mod tests {
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
     }
 
-    /// An app's state restored without its content (not in the backup, or not chosen) runs the
-    /// app's `after_state_rewind` once it is up and before it is reachable; a failure is a note,
-    /// a stopped app cannot run it (a note too); restored with its content, nothing runs.
+    /// An app with user files of its own runs its `after_state_rewind` whenever its state comes
+    /// back (with or without its files: a rescan is idempotent), once it is up and before it is
+    /// reachable. A failure or a timeout is a note, not a failed restore. An app restored stopped
+    /// is listed in `rewind` for its next start.
     #[test]
     fn restore_state_without_content_runs_after_state_rewind() {
-        let case = |tag: &str, files: &[(&str, &[u8])], content: bool, stopped: bool, fail_rewind: bool| {
+        let case = |tag: &str, files: &[(&str, &[u8])], content: bool, stopped: bool, rewind_error: Option<&str>| {
             let (paths, file) = setup(&format!("rewind-{tag}"), &[]);
             write_backup_with_files(&paths, &file, &[app_with_content("vault-rw", stopped)], files);
             let host = FakeHost::default();
-            let target = FakeTarget { fail_rewind, ..Default::default() };
+            let target = FakeTarget { rewind_error: rewind_error.map(String::from), ..Default::default() };
             let req = Request { content: if content { vec!["vaultwarden".into()] } else { vec![] }, ..request(&file, &["vaultwarden"], false, false) };
             let summary = restore(&paths, &host, &target, &req).unwrap();
-            let in_state = State::load(&paths).apps.iter().any(|a| a.id == "vaultwarden");
+            let state = State::load(&paths);
             let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
             let _ = std::fs::remove_dir_all(&paths.home);
-            assert_eq!((summary.restored.len(), summary.failed.len(), in_state), (1, 0, true), "{tag}: {summary:?}");
+            assert_eq!((summary.restored.len(), summary.failed.len(), state.apps.len()), (1, 0, 1), "{tag}: {summary:?}");
             let calls: Vec<String> = target.calls.borrow().iter().filter(|c| c.starts_with("up ") || c.starts_with("rewind ")).cloned().collect();
-            (calls, summary.notes, log)
+            (calls, summary.notes, state.rewind, log)
         };
         let up = "up vaultwarden vault-rw claimed=true up=true".to_string();
         let rewind = "rewind vaultwarden occ files:scan --all".to_string();
         let doc: &[(&str, &[u8])] = &[("content/vaultwarden/FILES/doc.txt", b"doc")];
-        let (calls, notes, log) = case("none-in-backup", &[], false, false, false);
-        assert_eq!(calls, [up.clone(), rewind.clone()], "after the app is up");
-        assert!(notes.is_empty(), "{notes:?}");
-        assert!(log.contains("after_state_rewind"), "the result is logged: {log}");
-        let (calls, notes, _) = case("not-chosen", doc, false, false, false);
-        assert_eq!((calls, notes), (vec![up.clone(), rewind.clone()], vec![]));
-        let (calls, notes, _) = case("with-content", doc, true, false, false);
-        assert_eq!((calls, notes), (vec![up.clone()], vec![]), "restored with its content: nothing to rescan");
-        let (calls, notes, _) = case("hook-fails", &[], false, false, true);
-        assert_eq!((calls, notes), (vec![up, rewind], vec!["restore_after_state_rewind_failed"]), "a note, not a failed restore");
-        let (calls, notes, _) = case("stopped", &[], false, true, false);
-        assert_eq!((calls, notes), (vec!["up vaultwarden vault-rw claimed=true up=false".to_string()], vec!["restore_after_state_rewind_not_run"]));
+        let (calls, notes, pending, log) = case("none-in-backup", &[], false, false, None);
+        assert_eq!((calls, notes, pending), (vec![up.clone(), rewind.clone()], vec![], vec![]), "after the app is up");
+        assert!(log.contains("after_state_rewind done"), "the result is logged: {log}");
+        for (tag, content) in [("not-chosen", false), ("with-content", true)] {
+            let (calls, notes, _, _) = case(tag, doc, content, false, None);
+            assert_eq!((calls, notes), (vec![up.clone(), rewind.clone()], vec![]), "{tag}");
+        }
+        let (calls, notes, _, _) = case("hook-fails", &[], false, false, Some("occ: database locked"));
+        assert_eq!((calls, notes), (vec![up.clone(), rewind.clone()], vec!["restore_after_state_rewind_failed"]), "a note, not a failed restore");
+        let (_, notes, _, log) = case("hook-times-out", &[], false, false, Some("hook_timeout: the hook of vaultwarden: hook timed out after 1800 seconds"));
+        assert_eq!(notes, ["restore_after_state_rewind_timed_out"]);
+        assert!(log.contains("timed out"), "{log}");
+        let (calls, notes, pending, _) = case("stopped", &[], false, true, None);
+        assert_eq!(calls, ["up vaultwarden vault-rw claimed=true up=false"]);
+        assert_eq!((notes, pending), (vec!["restore_after_state_rewind_pending"], vec!["vaultwarden".to_string()]), "run at its next start");
+    }
+
+    /// An app without user files of its own runs no hook, even with one declared.
+    #[test]
+    fn an_app_without_user_files_runs_no_rewind_hook() {
+        let (paths, file) = setup("rewind-none", &[]);
+        let mut rec = foreign_record();
+        rec.definition.after_state_rewind = Some("true".into());
+        let mut a = app("vaultwarden", "vault-n", false, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        write_own_backup(&paths, &file, &[a]);
+        let target = FakeTarget::default();
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.restored.len(), 1);
+        assert!(!target.calls.borrow().iter().any(|c| c.starts_with("rewind")), "{:?}", target.calls.borrow());
     }
 
     /// An app's content goes into this PC's content folder of that app (its record here, else the
@@ -3556,6 +3576,25 @@ mod tests {
         assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None }));
         assert_eq!(names, ["a (before restore).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("backup", "", "mine", "new"));
+    }
+
+    /// A file of format 1 (Photos and Media named in the manifest as `photos_bytes` / `media_bytes`)
+    /// still brings Photos back.
+    #[test]
+    fn a_format_1_file_brings_photos_back() {
+        let (paths, file) = setup("format-1", &[]);
+        let v1 = br#"{"format":1,"konak_version":"0.1.0","install_id":null,"created_unix":1,"apps":[],"photos_bytes":3,"media_bytes":null,"konak_files":["state.json"]}"#;
+        let out = io::BufWriter::new(std::fs::File::create(&file).unwrap());
+        let mut w = fmt::Writer::with_manifest_json(out, &pw("the backup password"), v1, 1, TEST_LOG_N).unwrap();
+        w.add_bytes("konak/state.json", b"{}", 0o600, 1).unwrap();
+        w.add_reader("photos/2025/a.jpg", 3, &b"jpg"[..], 0o644, 1).unwrap();
+        let (mut f, _) = w.finish(1).unwrap();
+        f.flush().unwrap();
+        let summary = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let photo = std::fs::read(paths.photos.join("2025").join("a.jpg"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.libraries.get("photos").map(|r| r.written), Some(1), "{summary:?}");
+        assert_eq!(photo.unwrap(), b"jpg");
     }
 
     #[test]

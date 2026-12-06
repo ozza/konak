@@ -134,7 +134,17 @@
 {#snippet files(label: string, key: string, list: string[], set: (v: string[]) => void, replaced: string[], setReplaced: (v: string[]) => void)}
   <div class="flex flex-col gap-1">
     <label class="flex items-center gap-2.5 text-sm">
-      <input type="checkbox" checked={list.includes(key)} onchange={(e) => set(e.currentTarget.checked ? [...list, key] : list.filter((k) => k !== key))} class="size-4 accent-accent" />{label}
+      <input
+        type="checkbox"
+        checked={list.includes(key)}
+        onchange={(e) => {
+          const on = e.currentTarget.checked;
+          set(on ? [...list, key] : list.filter((k) => k !== key));
+          // The Replace consent belongs to this choice: unticking it withdraws the consent too.
+          if (!on) setReplaced(replaced.filter((k) => k !== key));
+        }}
+        class="size-4 accent-accent"
+      />{label}
     </label>
     {#if list.includes(key)}
       <label class="ml-7 flex items-start gap-2.5 text-xs">

@@ -82,6 +82,9 @@ pub struct State {
     /// Apps whose containers must be re-rendered by the install script at the next start (the
     /// migrated Jellyfin still listens on its old port 8096).
     pub rerender: Vec<String>,
+    /// Apps whose state went back in time while they were stopped (a restore or an update's
+    /// rollback): their `after_state_rewind` hook runs at their next start (`apps::start`).
+    pub rewind: Vec<String>,
     /// The web ports the claimed apps' settings were last rendered for (`apps::rerender_for_ports`).
     /// State files from before the port fallback were rendered for 80/443.
     pub rendered_ports: WebPorts,

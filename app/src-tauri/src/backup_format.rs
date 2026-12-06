@@ -316,7 +316,12 @@ impl<R: Read> Read for Exact<R> {
 impl<W: Write> Writer<W> {
     /// Writes the magic line and the age header to `out`, then `manifest` as the first entry.
     /// `log_n` is the scrypt work factor (`SCRYPT_LOG_N`; tests use less).
-    pub fn new(mut out: W, password: &SecretString, manifest: &Manifest, log_n: u8) -> io::Result<Self> {
+    pub fn new(out: W, password: &SecretString, manifest: &Manifest, log_n: u8) -> io::Result<Self> {
+        Self::with_manifest_json(out, password, &serde_json::to_vec_pretty(manifest)?, manifest.created_unix, log_n)
+    }
+
+    /// `new` with the manifest entry as given: tests write files of an earlier format with it.
+    pub(crate) fn with_manifest_json(mut out: W, password: &SecretString, body: &[u8], mtime: u64, log_n: u8) -> io::Result<Self> {
         out.write_all(MAGIC)?;
         let mut recipient = age::scrypt::Recipient::new(password.clone());
         recipient.set_work_factor(log_n);
@@ -324,8 +329,7 @@ impl<W: Write> Writer<W> {
         let age = enc.wrap_output(out)?;
         let zstd = zstd::Encoder::new(age, ZSTD_LEVEL)?;
         let mut w = Writer { tar: tar::Builder::new(Counting { inner: zstd, count: 0 }), sums: vec![], skipped: vec![] };
-        let body = serde_json::to_vec_pretty(manifest)?;
-        w.append(MANIFEST, body.len() as u64, body.as_slice(), 0o600, manifest.created_unix)?;
+        w.append(MANIFEST, body.len() as u64, body, 0o600, mtime)?;
         Ok(w)
     }
 
@@ -837,6 +841,16 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(r.code, "backup_damaged", "{}", r.detail);
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "no scrypt run at 2^{}", MAX_LOG_N + 1);
+    }
+
+    /// A format-1 manifest (Photos and Media as `photos_bytes` / `media_bytes`) reads as libraries.
+    #[test]
+    fn a_format_1_manifest_lists_its_folders_as_libraries() {
+        let v1 = r#"{"format":1,"konak_version":"0.1.0","install_id":null,"created_unix":7,"apps":[],"photos_bytes":5,"media_bytes":null,"konak_files":["state.json"]}"#;
+        let m: Manifest = serde_json::from_str(v1).unwrap();
+        assert_eq!((m.format, m.libraries, m.content), (1, BTreeMap::from([("photos".to_string(), 5)]), BTreeMap::new()));
+        let both: Manifest = serde_json::from_str(&v1.replace(r#""media_bytes":null"#, r#""media_bytes":9"#)).unwrap();
+        assert_eq!(both.libraries, BTreeMap::from([("media".to_string(), 9), ("photos".to_string(), 5)]));
     }
 
     #[test]

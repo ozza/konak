@@ -92,8 +92,14 @@ remove_containers() {
 case "$cmd" in
   probe)
     shift 2
+    # A folder that cannot be listed fails the probe: it is never taken for an empty one.
     held=0
-    if [ -L "$dir" ] || { [ -e "$dir" ] && ! { [ -d "$dir" ] && [ -z "$(ls -A -- "$dir")" ]; }; }; then held=1; fi
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+      held=1
+    elif [ -d "$dir" ]; then
+      entries=$(ls -A -- "$dir") || { echo "cannot read $dir" >&2; exit 1; }
+      [ -z "$entries" ] || held=1
+    fi
     echo "folder $held"
     echo "aside $([ -e "$aside" ] || [ -e "$vaside" ] && echo 1 || echo 0)"
     echo "volumes $(project_volumes | grep -c . || true)"

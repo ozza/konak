@@ -35,7 +35,8 @@
   // Per unticked library, the apps in the backup that write their own files there (those usually
   // cannot be had again; a read-only library such as films can).
   let leftOut = $derived(LIBRARIES.filter((l) => !b.include.libraries.includes(l)).map((l) => [l, folderWriters(l, inBackup, catalog)] as const).filter(([, w]) => w.length));
-  let withContent = $derived(contentApps(apps.map((a) => a.id), catalog));
+  // Only apps in the backup: an app's files go in with the app.
+  let withContent = $derived(contentApps(inBackup, catalog));
   // What each user-file choice would add now; measured once per visit (large folders take a moment).
   let sizes = $state<UserFileSizes | null>(null);
   $effect(() => {
