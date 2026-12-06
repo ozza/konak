@@ -240,6 +240,11 @@ fn validate_storage(m: &Manifest) -> Result<(), String> {
             Storage::State { path } | Storage::Cache { path, .. } if !path_ok(path) => {
                 return Err(format!("storage {var}: path must be relative, of A-Z a-z 0-9 . _ - and /, without . or .. steps"));
             }
+            // One folder at the top of the app folder: a restore checks only the top of what it
+            // extracts, and a backup may hold a link below the top (entry-rule.sh), so a nested
+            // state path `a/b` could arrive as a link `a/b -> ..` and bind the whole app folder,
+            // with its .env and compose.yml, into a container.
+            Storage::State { path } if path.contains('/') => return Err(format!("storage {var}: a state path is one folder name, without /")),
             Storage::Library { library, .. } if !LIBRARIES.contains(&library.as_str()) => return Err(format!("storage {var}: unknown library {library}")),
             Storage::Content { mode, .. } | Storage::Library { mode, .. } if !mode_ok(mode) => {
                 return Err(format!("storage {var}: mode {mode} must be octal 0700-0777"));
@@ -1464,6 +1469,22 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         }
     }
 
+    /// A state path is one folder at the top of the app folder; a cache path may be nested.
+    #[test]
+    fn state_paths_are_one_folder() {
+        let json = |storage: &str| format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+        let nested = parse("demo", &json(r#"{"DATA":{"role":"state","path":"a/b"}}"#), MIN).unwrap_err();
+        assert!(nested.contains("a state path is one folder name"), "{nested}");
+        assert!(parse("demo", &json(r#"{"DATA":{"role":"state","path":"data"},"THUMBS":{"role":"cache","path":"thumbs/x"}}"#), MIN).is_ok());
+        for m in all() {
+            for s in m.storage.values() {
+                if let Storage::State { path } = s {
+                    assert!(!path.contains('/'), "{}: {path}", m.id);
+                }
+            }
+        }
+    }
+
     /// Only exactly `${VAR}`: a sub-folder of a container-writable folder could be swapped for a
     /// symlink the host follows at the next start.
     #[test]
@@ -1714,11 +1735,13 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn nested_storage_paths_rejected() {
         let two = |role: &str, a: &str, b: &str| format!(r#"{{"DATA":{{"role":"state","path":"data"}},"A":{{"role":"{role}","path":"{a}"}},"B":{{"role":"{role}","path":"{b}"}}}}"#);
         for role in ["state", "cache"] {
-            for (a, b) in [("x", "x/y"), ("x/y", "x"), ("x", "x"), ("x/y", "x/y/z/w")] {
+            // A nested state path is refused before nesting is looked at (`state_paths_are_one_folder`).
+            let nested = |p: &str| role == "state" && p.contains('/');
+            for (a, b) in [("x", "x/y"), ("x/y", "x"), ("x", "x"), ("x/y", "x/y/z/w")].into_iter().filter(|(a, b)| !nested(a) && !nested(b)) {
                 let e = validate(&with_storage(&two(role, a, b), "", MIN)).unwrap_err();
                 assert!(e.contains("nest"), "{role} {a} {b}: {e}");
             }
-            for (a, b) in [("x", "xy"), ("x/y", "x/z"), ("xy", "x")] {
+            for (a, b) in [("x", "xy"), ("x/y", "x/z"), ("xy", "x")].into_iter().filter(|(a, b)| !nested(a) && !nested(b)) {
                 assert_eq!(validate(&with_storage(&two(role, a, b), "", MIN)), Ok(()), "{role} {a} {b}");
             }
         }
@@ -1726,7 +1749,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let both = r#"{"DATA":{"role":"state","path":"data"},"C":{"role":"cache","path":"data"}}"#;
         assert_eq!(validate(&with_storage(both, "", MIN)), Ok(()));
         let under_data = r#"{"DATA":{"role":"state","path":"data"},"DB":{"role":"state","path":"data/db"}}"#;
-        assert!(validate(&with_storage(under_data, "", MIN)).unwrap_err().contains("nest"));
+        assert!(validate(&with_storage(under_data, "", MIN)).is_err(), "refused (a nested state path is one folder too few)");
     }
 
     #[test]
