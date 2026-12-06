@@ -79,13 +79,19 @@ fi
 [ -d "$dir" ] || { echo "the app folder $dir does not exist (storage.sh app-create makes it)" >&2; exit 3; }
 # State and cache folders, owned by root; the app's containers set their own owners inside.
 for d in "${made[@]}"; do mkdir -p -- "$d"; done
-# Seed files: an empty temp file in the same folder (a hard link cannot cross filesystems) is
-# hard-linked to the name, which fails when anything, a link included, has that name: an existing
-# file is never touched and a link planted there is never followed.
+# Seed files, only where nothing (a link included) has the name. The empty temp file is made and
+# given its mode in the app's cache root, which no container sees (so nothing can swap it for a link
+# before chmod) and which shares the cache folders' filesystem, then hard-linked to the name: `ln`
+# without -f fails when the name exists, so an existing file is never touched and a link planted
+# there is never followed. Any other failure stops the install.
 for f in "${seeded[@]}"; do
-  t=$(mktemp -p "${f%/*}")
+  if [ -e "$f" ] || [ -L "$f" ]; then continue; fi
+  t=$(mktemp -p "$cache")
   chmod 644 "$t"
-  ln -T -- "$t" "$f" 2>/dev/null || true
+  if ! err=$(ln -T -- "$t" "$f" 2>&1); then
+    rm -f -- "$t"
+    [ -e "$f" ] || [ -L "$f" ] || { echo "could not make the seed file $f: $err" >&2; exit 1; }
+  fi
   rm -f -- "$t"
 done
 cd "$dir"

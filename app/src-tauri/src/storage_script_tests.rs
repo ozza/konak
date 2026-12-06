@@ -642,11 +642,22 @@ fn install_seeds_cache_files_only_when_missing() {
     let (apps, cache) = (base.join("apps"), base.join("cache"));
     std::fs::create_dir_all(apps.join("immich")).unwrap();
     std::fs::create_dir_all(cache.join("immich")).unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache)), no_time_zone(&base)];
-    let render = |storage: &str| {
+    // A fake ln (in no_time_zone's shim folder, first on PATH) logs the temp file it links from and
+    // fails with FAKE_LN_FAIL set; otherwise it hands over to the real one.
+    let tz = no_time_zone(&base);
+    let ln_log = base.join("ln.log");
+    let fake_ln = r#"#!/bin/bash
+echo "${@: -2:1}" >> "$FAKE_LN_LOG"
+[ -z "${FAKE_LN_FAIL:-}" ] || { echo 'ln: Operation not permitted' >&2; exit 1; }
+exec /usr/bin/ln "$@"
+"#;
+    std::fs::write(base.join("tz-shim").join("ln"), fake_ln).unwrap();
+    let env = vec![("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache)), tz, ("FAKE_LN_LOG", slash(&ln_log))];
+    let render_with = |storage: &str, env: &[(&str, String)]| {
         let args = ["immich", "17102", "/", &b64("services: {}"), "-", "-", &b64(storage), "-", "render"];
-        run(&bash, &base, install_sh, &args, &env, &[])
+        run(&bash, &base, install_sh, &args, env, &[])
     };
+    let render = |storage: &str| render_with(storage, &env);
     let seeded = "THUMBS\t/var/lib/konak/cache/immich/thumbs\t.immich other\nDB\t/var/lib/konak/apps/immich/postgres\n";
     let (thumbs, marker) = (cache.join("immich").join("thumbs"), cache.join("immich").join("thumbs").join(".immich"));
     let first = render(seeded);
@@ -671,6 +682,15 @@ fn install_seeds_cache_files_only_when_missing() {
         refused.push((line, render(line)));
     }
     let stray = cache.join("immich").join("c").exists() || cache.join("immich").join("x").exists();
+    let temps = std::fs::read_to_string(&ln_log).unwrap_or_default();
+    let cache_root = slash(&cache.join("immich"));
+    // An ln failure other than "the name exists" stops the install.
+    std::fs::remove_file(&marker).unwrap();
+    let mut failing = env.clone();
+    failing.push(("FAKE_LN_FAIL", "1".into()));
+    let failed = render_with(seeded, &failing);
+    let marker_after_failure = marker.exists();
+    let root_left: Vec<String> = std::fs::read_dir(cache.join("immich")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(first.0, 0, "{}", first.1);
     assert_eq!(made, (Some(vec![]), true), "empty seed files are made");
@@ -682,6 +702,16 @@ fn install_seeds_cache_files_only_when_missing() {
         assert_eq!(code, 2, "{line}: {text}");
     }
     assert!(!stray, "nothing made for a refused line");
+    // Three seeds made (two, then one again), each from a temp file in the cache root, which no
+    // container sees, never in the seed's own folder.
+    assert_eq!(temps.lines().count(), 3, "{temps}");
+    for t in temps.lines() {
+        assert_eq!(t.rsplit_once('/').map(|(dir, _)| dir.to_lowercase()), Some(cache_root.to_lowercase()), "{t}");
+    }
+    assert_eq!(failed.0, 1, "{}", failed.1);
+    assert!(failed.1.contains("could not make the seed file") && failed.1.contains("Operation not permitted"), "{}", failed.1);
+    assert!(!marker_after_failure);
+    assert_eq!(root_left, ["thumbs"], "no temp file is left in the cache root, also after a failure");
 }
 
 /// app-install.sh writes the distro's time zone into `.env` as KONAK_TZ (composes read
