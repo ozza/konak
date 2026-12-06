@@ -768,16 +768,18 @@ impl Manifest {
         out
     }
 
-    /// The app-folder entries its containers bind-mount (`./forgejo:/data`, `DB_DATA_LOCATION:
-    /// ./postgres`): the first path component of every `./...` bind source in compose.yml and of
-    /// every `./...` env value.
-    pub fn bind_sources(&self) -> Vec<String> {
-        let from_compose = self.compose.lines().filter_map(|l| {
-            let l = l.trim();
-            l.strip_prefix("- ./").or_else(|| l.strip_prefix("source: ./")).map(|r| r.split([':', '/']).next().unwrap_or_default())
-        });
-        let from_env = self.env.values().filter_map(|v| v.strip_prefix("./").map(|r| r.split('/').next().unwrap_or_default()));
-        let mut out: Vec<String> = from_compose.chain(from_env).filter(|s| !s.is_empty()).map(String::from).collect();
+    /// The folders at the top of the app's state folder (its subvolume) that its storage uses: the
+    /// first path segment of every `state` entry. With `.env` and `compose.yml` they are all a
+    /// backup of the app's state holds at the top, so they are what a restore's extract accepts.
+    pub fn state_dirs(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .storage
+            .values()
+            .filter_map(|s| match s {
+                Storage::State { path } => path.split('/').next().filter(|p| !p.is_empty()).map(String::from),
+                _ => None,
+            })
+            .collect();
         out.sort();
         out.dedup();
         out
@@ -1757,7 +1759,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for m in every_definition() {
             assert_eq!(check_contract(m), Ok(()), "{} {}", m.id, m.revision);
             assert!(m.runs_as.is_some(), "{} declares runs_as", m.id);
-            assert!(m.named_volumes().is_empty() && m.bind_sources().is_empty(), "{}", m.id);
+            assert!(m.named_volumes().is_empty(), "{}", m.id);
         }
     }
 

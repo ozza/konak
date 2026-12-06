@@ -7,9 +7,10 @@
 #                                    <id>.before-restore and every volume's content, but the kept
 #                                    ones' (the backup has no data for them), to
 #                                    <id>.before-restore-volumes/<vol>
-#   extract id [bind sources]        stdin: GNU tar of the app folder (members <id>/...), unpacked in
+#   extract id [state folders]       stdin: GNU tar of the app folder (members <id>/...), unpacked in
 #                                    a staging folder, checked (files and folders only; at the top
-#                                    only .env and the catalog's bind sources, which must be folders)
+#                                    only .env and the folders the definition's state entries use,
+#                                    which must be folders)
 #                                    and its content moved into the app's empty subvolume, which
 #                                    storage.sh app-create made before. The archive's compose.yml is dropped:
 #                                    app-install.sh renders it from the restore definition (the
@@ -135,7 +136,7 @@ case "$cmd" in
     ;;
   extract)
     shift 2
-    for b in "$@"; do [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad bind source: $b" >&2; exit 2; }; done
+    for b in "$@"; do [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad state folder: $b" >&2; exit 2; }; done
     hold_lock
     # The app's subvolume (storage.sh app-create), empty: never a plain folder made here, and never
     # a folder that holds anything.
@@ -153,7 +154,7 @@ case "$cmd" in
       echo "the archive does not hold just the folder $id/" >&2
       exit 4
     fi
-    # Files and folders only. A symlink would turn a catalog bind mount (./forgejo:/data) into a
+    # Files and folders only. A symlink would turn a state bind mount (${FORGEJO_DATA}:/data) into a
     # mount of anything in the distro, /mnt/c included, or send app-install.sh's root writes to its
     # target; device nodes, fifos and sockets have no place in an app folder either.
     bad=$(find "$staging/$id" \( -type l -o ! \( -type f -o -type d \) \) -print -quit </dev/null)

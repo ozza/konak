@@ -343,8 +343,9 @@ pub trait Target {
     fn roll_back(&self, id: &str, had_old: bool) -> Result<(), String>;
     /// Deletes the set-aside data.
     fn commit(&self, id: &str) -> Result<(), String>;
-    /// `binds`: the app definition's bind sources, which must come back as real folders.
-    fn folder(&self, id: &str, binds: &[String]) -> Result<Box<dyn Sink>, String>;
+    /// `dirs`: the folders the app definition's state uses at the top of its folder
+    /// (`Manifest::state_dirs`), the only ones besides `.env` the archive may hold there, as folders.
+    fn folder(&self, id: &str, dirs: &[String]) -> Result<Box<dyn Sink>, String>;
     fn volume(&self, id: &str, v: &VolumeManifest) -> Result<Box<dyn Sink>, String>;
     /// Renders the app from `def` for the active ports; with `up`, starts it and runs the health checks.
     fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool) -> Result<(), String>;
@@ -429,16 +430,16 @@ impl Target for DistroTarget<'_> {
     fn commit(&self, id: &str) -> Result<(), String> {
         self.script(&["commit", id]).map(|_| ())
     }
-    fn folder(&self, id: &str, binds: &[String]) -> Result<Box<dyn Sink>, String> {
+    fn folder(&self, id: &str, dirs: &[String]) -> Result<Box<dyn Sink>, String> {
         // The folder is extracted into the app's subvolume, made first (a no-op when it exists; the
         // extract refuses one that holds anything).
         let out = shell::distro_script(&self.0.distro, crate::installer::STORAGE_SH, &["app-create", id]);
         if !out.ok {
             return Err(crate::redact::Redactor::load(self.0).apply(&format!("app storage for {id} could not be made: {}", shell::tail(&out.text, 4))));
         }
-        // The definition's bind sources must come back as real folders (or not at all).
+        // The definition's state folders must come back as real folders (or not at all).
         let mut args = vec!["extract", id];
-        args.extend(binds.iter().map(String::as_str));
+        args.extend(dirs.iter().map(String::as_str));
         self.sink(id, &args)
     }
     fn volume(&self, id: &str, v: &VolumeManifest) -> Result<Box<dyn Sink>, String> {
@@ -1652,7 +1653,7 @@ impl Walk<'_> {
                 Stage::Folder => {
                     // Before the app's mounts and start, which make mount points inside its folders.
                     t.files_missing = files_missing(self.ctx.paths, &t.def, &t.record, self.summary);
-                    self.target.folder(&id, &t.def.bind_sources())?
+                    self.target.folder(&id, &t.def.state_dirs())?
                 }
                 Stage::Volume(_) if !t.folder_done => return Err("backup_damaged: a volume before the folder".into()),
                 Stage::Volume(v) if t.volumes_done.contains(v) => return Err("backup_damaged: volume chunks out of order".into()),
@@ -2077,6 +2078,8 @@ mod tests {
         block_record: Option<PathBuf>,
         /// `after_state_rewind` fails with this text.
         rewind_error: Option<String>,
+        /// `(id, dirs)` of each `folder` call: what the extract is told the state folders are.
+        folder_dirs: RefCell<Vec<(String, Vec<String>)>>,
     }
 
     struct FakeSink {
@@ -2141,8 +2144,9 @@ mod tests {
             }
             Ok(())
         }
-        fn folder(&self, id: &str, _binds: &[String]) -> Result<Box<dyn Sink>, String> {
+        fn folder(&self, id: &str, dirs: &[String]) -> Result<Box<dyn Sink>, String> {
             self.call(format!("folder {id}"));
+            self.folder_dirs.borrow_mut().push((id.to_string(), dirs.to_vec()));
             Ok(self.sink(format!("{id}/folder")))
         }
         fn volume(&self, id: &str, v: &VolumeManifest) -> Result<Box<dyn Sink>, String> {
@@ -2682,6 +2686,23 @@ mod tests {
         let cat = catalog::get("vaultwarden").unwrap();
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose.clone())]);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))));
+    }
+
+    /// The extract of every catalog app is given the folders its state uses (`state_dirs`): what
+    /// `FOLDER_SH` puts at the top of its backup besides `.env` and `compose.yml`.
+    #[test]
+    fn the_extract_is_given_the_state_folders_of_the_definition() {
+        for m in catalog::all() {
+            let (paths, file) = setup(&format!("state-dirs-{}", m.id), &[]);
+            write_own_backup(&paths, &file, &[app(&m.id, &format!("{}-sd", m.id), false, &[])]);
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &request(&file, &[m.id.as_str()], false, false)).unwrap();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(summary.restored.len(), 1, "{}: {summary:?}", m.id);
+            let dirs = m.state_dirs();
+            assert!(!dirs.is_empty(), "{}", m.id);
+            assert_eq!(*target.folder_dirs.borrow(), [(m.id.clone(), dirs)]);
+        }
     }
 
     #[test]

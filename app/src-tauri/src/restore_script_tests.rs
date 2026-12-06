@@ -433,11 +433,69 @@ fn extract_keeps_files_and_folders_and_refuses_the_rest() {
         assert!(text.contains("is not the empty app folder storage.sh app-create makes"), "{tag}: {text}");
         assert_eq!(after, prepare.map(|f| vec![f.to_string()]).unwrap_or_default(), "{tag}");
     }
-    // Bind source names are checked like volume names.
+    // State folder names are checked like volume names.
     let base = temp("extract-badbind");
     let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "../x"], &restore_env(&base), &[]);
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(code, 2, "{text}");
+}
+
+/// A backup of a real catalog app's folder, made the way a backup reads it (`FOLDER_SH` over the
+/// layout app-install.sh leaves: `.env`, `compose.yml` and the state folders), is extracted with the
+/// arguments Konak passes (`Manifest::state_dirs`). Without them it is refused: the extract is told
+/// the folders its top may hold.
+#[test]
+fn extract_takes_the_backup_of_every_catalog_apps_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    for m in catalog::all() {
+        let id = m.id.as_str();
+        let base = temp(&format!("extract-layout-{id}"));
+        // The app's folder as an install leaves it, in its own root.
+        let src = base.join("src");
+        let app = src.join("apps").join(id);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(".env"), "A=1\n").unwrap();
+        std::fs::write(app.join("compose.yml"), "services: {}\n").unwrap();
+        let mut files = vec![];
+        for s in m.storage.values() {
+            if let catalog::Storage::State { path } = s {
+                std::fs::create_dir_all(app.join(path)).unwrap();
+                std::fs::write(app.join(path).join("kept"), path.as_bytes()).unwrap();
+                files.push(path.clone());
+            }
+        }
+        let script = base.join("folder.sh");
+        std::fs::write(&script, crate::backup::FOLDER_SH.replace("\r\n", "\n")).unwrap();
+        let out = Command::new(&bash).arg(slash(&script)).arg(id).env("KONAK_ROOT", slash(&src)).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{id}: {}", String::from_utf8_lossy(&out.stderr));
+        let tar = out.stdout;
+        let dirs = m.state_dirs();
+        let args: Vec<&str> = ["extract", id].into_iter().chain(dirs.iter().map(String::as_str)).collect();
+        let dest = base.join("root").join("apps").join(id);
+        // The app's empty subvolume, made by storage.sh app-create before the extract.
+        std::fs::create_dir_all(&dest).unwrap();
+        let (code, text) = run(&bash, &base, RESTORE_SH, &args, &restore_env(&base), &tar);
+        let top = names(&dest);
+        let kept: Vec<Option<Vec<u8>>> = files.iter().map(|p| std::fs::read(dest.join(p).join("kept")).ok()).collect();
+        // Told no state folders (the old rule's arguments for these definitions), the same file is refused.
+        let refused_base = base.join("refused");
+        std::fs::create_dir_all(refused_base.join("root").join("apps").join(id)).unwrap();
+        let (refused_code, refused_text) = run(&bash, &refused_base, RESTORE_SH, &["extract", id], &restore_env(&refused_base), &tar);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(code, 0, "{id}: {text}");
+        let mut want: Vec<String> = dirs.clone();
+        want.push(".env".into());
+        want.sort();
+        assert_eq!(top, want, "{id}: compose.yml is dropped, the state folders and .env are placed");
+        for (p, k) in files.iter().zip(kept) {
+            assert_eq!(k.as_deref(), Some(p.as_bytes()), "{id}: {p}");
+        }
+        assert_eq!(refused_code, 4, "{id}: {refused_text}");
+        assert!(refused_text.contains("which is not part of a Konak app folder"), "{id}: {refused_text}");
+    }
 }
 
 #[test]
