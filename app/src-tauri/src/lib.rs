@@ -658,9 +658,8 @@ impl confirm::Host for PipeHost<'_> {
         State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
     }
 
-    fn disk_bytes(&self, id: &str) -> Option<u64> {
-        let p = &self.k.paths;
-        updates::distro_sizes(p, diag::distro(p).running, &[id]).ok().and_then(|m| updates::disk_need(&m, id))
+    fn disk_bytes(&self, _id: &str) -> Option<u64> {
+        Some(update::IMAGE_ALLOWANCE)
     }
 
     fn busy(&self, id: &str) -> bool {
@@ -1018,14 +1017,12 @@ fn held_reason(op: Option<&str>) -> &'static str {
 
 // ---- Updates -----------------------------------------------------------------------------------
 
-/// Every installed app's update state, with the estimate of its whole chain. Never starts the
-/// distro: while it is stopped the disk estimates are null.
+/// Every installed app's update state, with the estimate of its whole chain.
 #[tauri::command]
 async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, String> {
     let sup = app.state::<Konak>().sup.clone();
     blocking(app, move |p| {
-        let running = diag::distro(p).running;
-        updates::pending_apps(p, &|ids| updates::distro_sizes(p, running, ids), &|id| sup.route_paused(id))
+        updates::pending_apps(p, &|id| sup.route_paused(id))
     })
     .await
 }
@@ -1672,7 +1669,7 @@ mod tests {
     /// list then.
     #[test]
     fn every_backend_code_has_a_text() {
-        const PENDING: &[&str] = &["update_after_state_rewind_failed"];
+        const PENDING: &[&str] = &[];
         let sources = [
             include_str!("backup.rs"),
             include_str!("backup_format.rs"),

@@ -8,7 +8,7 @@
   import UpdateDialog from "./UpdateDialog.svelte";
 
   // The app page's update section: an offered update, the notices for apps Konak cannot update,
-  // a running update's steps and how it ended, Undo while the copy is kept, and the notice for an
+  // a running update's steps and how it ended, Undo while the snapshot is kept, and the notice for an
   // app an unfinished update or Undo left offline (from `pending_updates`, so it survives a reload).
   // Says nothing for an app that is up to date with nothing to undo.
   let {
@@ -46,7 +46,7 @@
   let undoable = $derived(canUndo(last, now));
   let skipped = $derived(!!steps && info?.skipped_revision === steps[steps.length - 1].to);
   // While its own update or Undo runs, the app is offline on purpose; the notice is for what is left after.
-  let offline = $derived(info?.offline && run?.state !== "running" && busy !== "update" && busy !== "undo" ? (info.offline_cause ?? "no_copy") : null);
+  let offline = $derived(info?.offline && run?.state !== "running" && busy !== "update" && busy !== "undo" ? (info.offline_cause ?? "no_snapshot") : null);
   let shown = $derived(!!offline || !!run || pending.kind !== "up_to_date" || undoable);
   let confirming = $state<PendingApp | null>(null);
   let undoing = $state(false);

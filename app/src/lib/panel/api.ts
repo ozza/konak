@@ -209,7 +209,14 @@ export function errorText(error: unknown): ErrorText {
   // A code with the folder it is about: `storage_folder_missing: C:\...`.
   const m = /^(storage_folder_missing): (.+)$/s.exec(e);
   if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
-  // Any other code with what it is about after it (`update_copy_not_files: <entry>`): the text,
+  // An update's failure that also says the state rewind's hook failed (`<reason>; update_after_state_rewind_failed`):
+  // the reason as usual, then the note's text.
+  const n = /^(.*); (update_after_state_rewind_failed)$/s.exec(e);
+  if (n) {
+    const base = errorText(n[1]);
+    return { message: [base.message, t(`errors.${n[2]}`)].filter(Boolean).join(" "), details: base.details ?? (base.message ? null : n[1]) };
+  }
+  // Any other code with what it is about after it (`storage_folder_missing: <folder>`): the text,
   // and the rest for the details.
   const c = /^([a-z][a-z0-9_]*): (.+)$/s.exec(e);
   if (c && has(`errors.${c[1]}`)) return { message: t(`errors.${c[1]}`), details: c[2] };
@@ -238,7 +245,7 @@ export type Pending =
   | { kind: "unknown_version"; steps: UpdateStep[] }
   | { kind: "record_newer" }
   | { kind: "not_in_catalog" };
-/** The last update, kept for Undo until its copy expires. */
+/** The last update, kept for Undo until its snapshot expires. */
 export type LastUpdate = { from: number | null; to: number; unix: number };
 export type PendingApp = {
   id: string;
@@ -249,8 +256,8 @@ export type PendingApp = {
   estimate: { downtime_s: number | null; disk_bytes: number | null };
   /** The route is closed after an update or Undo that did not finish; Konak tries again at its next start. */
   offline: boolean;
-  /** update / undo: the copy is kept; no_copy: none was made. Null when only the route is known paused. */
-  offline_cause: "update" | "undo" | "no_copy" | null;
+  /** update / undo: the app's snapshot is kept; no_snapshot: none was taken. Null when only the route is known paused. */
+  offline_cause: "update" | "undo" | "no_snapshot" | null;
 };
 /** `step` is the engine's (`check`, `pull`, `render:<rev>`, `rollback`, ...); `state` says when it ends. */
 export type UpdateProgress = { id: string; step: string; state: "running" | "done" | "failed"; error: string | null };
@@ -283,7 +290,7 @@ export function releaseNotes(id: string, rev: number): string | null {
 /** The rows an update shows while it runs, from the chain it takes; Undo checks, then restores. */
 export function runRows(op: "update" | "undo", steps: UpdateStep[] | null): string[] {
   if (op === "undo") return ["check", "undo"];
-  return ["check", "preflight", "pull", "stop", "copy", ...(steps ?? []).map((s) => `render:${s.to}`), "commit"];
+  return ["check", "preflight", "pull", "stop", "snapshot", ...(steps ?? []).map((s) => `render:${s.to}`), "commit"];
 }
 
 /** A run after one `update-progress` event. A step the rows do not name is put after the current one.

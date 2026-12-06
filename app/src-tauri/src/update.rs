@@ -41,7 +41,7 @@ const DAY: u64 = 24 * 60 * 60;
 
 /// The new images are not measured before the pull: until it is done, this much room is kept for
 /// them in the distro. The check after the pull sees the real free space instead.
-const IMAGE_ALLOWANCE: u64 = 2 << 30;
+pub const IMAGE_ALLOWANCE: u64 = 2 << 30;
 
 /// What the distro keeps free beyond the images: the new revision writes into the app's state
 /// while the snapshot holds the old blocks.
@@ -606,7 +606,7 @@ pub enum Offline {
     /// An Undo that did not finish: its snapshot is kept.
     Undo,
     /// The old app did not start again before any snapshot was taken (or the record is unreadable).
-    NoCopy,
+    NoSnapshot,
 }
 
 /// The app an unfinished update or Undo left with its route closed, and why. A record at its commit
@@ -614,13 +614,13 @@ pub enum Offline {
 pub fn inflight_offline(paths: &Paths) -> Option<(String, Offline)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
-        return inflight_app(paths).map(|id| (id, Offline::NoCopy));
+        return inflight_app(paths).map(|id| (id, Offline::NoSnapshot));
     };
     let cause = match (m.phase.as_str(), &m.snapshot) {
         ("commit", _) => return None,
         ("undoing" | "undone", _) => Offline::Undo,
         (_, Some(_)) => Offline::Update,
-        (_, None) => Offline::NoCopy,
+        (_, None) => Offline::NoSnapshot,
     };
     Some((m.id, cause))
 }
@@ -1261,7 +1261,7 @@ mod tests {
         let f = r.unwrap_err();
         assert_eq!(f.step, "restart_old");
         assert!(f.reason.starts_with("snapshot failed") && f.reason.contains("starting the old app failed"), "{f:?}");
-        assert_eq!(offline, Some(("jellyfin".into(), Offline::NoCopy)));
+        assert_eq!(offline, Some(("jellyfin".into(), Offline::NoSnapshot)));
         assert_eq!(t.calls(), s(&["pull 2", "pause jellyfin", "stop", "snapshot jellyfin update-T", "start_old"]));
         assert!(inflight, "the next start tries again");
     }
@@ -1399,7 +1399,7 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&paths.home);
         let off = |c| Some((ID.to_string(), c));
-        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoCopy), off(Offline::Undo), off(Offline::Undo)]);
+        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoSnapshot), off(Offline::Undo), off(Offline::Undo)]);
     }
 
     /// At start, a commit whose record cannot be saved keeps its operation record (the next start

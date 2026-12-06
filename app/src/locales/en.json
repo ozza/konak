@@ -127,19 +127,16 @@
     "update_running": "An app update is already running.",
     "update_app_stopped": "This app is stopped. Start it first: an update starts it to check that it works.",
     "update_breaking_not_accepted": "This update has steps that need your agreement. Tick each one, then try again.",
-    "update_no_copy_key": "Konak cannot read the key that protects its update copies, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why. If an app is offline because of this, remove that app (its data is kept) and restore it from a backup.",
-    "update_no_install_key": "Konak cannot read its install key, which proves that an update copy is its own, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "update_no_path": "There is no update path from the version this app runs. It keeps running as it is.",
     "update_no_record": "Konak does not know yet how this app was set up, so it cannot update it. Restart Konak, then try again.",
-    "update_copy_not_files": "This app cannot be updated: its data holds a link that leads outside the app's folder, or a special file, which a copy cannot keep, so the update could not be undone if it failed. The app keeps running as it is.",
-    "update_no_space": "There is not enough free disk space for this update. Konak needs room for a copy of the app. Free up space, then try again.",
+    "update_no_space": "There is not enough free disk space for this update. Konak needs room to download the new version. Free up space, then try again.",
+    "update_after_state_rewind_failed": "The app's settings and databases were put back, but the app's own check after that did not pass. Restart the app; if it still does not work, remove it (its data is kept) and restore it from a backup.",
     "update_not_in_catalog": "This app is no longer in Konak's catalog, so there is no update for it.",
     "update_not_installed": "This app is not installed.",
     "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
     "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app (its data is kept) and restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "update_up_to_date": "This app is already up to date.",
-    "undo_unavailable": "This update can no longer be undone: its copy has expired or is missing, or the earlier version is no longer on this PC.",
-    "undo_no_space": "There is not enough free disk space to undo this update. The app keeps running as it is. Free up space, then try again.",
+    "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."
   },
   "tray": {
@@ -519,7 +516,7 @@
         "restart": "{app} restarts and is unavailable for a short time.",
         "rename": "{app} moves to the new address {name}.local. Bookmarks and phone apps that use the old address stop working.",
         "claim": "{app} becomes reachable from every device on your home network. Do this only after you have created its admin account.",
-        "update": "{app} is updated from revision {from} to {to}. Konak keeps a copy of the app first and puts it back if any step fails. The app is unavailable while it updates."
+        "update": "{app} is updated from revision {from} to {to}. Konak saves the app's state first and puts it back if any step fails. The app is unavailable while it updates."
       },
       "update": {
         "unknown": "unknown",
@@ -527,7 +524,7 @@
         "breaking": "Breaking change: the app may work differently afterwards.",
         "security": "Security fix",
         "downtime": "The app may be unavailable for up to {minutes} min.",
-        "disk": "Needs about {size} of free disk space.",
+        "disk": "Needs about {size} of free disk space to download the new version.",
         "disk_unknown": "The disk space it needs could not be measured now.",
         "accept": "I accept this breaking change",
         "tick_all": "Tick every breaking change to approve."
@@ -731,9 +728,9 @@
       "record_newer": "This app was set up by a newer Konak, so this one does not update it. The app keeps running; update Konak to get its updates.",
       "not_in_catalog": "No longer updated: this app is not in Konak's catalog any more. It keeps running, and start, stop, backup and remove still work.",
       "offline": {
-        "update": "{app} is offline after a failed update. Konak tries again at its next start; the pre-update copy is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the pre-update copy is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "no_copy": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup."
+        "update": "{app} is offline after a failed update. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
+        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
+        "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup."
       },
       "run": {
         "update": {
@@ -753,18 +750,18 @@
         "preflight": "Checking free disk space",
         "pull": "Downloading the new version",
         "stop": "Stopping the app",
-        "copy": "Keeping a copy of the app",
+        "snapshot": "Saving the app's current state",
         "render": "Revision {rev}: starting and checking",
         "commit": "Finishing",
-        "rollback": "Putting the copy back",
-        "undo": "Putting the pre-update copy back",
+        "rollback": "Putting the saved state back",
+        "undo": "Putting the state from before the update back",
         "recover": "Finishing an earlier update"
       },
       "dialog": {
         "title": "Update {app}?",
         "intro": "{app} is updated from revision {from} to {to}, one step at a time:",
         "steps": "Update steps",
-        "copy": "Before it changes anything, Konak stops the app and keeps a copy of it. If a step fails, Konak puts the copy back and the app runs as before.",
+        "snapshot": "Before it changes anything, Konak stops the app and saves the current state of its settings and databases. If a step fails, Konak puts that state back and the app runs as before. Your files folders are never touched.",
         "undo": "You can undo the update for {days} days.",
         "tick_all": "Tick every breaking change to update.",
         "cancel": "Cancel",
@@ -775,7 +772,7 @@
         "button": "Undo update",
         "title": "Undo the update of {app}?",
         "body": "{app} goes back to revision {from}, as it was just before the update.",
-        "warning": "Changes made in the app since the update are lost. Your Photos and Media folders and the app's Windows folders are not rewound.",
+        "warning": "The app's settings and databases go back to how they were before the update; changes made in them since are lost. Its files folders (such as Photos and Media) and the app's Windows folders are not rewound.",
         "stopped": "The app is stopped now; after the Undo it is running again.",
         "cancel": "Cancel",
         "confirm": "Undo update"
