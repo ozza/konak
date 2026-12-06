@@ -42,7 +42,7 @@ exit 0
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
     (
         "btrfs",
-        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
+        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
     ),
     // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
@@ -1301,6 +1301,38 @@ fn ensure_removes_stale_backup_snapshots_only() {
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/a@backup-2\n")), "{log}");
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@update-1")), 0, "{log}");
     assert_eq!(rest, "update-1\n");
+}
+
+/// A leftover that cannot be deleted (a busy subvolume, an I/O error) never fails `ensure`: each
+/// is named in a line for Konak's log and tried again at the next start; the store is ready.
+#[test]
+fn ensure_goes_on_when_a_leftover_cannot_be_deleted() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env, apps) = store_with_app(&bash, "stale-busy");
+    let root = base.join("root").join("apps");
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    std::fs::create_dir(root.join("a.revert-new")).unwrap();
+    std::fs::create_dir_all(root.join(".staging-b").join("b")).unwrap();
+    let subvols = base.join("fake").join("subvols");
+    let mut list = std::fs::read_to_string(&subvols).unwrap();
+    list.push_str(&format!("{apps}/a.revert-new
+{apps}/.staging-b/b
+"));
+    std::fs::write(&subvols, list).unwrap();
+    env.push(("FAKE_DELETE_FAIL", "1".into()));
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let left = (root.join("a@backup-2").exists(), root.join("a.revert-new").exists(), root.join(".staging-b").join("b").exists());
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    for line in ["could not remove stale revert copy: a.revert-new", "could not remove stale backup snapshot: a@backup-2", "could not remove stale restore staging: .staging-b"] {
+        assert!(text.contains(line), "{line} in {text}");
+    }
+    assert!(!text.contains("removed stale"), "{text}");
+    assert_eq!(left, (true, true, true), "a failed delete leaves its leftover for the next start");
 }
 
 /// A restore's staging folder (`apps/.staging-<id>`, the staging subvolume inside) is only there

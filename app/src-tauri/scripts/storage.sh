@@ -103,7 +103,7 @@ delete_subvol() {
 }
 # Deletes a restore's staging folder $1 (app-restore.sh extract) and the subvolume $2 in it.
 drop_staging() {
-  if [ ! -L "$1" ] && [ -d "$1" ]; then delete_subvol "$1/$2"; fi
+  if [ ! -L "$1" ] && [ -d "$1" ]; then delete_subvol "$1/$2" || return; fi
   delete_subvol "$1"
 }
 # A unit rewritten (new owner or mode) while its app ran: mounted again once the app is stopped.
@@ -212,22 +212,21 @@ EOF
     if [ -z "$was_mounted" ] && [ -f "$units/konak-boot.service" ]; then
       systemctl start --no-block konak-boot.service || echo "konak-boot.service could not be queued" >&2
     fi
+    # Housekeeping only: a leftover that cannot be deleted is named and tried again at the next
+    # start, never fails the store.
     # A backup snapshot is only kept while its run lives: one left here died mid-run.
     for s in "$apps"/*.revert-new; do
       [ -e "$s" ] || [ -L "$s" ] || continue
-      echo "removed stale revert copy: ${s##*/}"
-      delete_subvol "$s"
+      if delete_subvol "$s"; then echo "removed stale revert copy: ${s##*/}"; else echo "could not remove stale revert copy: ${s##*/}"; fi
     done
     for s in "$apps"/*@backup-*; do
       [ -e "$s" ] || [ -L "$s" ] || continue
-      echo "removed stale backup snapshot: ${s##*/}"
-      delete_subvol "$s"
+      if delete_subvol "$s"; then echo "removed stale backup snapshot: ${s##*/}"; else echo "could not remove stale backup snapshot: ${s##*/}"; fi
     done
     # A restore's staging folder only lives while its extract runs.
     for s in "$apps"/.staging-*; do
       [ -e "$s" ] || [ -L "$s" ] || continue
-      echo "removed stale restore staging: ${s##*/}"
-      drop_staging "$s" "${s##*/.staging-}"
+      if drop_staging "$s" "${s##*/.staging-}"; then echo "removed stale restore staging: ${s##*/}"; else echo "could not remove stale restore staging: ${s##*/}"; fi
     done
     ;;
   app-create)

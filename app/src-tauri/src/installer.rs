@@ -628,8 +628,9 @@ pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
 fn ensure_run(paths: &Paths, retry: bool) -> Result<(), String> {
     let args: &[&str] = if retry { &["ensure", "--retry"] } else { &["ensure"] };
     let out = shell::distro_script(&paths.distro, STORAGE_SH, args);
-    if let Some(line) = out.text.lines().find(|l| l.starts_with("stray files hidden under the state store:")) {
-        crate::log(paths, line);
+    let logged = ["stray files hidden under the state store:", "removed stale ", "could not remove stale "];
+    for line in out.text.lines().filter(|l| logged.iter().any(|p| l.starts_with(p))) {
+        crate::log(paths, &format!("storage: {line}"));
     }
     storage_result(&out)
 }
@@ -825,6 +826,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// What `ensure` removed at start, or could not, goes into Konak's log; the store is ready
+    /// either way.
+    #[test]
+    fn ensure_logs_its_housekeeping() {
+        let paths = crate::settings::tests::temp_paths("ensure-housekeeping");
+        let text = "removed stale backup snapshot: a@backup-2
+could not remove stale restore staging: .staging-b
+some other line";
+        let _fake = shell::fake::distro(move |_, _| shell::Out { ok: true, code: Some(0), text: text.into() });
+        let r = ensure_run(&paths, false);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r, Ok(()));
+        assert!(log.contains("removed stale backup snapshot: a@backup-2") && log.contains("could not remove stale restore staging: .staging-b"), "{log}");
+        assert!(!log.contains("some other line"), "{log}");
+    }
 
     /// The startup thread's guard clears the pending flag also when the thread dies before its
     /// ensure (a panic), so the gate never stays closed without a Retry.
