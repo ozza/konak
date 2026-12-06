@@ -30,8 +30,9 @@
   let progress = $state<BackupProgress | null>(null);
   const id = $props.id();
   let catalog = $state<Manifest[]>([]);
-  // Chosen apps with content of their own that is not chosen: their files stay as they are here.
-  let withoutFiles = $derived(contentApps(chosen, catalog).filter((a) => !content.includes(a)));
+  // Chosen apps whose files are in the backup but not chosen: their files stay as they are here.
+  // An app whose backup holds no files has no such choice, so it is not named.
+  let withoutFiles = $derived(contentApps(chosen, catalog).filter((a) => !content.includes(a) && manifest?.content[a] !== undefined));
   $effect(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c), () => {});
   });

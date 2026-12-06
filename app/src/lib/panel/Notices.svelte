@@ -39,9 +39,9 @@
   <section class="flex flex-wrap items-start gap-4 rounded-xl border border-error-border bg-error-bg px-[18px] py-4" role="alert" aria-labelledby="storage-title">
     <div class="flex min-w-0 flex-[1_1_320px] flex-col gap-1.5">
       <h2 id="storage-title" class="font-semibold text-error">{t("errors.title")}</h2>
-      {#if storageFailure.message}
-        <p class="text-[13px]">{storageFailure.message}</p>
-      {:else}
+      <!-- A failure without a code of its own still says what failed and what to try. -->
+      <p class="text-[13px]">{storageFailure.message ?? t("errors.storage_failed")}</p>
+      {#if storageFailure.details}
         <details class="text-[13px]">
           <summary class="cursor-pointer">{t("errors.details")}</summary>
           <pre class="mt-2 text-xs whitespace-pre-wrap">{storageFailure.details}</pre>
