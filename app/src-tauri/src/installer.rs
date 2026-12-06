@@ -582,20 +582,39 @@ static STORAGE: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex:
 /// later start. Idempotent. The result opens or closes `storage_ready`. `retry` is the panel's
 /// Retry: the store is then mounted over stray files (hidden, not deleted), whose names are logged.
 pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
+    let r = ensure_run(paths, retry);
+    *lock_storage(&STORAGE) = Some(r.clone());
+    r
+}
+
+fn ensure_run(paths: &Paths, retry: bool) -> Result<(), String> {
     let args: &[&str] = if retry { &["ensure", "--retry"] } else { &["ensure"] };
     let out = shell::distro_script(&paths.distro, STORAGE_SH, args);
     if let Some(line) = out.text.lines().find(|l| l.starts_with("stray files hidden under the state store:")) {
         crate::log(paths, line);
     }
-    let r = storage_result(&out);
-    *STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r.clone());
-    r
+    storage_result(&out)
+}
+
+fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::sync::MutexGuard<'_, Option<Result<(), String>>> {
+    cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether app, backup, restore and update operations may run: only after `ensure` succeeded in
-/// this process.
-pub fn storage_ready() -> Result<(), String> {
-    storage_gate(&STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+/// this process. When none ran yet in this process and setup is done (it finished in another
+/// process, whose ensure this one never saw), one runs now.
+pub fn storage_ready(paths: &Paths) -> Result<(), String> {
+    ready_in(&STORAGE, || State::load(paths).done, || ensure_run(paths, false))
+}
+
+/// `storage_ready` over `cell` (the last result), with the setup check and the ensure passed in.
+fn ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>, done: impl FnOnce() -> bool, ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if lock_storage(cell).is_none() && done() {
+        let r = ensure();
+        // An ensure that finished meanwhile (Konak's start, a Retry) is the newer result.
+        lock_storage(cell).get_or_insert(r);
+    }
+    storage_gate(&lock_storage(cell))
 }
 
 fn storage_gate(last: &Option<Result<(), String>>) -> Result<(), String> {
@@ -737,6 +756,31 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    /// The gate runs `ensure` itself once when none ran in this process and setup is done; never
+    /// before setup is done, and never again after a result (a failure waits for Retry).
+    #[test]
+    fn the_storage_gate_runs_ensure_once_when_none_ran() {
+        use std::cell::Cell;
+        let runs = Cell::new(0);
+        let ok = || {
+            runs.set(runs.get() + 1);
+            Ok(())
+        };
+        let cell = std::sync::Mutex::new(None);
+        assert_eq!(ready_in(&cell, || false, ok), Err("storage_not_ready".into()), "setup not done");
+        assert_eq!(runs.get(), 0);
+        assert_eq!(ready_in(&cell, || true, ok), Ok(()));
+        assert_eq!(ready_in(&cell, || true, ok), Ok(()));
+        assert_eq!(runs.get(), 1, "once");
+        let failed = std::sync::Mutex::new(Some(Err("storage_stray_files".to_string())));
+        assert_eq!(ready_in(&failed, || true, ok), Err("storage_stray_files".into()));
+        assert_eq!(runs.get(), 1, "a failure is not run again by the gate");
+        let fails = std::sync::Mutex::new(None);
+        assert_eq!(ready_in(&fails, || true, || Err("app storage setup failed: x".into())), Err("storage_not_ready".into()));
+        assert_eq!(ready_in(&fails, || true, ok), Err("storage_not_ready".into()));
+        assert_eq!(runs.get(), 1);
+    }
+
     use super::*;
 
     /// storage.sh's exits 3 (an older Konak's layout) and 4 (files under the unmounted store) are

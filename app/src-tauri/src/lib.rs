@@ -240,6 +240,10 @@ fn run_all(app: AppHandle, set_private: bool) {
         state.rx_baseline = None;
         state.save(&paths);
         log(&paths, &format!("install done: uac={} reboots={} rx_bytes={}", state.uac_prompts, state.reboots, state.rx_total));
+        if let Err(e) = after_setup(|| installer::storage_ensure(&paths, false), || k.sup.start()) {
+            log(&paths, &format!("app storage: {e}"));
+            k.rt.lock().unwrap().storage_error = Some(e);
+        }
     }
     {
         let mut rt = k.rt.lock().unwrap();
@@ -247,6 +251,16 @@ fn run_all(app: AppHandle, set_private: bool) {
         rt.current = None;
     }
     emit(&app);
+}
+
+/// Once setup is done in this process: the app storage is checked (`storage.sh ensure`; the engine
+/// step may have run it in an earlier process, which this one's gate never saw) and the services
+/// started, so app operations work without a restart. A failure is the panel's storage notice, with
+/// its Retry.
+fn after_setup(ensure: impl FnOnce() -> Result<(), String>, services: impl FnOnce()) -> Result<(), String> {
+    ensure()?;
+    services();
+    Ok(())
 }
 
 #[tauri::command]
@@ -362,7 +376,7 @@ fn spawn_op_notify(
     f: impl FnOnce(&Paths) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
-    installer::storage_ready()?;
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let k = app.state::<Konak>();
     if !k.busy.lock().unwrap().insert(id.clone()) {
         return Err("busy".into());
@@ -412,7 +426,7 @@ impl Drop for ReleaseBusy<'_> {
 /// retries a minute later), so two renders of one app never overlap.
 fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
-    installer::storage_ready()?;
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let k = app.try_state::<Konak>().ok_or("not ready")?;
     let state = State::try_load(&k.paths)?;
     if state.rendered_ports == ports {
@@ -920,7 +934,7 @@ impl backup::Host for BackupHost {
 /// run marks its slot as done only here, once it has passed the checks and holds the run guard.
 fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
-    installer::storage_ready()?;
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
     backup::precheck(&paths)?;
     let guard = backup::Guard::acquire("backup")?;
@@ -1045,7 +1059,7 @@ fn spawn_update_op(
     work: impl FnOnce(&Paths, &dyn update::UpdateHost, &dyn update::UpdateTarget, &backup::Guard) -> Result<(), update::Failed> + Send + 'static,
 ) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
-    installer::storage_ready()?;
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let guard = backup::Guard::acquire("update").map_err(|_| held_reason(backup::running_op().as_deref()).to_string())?;
     let handle = app.clone();
     let id2 = id.clone();
@@ -1173,7 +1187,7 @@ fn restore_backup(
     ca: Option<bool>,
 ) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
-    installer::storage_ready()?;
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
     let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), for_update: false };
     restore::precheck(&paths, &req)?;
@@ -1556,6 +1570,26 @@ mod tests {
         assert_eq!(*busy.lock().unwrap(), HashSet::from(["immich".to_string()]));
     }
 
+    /// Setup finished in this process: the storage is ensured, then the services start; a failed
+    /// ensure starts nothing (the panel shows it with Retry).
+    #[test]
+    fn a_finished_setup_ensures_the_storage() {
+        let calls = std::cell::RefCell::new(vec![]);
+        let ok = after_setup(
+            || {
+                calls.borrow_mut().push("storage");
+                Ok(())
+            },
+            || calls.borrow_mut().push("services"),
+        );
+        assert_eq!(ok, Ok(()));
+        assert_eq!(*calls.borrow(), ["storage", "services"]);
+        calls.borrow_mut().clear();
+        let failed = after_setup(|| Err("storage_stray_files".into()), || calls.borrow_mut().push("services"));
+        assert_eq!(failed, Err("storage_stray_files".into()));
+        assert!(calls.borrow().is_empty());
+    }
+
     #[test]
     fn startup_starts_the_web_stack_before_the_recovery() {
         let calls = std::cell::RefCell::new(vec![]);
@@ -1578,7 +1612,7 @@ mod tests {
             let body = &body[..body.find("
 }
 ").unwrap()];
-            assert!(body.contains("installer::storage_ready()?"), "{f} does not check the storage");
+            assert!(body.contains("installer::storage_ready(&app.state::<Konak>().paths)?"), "{f} does not check the storage");
         }
     }
 
