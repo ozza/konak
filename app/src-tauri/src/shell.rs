@@ -15,6 +15,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A command that never opens a console window. `WSL_UTF8` makes wsl.exe print UTF-8 instead of UTF-16.
 pub fn hidden(program: &str) -> Command {
+    #[cfg(test)]
+    let program = fake::program(program);
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW).env("WSL_UTF8", "1");
     cmd
@@ -45,6 +47,10 @@ pub fn run(program: &str, args: &[&str]) -> Out {
 /// Runs a bash script as root inside the distro, fed through stdin. `--exec` starts bash directly:
 /// with `--`, wsl.exe joins the arguments into one line for the login shell, which re-parses them.
 pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
+    #[cfg(test)]
+    if let Some(out) = fake::distro_script(script, args) {
+        return out;
+    }
     let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-s", "--"];
     full.extend_from_slice(args);
     let child = hidden("wsl.exe")
@@ -272,6 +278,49 @@ pub fn spawn_hidden(program: &str, args: &[&str], log: Option<&std::path::Path>)
     Ok(child)
 }
 
+/// Unit tests never start wsl.exe: `hidden` gives a program that does not exist instead (so every
+/// distro call fails as with a missing distro), unless `KONAK_TEST_DISTRO` names a throwaway distro
+/// for the ignored live tests. A test can answer `distro_script` calls itself (`fake::distro`).
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::Out;
+    use std::cell::RefCell;
+
+    type Runner = Box<dyn Fn(&str, &[&str]) -> Out>;
+
+    thread_local! {
+        static RUNNER: RefCell<Option<Runner>> = RefCell::new(None);
+    }
+
+    pub(super) fn program(program: &str) -> &str {
+        let wsl = program.eq_ignore_ascii_case("wsl.exe") || program.to_ascii_lowercase().ends_with(r"\wsl.exe");
+        if wsl && std::env::var_os("KONAK_TEST_DISTRO").is_none() {
+            "konak-unit-tests-never-start-wsl.exe"
+        } else {
+            program
+        }
+    }
+
+    pub(super) fn distro_script(script: &str, args: &[&str]) -> Option<Out> {
+        RUNNER.with(|r| r.borrow().as_ref().map(|f| f(script, args)))
+    }
+
+    /// Ends the fake when dropped.
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RUNNER.with(|r| *r.borrow_mut() = None);
+        }
+    }
+
+    /// `distro_script` calls on this thread are answered by `f` (script, args) until the guard drops.
+    pub(crate) fn distro(f: impl Fn(&str, &[&str]) -> Out + 'static) -> Guard {
+        RUNNER.with(|r| *r.borrow_mut() = Some(Box::new(f)));
+        Guard
+    }
+}
+
 /// Last few lines of command output, for error messages.
 pub fn tail(text: &str, lines: usize) -> String {
     let v: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -302,6 +351,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         };
         assert!(exited, "the child outlived its job");
+    }
+
+    /// Unit tests cannot start wsl.exe: a distro call fails as with a missing distro.
+    #[test]
+    fn unit_tests_never_start_wsl() {
+        if std::env::var_os("KONAK_TEST_DISTRO").is_some() {
+            return;
+        }
+        let out = distro_script("konak", "echo hi", &[]);
+        assert!(!out.ok && out.text.starts_with("cannot start wsl.exe"), "{}", out.text);
+        assert!(run("wsl.exe", &["--version"]).text.starts_with("cannot start wsl.exe"));
+        assert!(hidden(r"C:\Windows\System32\wsl.exe").output().is_err());
+        assert!(distro_read("konak", "true", &[], |_| Ok(())).is_err());
+        assert!(DistroWriter::start("konak", "true", &[]).is_err());
+        let _fake = fake::distro(|_, args| Out { ok: true, code: Some(0), text: args.join(" ") });
+        assert_eq!(distro_script("konak", "x", &["a", "b"]).text, "a b");
     }
 
     /// Needs a throwaway distro: `KONAK_TEST_DISTRO=konak-<name> cargo test distro_script -- --ignored`.
