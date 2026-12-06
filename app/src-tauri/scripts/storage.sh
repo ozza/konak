@@ -17,7 +17,8 @@
 #                   and gid and the umask the mode leaves; enabled for boot. The app's units the spec
 #                   no longer names are stopped and removed. With `start`, then `mounts-start`.
 #   mounts-start <id> starts the app's mount units; exit 5 with "storage_folder_missing: <folder>"
-#                   when one fails (its Windows folder is missing, or its disk is gone)
+#                   when one fails (its Windows folder is missing, or its disk is gone); once all
+#                   are started, the reason konak-boot gave for skipping the app is removed
 #   mounts-disable <id> stops and disables the app's mount units (the unit files stay)
 #   mounts-remove <id>  stops and removes them, and their mount points when empty; never deletes
 #                   anything inside a mount point

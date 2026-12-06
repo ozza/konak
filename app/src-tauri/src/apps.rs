@@ -279,7 +279,7 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 status,
                 containers: containers.unwrap_or_default(),
                 folders: windows_folders(paths, &a.id),
-                blocked: blocked(&a, status, &skipped),
+                blocked: blocked(a, status, &skipped),
             })
         })
         .collect()
@@ -1747,7 +1747,8 @@ mod tests {
         state_with(&[("jellyfin", "films")]).save(&paths);
         let guard = crate::backup::tests::test_guard();
         let update_target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()), &guard);
-        let starts: [(&str, &dyn Fn() -> Result<(), String>, &str); 4] = [
+        type Start<'a> = (&'static str, &'a dyn Fn() -> Result<(), String>, &'static str);
+        let starts: [Start; 4] = [
             ("restart", &|| restart(&paths, "jellyfin"), "compose restart"),
             ("backup start", &|| crate::backup::DistroApps(&paths).start("jellyfin"), "compose start"),
             ("restore start_old", &|| crate::restore::DistroTarget(&paths).start_old("jellyfin"), "compose up -d --remove-orphans"),
