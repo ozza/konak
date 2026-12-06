@@ -62,6 +62,9 @@ pub struct AppInfo {
     pub containers: Vec<Container>,
     /// The Windows folders the app uses (`windows_folders`), which no removal deletes.
     pub folders: Vec<String>,
+    /// Why konak-boot did not start the app at the distro's last boot (`storage_folder_missing:
+    /// <folder>`), while none of its containers runs; cleared once its mounts start.
+    pub blocked: Option<String>,
 }
 
 /// The fields of `podman ps -a --format json` that Konak reads.
@@ -210,12 +213,33 @@ pub fn stats(paths: &Paths) -> Result<Vec<AppStats>, String> {
     Ok(aggregate_stats(stats, &ps)?.into_iter().filter(|s| installed.iter().any(|a| a.id == s.id)).collect())
 }
 
-fn podman_ps(paths: &Paths) -> Result<HashMap<String, Vec<Container>>, String> {
-    let out = shell::run("wsl.exe", &["-d", &paths.distro, "-u", "root", "--", "podman", "ps", "-a", "--format", "json"]);
+/// `podman ps -a`, then the apps konak-boot skipped at the distro's last boot (`<id><TAB><reason>`
+/// lines from /var/lib/konak/boot-skipped, which storage.sh clears when the app's mounts start).
+const PS_SH: &str = r#"set -e
+podman ps -a --format json
+echo '## skipped'
+for f in /var/lib/konak/boot-skipped/*; do if [ -f "$f" ]; then printf "%s\t%s\n" "${f##*/}" "$(head -n 1 -- "$f")"; fi; done
+"#;
+
+/// Containers by app, and why konak-boot skipped an app (`parse_skipped`).
+type Ps = (HashMap<String, Vec<Container>>, HashMap<String, String>);
+
+fn podman_ps(paths: &Paths) -> Result<Ps, String> {
+    let out = shell::distro_script(&paths.distro, PS_SH, &[]);
     if !out.ok {
         return Err(format!("podman ps failed: {}", tail(&out.text, 3)));
     }
-    parse_ps(&out.text)
+    let (ps, skipped) = out.text.split_once("## skipped").ok_or("podman ps output unreadable")?;
+    Ok((parse_ps(ps)?, parse_skipped(skipped)))
+}
+
+/// konak-boot's reasons by app id: only lines of a valid id with a storage code.
+fn parse_skipped(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(id, why)| catalog::valid_label(id) && why.starts_with("storage_"))
+        .map(|(id, why)| (id.to_string(), why.trim().to_string()))
+        .collect()
 }
 
 /// The app's `.local` URL on `ports`: with the port on a fallback pair, no port on 80/443.
@@ -228,6 +252,8 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let state = State::load(paths);
     let ports = active_ports(paths);
     let ps = podman_ps(paths).map_err(|e| crate::log(paths, &e)).ok();
+    let skipped = ps.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+    let ps = ps.map(|p| p.0);
     state
         .apps
         .iter()
@@ -253,9 +279,15 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 status,
                 containers: containers.unwrap_or_default(),
                 folders: windows_folders(paths, &a.id),
+                blocked: blocked(&a, status, &skipped),
             })
         })
         .collect()
+}
+
+/// konak-boot's reason for not starting app `a`, while it does not run and the user did not stop it.
+fn blocked(a: &InstalledApp, status: &str, skipped: &HashMap<String, String>) -> Option<String> {
+    (!a.stopped && matches!(status, "stopped" | "missing")).then(|| skipped.get(&a.id).cloned()).flatten()
 }
 
 /// The Windows folders app `id` uses: its content folders (from its record, else this PC's
@@ -1821,6 +1853,24 @@ c", 2), "b
 c");
         assert_eq!(last_lines("", 5), "");
     }
+
+    /// An app konak-boot skipped shows why, while it does not run and was not stopped by the user.
+    #[test]
+    fn a_boot_skip_is_read_into_the_app() {
+        let text = "[]\n## skipped\nnextcloud\tstorage_folder_missing: D:\\Files\nBAD\tstorage_x\nimmich\tsomething else\n";
+        let (_, skipped) = text.split_once("## skipped").unwrap();
+        let skipped = parse_skipped(skipped);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        let app = |stopped| InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 0, claimed: true, stopped, last_update: None, skipped_revision: None };
+        let why = Some(r"storage_folder_missing: D:\Files".to_string());
+        assert_eq!(blocked(&app(false), "stopped", &skipped), why);
+        assert_eq!(blocked(&app(false), "missing", &skipped), why);
+        assert_eq!(blocked(&app(false), "running", &skipped), None, "it runs: started since");
+        assert_eq!(blocked(&app(true), "stopped", &skipped), None, "stopped by the user");
+        assert!(PS_SH.contains("/var/lib/konak/boot-skipped/") && BOOT_SH_SKIPS.contains("boot-skipped"));
+    }
+
+    const BOOT_SH_SKIPS: &str = include_str!("../scripts/konak-boot.sh");
 
     #[test]
     fn container_status() {

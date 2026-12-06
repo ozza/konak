@@ -63,7 +63,7 @@ function info(id: string, name: string, status: AppInfo["status"], claimed = tru
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
   const local_url = `http://127.0.0.1:${m.port}`;
-  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: [`C:\\Users\\you\\Konak\\Data\\${name}`, "C:\\Users\\you\\Konak\\Media"] };
+  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: [`C:\\Users\\you\\Konak\\Data\\${name}`, "C:\\Users\\you\\Konak\\Media"], blocked: null };
 }
 
 let apps: AppInfo[] = q.has("empty")

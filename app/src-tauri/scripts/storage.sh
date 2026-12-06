@@ -102,6 +102,8 @@ start_units() {
     echo "storage_folder_missing: $win" >&2
     exit 5
   done
+  # Every mount is up: the reason konak-boot gave for skipping the app is void.
+  rm -f -- "$root/boot-skipped/$1"
 }
 
 case "${1:-}" in

@@ -167,6 +167,10 @@ fn apps_json(list: Vec<apps::AppInfo>) -> Value {
         for item in items {
             if let Some(o) = item.as_object_mut() {
                 o.remove("folders");
+                // konak-boot's reason names the folder: only its code.
+                if let Some(Value::String(why)) = o.get_mut("blocked") {
+                    *why = without_windows_paths(why);
+                }
             }
         }
     }
@@ -443,10 +447,12 @@ mod tests {
             status: "running",
             containers: vec![],
             folders: vec![r"C:\Users\someone\Konak\Data\cloud".into()],
+            blocked: Some(r"storage_folder_missing: C:\Users\someone\Konak\Data\cloud".into()),
         };
         let v = apps_json(vec![app]);
         assert_eq!(v[0]["id"], "nextcloud");
         assert!(v[0].get("folders").is_none(), "{v}");
+        assert_eq!(v[0]["blocked"], "storage_folder_missing");
         assert!(!v.to_string().contains("someone"), "{v}");
     }
 

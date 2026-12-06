@@ -521,7 +521,18 @@ fn missing_folder_fails_only_that_app() {
     std::fs::remove_file(base.join("fake.log")).unwrap();
     let (boot, boot_text) = run(&bash, &base, BOOT_SH, &[], &env, &[]);
     let log = log(&base);
+    let skipped = base.join("root").join("boot-skipped");
+    let reason = std::fs::read_to_string(skipped.join("app")).unwrap_or_default();
+    let others_skipped = skipped.join("other").exists();
+    // The folder is back: the app's mounts start, and its skip reason goes.
+    env.retain(|(k, _)| *k != "FAKE_FAIL_UNITS");
+    let (back, back_text) = run(&bash, &base, STORAGE_SH, &["mounts-start", "app"], &env, &[]);
+    let reason_left = skipped.join("app").exists();
     let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(reason.trim_end(), r"storage_folder_missing: E:\Gone\files");
+    assert!(!others_skipped);
+    assert_eq!(back, 0, "{back_text}");
+    assert!(!reason_left, "cleared once the mounts start");
     assert_eq!(write_start, 5, "{write_text}");
     assert!(write_text.contains(r"storage_folder_missing: E:\Gone\files"), "{write_text}");
     assert_eq!(start, 5, "{start_text}");

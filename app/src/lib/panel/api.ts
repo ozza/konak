@@ -19,6 +19,8 @@ export type AppInfo = {
   containers: { name: string; state: string; health: string | null }[];
   /** The Windows folders the app uses (content folders, then libraries); no removal deletes them. */
   folders: string[];
+  /** Why the distro's last boot did not start the app (`storage_folder_missing: <folder>`), while it is not running. */
+  blocked: string | null;
 };
 /** A catalog storage entry (`catalog::Storage`); only library entries matter to the panel. */
 export type Storage = { role: "state" | "cache" | "content" | "library"; library?: string; access?: "ro" | "rw" };
