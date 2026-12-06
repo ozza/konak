@@ -675,6 +675,7 @@ pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
         match std::fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(format!("restore_path_refused: {rel}")),
             Ok(_) => {}
+            // Below the root only plain folders (the helper refuses a junction raced in here).
             Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur, root).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
             Err(e) => return Err(format!("cannot read {}: {e}", cur.display())),
         }

@@ -156,10 +156,16 @@ pub fn is_plain_folder(p: &std::path::Path) -> bool {
 /// folders made from Windows do not get drvfs `case=dir`'s flag; missing folders above `top` are
 /// made plainly (they are the user's, not the app's). A folder that cannot take the flag is still
 /// made; the first such reason on this thread waits in `take_case_flag_failure` for the caller to
-/// log. Anything but a folder at `dir` in the end is an error, as with `create_dir_all`; an
-/// existing junction, link or mounted volume the user made for a content folder, library or restore
-/// root counts as a folder (it is followed). Only folders this call makes must be plain.
+/// log. Anything but a folder at `dir` in the end is an error, as with `create_dir_all`. `top`
+/// itself may be a junction, link or mounted volume the user made for a content folder, library or
+/// restore root (it is followed); every folder below it, made here or met, must be a plain folder,
+/// checked before anything is made, so nothing is ever made through a link raced in below the top.
 pub fn create_dirs_case_sensitive(dir: &std::path::Path, top: &std::path::Path) -> std::io::Result<()> {
+    let below_top = |p: &std::path::Path| p != top && p.starts_with(top);
+    let not_plain = || dir.ancestors().find(|a| below_top(a) && a.exists() && !is_plain_folder(a)).map(|a| std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is a link or junction, not a plain folder", a.display())));
+    if let Some(e) = not_plain() {
+        return Err(e);
+    }
     let missing: Vec<&std::path::Path> = dir.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
     // One level at a time, each marked while still empty: Windows refuses the flag on a folder
     // that holds anything (ERROR_DIR_NOT_EMPTY).
@@ -180,7 +186,7 @@ pub fn create_dirs_case_sensitive(dir: &std::path::Path, top: &std::path::Path) 
     if !dir.is_dir() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a folder", dir.display())));
     }
-    Ok(())
+    not_plain().map_or(Ok(()), Err)
 }
 
 /// The first reason a folder made by `create_dirs_case_sensitive` on this thread could not be
@@ -225,6 +231,27 @@ mod tests {
         }
         assert_eq!(again, None);
         assert!(not_a_folder.is_err());
+    }
+
+    /// Below the top, a junction (one raced in where a folder was missing) is refused before
+    /// anything is made, so no folder appears, and no flag is set, outside the top.
+    #[test]
+    fn a_junction_below_the_top_is_refused() {
+        let base = std::env::temp_dir().join(format!("konak-case-below-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (top, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let j = top.join("j");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&j).arg(&outside).output().unwrap();
+        let at = create_dirs_case_sensitive(&j, &top);
+        let through = create_dirs_case_sensitive(&j.join("sub"), &top);
+        let leaked = outside.join("sub").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "{made:?}");
+        assert!(at.is_err(), "{at:?}");
+        assert!(through.is_err(), "{through:?}");
+        assert!(!leaked, "nothing made through the junction");
     }
 
     /// A file where the folder should be is an error (as with `create_dir_all`), not a folder.
