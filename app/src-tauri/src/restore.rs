@@ -2827,9 +2827,9 @@ mod tests {
         });
         let new = DistroTarget(&paths).roll_back("jellyfin", false);
         let new_calls = std::mem::take(&mut *calls.borrow_mut());
-        let rec = apps::new_record(&paths, catalog::get("jellyfin").unwrap());
+        let rec = apps::new_record(&paths, catalog::get("jellyfin").unwrap(), &BTreeMap::new()).unwrap();
         crate::records::save(&paths, &rec).unwrap();
-        let spec = apps::mount_spec(&paths, &rec.definition, Some(&rec.storage_paths), false).unwrap();
+        let spec = apps::mount_spec(&paths, &rec.definition, Some(&rec.storage_paths), &BTreeMap::new(), false).unwrap();
         let old = DistroTarget(&paths).roll_back("jellyfin", true);
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);

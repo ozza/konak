@@ -17,11 +17,11 @@ const port = q.has("port80") ? ":18080" : "";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const catalog: Manifest[] = [
-  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, storage: { MEDIA_DIR: { role: "library", library: "media" } } },
-  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, storage: { UPLOAD_LOCATION: { role: "library", library: "photos", access: "rw" } } },
-  { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256 },
-  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, storage: { NC_FILES: { role: "content" } } },
-  { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024 },
+  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
+  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
+  { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256, storage: [] },
+  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, storage: [{ var: "NC_FILES", role: "content" }] },
+  { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024, storage: [] },
 ];
 
 // Container names as compose shows them; health only where the image defines a check.

@@ -469,8 +469,8 @@ async fn blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&Paths) -> T
 }
 
 #[tauri::command]
-fn list_catalog() -> Vec<catalog::Manifest> {
-    catalog::all().to_vec()
+fn list_catalog() -> Vec<catalog::PanelApp> {
+    catalog::all().iter().map(catalog::PanelApp::from).collect()
 }
 
 #[tauri::command]
@@ -485,13 +485,14 @@ async fn app_stats(app: AppHandle) -> Result<Vec<apps::AppStats>, String> {
 }
 
 #[tauri::command]
-fn install_app(app: AppHandle, id: String) -> Result<(), String> {
+fn install_app(app: AppHandle, id: String, choices: Option<apps::InstallChoices>) -> Result<(), String> {
     // A repair of an installed app works from its install record, so the catalog need not have it.
     if catalog::get(&id).is_none() && !State::load(&app.state::<Konak>().paths).apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
     let id2 = id.clone();
-    spawn_op(app, id, "install", move |p| apps::install(p, &id2).map(|_| ()))
+    let choices = choices.unwrap_or_default();
+    spawn_op(app, id, "install", move |p| apps::install(p, &id2, &choices).map(|_| ()))
 }
 
 #[tauri::command]
@@ -794,7 +795,7 @@ fn failure_redactor(paths: &Paths) -> redact::Redactor {
 fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), String>>) -> Result<(), String> {
     let (id, id2, op, done) = (a.id.clone(), a.id.clone(), a.op.as_str(), Some(done));
     match a.op {
-        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| apps::install(p, &id2).map(|_| ())),
+        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())),
         pipe::Op::Remove => {
             let work = remove_op(&app, id2, a.delete_data);
             spawn_op_notify(app, id, op, done, work)
@@ -1336,7 +1337,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
         // Only once the app storage is ready, which these operations need.
         for id in State::load(&paths).rerender {
             let id2 = id.clone();
-            if let Err(e) = spawn_op(app.clone(), id.clone(), "install", move |p| apps::install(p, &id2).map(|_| ())) {
+            if let Err(e) = spawn_op(app.clone(), id.clone(), "install", move |p| apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())) {
                 log(&paths, &format!("re-render of {id} not started: {e}"));
             }
         }

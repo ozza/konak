@@ -2146,7 +2146,7 @@ pub(crate) mod tests {
         }
         st.save(&paths);
         for id in ["vaultwarden", "nextcloud"] {
-            crate::apps::install(&paths, id).unwrap();
+            crate::apps::install(&paths, id, &crate::apps::InstallChoices::default()).unwrap();
             println!("{id} installed at {:.0} s", t.elapsed().as_secs_f64());
         }
         let mut s = settings::load(&paths);

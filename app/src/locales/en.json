@@ -65,6 +65,8 @@
     "storage_stray_files": "Konak's app storage could not be mounted, and files were written in its place. Try again: Konak then mounts its storage over them (they are hidden, not deleted, and listed in Konak's log). If this keeps happening, run diagnostics on the This PC page.",
     "storage_not_ready": "Konak is still preparing its app storage, or preparing it failed. See the notice at the top.",
     "storage_folder_missing": "Konak could not open this app's folder {folder}. Check that the folder exists and its disk is connected, then try again.",
+    "install_folder_invalid": "Konak cannot use {folder} for this app. Choose a folder on a drive of this PC, such as D:\\Files.",
+    "install_folder_conflict": "{folder} overlaps a folder that is already in use: another folder of this app, the Media or Photos folder, Konak's own folder, or another app's folder. Choose a separate folder.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",

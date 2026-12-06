@@ -135,6 +135,27 @@ fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
     folder.to_string_lossy().into_owned()
 }
 
+/// The first folder in `chosen` (content variable -> Windows folder picked for a new install of
+/// `m`) that another folder would share files with: the same folder, one inside it or one it is
+/// inside. The others are the app's other content folders (chosen or default), the libraries,
+/// Konak's home and the content folders of the other installed apps.
+pub fn folder_conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Option<String> {
+    use std::path::Path;
+    let overlap = |a: &str, b: &str| crate::settings::inside(Path::new(a), Path::new(b)) || crate::settings::inside(Path::new(b), Path::new(a));
+    let own = content_folders(paths, m, chosen);
+    let fixed: Vec<String> = crate::catalog::LIBRARIES
+        .iter()
+        .filter_map(|l| paths.library(l))
+        .chain([&paths.home])
+        .map(|p| p.to_string_lossy().into_owned())
+        .chain(crate::installer::State::load(paths).apps.iter().filter(|a| a.id != m.id).flat_map(|a| crate::backup::content_folders(paths, &a.id).into_values()))
+        .collect();
+    chosen
+        .iter()
+        .find(|(var, folder)| own.iter().any(|(v, f)| v != *var && overlap(folder, f)) || fixed.iter().any(|f| overlap(folder, f)))
+        .map(|(_, folder)| folder.clone())
+}
+
 /// The content folders on this PC for definition `m` of an installed or restored app: the app's
 /// own record here when it has one (its folders kept), else this PC's defaults. Never another PC's.
 pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, String> {
