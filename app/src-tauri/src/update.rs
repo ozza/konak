@@ -112,8 +112,9 @@ pub trait UpdateTarget {
     /// Puts the app back as snapshot `name` holds it: the new containers down, the state reverted
     /// (the snapshot stays), `old` written back as the install record and rendered from its
     /// definition, then its `after_state_rewind`. `Ok(Some(REWIND_HOOK_FAILED))` when that hook
-    /// failed: the rewind is done all the same.
-    fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool) -> Result<Option<&'static str>, String>;
+    /// failed: the rewind is done all the same. Without `up` (an app the user stopped) the app is
+    /// rendered but not started, and the hook is not run.
+    fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String>;
     /// Deletes snapshot `name`; a failure is logged (the snapshot ages out later).
     fn drop_snapshot(&self, id: &str, name: &str);
     /// The names of the app's snapshots (`apps::snapshots`).
@@ -326,23 +327,35 @@ fn put_back_record(paths: &Paths, old: &InstallRecord) -> Result<(), String> {
     records::save(paths, old).map_err(|e| format!("the old install record could not be written back: {e}"))
 }
 
-/// The app's name and whether it is claimed, as `state.json` holds them (for a rewind's render).
-fn name_of(paths: &Paths, id: &str) -> Result<(String, bool), String> {
+/// The app as `state.json` holds it: its name, claim and whether the user stopped it (for a rewind).
+fn app_of(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
     let state = State::try_load(paths)?;
-    state.apps.iter().find(|a| a.id == id).map(|a| (a.name.clone(), a.claimed)).ok_or_else(|| format!("{id} is not in state.json"))
+    state.apps.into_iter().find(|a| a.id == id).ok_or_else(|| format!("{id} is not in state.json"))
 }
 
 /// Rewinds app `m.id` to the operation record's snapshot with the record from before the update
-/// (`UpdateTarget::rewind`), and makes sure the record file holds that record. The note of a
-/// failed `after_state_rewind`, if any.
-fn rewind_to(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight, app_name: &str, claimed: bool) -> Result<Option<&'static str>, String> {
+/// (`UpdateTarget::rewind`), and makes sure the record file holds that record. An app the user
+/// stopped stays stopped. Its `after_state_rewind`, when it was not run (the app is stopped) or
+/// failed, is listed in `rewind` for the app's next start. The note of a failed hook, if any.
+fn rewind_to(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight, app: &InstalledApp) -> Result<Option<&'static str>, String> {
     let id = m.id.as_str();
     let snapshot = m.snapshot.as_deref().ok_or("the operation record names no snapshot")?;
     let old = records::decode(m.old_record.clone()).map_err(|e| format!("the old install record in the operation record is unreadable: {e}"))?;
-    let note = t.rewind(id, snapshot, &old, app_name, claimed)?;
+    let note = t.rewind(id, snapshot, &old, &app.name, app.claimed, !app.stopped)?;
     put_back_record(paths, &old)?;
     if let Some(n) = note {
-        crate::log(paths, &format!("update {id}: rewound to {snapshot}, but its after_state_rewind failed ({n})"));
+        crate::log(paths, &format!("update {id}: rewound to {snapshot}, but its after_state_rewind failed ({n}); tried again at its next start"));
+    }
+    let pending = note.is_some() || (app.stopped && old.definition.after_state_rewind.is_some());
+    if pending {
+        let listed = crate::apps::update_state(paths, |s| {
+            if !s.rewind.iter().any(|r| r == id) {
+                s.rewind.push(id.to_string());
+            }
+        });
+        if let Err(e) = listed {
+            crate::log(paths, &format!("update {id}: its after_state_rewind could not be listed for its next start: {e}"));
+        }
     }
     Ok(note)
 }
@@ -354,7 +367,7 @@ fn roll_back(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, m: &Inf
     let id = m.id.as_str();
     host.step(id, "rollback");
     crate::log(paths, &format!("update {id} failed at {}: {}; rewinding to the snapshot", failed.step, failed.reason));
-    match rewind_to(paths, t, m, &app.name, app.claimed) {
+    match rewind_to(paths, t, m, app) {
         Ok(note) => {
             unmark(paths);
             t.resume_route(id);
@@ -496,8 +509,7 @@ fn finish_undo(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight) -> Result<(), 
     let snapshot = m.snapshot.as_deref().ok_or("an Undo without a snapshot")?;
     // Only a record at `undone` says the app was rewound.
     if m.phase != "undone" {
-        let (name, claimed) = name_of(paths, id)?;
-        rewind_to(paths, t, m, &name, claimed)?;
+        rewind_to(paths, t, m, &app_of(paths, id)?)?;
         mark(paths, &Inflight { phase: "undone".into(), ..m.clone() })?;
     }
     crate::apps::update_state(paths, |s| {
@@ -685,7 +697,7 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
         }
         ("snapshotted" | "rendered", Some(snapshot)) => {
             t.pause_route(&id);
-            match name_of(paths, &id).and_then(|(name, claimed)| rewind_to(paths, t, &m, &name, claimed)) {
+            match app_of(paths, &id).and_then(|app| rewind_to(paths, t, &m, &app)) {
                 Ok(_) => {
                     unmark(paths);
                     t.resume_route(&id);
@@ -791,7 +803,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
     fn render(&self, def: &Manifest, name: &str, claimed: bool) -> Result<(), String> {
         crate::apps::run_install(self.0, def, name, claimed, None, crate::services::render_ports(self.0)?, true)
     }
-    fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool) -> Result<Option<&'static str>, String> {
+    fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String> {
         // The new revision's containers go first: none may write into the state while it is swapped.
         let down = shell::distro_script(&self.0.distro, DOWN_SH, &[id]);
         if !down.ok {
@@ -800,8 +812,9 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         crate::apps::revert(self.0, id, name)?;
         // The record first: the render writes the mounts from its definition and `storage_paths`.
         put_back_record(self.0, old)?;
-        crate::apps::render_restored(self.0, &old.definition, app_name, claimed, true)?;
-        let Some(hook) = old.definition.after_state_rewind.as_deref() else { return Ok(None) };
+        crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up)?;
+        // A stopped app's hook waits for its start (`rewind_to` lists it).
+        let Some(hook) = old.definition.after_state_rewind.as_deref().filter(|_| up) else { return Ok(None) };
         match crate::apps::run_hook(self.0, id, hook) {
             Ok(out) => {
                 crate::log(self.0, &format!("update {id}: after_state_rewind done: {}", shell::tail(&out, 3)));
@@ -945,11 +958,11 @@ mod tests {
             }
             self.call(format!("render {}", def.revision))
         }
-        fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool) -> Result<Option<&'static str>, String> {
+        fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String> {
             assert_eq!((app_name, claimed), ("films", true));
             self.rewound.borrow_mut().push(old.clone());
-            self.call(format!("rewind {id} {}", norm(name)))?;
-            if self.hook {
+            self.call(format!("rewind {id} {}{}", norm(name), if up { "" } else { " stopped" }))?;
+            if self.hook && up {
                 self.calls.borrow_mut().push("hook".into());
                 if self.hook_fails {
                     return Ok(Some(REWIND_HOOK_FAILED));
@@ -1150,8 +1163,10 @@ mod tests {
         let paths = konak("rewind-hook");
         let t = Fake { hook: true, ..Fake::failing(&["render 2"]) };
         let r = go(&paths, &t, &req(2, &[]));
+        let listed = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(!r.unwrap_err().reason.contains(REWIND_HOOK_FAILED));
+        assert!(listed.is_empty(), "{listed:?}");
         assert_eq!(t.calls()[4..], s(&["render 2", "rewind jellyfin update-T", "hook", "resume jellyfin", "drop jellyfin update-T"]));
     }
 
@@ -1162,13 +1177,14 @@ mod tests {
         let paths = konak("rewind-hook-fails");
         let t = Fake { hook: true, hook_fails: true, ..Fake::failing(&["render 2"]) };
         let r = go(&paths, &t, &req(2, &[]));
-        let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
+        let (rev, inflight, listed) = (revision(&paths), inflight_file(&paths).exists(), State::load(&paths).rewind);
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = r.unwrap_err();
         assert_eq!(f.step, "render");
         assert!(f.reason.starts_with("render 2 failed") && f.reason.ends_with(REWIND_HOOK_FAILED), "{f:?}");
         assert_eq!(t.calls()[5..], s(&["rewind jellyfin update-T", "hook", "resume jellyfin", "drop jellyfin update-T"]));
         assert_eq!((rev, inflight), (Some(1), false));
+        assert_eq!(listed, [ID], "the hook is tried again at the app's next start");
     }
 
     #[test]
@@ -1213,7 +1229,7 @@ mod tests {
             fn start_old(&self, id: &str) -> Result<(), String> { self.0.start_old(id) }
             fn snapshot(&self, id: &str, name: &str) -> Result<(), String> { self.0.snapshot(id, name) }
             fn render(&self, d: &Manifest, n: &str, c: bool) -> Result<(), String> { self.0.render(d, n, c).map_err(|_| self.1.to_string()) }
-            fn rewind(&self, id: &str, name: &str, old: &InstallRecord, n: &str, c: bool) -> Result<Option<&'static str>, String> { self.0.rewind(id, name, old, n, c) }
+            fn rewind(&self, id: &str, name: &str, old: &InstallRecord, n: &str, c: bool, up: bool) -> Result<Option<&'static str>, String> { self.0.rewind(id, name, old, n, c, up) }
             fn drop_snapshot(&self, id: &str, name: &str) { self.0.drop_snapshot(id, name) }
             fn snapshots(&self, id: &str) -> Result<Vec<String>, String> { self.0.snapshots(id) }
             fn free_distro(&self) -> Result<u64, String> { self.0.free_distro() }
@@ -1605,6 +1621,28 @@ mod tests {
         assert_eq!(rec, Loaded::Known(before), "the record from before the update");
         assert_eq!((app.skipped_revision, app.last_update), (Some(3), None));
         assert!(!inflight);
+    }
+
+    /// Undo of an app the user stopped leaves it stopped: rendered without starting, its
+    /// `after_state_rewind` left to its next start (listed in `rewind`), as a restore does.
+    #[test]
+    fn undo_of_a_stopped_app_keeps_it_stopped() {
+        let (paths, unix) = updated("undo-stopped");
+        let mut before = old_record();
+        before.definition.after_state_rewind = Some("true".into());
+        crate::apps::update_state(&paths, |s| {
+            s.apps[0].stopped = true;
+            s.apps[0].last_update.as_mut().unwrap().old_record = serde_json::to_value(&before).unwrap();
+        })
+        .unwrap();
+        let t = Fake { hook: true, ..Fake::holding(&[&kept(&paths)]) };
+        let r = undo_go(&paths, &t, unix + 60);
+        let (app, listed) = (app_state(&paths), State::load(&paths).rewind);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        r.unwrap();
+        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "rewind jellyfin update-T stopped", "drop jellyfin update-T", "resume jellyfin"]));
+        assert!(app.stopped, "still stopped");
+        assert_eq!(listed, [ID], "the hook runs when the app next starts");
     }
 
     /// A kept update whose snapshot is gone (or cannot be listed) cannot be undone; nothing is touched.

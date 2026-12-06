@@ -1799,29 +1799,78 @@ mod tests {
     /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
     /// storage.sh revert, between its delete and its rename): stopping the new containers never
     /// needs the folder. The fake fails any script that cds into the app folder unconditionally.
+    /// Its order: the new containers down, the revert, the record written back, the render, then
+    /// `after_state_rewind`; a failed hook is a note, not an error. A stopped app (`up` false) is
+    /// rendered without starting, and its hook is not run.
     #[test]
     fn a_rewind_reaches_the_revert_without_the_app_folder() {
         use crate::update::UpdateTarget as _;
         let paths = crate::settings::tests::temp_paths("rewind-no-folder");
         state_with(&[("jellyfin", "films")]).save(&paths);
+        for dir in [&paths.media, &paths.photos, &paths.data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // The render's check from Windows reaches this port.
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut old = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        old.definition.port = answering.local_addr().unwrap().port();
+        old.definition.after_state_rewind = Some("true".into());
+        // The two renders that start the app check it once each.
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..2 {
+                let (mut c, _) = answering.accept().unwrap();
+                let _ = c.read(&mut [0u8; 64]);
+                c.write_all(b"HTTP/1.0 200 OK
+
+").unwrap();
+            }
+        });
+        let hook_fails = std::rc::Rc::new(std::cell::Cell::new(false));
         let calls = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
-        let seen = calls.clone();
+        let (seen, fails, record) = (calls.clone(), hook_fails.clone(), crate::records::path(&paths, "jellyfin").unwrap());
         let fake = shell::fake::distro(move |script, args| {
-            let call = if script == crate::installer::STORAGE_SH { format!("storage {}", args.join(" ")) } else if script == crate::update::DOWN_SH { "down".into() } else { "other".into() };
-            seen.borrow_mut().push(call);
+            let call = if script == crate::installer::STORAGE_SH && args[0] == "mounts-write" {
+                "mounts".into()
+            } else if script == crate::installer::STORAGE_SH {
+                format!("storage {}", args.join(" "))
+            } else if script == crate::update::DOWN_SH {
+                "down".into()
+            } else if script == INSTALL_SH {
+                format!("{} (record {})", args[8], if record.is_file() { "written" } else { "missing" })
+            } else if script == HOOK_SH {
+                "hook".into()
+            } else {
+                "other".into()
+            };
+            seen.borrow_mut().push(call.clone());
             if script.contains("cd /var/lib/konak/apps/\"$1\"
 ") {
                 return shell::Out { ok: false, code: Some(1), text: "cd: /var/lib/konak/apps/jellyfin: No such file or directory".into() };
             }
+            if call == "hook" && fails.get() {
+                return shell::Out { ok: false, code: Some(1), text: "scan failed".into() };
+            }
             ran_ok()
         });
         let target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()));
-        let old = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
-        let _ = target.rewind("jellyfin", "update-1", &old, "films", true);
+        let mut take = || std::mem::take(&mut *calls.borrow_mut()).into_iter().filter(|c| c != "other").collect::<Vec<_>>();
+        let up = target.rewind("jellyfin", "update-1", &old, "films", true, true);
+        let up_calls = take();
+        hook_fails.set(true);
+        let failed = target.rewind("jellyfin", "update-1", &old, "films", true, true);
+        let failed_calls = take();
+        let stopped = target.rewind("jellyfin", "update-1", &old, "films", true, false);
+        let stopped_calls = take();
         drop(fake);
-        let calls: Vec<String> = calls.borrow().clone();
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(calls[..2], ["down".to_string(), "storage revert jellyfin update-1".to_string()], "{calls:?}");
+        assert_eq!(up, Ok(None));
+        assert_eq!(up_calls, ["down", "storage revert jellyfin update-1", "mounts", "up (record written)", "hook"], "{up_calls:?}");
+        assert_eq!(failed, Ok(Some(crate::update::REWIND_HOOK_FAILED)));
+        assert_eq!(failed_calls.last().map(String::as_str), Some("hook"));
+        assert_eq!(stopped, Ok(None));
+        assert_eq!(stopped_calls, ["down", "storage revert jellyfin update-1", "mounts", "render (record written)"], "not started, no hook: {stopped_calls:?}");
     }
 
     /// The snapshot wrappers call storage.sh with the id and name, and map exit 5 to the not-ready code.
