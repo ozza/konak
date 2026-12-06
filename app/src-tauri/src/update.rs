@@ -951,8 +951,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         crate::backup::Apps::stop(&crate::backup::DistroApps(self.0), id)
     }
     fn start_old(&self, id: &str) -> Result<(), String> {
-        let out = crate::apps::compose(self.0, id, "up -d --remove-orphans");
-        out.ok.then_some(()).ok_or_else(|| format!("start of {id} failed: {}", shell::tail(&out.text, 4)))
+        crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
     }
     fn copy(&self, id: &str, dest: &Path) -> Result<(), String> {
         let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else { return Err(format!("bad copy path {}", dest.display())) };

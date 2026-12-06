@@ -459,14 +459,16 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
     Ok(spec)
 }
 
+/// The error of a start refused for a missing Windows folder starts with this (then the folder).
+pub(crate) const FOLDER_MISSING: &str = "storage_folder_missing: ";
+
 /// storage.sh's exit 5 with its marker line: a mount unit failed, so its Windows folder is missing
 /// (or its disk is gone). The marker is needed too, since a command could exit 5 on its own.
 pub(crate) fn mounts_result(out: &shell::Out) -> Result<(), String> {
-    const MARKER: &str = "storage_folder_missing: ";
     if out.ok {
         return Ok(());
     }
-    match out.text.lines().map(str::trim).find(|l| l.starts_with(MARKER)) {
+    match out.text.lines().map(str::trim).find(|l| l.starts_with(FOLDER_MISSING)) {
         Some(line) if out.code == Some(5) => Err(line.to_string()),
         _ => Err(format!("app storage mounts failed: {}", tail(&out.text, 5))),
     }
@@ -1108,35 +1110,56 @@ pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
     set_stopped(paths, id, true)
 }
 
+/// Starts app `id`'s mount units (`storage.sh mounts-start`), so its containers never start on
+/// empty mount points: `storage_folder_missing: <folder>` when a Windows folder is missing.
+pub(crate) fn mounts_start(paths: &Paths, id: &str) -> Result<(), String> {
+    mounts_result(&shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]))
+}
+
+/// Runs the docker-compose command `args` that starts app `id`'s containers (`up`, `start`,
+/// `restart`) once its mount units are started (`mounts_start`). Every path that starts an app's
+/// containers outside an install render (which starts the units itself) goes through here. The
+/// error is `storage_folder_missing: <folder>` or `<what> of <id> failed: ...` (not redacted).
+pub(crate) fn compose_start(paths: &Paths, id: &str, args: &str, what: &str) -> Result<(), String> {
+    mounts_start(paths, id).map_err(|e| if e.starts_with(FOLDER_MISSING) { e } else { format!("{what} of {id} failed: {e}") })?;
+    let out = compose(paths, id, args);
+    if !out.ok {
+        return Err(format!("{what} of {id} failed: {}", tail(&out.text, 6)));
+    }
+    Ok(())
+}
+
+/// Code errors (`storage_folder_missing: <folder>`) as they are, other text redacted.
+fn redacted_unless_code(paths: &Paths, e: String) -> String {
+    if e.starts_with(FOLDER_MISSING) {
+        e
+    } else {
+        redacted(paths, &e)
+    }
+}
+
 /// Recreates a stopped app's containers from its rendered compose file and `.env`. An app whose
 /// state went back in time while it was stopped (listed in `rewind`) is rendered and started with
 /// the health checks instead, and its `after_state_rewind` runs before it counts as running.
 pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
     let a = installed(paths, id)?;
     // Never on empty mount points: a missing folder refuses the start with its name.
-    let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]);
-    mounts_result(&out).map_err(|e| if e.starts_with("storage_folder_missing: ") { e } else { redacted(paths, &format!("start of {id} failed: {e}")) })?;
+    mounts_start(paths, id).map_err(|e| redacted_unless_code(paths, if e.starts_with(FOLDER_MISSING) { e } else { format!("start of {id} failed: {e}") }))?;
     let up = |m: &Manifest| run_install(paths, m, &a.name, a.claimed, None, render_ports(paths)?, true);
     if !start_with_pending_rewind(paths, &a, &up, &|m, h| run_hook(paths, &m.id, h))? {
-        let out = compose(paths, id, "up -d --remove-orphans");
-        if !out.ok {
-            return Err(redacted(paths, &format!("start of {id} failed: {}", tail(&out.text, 6))));
-        }
+        compose_start(paths, id, "up -d --remove-orphans", "start").map_err(|e| redacted_unless_code(paths, e))?;
     }
     set_stopped(paths, id, false)
 }
 
 /// A stopped app has no containers to restart, so restarting it starts it: the user asked for it to
-/// run, and a silent no-op would leave it stopped.
+/// run, and a silent no-op would leave it stopped. `compose restart` also starts exited containers
+/// (an app konak-boot skipped), so the mount units are started first.
 pub fn restart(paths: &Paths, id: &str) -> Result<(), String> {
     if installed(paths, id)?.stopped {
         return start(paths, id);
     }
-    let out = compose(paths, id, "restart");
-    if !out.ok {
-        return Err(redacted(paths, &format!("restart of {id} failed: {}", tail(&out.text, 6))));
-    }
-    Ok(())
+    compose_start(paths, id, "restart", "restart").map_err(|e| redacted_unless_code(paths, e))
 }
 
 /// Last `lines` log lines of all the app's containers together (at most `MAX_LOG_LINES`), redacted.
@@ -1642,6 +1665,70 @@ mod tests {
         assert!(r.unwrap_err().contains("supervisor.json unreadable"));
         assert!(!rendered.get() && !after.apps[0].claimed);
         assert_eq!(display, WebPorts::STANDARD, "display falls back; rendering does not");
+    }
+
+    /// The distro calls a fake answers on this thread, as "storage <args>" (storage.sh), "compose
+    /// <args>" (a docker-compose command of `compose`) or "other"; `missing`: mounts-start fails
+    /// for a missing folder.
+    fn fake_distro(missing: bool) -> (std::rc::Rc<std::cell::RefCell<Vec<String>>>, shell::fake::Guard) {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let seen = calls.clone();
+        let guard = shell::fake::distro(move |script, args| {
+            let call = if script == crate::installer::STORAGE_SH {
+                format!("storage {}", args.join(" "))
+            } else if let Some(c) = script.lines().last().and_then(|l| l.split_once("-p \"$1\" ")) {
+                format!("compose {}", c.1)
+            } else {
+                "other".to_string()
+            };
+            seen.borrow_mut().push(call.clone());
+            if missing && call.starts_with("storage mounts-start") {
+                return shell::Out { ok: false, code: Some(5), text: r"storage_folder_missing: D:\Films".into() };
+            }
+            ran_ok()
+        });
+        (calls, guard)
+    }
+
+    /// Every path that starts an app's containers starts its mount units first (an app konak-boot
+    /// skipped for a missing folder has exited containers that `restart`, `start` or `up` would
+    /// start on empty mount points); a missing folder stops it before any container starts.
+    #[test]
+    fn container_starts_mount_the_folders_first() {
+        use crate::backup::Apps as _;
+        use crate::restore::Target as _;
+        use crate::update::UpdateTarget as _;
+        let paths = crate::settings::tests::temp_paths("start-mounts-first");
+        state_with(&[("jellyfin", "films")]).save(&paths);
+        let guard = crate::backup::tests::test_guard();
+        let update_target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()), &guard);
+        let starts: [(&str, &dyn Fn() -> Result<(), String>, &str); 4] = [
+            ("restart", &|| restart(&paths, "jellyfin"), "compose restart"),
+            ("backup start", &|| crate::backup::DistroApps(&paths).start("jellyfin"), "compose start"),
+            ("restore start_old", &|| crate::restore::DistroTarget(&paths).start_old("jellyfin"), "compose up -d --remove-orphans"),
+            ("update start_old", &|| update_target.start_old("jellyfin"), "compose up -d --remove-orphans"),
+        ];
+        let mut results = vec![];
+        for (what, f, compose) in starts {
+            for missing in [false, true] {
+                let (calls, fake) = fake_distro(missing);
+                let r = f();
+                drop(fake);
+                let calls: Vec<String> = calls.borrow().iter().filter(|c| *c != "other").cloned().collect();
+                results.push((what, missing, compose, r, calls));
+            }
+        }
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for (what, missing, compose, r, calls) in results {
+            if missing {
+                assert_eq!(calls, ["storage mounts-start jellyfin"], "{what}");
+                assert_eq!(r, Err(r"storage_folder_missing: D:\Films".to_string()), "{what}");
+            } else {
+                assert_eq!(calls, ["storage mounts-start jellyfin", compose], "{what}");
+                assert_eq!(r, Ok(()), "{what}");
+            }
+        }
     }
 
     #[test]

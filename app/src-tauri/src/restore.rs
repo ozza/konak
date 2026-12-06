@@ -449,8 +449,7 @@ impl Target for DistroTarget<'_> {
         apps::render_restored(self.0, def, name, claimed, up)
     }
     fn start_old(&self, id: &str) -> Result<(), String> {
-        let out = apps::compose(self.0, id, "up -d --remove-orphans");
-        out.ok.then_some(()).ok_or_else(|| format!("start of {id} failed: {}", shell::tail(&out.text, 4)))
+        crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
     }
     fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
         apps::run_hook(self.0, &def.id, hook)

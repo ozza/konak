@@ -260,8 +260,7 @@ impl Apps for DistroApps<'_> {
         out.ok.then_some(()).ok_or_else(|| format!("stop of {id} failed: {}", shell::tail(&out.text, 4)))
     }
     fn start(&self, id: &str) -> Result<(), String> {
-        let out = crate::apps::compose(self.0, id, "start");
-        out.ok.then_some(()).ok_or_else(|| format!("start of {id} failed: {}", shell::tail(&out.text, 4)))
+        crate::apps::compose_start(self.0, id, "start", "start")
     }
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
         let out = shell::distro_script(&self.0.distro, SIZES_SH, ids);
