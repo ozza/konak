@@ -461,11 +461,13 @@ pub(crate) fn new_record(paths: &Paths, m: &Manifest) -> records::InstallRecord 
 /// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
 /// ro|rw<TAB>folder" lines), each Windows folder checked first. Content folders come from `saved`
 /// (the install record) or the default; libraries from their folder on this PC. `saved` is `None`
-/// for a new install (no record yet): it makes every folder. Otherwise only a content folder that
-/// has no saved path yet is made; any other missing folder is `storage_folder_missing: <folder>`
-/// (a deleted folder or a disk that is gone is never replaced by an empty one). Without `start`
-/// (a render of an app that is not started) folders are neither made nor checked: the units are
-/// only rewritten, and the next start checks them.
+/// when no record is on disk before this operation (a new install, or a restore of an app new to
+/// this PC): every folder is made, also without `start` (a stopped restore), since the app's next
+/// start finds nothing else to make them. Otherwise only a content folder that has no saved path
+/// yet is made; any other missing folder is `storage_folder_missing: <folder>` (a deleted folder
+/// or a disk that is gone is never replaced by an empty one). Without `start`, an app with a record
+/// (a render of an app that is not started) gets its folders neither made nor checked: the units
+/// are only rewritten, and the next start checks them.
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, start: bool) -> Result<String, String> {
     let none = BTreeMap::new();
     let content = records::content_folders(paths, m, saved.unwrap_or(&none));
@@ -483,7 +485,7 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             return Err(format!("storage {var}: {folder} is not a folder Konak can mount (a drive path without quotes or . and .. steps)"));
         }
         let missing = || format!("storage_folder_missing: {folder}");
-        if start && make {
+        if make && (start || saved.is_none()) {
             std::fs::create_dir_all(&folder).map_err(|_| missing())?;
         } else if start && !std::path::Path::new(&folder).is_dir() {
             return Err(missing());
@@ -2308,6 +2310,53 @@ time="2026-11-24" level=warning msg="something""#;
         let spec = mount_spec(&moved, &m, Some(&std::collections::BTreeMap::new()), true).unwrap();
         assert!(spec.contains(&format!("NC_FILES\t33\t0770\trw\t{}\n", moved.data.join("nextcloud").display())), "{spec}");
         let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    /// A restore of an app new to this PC that leaves it stopped (no record on disk yet, render
+    /// without `up`) makes its content and library folders, so the next start mounts them; the
+    /// fake mount fails like systemd's when its Windows folder does not exist.
+    #[test]
+    fn a_stopped_restore_of_a_new_app_starts_later() {
+        use base64::Engine;
+        let paths = crate::settings::tests::temp_paths("restore-stopped-start");
+        let m = with_all_roles();
+        let folders = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let (seen, log) = (folders.clone(), calls.clone());
+        let fake = shell::fake::distro(move |script, args| {
+            if script != crate::installer::STORAGE_SH {
+                return ran_ok();
+            }
+            log.borrow_mut().push(args[..2].join(" "));
+            if args[0] == "mounts-write" {
+                let spec = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(args[2]).unwrap()).unwrap();
+                *seen.borrow_mut() = spec.lines().filter_map(|l| l.rsplit('\t').next().map(str::to_string)).collect();
+            }
+            if args[0] == "mounts-start" || args.get(3) == Some(&"start") {
+                if let Some(f) = seen.borrow().iter().find(|f| !std::path::Path::new(f.as_str()).is_dir()) {
+                    return shell::Out { ok: false, code: Some(5), text: format!("{FOLDER_MISSING}{f}") };
+                }
+            }
+            ran_ok()
+        });
+        let rendered = render_restored(&paths, &m, "cloud", true, false);
+        let made: Vec<bool> = folders.borrow().iter().map(|f| std::path::Path::new(f).is_dir()).collect();
+        // The restore commits: the record names this PC's folders, the app is installed and stopped.
+        let mut rec = crate::records::from_catalog(&m);
+        rec.storage_paths = records::local_storage_paths(&paths, &m);
+        records::save(&paths, &rec).unwrap();
+        let mut s = state_with(&[("nextcloud", "cloud")]);
+        s.apps[0].stopped = true;
+        s.save(&paths);
+        let started = start(&paths, "nextcloud");
+        drop(fake);
+        let calls = calls.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(rendered, Ok(()));
+        assert_eq!(made, [true, true], "library and content folder made by the stopped restore");
+        assert_eq!(calls[0], "mounts-write nextcloud", "the render writes the units without starting them");
+        assert!(calls[1..].iter().all(|c| c == "mounts-start nextcloud"), "{calls:?}");
+        assert_eq!(started, Ok(()));
     }
 
     /// With more than one content entry, each gets its own folder under the app's default one.
