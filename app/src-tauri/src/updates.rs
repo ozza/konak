@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::backup::AppSize;
 use crate::catalog::{self, Manifest};
-use crate::installer::{LastUpdate, State};
+use crate::installer::State;
 use crate::paths::Paths;
 use crate::records::{self, Loaded};
 
@@ -102,12 +102,21 @@ pub struct Estimate {
     pub disk_bytes: Option<u64>,
 }
 
+/// The update an app can still undo, as the panel and MCP see it: the snapshot's name and the
+/// record from before it (with its Windows folders) stay in `state.json`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct UndoWindow {
+    pub from: Option<u32>,
+    pub to: u32,
+    pub unix: u64,
+}
+
 /// One installed app's update state, for the panel and the MCP `pending_updates` tool.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct PendingApp {
     pub id: String,
     pub pending: Pending,
-    pub last_update: Option<LastUpdate>,
+    pub last_update: Option<UndoWindow>,
     pub skipped_revision: Option<u32>,
     pub estimate: Estimate,
     /// The app's route is closed after an update or Undo that did not finish (the operation record
@@ -159,7 +168,7 @@ pub fn pending_apps(paths: &Paths, sizes: &Sizes, paused: &dyn Fn(&str) -> bool)
             };
             let offline_cause = inflight.as_ref().filter(|(i, _)| *i == id).map(|(_, c)| *c);
             let offline = offline_cause.is_some() || paused(&id);
-            PendingApp { last_update: app.and_then(|a| a.last_update.clone()), skipped_revision: app.and_then(|a| a.skipped_revision), id, pending, estimate, offline, offline_cause }
+            PendingApp { last_update: app.and_then(|a| a.last_update.as_ref()).map(|l| UndoWindow { from: l.from, to: l.to, unix: l.unix }), skipped_revision: app.and_then(|a| a.skipped_revision), id, pending, estimate, offline, offline_cause }
         })
         .collect()
 }

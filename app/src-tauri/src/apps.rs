@@ -940,7 +940,7 @@ fn run_remove_steps(paths: &Paths, id: &str, delete_data: bool, run: &Run, what:
 }
 
 /// `remove` with the distro script runner passed in, so it is tested without a distro.
-fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run) -> Result<(), String> {
+pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run) -> Result<(), String> {
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
@@ -1216,7 +1216,6 @@ pub(crate) fn snapshot_delete(paths: &Paths, id: &str, name: &str) -> Result<(),
 }
 
 /// The names of app `id`'s snapshots, sorted.
-#[allow(dead_code)] // callers arrive with the update and backup flows
 pub(crate) fn snapshots(paths: &Paths, id: &str) -> Result<Vec<String>, String> {
     shell::distro_read(&paths.distro, crate::installer::STORAGE_SH, &["snapshots", id], |out| {
         let mut text = String::new();

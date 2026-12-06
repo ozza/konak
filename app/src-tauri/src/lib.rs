@@ -1312,12 +1312,12 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
         // its committed record overwritten by these. Without a recovery the guard is taken only
         // now, and only when they have something to do (a cheap look at the files, no distro call),
         // and waited for when an operation already holds it.
-        if started.is_ok() && (guard.is_some() || records::backfill_due(&paths) || update::copies_to_prune(&paths, installer::now())) {
+        if started.is_ok() && (guard.is_some() || records::backfill_due(&paths) || update::snapshots_to_prune(&paths, installer::now())) {
             let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
             // Apps installed before install records existed get one from the compose file they run.
             records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
-            // Copies kept for Undo expire after `update::UNDO_DAYS`.
-            update::prune_copies(&paths, installer::now());
+            // Snapshots kept for Undo expire after `update::UNDO_DAYS`, and so does one no update names.
+            update::prune_snapshots(&paths, &update::DistroUpdateTarget(&paths, sup.clone()), installer::now());
         }
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);

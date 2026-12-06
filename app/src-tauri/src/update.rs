@@ -116,6 +116,8 @@ pub trait UpdateTarget {
     fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool) -> Result<Option<&'static str>, String>;
     /// Deletes snapshot `name`; a failure is logged (the snapshot ages out later).
     fn drop_snapshot(&self, id: &str, name: &str);
+    /// The names of the app's snapshots (`apps::snapshots`).
+    fn snapshots(&self, id: &str) -> Result<Vec<String>, String>;
     /// Bytes free on the distro's disk (`/var/lib/konak`).
     fn free_distro(&self) -> Result<u64, String>;
     /// Every image of the definition's compose is in the distro's store (`podman image exists`).
@@ -291,11 +293,11 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         let _ = mark(paths, &m);
         return Err(roll_back(paths, host, t, &m, &app, fail("commit", e)));
     }
-    record_last_update(paths, t, id, old.revision, req.to, &snapshot);
+    record_last_update(paths, t, id, old.revision, req.to, &snapshot, &m.old_record);
     t.resume_route(id);
     unmark(paths);
     crate::log(paths, &format!("update {id}: {:?} -> {} done; snapshot {snapshot} kept", old.revision, req.to));
-    prune_copies(paths, now());
+    prune_snapshots(paths, t, now());
     host.step(id, "done");
     Ok(Outcome { id: id.to_string(), from: old.revision, to: req.to, snapshot })
 }
@@ -374,8 +376,6 @@ fn roll_back(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, m: &Inf
 }
 
 // ---- Undo, retention, skip ---------------------------------------------------------------------
-// Rebuilt on snapshots in the next step: Undo has no record of the old definition yet in
-// production (`undo`), and expired snapshots are not deleted yet (`prune_copies`).
 
 fn unavailable() -> Failed {
     fail("check", "undo_unavailable")
@@ -385,15 +385,26 @@ fn expired(last: &LastUpdate, now: u64) -> bool {
     now.saturating_sub(last.unix) > UNDO_DAYS * DAY
 }
 
-/// Keeps the new snapshot for Undo; the app's previous one goes (its Undo would rewind past this update).
-fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str) {
+/// The time in an update snapshot's name (`update-<unix>`); None for any other name.
+pub(crate) fn update_snapshot_unix(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("update-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Keeps the new snapshot and the record from before the update for Undo; the app's previous
+/// snapshot goes (its Undo would rewind past this update).
+fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value) {
     let mut previous = None;
     let saved = crate::apps::update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
             if a.skipped_revision.is_some_and(|r| r <= to) {
                 a.skipped_revision = None;
             }
-            previous = a.last_update.replace(LastUpdate { from, to, unix: now(), copy: snapshot.to_string() }).map(|l| l.copy);
+            let last = LastUpdate { from, to, unix: now(), snapshot: snapshot.to_string(), old_record: old_record.clone() };
+            previous = a.last_update.replace(last).map(|l| l.snapshot);
         }
     });
     match saved {
@@ -406,35 +417,73 @@ fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Optio
     }
 }
 
-/// The snapshot the operation record names, if there is one.
-fn pending_snapshot(paths: &Paths) -> Option<String> {
+/// The app and snapshot the operation record names, if it names one.
+fn pending_snapshot(paths: &Paths) -> Option<(String, String)> {
     let m = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok())?;
-    m.snapshot
+    Some((m.id, m.snapshot?))
 }
 
-/// Whether `prune_copies` has anything to do: an update older than `UNDO_DAYS` that no unfinished
-/// operation names. Reads `state.json` only; an unreadable `state.json` counts (the prune logs it).
-pub fn copies_to_prune(paths: &Paths, now: u64) -> bool {
+/// Whether `prune_snapshots` has anything to do: an update older than `UNDO_DAYS` that no unfinished
+/// operation names, or no listing of the apps' snapshots for a day (one no `last_update` names
+/// ages out by its name). Reads `state.json` only; an unreadable one counts (the prune logs it).
+pub fn snapshots_to_prune(paths: &Paths, now: u64) -> bool {
     let Ok(state) = State::try_load(paths) else { return true };
     let pending = pending_snapshot(paths);
-    state.apps.iter().filter_map(|a| a.last_update.as_ref()).any(|l| expired(l, now) && pending.as_deref() != Some(l.copy.as_str()))
+    let named = |id: &str, l: &LastUpdate| pending.as_ref().is_some_and(|(i, s)| i == id && *s == l.snapshot);
+    now.saturating_sub(state.snapshots_listed_unix) > DAY || state.apps.iter().any(|a| a.last_update.as_ref().is_some_and(|l| expired(l, now) && !named(&a.id, l)))
 }
 
-/// Clears the `last_update` of updates older than `UNDO_DAYS`; run at start and after each update.
-/// One an unfinished operation still names stays.
-pub fn prune_copies(paths: &Paths, now: u64) {
-    // The snapshot a pending operation (an Undo to retry) names is never pruned, nor its `last_update`.
+/// Run at start and after each update. Clears the `last_update` of updates older than `UNDO_DAYS`,
+/// then lists the snapshots of every app with state in the distro (installed, or removed with its
+/// data kept) and deletes each `update-<unix>` older than `UNDO_DAYS` that no `last_update` and no
+/// unfinished operation names. What an unfinished operation names stays, however old. Backup
+/// snapshots are not the update's.
+pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
     let pending = pending_snapshot(paths);
-    let prunable = |l: &LastUpdate| expired(l, now) && pending.as_deref() != Some(l.copy.as_str());
+    let is_pending = |id: &str, name: &str| pending.as_ref().is_some_and(|(i, s)| i == id && s == name);
+    let mut kept: Vec<(String, String)> = vec![];
     let cleared = crate::apps::update_state(paths, |s| {
         for a in &mut s.apps {
-            if a.last_update.as_ref().is_some_and(prunable) {
+            if a.last_update.as_ref().is_some_and(|l| expired(l, now) && !is_pending(&a.id, &l.snapshot)) {
                 a.last_update = None;
+            }
+            if let Some(l) = &a.last_update {
+                kept.push((a.id.clone(), l.snapshot.clone()));
             }
         }
     });
     if let Err(e) = cleared {
         crate::log(paths, &format!("update: expired updates not pruned: {e}"));
+        return;
+    }
+    // A removal that kept the data keeps the install record, and the state with its snapshots.
+    let installed = State::load(paths).apps.into_iter().map(|a| a.id);
+    let kept_data = crate::catalog::all().iter().map(|m| m.id.clone()).filter(|id| records::path(paths, id).is_ok_and(|p| p.is_file()));
+    let mut ids: Vec<String> = installed.chain(kept_data).collect();
+    ids.sort();
+    ids.dedup();
+    let mut listed = true;
+    for id in &ids {
+        let names = match t.snapshots(id) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::log(paths, &format!("update: the snapshots of {id} could not be listed: {e}"));
+                listed = false;
+                continue;
+            }
+        };
+        for name in names {
+            let old = update_snapshot_unix(&name).is_some_and(|at| now.saturating_sub(at) > UNDO_DAYS * DAY);
+            if old && !is_pending(id, &name) && !kept.iter().any(|(i, s)| i == id && *s == name) {
+                crate::log(paths, &format!("update {id}: snapshot {name} is older than {UNDO_DAYS} days; deleted"));
+                t.drop_snapshot(id, &name);
+            }
+        }
+    }
+    if listed {
+        if let Err(e) = crate::apps::update_state(paths, |s| s.snapshots_listed_unix = now) {
+            crate::log(paths, &format!("update: the time of the snapshot listing was not recorded: {e}"));
+        }
     }
 }
 
@@ -465,20 +514,16 @@ fn finish_undo(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight) -> Result<(), 
     Ok(())
 }
 
-/// Puts the app back as it was before its last update, from that update's snapshot. Refused with
-/// `undo_unavailable` (nothing touched) after `UNDO_DAYS`, without the record from before the update,
-/// or without the old definition's images in the distro. Goes through the operation record, so a
-/// crash part-way is finished at the next start. Rewinds the app's own state only.
+/// Puts the app back as it was before its last update: rewound to that update's snapshot with the
+/// install record kept with it. Refused with `undo_unavailable` (nothing touched) after
+/// `UNDO_DAYS`, when the snapshot is not in the distro any more, when the kept record is
+/// unreadable, or without the old definition's images in the distro. Goes through the operation
+/// record, so a crash part-way is finished at the next start. Rewinds the app's own state only.
 pub fn undo(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, guard: &Guard, id: &str) -> Result<(), Failed> {
-    // The record from before the update is kept with `last_update` in the next step; until then
-    // there is none to rewind with.
-    undo_with(paths, host, t, guard, id, now(), &|_| Err("the record from before the update is not kept".into()))
+    undo_with(paths, host, t, guard, id, now())
 }
 
-/// The install record from before the update that snapshot `name` belongs to.
-type OpenRecord<'a> = dyn Fn(&str) -> Result<InstallRecord, String> + 'a;
-
-fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: &Guard, id: &str, now: u64, open: &OpenRecord) -> Result<(), Failed> {
+fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: &Guard, id: &str, now: u64) -> Result<(), Failed> {
     let _marker = crate::backup::RunMarker::new(paths, "update");
     if inflight_file(paths).is_file() {
         recover_with(paths, host, t, &|i, rev| crate::catalog::definition(i, rev).cloned());
@@ -490,23 +535,23 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
     let state = State::try_load(paths).map_err(|e| fail("check", e))?;
     let app = state.apps.iter().find(|a| a.id == id).ok_or_else(|| fail("check", "update_not_installed"))?;
     let last = app.last_update.clone().filter(|l| !expired(l, now)).ok_or_else(unavailable)?;
-    let old = open(&last.copy).map_err(|e| {
-        crate::log(paths, &format!("undo {id}: {e}"));
+    let refuse = |why: String| {
+        crate::log(paths, &format!("undo {id}: {why}"));
         unavailable()
-    })?;
+    };
+    match t.snapshots(id) {
+        Ok(names) if names.contains(&last.snapshot) => {}
+        Ok(_) => return Err(refuse(format!("snapshot {} is not in the distro", last.snapshot))),
+        Err(e) => return Err(refuse(format!("the snapshots could not be listed: {e}"))),
+    }
+    let old = records::decode(last.old_record.clone()).map_err(|e| refuse(format!("the record from before the update is unreadable: {e}")))?;
     match t.images_present(&old.definition) {
         Ok(true) => {}
-        Ok(false) => {
-            crate::log(paths, &format!("undo {id}: the images of revision {:?} are not all in the distro", old.revision));
-            return Err(unavailable());
-        }
-        Err(e) => {
-            crate::log(paths, &format!("undo {id}: the images of revision {:?} could not be checked: {e}", old.revision));
-            return Err(unavailable());
-        }
+        Ok(false) => return Err(refuse(format!("the images of revision {:?} are not all in the distro", old.revision))),
+        Err(e) => return Err(refuse(format!("the images of revision {:?} could not be checked: {e}", old.revision))),
     }
     // `from` is the revision Undo returns to, `to` the one it leaves.
-    let m = Inflight { id: id.to_string(), from: last.from, to: last.to, steps_done: vec![], phase: "undoing".into(), snapshot: Some(last.copy), old_record: serde_json::to_value(&old).expect("a record serializes") };
+    let m = Inflight { id: id.to_string(), from: last.from, to: last.to, steps_done: vec![], phase: "undoing".into(), snapshot: Some(last.snapshot), old_record: last.old_record };
     mark(paths, &m).map_err(|e| fail("check", e))?;
     host.step(id, "undo");
     t.pause_route(id);
@@ -538,6 +583,7 @@ pub fn cancel_for_removal(paths: &Paths, id: &str) -> bool {
         return false;
     }
     let snapshot = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).and_then(|m| m.snapshot);
+    // Deleted with the data, or kept with it until it ages out (`prune_snapshots`).
     let kept = snapshot.map_or("it had no snapshot".to_string(), |s| format!("its snapshot {s} is left to the removal"));
     crate::log(paths, &format!("update {id}: the app was removed, so its unfinished update or Undo is cancelled; {kept}"));
     unmark(paths);
@@ -603,7 +649,7 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
             match &saved {
                 Ok(()) => {
                     if let Some(snapshot) = &m.snapshot {
-                        record_last_update(paths, t, &id, m.from, m.to, snapshot);
+                        record_last_update(paths, t, &id, m.from, m.to, snapshot, &m.old_record);
                     }
                     crate::log(paths, &format!("update {id}: an update had reached its commit; the record of revision {} is saved now", m.to));
                 }
@@ -766,6 +812,9 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
             crate::log(self.0, &format!("update {id}: snapshot {name} not deleted: {e}"));
         }
     }
+    fn snapshots(&self, id: &str) -> Result<Vec<String>, String> {
+        crate::apps::snapshots(self.0, id)
+    }
     fn free_distro(&self) -> Result<u64, String> {
         let out = shell::distro_script(&self.0.distro, FREE_SH, &[]);
         let text = out.text.trim();
@@ -822,11 +871,23 @@ mod tests {
         /// `hook_fails`.
         hook: bool,
         hook_fails: bool,
+        /// What `snapshots` lists, as (app, name); `list_fails` makes it fail.
+        listed: Vec<(String, String)>,
+        list_fails: bool,
+        /// Every `drop_snapshot` as `<id> <name>`, the name as given.
+        dropped: RefCell<Vec<String>>,
     }
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, spoil_record: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, spoil_record: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
+        }
+        /// A fake whose `snapshots` lists `names` of the test app.
+        fn holding(names: &[&str]) -> Self {
+            Fake { listed: names.iter().map(|n| (ID.to_string(), n.to_string())).collect(), ..Fake::new() }
+        }
+        fn dropped(&self) -> Vec<String> {
+            self.dropped.borrow().clone()
         }
         fn failing(what: &[&str]) -> Self {
             Fake { fail: what.iter().map(|s| s.to_string()).collect(), ..Fake::new() }
@@ -885,7 +946,14 @@ mod tests {
             Ok(None)
         }
         fn drop_snapshot(&self, id: &str, name: &str) {
+            self.dropped.borrow_mut().push(format!("{id} {name}"));
             let _ = self.call(format!("drop {id} {}", norm(name)));
+        }
+        fn snapshots(&self, id: &str) -> Result<Vec<String>, String> {
+            if self.list_fails {
+                return Err("snapshots failed".into());
+            }
+            Ok(self.listed.iter().filter(|(i, _)| i == id).map(|(_, n)| n.clone()).collect())
         }
         fn free_distro(&self) -> Result<u64, String> {
             let pulled = self.calls.borrow().iter().any(|c| c.starts_with("pull "));
@@ -1007,7 +1075,7 @@ mod tests {
         assert_eq!(host.0.borrow().clone(), s(&["check", "preflight", "pull", "stop", "snapshot", "render:2", "render:3", "commit", "done"]));
         assert_eq!((o.id.as_str(), o.from, o.to), (ID, Some(1), 3));
         assert_eq!(norm(&o.snapshot), "update-T");
-        assert_eq!(last.map(|l| l.copy), Some(o.snapshot.clone()), "kept for Undo");
+        assert_eq!(last.map(|l| l.snapshot), Some(o.snapshot.clone()), "kept for Undo");
         assert_eq!(rev, Some(3), "the last step's record is saved");
         assert!(!inflight, "the operation record is gone");
     }
@@ -1135,6 +1203,7 @@ mod tests {
             fn render(&self, d: &Manifest, n: &str, c: bool) -> Result<(), String> { self.0.render(d, n, c).map_err(|_| self.1.to_string()) }
             fn rewind(&self, id: &str, name: &str, old: &InstallRecord, n: &str, c: bool) -> Result<Option<&'static str>, String> { self.0.rewind(id, name, old, n, c) }
             fn drop_snapshot(&self, id: &str, name: &str) { self.0.drop_snapshot(id, name) }
+            fn snapshots(&self, id: &str) -> Result<Vec<String>, String> { self.0.snapshots(id) }
             fn free_distro(&self) -> Result<u64, String> { self.0.free_distro() }
             fn images_present(&self, d: &Manifest) -> Result<bool, String> { self.0.images_present(d) }
         }
@@ -1393,7 +1462,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(t.calls(), s(&["resume jellyfin"]));
         assert_eq!((left, rev), (false, Some(3)));
-        assert_eq!(last.map(|l| l.copy).as_deref(), Some("update-1"));
+        assert_eq!(last.map(|l| l.snapshot).as_deref(), Some("update-1"));
         // Nothing to recover.
         let paths = konak("recover-none");
         let t = Fake::new();
@@ -1452,15 +1521,15 @@ mod tests {
         assert_eq!(&t.calls()[..3], s(&["pause jellyfin", "start_old", "resume jellyfin"]));
     }
 
-    // ---- Undo, retention, skip (rebuilt on snapshots in the next step) ----------------------------
+    // ---- Undo, retention, skip --------------------------------------------------------------------
 
     fn old_record() -> InstallRecord {
         records::from_catalog(&chain()[0])
     }
 
-    fn undo_go(paths: &Paths, t: &Fake, now: u64, open: &OpenRecord) -> Result<(), Failed> {
+    fn undo_go(paths: &Paths, t: &Fake, now: u64) -> Result<(), Failed> {
         let guard = crate::backup::tests::test_guard();
-        undo_with(paths, &Quiet, t, &guard, ID, now, open)
+        undo_with(paths, &Quiet, t, &guard, ID, now)
     }
 
     fn app_state(paths: &Paths) -> InstalledApp {
@@ -1475,34 +1544,70 @@ mod tests {
         (paths, unix)
     }
 
+    /// The snapshot the app's update kept for Undo.
+    fn kept(paths: &Paths) -> String {
+        app_state(paths).last_update.expect("the update is kept for Undo").snapshot
+    }
+
+    fn last_update(from: Option<u32>, to: u32, unix: u64, snapshot: &str) -> LastUpdate {
+        LastUpdate { from, to, unix, snapshot: snapshot.into(), old_record: serde_json::to_value(old_record()).unwrap() }
+    }
+
+    fn other_app(id: &str, last: Option<LastUpdate>) -> InstalledApp {
+        InstalledApp { id: id.into(), name: format!("{id}-name"), installed_unix: 1, claimed: true, stopped: false, last_update: last, skipped_revision: None }
+    }
+
     #[test]
-    fn a_commit_keeps_the_snapshot_for_undo_and_drops_the_previous_one() {
+    fn a_newer_update_drops_the_previous_snapshot() {
         let paths = konak("last-update");
-        crate::apps::update_state(&paths, |s| s.apps[0].last_update = Some(LastUpdate { from: None, to: 1, unix: 1, copy: "update-1".into() })).unwrap();
+        crate::apps::update_state(&paths, |s| s.apps[0].last_update = Some(last_update(None, 1, 1, "update-1"))).unwrap();
         let t = Fake::new();
         let o = go(&paths, &t, &req(3, &[3])).unwrap();
         let last = app_state(&paths).last_update;
         let _ = std::fs::remove_dir_all(&paths.home);
         let last = last.unwrap();
         assert_eq!((last.from, last.to), (Some(1), 3));
-        assert_eq!(last.copy, o.snapshot);
-        assert_ne!(last.copy, "update-1");
-        assert!(t.calls().contains(&"drop jellyfin update-T".to_string()), "an older snapshot would rewind past this update: {:?}", t.calls());
+        assert_eq!(last.snapshot, o.snapshot);
+        assert_eq!(records::decode(last.old_record).unwrap(), old_record(), "the record from before this update");
+        assert_eq!(t.dropped(), s(&["jellyfin update-1"]), "an older snapshot would rewind past this update");
     }
 
+    /// Undo rewinds to the kept snapshot with the record `last_update` holds, then drops the
+    /// snapshot and skips the revision it left.
     #[test]
-    fn undo_rewinds_the_snapshot_and_marks_skip() {
+    fn undo_rewinds_to_the_snapshot_and_marks_skipped() {
         let (paths, unix) = updated("undo");
-        let t = Fake::new();
-        let r = undo_go(&paths, &t, unix + 60, &|_| Ok(old_record()));
+        // The record kept with the update is the one rewound to (not the record file's).
+        let mut before = old_record();
+        before.storage_paths.insert("FILES".into(), r"D:\Films".into());
+        crate::apps::update_state(&paths, |s| s.apps[0].last_update.as_mut().unwrap().old_record = serde_json::to_value(&before).unwrap()).unwrap();
+        let snapshot = kept(&paths);
+        let t = Fake::holding(&[&snapshot]);
+        let r = undo_go(&paths, &t, unix + 60);
         let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
         let _ = std::fs::remove_dir_all(&paths.home);
         r.unwrap();
         assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "rewind jellyfin update-T", "drop jellyfin update-T", "resume jellyfin"]));
-        assert_eq!(*t.rewound.borrow(), [old_record()]);
-        assert_eq!(rec, Loaded::Known(old_record()), "the record from before the update");
+        assert_eq!(t.dropped(), [format!("jellyfin {snapshot}")]);
+        assert_eq!(*t.rewound.borrow(), [before.clone()]);
+        assert_eq!(rec, Loaded::Known(before), "the record from before the update");
         assert_eq!((app.skipped_revision, app.last_update), (Some(3), None));
         assert!(!inflight);
+    }
+
+    /// A kept update whose snapshot is gone (or cannot be listed) cannot be undone; nothing is touched.
+    #[test]
+    fn undo_without_its_snapshot_is_unavailable() {
+        for (what, t) in [("not listed", Fake::holding(&["update-1", "backup-5"])), ("listing failed", Fake { list_fails: true, ..Fake::new() })] {
+            let (paths, unix) = updated(&format!("undo-gone-{}", what.replace(' ', "-")));
+            let r = undo_go(&paths, &t, unix + 1);
+            let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"), "{what}");
+            assert!(t.calls().is_empty(), "{what}: nothing touched: {:?}", t.calls());
+            assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight, "{what}");
+            assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)), "{what}");
+        }
     }
 
     #[test]
@@ -1510,15 +1615,18 @@ mod tests {
         // No update kept for Undo at all.
         let paths = konak("undo-none");
         let t = Fake::new();
-        let none = undo_go(&paths, &t, 10, &|_| Ok(old_record()));
+        let none = undo_go(&paths, &t, 10);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(none.unwrap_err(), fail("check", "undo_unavailable"));
         assert!(t.calls().is_empty());
 
-        let cases: [(&str, Fake, bool); 2] = [("images missing", Fake { images_missing: true, ..Fake::new() }, false), ("record unreadable", Fake::new(), true)];
-        for (what, t, unreadable) in cases {
+        for (what, unreadable) in [("images missing", false), ("record unreadable", true)] {
             let (paths, unix) = updated(&format!("undo-refused-{}", what.replace(' ', "-")));
-            let r = undo_go(&paths, &t, unix + 1, &|_| if unreadable { Err("no record".into()) } else { Ok(old_record()) });
+            if unreadable {
+                crate::apps::update_state(&paths, |s| s.apps[0].last_update.as_mut().unwrap().old_record = serde_json::json!({"format": 99})).unwrap();
+            }
+            let t = Fake { images_missing: !unreadable, ..Fake::holding(&[&kept(&paths)]) };
+            let r = undo_go(&paths, &t, unix + 1);
             let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"), "{what}");
@@ -1531,45 +1639,145 @@ mod tests {
     #[test]
     fn undo_after_7_days_unavailable() {
         let (paths, unix) = updated("undo-late");
-        let t = Fake::new();
-        let late = undo_go(&paths, &t, unix + UNDO_DAYS * DAY + 1, &|_| Ok(old_record()));
+        let t = Fake::holding(&[&kept(&paths)]);
+        let late = undo_go(&paths, &t, unix + UNDO_DAYS * DAY + 1);
         assert!(t.calls().is_empty());
-        let on_time = undo_go(&paths, &t, unix + UNDO_DAYS * DAY, &|_| Ok(old_record()));
+        let on_time = undo_go(&paths, &t, unix + UNDO_DAYS * DAY);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(late.unwrap_err(), fail("check", "undo_unavailable"));
         assert!(on_time.is_ok(), "the last second of the window still counts: {on_time:?}");
     }
 
+    /// An expired update loses its `last_update` and its snapshot; a recent one and the one an
+    /// unfinished operation names stay, and a backup snapshot is never the update's to delete.
     #[test]
-    fn prune_clears_expired_updates_and_keeps_a_pending_one() {
+    fn prune_drops_snapshots_older_than_seven_days_and_keeps_a_pending_one() {
         let paths = konak("prune");
         let now = 100 * DAY;
         let old_t = now - UNDO_DAYS * DAY - 1;
+        let (old, fresh, pending) = (format!("update-{old_t}"), format!("update-{}", now - 60), format!("update-{}", old_t - 5));
         crate::apps::update_state(&paths, |s| {
-            s.apps[0].last_update = Some(LastUpdate { from: Some(1), to: 2, unix: old_t, copy: format!("update-{old_t}") });
-            s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: Some(LastUpdate { from: None, to: 2, unix: now - 60, copy: format!("update-{}", now - 60) }), skipped_revision: None });
-            s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: true, stopped: false, last_update: Some(LastUpdate { from: None, to: 2, unix: old_t, copy: "update-5".into() }), skipped_revision: None });
+            s.apps[0].last_update = Some(last_update(Some(1), 2, old_t, &old));
+            s.apps.push(other_app("forgejo", Some(last_update(None, 2, now - 60, &fresh))));
+            s.apps.push(other_app("nextcloud", Some(last_update(None, 2, old_t - 5, &pending))));
+            // Its snapshot was taken before a long render: older by its name than the update it serves.
+            s.apps.push(other_app("vaultwarden", Some(last_update(None, 2, now - UNDO_DAYS * DAY + 10, &format!("update-{}", now - UNDO_DAYS * DAY - 100)))));
         })
         .unwrap();
         // An unfinished operation's snapshot stays, however old.
-        let m = Inflight { id: "nextcloud".into(), from: None, to: 2, steps_done: vec![], phase: "undoing".into(), snapshot: Some("update-5".into()), old_record: serde_json::Value::Null };
+        let m = Inflight { id: "nextcloud".into(), from: None, to: 2, steps_done: vec![], phase: "undoing".into(), snapshot: Some(pending.clone()), old_record: serde_json::Value::Null };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
-        let due = copies_to_prune(&paths, now);
-        prune_copies(&paths, now);
-        let due_after = copies_to_prune(&paths, now);
+        let slow = format!("update-{}", now - UNDO_DAYS * DAY - 100);
+        let listed = [(ID, old.as_str()), (ID, "backup-1"), ("forgejo", fresh.as_str()), ("nextcloud", pending.as_str()), ("vaultwarden", slow.as_str())];
+        let t = Fake { listed: listed.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect(), ..Fake::new() };
+        let due = snapshots_to_prune(&paths, now);
+        prune_snapshots(&paths, &t, now);
+        let due_after = snapshots_to_prune(&paths, now);
         let st = State::load(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((due, due_after), (true, false));
         assert!(st.apps[0].last_update.is_none(), "expired");
         assert!(st.apps[1].last_update.is_some(), "the recent one stays");
         assert!(st.apps[2].last_update.is_some(), "the pending one stays");
+        assert!(st.apps[3].last_update.is_some(), "still within its window");
+        assert_eq!(t.dropped(), [format!("jellyfin {old}")], "a snapshot a last_update names stays");
+    }
+
+    /// Snapshots no `last_update` names (a crash before their drop, a removed app's): an
+    /// `update-<unix>` older than `UNDO_DAYS` goes by its name, a fresh one stays.
+    #[test]
+    fn snapshots_no_record_names_age_out_by_their_name() {
+        let paths = konak("prune-orphans");
+        let now = 100 * DAY;
+        let (old, fresh, edge) = (format!("update-{}", now - UNDO_DAYS * DAY - 1), format!("update-{}", now - DAY), format!("update-{}", now - UNDO_DAYS * DAY));
+        let t = Fake::holding(&[&old, &fresh, &edge, "backup-1"]);
+        let due = snapshots_to_prune(&paths, now);
+        prune_snapshots(&paths, &t, now);
+        let due_after = snapshots_to_prune(&paths, now);
+        let due_next_day = snapshots_to_prune(&paths, now + DAY + 1);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.dropped(), [format!("jellyfin {old}")]);
+        assert!(due, "never listed yet");
+        assert!(!due_after && due_next_day, "listed again a day later");
+    }
+
+    /// A listing that fails is tried again at the next start.
+    #[test]
+    fn a_failed_listing_keeps_the_prune_due() {
+        let paths = konak("prune-list-fails");
+        let t = Fake { list_fails: true, ..Fake::new() };
+        prune_snapshots(&paths, &t, 100 * DAY);
+        let due = snapshots_to_prune(&paths, 100 * DAY);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(due);
+        assert!(t.dropped().is_empty());
+    }
+
+    /// A removal that keeps the data keeps the app's update snapshot; it goes once it is older than
+    /// `UNDO_DAYS`, like any snapshot no `last_update` names.
+    #[test]
+    fn remove_keep_data_keeps_the_undo_snapshot_until_it_expires() {
+        let (paths, _) = updated("remove-keep");
+        let snapshot = kept(&paths);
+        let taken: u64 = snapshot.strip_prefix("update-").unwrap().parse().unwrap();
+        let ran = RefCell::new(vec![]);
+        crate::apps::remove_with(&paths, ID, false, &|_, args| {
+            ran.borrow_mut().push(args.join(" "));
+            crate::shell::Out { ok: true, code: Some(0), text: String::new() }
+        })
+        .unwrap();
+        let installed = State::load(&paths).apps.iter().any(|a| a.id == ID);
+        let t = Fake::holding(&[&snapshot]);
+        prune_snapshots(&paths, &t, taken + UNDO_DAYS * DAY);
+        let within = t.dropped();
+        prune_snapshots(&paths, &t, taken + UNDO_DAYS * DAY + 1);
+        let after = t.dropped();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!installed);
+        assert!(!ran.borrow().iter().any(|a| a.contains("snapshot") || a.starts_with("app-delete")), "{:?}", ran.borrow());
+        assert!(within.is_empty(), "kept within the window");
+        assert_eq!(after, [format!("jellyfin {snapshot}")]);
+    }
+
+    /// A `last_update` without a snapshot and the record from before (phase B's copies, Task 3's
+    /// entries) or one naming something that is not an update snapshot loads as none, so its name
+    /// never reaches `drop_snapshot`.
+    #[test]
+    fn a_phase_b_last_update_is_dropped_on_load() {
+        let paths = konak("phase-b");
+        let rec = serde_json::to_value(old_record()).unwrap();
+        let cases = [
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "copy": "x-123.konakbackup"}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "copy": "update-5"}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "update-5"}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "update-5", "old_record": null}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "x-123.konakbackup", "old_record": rec}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "backup-5", "old_record": rec}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "update-5", "old_record": rec}), true),
+        ];
+        let mut got = vec![];
+        for (last, loads) in cases {
+            let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.state_file()).unwrap()).unwrap();
+            v["apps"][0]["last_update"] = last.clone();
+            std::fs::write(paths.state_file(), serde_json::to_vec(&v).unwrap()).unwrap();
+            let app = State::try_load(&paths).unwrap().apps.remove(0);
+            got.push((last, app.last_update.is_some() == loads, app.name));
+        }
+        let t = Fake::new();
+        prune_snapshots(&paths, &t, 100 * DAY);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for (last, ok, name) in got {
+            assert!(ok, "{last}");
+            assert_eq!(name, "films", "the rest of the entry loads: {last}");
+        }
+        assert!(t.dropped().is_empty());
     }
 
     #[test]
     fn a_failed_undo_keeps_everything_and_the_route_closed() {
         let (paths, unix) = updated("undo-fail");
-        let t = Fake::failing(&["rewind"]);
-        let r = undo_go(&paths, &t, unix + 1, &|_| Ok(old_record()));
+        let t = Fake { fail: s(&["rewind"]), ..Fake::holding(&[&kept(&paths)]) };
+        let r = undo_go(&paths, &t, unix + 1);
         let (app, phase) = (app_state(&paths), std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).map(|m| m.phase));
         let offline = inflight_offline(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -1580,18 +1788,19 @@ mod tests {
         assert!(app.last_update.is_some() && app.skipped_revision.is_none());
     }
 
+    /// Konak ended mid-Undo: the next start rewinds again (before the rewind was recorded done),
+    /// then finishes the bookkeeping; once the rewind is recorded, nothing is rewound twice.
     #[test]
-    fn a_crash_mid_undo_is_finished_at_start() {
-        // Before the rewind finished: it is retried, then everything else follows.
+    fn recover_an_unfinished_undo_rewinds_again() {
         let (paths, _) = updated("undo-crash");
-        let last = app_state(&paths).last_update.unwrap();
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: Some(last.copy.clone()), old_record: serde_json::to_value(old_record()).unwrap() };
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: Some(kept(&paths)), old_record: serde_json::to_value(old_record()).unwrap() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         let t = Fake::new();
         let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
         let (app, rec, left) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
         assert_eq!(got.as_deref(), Some(ID));
         assert_eq!(&t.calls()[..], s(&["pause jellyfin", "rewind jellyfin update-T", "drop jellyfin update-T", "resume jellyfin"]));
+        assert_eq!(*t.rewound.borrow(), [old_record()]);
         assert_eq!(rec, Loaded::Known(old_record()));
         assert_eq!((app.skipped_revision, app.last_update, left), (Some(3), None, false));
         // After the rewind but before the record was removed: nothing is rewound again.
@@ -1605,22 +1814,44 @@ mod tests {
         assert!(!left);
     }
 
+    /// Konak ended at the commit: the next start keeps the snapshot for Undo, with the record from
+    /// before the update the operation record holds.
+    #[test]
+    fn recover_at_commit_records_the_snapshot() {
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let paths = konak("recover-commit-last");
+        crate::apps::update_state(&paths, |s| s.apps[0].last_update = Some(last_update(None, 1, 1, "update-0"))).unwrap();
+        mark_phase(&paths, "commit", true);
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &def_of);
+        let last = app_state(&paths).last_update;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let last = last.expect("kept for Undo");
+        assert_eq!((last.from, last.to, last.snapshot.as_str()), (Some(1), 3, "update-1"));
+        assert_eq!(records::decode(last.old_record).unwrap(), old_record());
+        assert_eq!(t.dropped(), s(&["jellyfin update-0"]), "the previous update's snapshot goes");
+    }
+
     #[test]
     fn a_failed_undo_survives_the_window_and_never_reopens_the_route() {
         let (paths, unix) = updated("undo-window");
-        let t = Fake::failing(&["rewind"]);
-        undo_go(&paths, &t, unix + 1, &|_| Ok(old_record())).unwrap_err();
+        let snapshot = kept(&paths);
+        let t = Fake { fail: s(&["rewind"]), ..Fake::holding(&[&snapshot]) };
+        undo_go(&paths, &t, unix + 1).unwrap_err();
         // The window ends while the retry keeps failing: nothing is pruned.
         let late = unix + UNDO_DAYS * DAY + 10;
-        prune_copies(&paths, late);
+        let lister = Fake::holding(&[&snapshot]);
+        prune_snapshots(&paths, &lister, late);
         let t2 = Fake::failing(&["rewind"]);
         recover_with(&paths, &Quiet, &t2, &|_, _| None);
-        prune_copies(&paths, late + 1);
+        prune_snapshots(&paths, &lister, late + 2 * DAY);
         let (app, left) = (app_state(&paths), inflight_file(&paths).exists());
         let t3 = Fake::new();
         recover_with(&paths, &Quiet, &t3, &|_, _| None);
         let done = (inflight_file(&paths).exists(), app_state(&paths).skipped_revision);
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(lister.dropped().is_empty(), "the pending Undo's snapshot stays");
         assert!(left && app.last_update.is_some(), "the pending Undo keeps its record");
         assert_eq!(t2.calls(), s(&["pause jellyfin", "rewind jellyfin update-T"]), "route stays closed");
         assert_eq!(t3.calls(), s(&["pause jellyfin", "rewind jellyfin update-T", "drop jellyfin update-T", "resume jellyfin"]));
@@ -1644,8 +1875,7 @@ mod tests {
     #[test]
     fn a_failed_state_save_keeps_the_undo_record() {
         let (paths, _) = updated("undo-state");
-        let last = app_state(&paths).last_update.unwrap();
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undone".into(), snapshot: Some(last.copy.clone()), old_record: serde_json::to_value(old_record()).unwrap() };
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undone".into(), snapshot: Some(kept(&paths)), old_record: serde_json::to_value(old_record()).unwrap() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         // A state.json that cannot be read makes the bookkeeping fail.
         let state_file = paths.home.join("state.json");
@@ -1664,7 +1894,6 @@ mod tests {
         assert_eq!(t2.calls(), s(&["pause jellyfin", "drop jellyfin update-T", "resume jellyfin"]), "undone: no second rewind");
         assert!(!left2 && app.skipped_revision == Some(3));
     }
-
     #[test]
     fn an_update_clears_an_older_skip() {
         let paths = konak("skip-clear");
