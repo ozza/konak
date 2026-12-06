@@ -516,7 +516,7 @@ fn finish_undo(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight) -> Result<(), 
 
 /// Puts the app back as it was before its last update: rewound to that update's snapshot with the
 /// install record kept with it. Refused with `undo_unavailable` (nothing touched) after
-/// `UNDO_DAYS`, when the snapshot is not in the distro any more, when the kept record is
+/// `UNDO_DAYS`, when the install record is not at the revision that update ended at, when the snapshot is not in the distro any more, when the kept record is
 /// unreadable, or without the old definition's images in the distro. Goes through the operation
 /// record, so a crash part-way is finished at the next start. Rewinds the app's own state only.
 pub fn undo(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, guard: &Guard, id: &str) -> Result<(), Failed> {
@@ -539,6 +539,13 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
         crate::log(paths, &format!("undo {id}: {why}"));
         unavailable()
     };
+    // A newer update whose `last_update` could not be saved leaves this one behind: its snapshot
+    // would rewind past the newer update. Only the update the record is at can be undone.
+    match records::load(paths, id) {
+        Ok(Loaded::Known(r)) if r.revision == Some(last.to) => {}
+        Ok(Loaded::Known(r)) => return Err(refuse(format!("the record is at revision {:?}, not {} the kept update ended at", r.revision, last.to))),
+        _ => return Err(refuse("the install record is missing, unreadable or of another format".into())),
+    }
     match t.snapshots(id) {
         Ok(names) if names.contains(&last.snapshot) => {}
         Ok(_) => return Err(refuse(format!("snapshot {} is not in the distro", last.snapshot))),
@@ -859,6 +866,8 @@ mod tests {
         free_distro: u64,
         /// `render` of the last step writes a record of a newer format here, so the commit's save fails.
         spoil_record: Option<Paths>,
+        /// `render` makes `state.json` in this home unreadable, so the commit's `last_update` save fails.
+        spoil_state: Option<Paths>,
         /// `images_present` answers false.
         images_missing: bool,
         /// What `free_distro` answers once an image was pulled.
@@ -880,7 +889,7 @@ mod tests {
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, spoil_record: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
         }
         /// A fake whose `snapshots` lists `names` of the test app.
         fn holding(names: &[&str]) -> Self {
@@ -928,6 +937,9 @@ mod tests {
         }
         fn render(&self, def: &Manifest, name: &str, claimed: bool) -> Result<(), String> {
             assert_eq!((name, claimed), ("films", true));
+            if let Some(p) = &self.spoil_state {
+                std::fs::write(p.state_file(), b"not json").unwrap();
+            }
             if let Some(p) = &self.spoil_record {
                 std::fs::write(records::path(p, ID).unwrap(), br#"{"format":99,"definition":{"port":17150,"health_path":"/"}}"#).unwrap();
             }
@@ -1608,6 +1620,30 @@ mod tests {
             assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight, "{what}");
             assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)), "{what}");
         }
+    }
+
+    /// The second update's `last_update` could not be saved: state.json still names the first
+    /// update's snapshot. Undo must not rewind past the second update to it; nothing is touched.
+    #[test]
+    fn undo_refuses_a_last_update_older_than_the_record() {
+        let paths = konak("undo-stale");
+        go(&paths, &Fake::new(), &req(2, &[])).unwrap();
+        let first = kept(&paths);
+        let good = std::fs::read(paths.state_file()).unwrap();
+        let t = Fake { spoil_state: Some(paths.clone()), ..Fake::new() };
+        let second = go(&paths, &t, &UpdateRequest { expected_from: Some(2), ..req(3, &[3]) });
+        std::fs::write(paths.state_file(), &good).unwrap();
+        let (unix, rev) = (app_state(&paths).last_update.unwrap().unix, revision(&paths));
+        let u = Fake::holding(&[&first]);
+        let r = undo_go(&paths, &u, unix + 60);
+        let (app, rev_after, inflight) = (app_state(&paths), revision(&paths), inflight_file(&paths).exists());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(rev, Some(3), "the second update is committed");
+        assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"));
+        assert!(u.calls().is_empty() && u.dropped().is_empty(), "nothing touched: {:?}", u.calls());
+        assert_eq!(app.last_update.map(|l| (l.to, l.snapshot)), Some((2, first)));
+        assert_eq!((rev_after, app.skipped_revision, inflight), (Some(3), None, false));
     }
 
     #[test]
