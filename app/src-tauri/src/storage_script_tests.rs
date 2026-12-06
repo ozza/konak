@@ -37,7 +37,9 @@ exit 0
         "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nexit 0\n",
     ),
     ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\nesac\n"),
-    ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\nexit 0\n"),
+    // FAKE_LOOPS_AFTER: more loop devices printed after the store's, many lines (a reader that
+    // quits at the first match would cut losetup off with SIGPIPE).
+    ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
     (
         "btrfs",
         "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume delete') rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
@@ -305,6 +307,23 @@ fn app_create_and_delete() {
     assert_eq!(unmounted_del, 1, "{unmounted_text}");
     assert!(immich_kept);
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/immich")), 0, "{log}");
+}
+
+/// The store is told by its loop device among many: losetup's whole output is read before the
+/// match, so a long list never fails the check (SIGPIPE under pipefail).
+#[test]
+fn is_store_reads_all_of_losetup() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-many-loops");
+    let (code, text) = run(&bash, &base, STORAGE_SH, &["ensure"], &env, &[]);
+    env.push(("FAKE_LOOPS_AFTER", "20000".to_string()));
+    let (created, created_text) = run(&bash, &base, STORAGE_SH, &["app-create", "forgejo"], &env, &[]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(created, 0, "{created_text}");
 }
 
 /// Mounts made in a `wsl -d` shell's own namespace are not seen by systemd or Podman, so the script
@@ -622,6 +641,9 @@ fn install_writes_storage_paths_to_env() {
         "X\t/mnt/c/Users",
         "x\t/var/lib/konak/apps/nextcloud/state",
         "X\t/var/lib/konak/cache/nextcloud/a b",
+        // The app's whole folder (its .env secrets) or cache folder.
+        "X\t/var/lib/konak/apps/nextcloud/",
+        "X\t/var/lib/konak/cache/nextcloud/",
     ] {
         let args = ["nextcloud", "17103", "/", &b64("services: {}"), "-", "-", &b64(line), "-", "render"];
         refused.push((line, run(&bash, &base, install_sh, &args, &env, &[])));

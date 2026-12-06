@@ -48,7 +48,8 @@ while IFS=$'\t' read -r var path seeds extra; do
     # A mount point is the variable's own name.
     [ "$rel" = "${var,,}" ] || bad_path "$var" "$path"
   else
-    [[ "$rel" != */ ]] || bad_path "$var" "$path"
+    # Never the app's whole folder (its .env holds the secrets) or cache folder.
+    [[ -n "$rel" && "$rel" != */ ]] || bad_path "$var" "$path"
     IFS=/ read -ra parts <<< "$rel"
     for p in "${parts[@]}"; do [[ "$p" =~ ^[A-Za-z0-9._-]+$ && "$p" != . && "$p" != .. ]] || bad_path "$var" "$path"; done
     made+=("$base/$rel")

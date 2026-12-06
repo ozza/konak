@@ -708,7 +708,8 @@ fn an_empty_app_folder_is_no_data() {
 
 /// `apps::HOOK_SH` (an app's `after_state_rewind`): a bad id is refused; the hook runs in the app
 /// folder with `.env` exported line by line, never run as shell code; its exit code and output come
-/// back; one that runs too long is ended with exit 124.
+/// back; one that runs too long is ended with exit 124; one killed (by timeout's KILL or the
+/// out-of-memory killer) says so with exit 137.
 #[test]
 fn the_hook_script_runs_in_the_app_folder_with_its_env_and_a_time_limit() {
     let Some(bash) = git_bash() else {
@@ -728,6 +729,7 @@ fn the_hook_script_runs_in_the_app_folder_with_its_env_and_a_time_limit() {
     let (bad_limit, _) = hook("true", "0");
     let (slow_code, slow) = hook("sleep 5", "1");
     let (ok_code, ok) = hook("echo scanned", "60");
+    let (killed_code, killed) = hook("kill -9 $$", "60");
     let pwned = marker.exists();
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(code, 3, "the hook's exit code: {out}");
@@ -737,6 +739,7 @@ fn the_hook_script_runs_in_the_app_folder_with_its_env_and_a_time_limit() {
     assert_eq!(bad_limit, 2);
     assert!(slow_code == 124 && slow.contains("timed out after 1 seconds"), "{slow_code} {slow}");
     assert_eq!((ok_code, ok.trim()), (0, "scanned"));
+    assert!(killed_code == 137 && killed.contains("hook killed (time limit or out of memory)"), "{killed_code} {killed}");
 }
 
 /// An app folder that cannot be listed counts as data (fails closed), never as empty.

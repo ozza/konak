@@ -51,10 +51,12 @@ units=$etc/systemd/system
 # Konak's image (not just any btrfs).
 is_store() {
   [ "$(findmnt -n -o FSTYPE --mountpoint "$apps" 2>/dev/null)" = btrfs ] || return 1
-  local src
+  local src loops
   src=$(findmnt -n -o SOURCE --mountpoint "$apps" 2>/dev/null) || return 1
   src=${src%%\[*}
-  [ -n "$src" ] && losetup -n -O NAME -j "$img" 2>/dev/null | grep -qxF -- "$src"
+  # Captured first: `grep -q` quitting early could fail losetup with SIGPIPE under pipefail.
+  loops=$(losetup -n -O NAME -j "$img" 2>/dev/null) || return 1
+  [ -n "$src" ] && grep -qxF -- "$src" <<< "$loops"
 }
 app_id() {
   [[ "${1:-}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: ${1:-}" >&2; exit 2; }

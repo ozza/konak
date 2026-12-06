@@ -582,7 +582,9 @@ unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
 while IFS= read -r line; do if [ -n "$line" ]; then export "$line"; fi; done < .env
 code=0
 timeout -k 10 "$limit" bash -euo pipefail -c "$hook" </dev/null 2>&1 || code=$?
-if [ "$code" = 124 ] || [ "$code" = 137 ]; then echo "hook timed out after $limit seconds" >&2; exit 124; fi
+if [ "$code" = 124 ]; then echo "hook timed out after $limit seconds" >&2; exit 124; fi
+# SIGKILL: timeout's own after its TERM went unheeded, or the kernel's out-of-memory killer.
+if [ "$code" = 137 ]; then echo "hook killed (time limit or out of memory)" >&2; exit 137; fi
 exit "$code"
 "#;
 
