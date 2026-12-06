@@ -1577,8 +1577,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             // Its data is all in the file; the app is reported failed through `release`.
             Err(e) if archived => {
                 let e = redact(&e);
-                crate::log(paths, &format!("backup: {id} was backed up but did not start again: {e}"));
-                not_started.push(format!("apps/{id} (backed up, but did not start again: {e})"));
+                // `e` says it: "<id> did not start again: ..." (`with_stopped`).
+                crate::log(paths, &format!("backup: {id} was backed up, but {e}"));
+                not_started.push(format!("apps/{id} (backed up, but {e})"));
             }
             // Nothing of it was written (it could not be stopped or snapshotted, the distro could not list it):
             // the file stays whole without it.
@@ -1802,6 +1803,8 @@ pub(crate) mod tests {
         not_files: Vec<String>,
         /// Every app's folder read fails.
         fail_read: bool,
+        /// `snapshot` fails (as storage.sh's exit 5 maps it).
+        fail_snapshot: bool,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -1810,7 +1813,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -1839,7 +1842,7 @@ pub(crate) mod tests {
         }
         fn snapshot(&self, id: &str) -> Result<String, String> {
             self.calls.borrow_mut().push(format!("snapshot {id}"));
-            Ok("backup-1".into())
+            if self.fail_snapshot { Err("storage_not_ready".into()) } else { Ok("backup-1".into()) }
         }
         fn drop_snapshot(&self, id: &str, name: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("drop {id}@{name}"));
@@ -2394,8 +2397,20 @@ pub(crate) mod tests {
         assert!(entries.contains(&"apps/nextcloud/folder/000000".to_string()), "the file holds the app: {entries:?}");
         assert_eq!(history[0].status, "partial");
         assert_eq!(history[0].apps, ["nextcloud"]);
-        assert_eq!(history[0].notes, ["apps/nextcloud (backed up, but did not start again: nextcloud did not start again: start failed)"]);
+        assert_eq!(history[0].notes, ["apps/nextcloud (backed up, but nextcloud did not start again: start failed)"]);
         assert!(matches!(&released[..], [(id, Err(e))] if id == "nextcloud" && e.contains("did not start again")), "{released:?}");
+    }
+
+    /// A snapshot that cannot be taken (the store not ready, a name that exists) starts the app
+    /// again, reads and drops nothing, and leaves the app out of the file with a note.
+    #[test]
+    fn a_failed_snapshot_restarts_the_app_and_leaves_it_out() {
+        let (apps, entries, history, released) = one_app_run("snap-fails", FakeApps { fail_snapshot: true, ..FakeApps::new(true) });
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud"], "no read, no drop");
+        assert!(entries.iter().all(|e| !e.starts_with("apps/nextcloud/")), "{entries:?}");
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, ["apps/nextcloud (left out: storage_not_ready)"]);
+        assert!(matches!(&released[..], [(id, Err(e))] if id == "nextcloud" && e == "storage_not_ready"), "{released:?}");
     }
 
     #[test]
