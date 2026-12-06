@@ -1383,7 +1383,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     *ids_out = selected.iter().map(|a| a.id.clone()).collect();
     let id_refs: Vec<&str> = ids_out.iter().map(String::as_str).collect();
     let sizes = if id_refs.is_empty() { vec![] } else { apps.sizes(&id_refs).map_err(|e| fail("prepare", e))? };
-    let files = user_files(paths, spec, &id_refs);
+    let (files, missing) = user_files(paths, spec, &id_refs);
     let (mut libraries, mut content) = (BTreeMap::new(), BTreeMap::new());
     for f in &files {
         let bytes = folder_size(&f.root);
@@ -1533,6 +1533,14 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         }
     }
 
+    // A chosen folder that is missing (renamed, its disk gone) is named, so the run is partial and
+    // retention never quietly replaces the backups that still hold its files.
+    for f in &missing {
+        if !f.app.as_ref().is_some_and(|a| absent.contains(a)) {
+            crate::log(paths, &format!("backup: {} left out: its folder is missing", f.prefix));
+            w.skip(format!("{} (folder missing: left out)", f.prefix));
+        }
+    }
     for f in &files {
         // An app left out of the file is left out with its files: they would come back without it.
         if f.app.as_ref().is_some_and(|a| absent.contains(a)) {
@@ -1620,24 +1628,22 @@ pub(crate) fn content_folders(paths: &Paths, id: &str) -> BTreeMap<String, Strin
     crate::records::local_storage_paths(paths, &def)
 }
 
-/// The user files of `spec` that exist now, in the order they are written: the content folders
-/// of each chosen app among `ids` (the apps in the file), then each chosen library once.
-fn user_files(paths: &Paths, spec: &CopySpec, ids: &[&str]) -> Vec<UserFolder> {
-    let mut out = vec![];
+/// The user files of `spec`, in the order they are written: the content folders of each chosen
+/// app among `ids` (the apps in the file), then each chosen library once. The folders that exist
+/// now, and the chosen ones that do not.
+fn user_files(paths: &Paths, spec: &CopySpec, ids: &[&str]) -> (Vec<UserFolder>, Vec<UserFolder>) {
+    let mut all = vec![];
     for id in ids.iter().filter(|id| spec.content.iter().any(|c| c == *id)) {
         for (var, folder) in content_folders(paths, id) {
-            let root = PathBuf::from(folder);
-            if root.is_dir() {
-                out.push(UserFolder { prefix: format!("content/{id}/{var}"), step: "content", app: Some(id.to_string()), root });
-            }
+            all.push(UserFolder { prefix: format!("content/{id}/{var}"), step: "content", app: Some(id.to_string()), root: PathBuf::from(folder) });
         }
     }
     for library in crate::catalog::LIBRARIES.iter().filter(|l| spec.libraries.iter().any(|c| c == *l)) {
-        if let Some(root) = paths.library(library).filter(|r| r.is_dir()) {
-            out.push(UserFolder { prefix: library.to_string(), step: library, app: None, root: root.clone() });
+        if let Some(root) = paths.library(library) {
+            all.push(UserFolder { prefix: library.to_string(), step: library, app: None, root: root.clone() });
         }
     }
-    out
+    all.into_iter().partition(|f| f.root.is_dir())
 }
 
 /// What each user-file choice of the Settings page would add to a backup now (`user_file_sizes`):
@@ -2360,6 +2366,33 @@ pub(crate) mod tests {
         assert_eq!(m.content, BTreeMap::from([("nextcloud".to_string(), 8)]));
         assert_eq!(m.libraries, BTreeMap::from([("photos".to_string(), 4)]), "Media is not ticked");
         assert!(steps.contains(&("content", Some("nextcloud".to_string()))), "{steps:?}");
+    }
+
+    /// A ticked content or library folder that is missing (renamed, its disk gone) is named in the
+    /// notes and the run is partial, so retention never quietly drops the backups that hold its files.
+    #[test]
+    fn a_missing_ticked_folder_makes_the_run_partial() {
+        let (paths, out) = konak_with_apps("run-missing-folder", &["nextcloud"]);
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.storage_paths.insert("NC_FILES".into(), paths.home.join("renamed-away").to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let mut s = settings::load(&paths);
+        s.backup.include.content = vec!["nextcloud".into()];
+        s.backup.include.libraries = vec!["photos".into(), "media".into()];
+        settings::save(&paths, &s).unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let (m, _) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, ["content/nextcloud/NC_FILES (folder missing: left out)", "media (folder missing: left out)"]);
+        assert!(m.content.is_empty(), "{:?}", m.content);
+        assert_eq!(m.libraries, BTreeMap::from([("photos".to_string(), 4)]));
     }
 
     #[test]
