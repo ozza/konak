@@ -337,13 +337,55 @@ fn every_compose_call_names_the_rendered_compose_yml() {
     }
 }
 
+/// entry-rule.sh's test of a link's target, on text only: relative, no more `../` than folders
+/// above the link inside the app folder, then plain names; never at the top. Nextcloud's
+/// `*.js.map.license -> *.js.license` passes.
+#[test]
+fn which_links_stay_inside_the_app_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let cases: &[(&str, &str, bool)] = &[
+        ("html/apps/files/js/main.js.map.license", "main.js.license", true),
+        ("data/current", "v2", true),
+        ("a/b/c", "../x", true),
+        ("a/b/c", "../../x", true),
+        ("a/b/c", "../../../x", false),
+        ("a/b/c", "..", true),
+        ("a/b/c", "../..", true),
+        ("a/b/c", "../../..", false),
+        ("a/b", "/etc/passwd", false),
+        ("a/b", "x/../../y", false),
+        ("a/b", "./x", false),
+        ("a/b", "x/./y", false),
+        ("a/b", "x//y", false),
+        ("a/b", "", false),
+        ("top", "a", false),
+        ("a/b", "sub/dir/file", true),
+    ];
+    let base = temp("link-rule");
+    let mut script = String::from(include_str!("../scripts/entry-rule.sh"));
+    for (p, t, _) in cases {
+        script.push_str(&format!("if link_inside '{p}' '{t}'; then echo yes; else echo no; fi\n"));
+    }
+    let (code, out) = run(&bash, &base, &script, &[], &[], b"");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{out}");
+    let got: Vec<&str> = out.lines().collect();
+    for ((p, t, want), g) in cases.iter().zip(&got) {
+        assert_eq!(*g == "yes", *want, "{p} -> {t}");
+    }
+    assert_eq!(got.len(), cases.len(), "{out}");
+}
+
 /// The extract rules Git's bash cannot exercise (symlinks, devices, setuid, xattrs), pinned as text;
 /// `extract_refuses_links_devices_and_setuid_in_a_distro` runs them.
 #[test]
 fn the_extract_rules_stay_in_the_script() {
     for rule in [
         "tar -C \"$staging\" --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -",
-        "bad=$(find \"$staging/$id\" \\( -type l -o ! \\( -type f -o -type d \\) \\) -print -quit </dev/null)",
+        "bad=$(not_app_entries \"$staging/$id\" | tr '\\0' '\\n')",
         "bad=$(find \"$staging/$id\" -type f -links +1 -printf '%i %n\\n' </dev/null | sort | uniq -c | awk '$1 != $3 { print $2; exit }')",
         "find \"$staging/$id\" -type f -perm /6000 -exec chmod ug-s {} + </dev/null",
         "[ -d \"$dir\" ] && [ ! -L \"$dir\" ] && [ -z \"$(ls -A -- \"$dir\")\" ] || { echo \"$dir is not the empty app folder storage.sh app-create makes\" >&2; exit 3; }",
@@ -377,7 +419,7 @@ fn extract_keeps_files_and_folders_and_refuses_the_rest() {
     let (override_yml, compose_yaml, docker_compose, other) = (hostile("forgejo/compose.override.yml"), hostile("forgejo/compose.yaml"), hostile("forgejo/docker-compose.yml"), hostile("forgejo/notes.txt"));
     let cases: [(&str, &[M], i32, &str); 9] = [
         ("good", good, 0, "extracted"),
-        ("fifo", &[M::Dir("forgejo"), M::Fifo("forgejo/pipe")], 4, "something other than files and folders: forgejo/pipe"),
+        ("fifo", &[M::Dir("forgejo"), M::Fifo("forgejo/pipe")], 4, "something other than files, folders and links: forgejo/pipe"),
         ("compose-dir", &[M::Dir("forgejo"), M::Dir("forgejo/compose.yml")], 4, "compose.yml is not a regular file"),
         ("bind-file", &[M::Dir("forgejo"), M::File("forgejo/forgejo", b"x")], 4, "forgejo is not a folder"),
         ("two-folders", &[M::Dir("forgejo"), M::Dir("other")], 4, "does not hold just the folder forgejo/"),
@@ -586,7 +628,13 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let cases: Vec<(&str, Members, bool)> = vec![
         ("bind source to /", vec![top.clone(), sym("vaultwarden/vw-data", "/")], false),
         ("compose.yml to wsl.conf", vec![top.clone(), sym("vaultwarden/compose.yml", "/etc/wsl.conf")], false),
-        ("relative link inside", vec![top.clone(), file("vaultwarden/a", 0o644), sym("vaultwarden/b", "a")], false),
+        // At the top (where .env and the state folders are) no link at all.
+        ("relative link at the top", vec![top.clone(), file("vaultwarden/a", 0o644), sym("vaultwarden/b", "a")], false),
+        // Below it, a link that stays inside comes back as a link (entry-rule.sh).
+        ("inside link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), file("vaultwarden/vw-data/a.license", 0o644), sym("vaultwarden/vw-data/a.map.license", "a.license")], true),
+        ("escaping link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), sym("vaultwarden/vw-data/up", "../../x")], false),
+        // A member whose path passes through a link member: tar makes links last, so it fails.
+        ("through a link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data/real".to_string()), sym("vaultwarden/vw-data/l", "real"), file("vaultwarden/vw-data/l/x", 0o644)], false),
         ("char device", vec![top.clone(), dev("vaultwarden/null")], false),
         // Inside a bind source: a file at the top of the folder would be refused for its name.
         ("setuid stripped", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), file("vaultwarden/vw-data/su", 0o4755)], true),
@@ -625,10 +673,11 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     assert_eq!(out.text.trim(), "absent");
 }
 
-/// A backup of an app's state (`FOLDER_SH`) whose folder holds a link, a fifo, an empty folder, a
-/// hard link, a name with a newline and a setuid file, extracted again (`extract`): the link and
-/// the fifo are left out and named (`NOT_FILES_SH`), everything else comes back, the hard link
-/// still one file, the setuid bit stripped. In a throwaway distro:
+/// A backup of an app's state (`FOLDER_SH`) whose folder holds a link that stays inside, one that
+/// escapes, a fifo, an empty folder, a hard link, a name with a newline and a setuid file, extracted
+/// again (`extract`): the escaping link and the fifo are left out and named (`NOT_FILES_SH`),
+/// everything else comes back (the inside link as a link), the hard link still one file, the setuid
+/// bit stripped. In a throwaway distro:
 /// `KONAK_TEST_DISTRO=konak-<name> cargo test a_backup_with_links_restores -- --ignored`. It works
 /// in temp folders of that distro, never in /var/lib/konak.
 #[test]
@@ -639,7 +688,7 @@ fn a_backup_with_links_restores_in_a_distro() {
     let setup = r#"set -e
 r=/tmp/konak-folder-test; rm -rf "$r"; d=$r/apps/vaultwarden/vw-data; mkdir -p "$d/empty"
 echo A=1 > "$r/apps/vaultwarden/.env"
-echo a > "$d/file"; ln -s file "$d/link"; mkfifo "$d/fifo"; ln "$d/file" "$d/hard"
+echo a > "$d/file"; ln -s file "$d/link"; ln -s ../../../etc "$d/escape"; mkfifo "$d/fifo"; ln "$d/file" "$d/hard"
 printf x > "$d/new"$'\n'"line"; printf x > "$d/su"; chmod 4755 "$d/su"
 "#;
     let made = shell::distro_script(&distro, setup, &[]);
@@ -659,16 +708,17 @@ printf x > "$d/new"$'\n'"line"; printf x > "$d/su"; chmod 4755 "$d/su"
     w.write_all(&archive).unwrap();
     let extracted = w.finish();
     let check = r#"o=/tmp/konak-folder-out/apps/vaultwarden/vw-data
-for n in file empty hard su link fifo; do if [ -e "$o/$n" ] || [ -L "$o/$n" ]; then echo "$n yes"; else echo "$n no"; fi; done
+for n in file empty hard su link escape fifo; do if [ -e "$o/$n" ] || [ -L "$o/$n" ]; then echo "$n yes"; else echo "$n no"; fi; done
+echo "link $(readlink "$o/link")"
 if [ -f "$o/new"$'\n'"line" ]; then echo "newline yes"; else echo "newline no"; fi
 echo "links $(stat -c %h "$o/file")"; echo "su $(stat -c %a "$o/su")"
 rm -rf /tmp/konak-folder-test /tmp/konak-folder-out
 "#;
     let seen = shell::distro_script(&distro, check, &[]);
-    assert_eq!(not_files, ["vw-data/fifo", "vw-data/link"]);
+    assert_eq!(not_files, ["vw-data/escape", "vw-data/fifo"]);
     assert!(extracted.is_ok(), "{extracted:?}");
     let lines: Vec<&str> = seen.text.lines().collect();
-    assert_eq!(lines, ["file yes", "empty yes", "hard yes", "su yes", "link no", "fifo no", "newline yes", "links 2", "su 755"], "{}", seen.text);
+    assert_eq!(lines, ["file yes", "empty yes", "hard yes", "su yes", "link yes", "escape no", "fifo no", "link file", "newline yes", "links 2", "su 755"], "{}", seen.text);
 }
 
 /// app-install.sh in `up` mode against stub docker-compose, podman and curl: the health timeout

@@ -8,7 +8,8 @@
 #                                    ones' (the backup has no data for them), to
 #                                    <id>.before-restore-volumes/<vol>
 #   extract id [state folders]       stdin: GNU tar of the app folder (members <id>/...), unpacked in
-#                                    a staging folder, checked (files and folders only; at the top
+#                                    a staging folder, checked (entry-rule.sh: files, folders and
+#                                    links that stay inside the folder; at the top
 #                                    only .env and the folders the definition's state entries use,
 #                                    which must be folders)
 #                                    and its content moved into the app's empty subvolume, which
@@ -164,11 +165,14 @@ case "$cmd" in
       echo "the archive does not hold just the folder $id/" >&2
       exit 4
     fi
-    # Files and folders only. A symlink would turn a state bind mount (${FORGEJO_DATA}:/data) into a
-    # mount of anything in the distro, /mnt/c included, or send app-install.sh's root writes to its
-    # target; device nodes, fifos and sockets have no place in an app folder either.
-    bad=$(find "$staging/$id" \( -type l -o ! \( -type f -o -type d \) \) -print -quit </dev/null)
-    [ -z "$bad" ] || { echo "the archive holds something other than files and folders: ${bad#"$staging/"}" >&2; exit 4; }
+    # The rule of entry-rule.sh, the backup's own: files, folders, and links below the top whose
+    # target stays inside the folder. Any other link could turn a state bind mount
+    # (${FORGEJO_DATA}:/data) into a mount of anything in the distro, /mnt/c included, or send
+    # app-install.sh's root writes to its target; device nodes, fifos and sockets have no place in an
+    # app folder either. A member whose path passes through a link member never gets here: GNU tar
+    # makes links last, from placeholder files, so such a member fails the extract above.
+    bad=$(not_app_entries "$staging/$id" | tr '\0' '\n')
+    [ -z "$bad" ] || { echo "the archive holds a link that leaves the folder, or something other than files, folders and links: $id/${bad%%$'\n'*}" >&2; exit 4; }
     # Hard links only between files of the folder itself: every link of a multiply linked file is in it.
     bad=$(find "$staging/$id" -type f -links +1 -printf '%i %n\n' </dev/null | sort | uniq -c | awk '$1 != $3 { print $2; exit }')
     [ -z "$bad" ] || { echo "the archive holds a hard link to a file outside the folder" >&2; exit 4; }

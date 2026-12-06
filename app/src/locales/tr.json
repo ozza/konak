@@ -131,7 +131,7 @@
     "update_no_install_key": "Konak, bir güncelleme kopyasının kendisine ait olduğunu kanıtlayan kurulum anahtarını okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_no_path": "Bu uygulamanın çalıştığı sürümden bir güncelleme yolu yok. Uygulama olduğu gibi çalışmaya devam ediyor.",
     "update_no_record": "Konak bu uygulamanın nasıl kurulduğunu henüz bilmiyor, bu yüzden güncelleyemiyor. Konak'ı yeniden başlatıp tekrar deneyin.",
-    "update_copy_not_files": "Bu uygulama güncellenemiyor: verilerinde bir kopyanın saklayamayacağı bir bağlantı ya da özel dosya var, bu yüzden güncelleme başarısız olursa geri alınamaz. Uygulama olduğu gibi çalışmaya devam ediyor.",
+    "update_copy_not_files": "Bu uygulama güncellenemiyor: verilerinde uygulamanın klasörü dışına çıkan bir bağlantı ya da özel bir dosya var ve bir kopya bunları saklayamaz, bu yüzden güncelleme başarısız olursa geri alınamaz. Uygulama olduğu gibi çalışmaya devam ediyor.",
     "update_no_space": "Bu güncelleme için yeterli boş disk alanı yok. Konak'ın uygulamanın bir kopyası için yere ihtiyacı var. Yer açıp tekrar deneyin.",
     "update_not_in_catalog": "Bu uygulama artık Konak'ın kataloğunda değil, bu yüzden bir güncellemesi yok.",
     "update_not_installed": "Bu uygulama kurulu değil.",

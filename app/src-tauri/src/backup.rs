@@ -1113,30 +1113,37 @@ impl Ctx<'_> {
 
 /// The app's state: its subvolume `/var/lib/konak/apps/<id>`, and nothing else (the cache folder
 /// `/var/lib/konak/cache/<id>` and the content mounts under `/mnt/konak` are elsewhere, and
-/// `-xdev` never crosses into another mount). Files and folders only, the same rule as a restore's
-/// extract (app-restore.sh): a link, fifo, socket or device node would make the whole backup of the
-/// app unrestorable, so it is left out here and named by `NOT_FILES_SH`. KONAK_ROOT only exists for
-/// tests.
-pub(crate) const FOLDER_SH: &str = r#"set -euo pipefail
+/// `-xdev` never crosses into another mount). What it may hold is entry-rule.sh's rule, the same
+/// one a restore's extract applies: files, folders and links that stay inside the folder (kept as
+/// links). Anything else (an escaping link, a fifo, socket or device node) would make the whole
+/// backup of the app unrestorable, so it is left out here and named by `NOT_FILES_SH`. KONAK_ROOT
+/// only exists for tests.
+pub(crate) const FOLDER_SH: &str = concat!(
+    include_str!("../scripts/entry-rule.sh"),
+    r#"set -euo pipefail
 id="$1"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
-find "$id" -xdev \( -type f -o -type d \) -print0 </dev/null | tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --null --no-recursion -T - -cpf -
-"#;
+app_entries "$id" | tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --null --no-recursion -T - -cpf -
+"#
+);
 
 /// The entries of the app's folder that `FOLDER_SH` leaves out, each path inside the folder ended by
 /// a NUL (a name may hold a newline: `split_not_files`).
-pub(crate) const NOT_FILES_SH: &str = r#"set -euo pipefail
+pub(crate) const NOT_FILES_SH: &str = concat!(
+    include_str!("../scripts/entry-rule.sh"),
+    r#"set -euo pipefail
 id="$1"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
-find "$id" -xdev ! \( -type f -o -type d \) -printf '%P\0' </dev/null
-"#;
+not_app_entries "$id"
+"#
+);
 
-/// The end of the note for an entry of an app's state that is neither a file nor a folder.
-pub(crate) const NOT_FILE_NOTE: &str = " (not a file or folder: left out)";
+/// The end of the note for an entry of an app's state that entry-rule.sh leaves out.
+pub(crate) const NOT_FILE_NOTE: &str = " (a link that leaves the folder, or not a file or folder: left out)";
 
 /// Runs `script` (`NOT_FILES_SH`, or a test's variant of it) for app `id` and reads its raw
 /// stdout: `distro_script` would drop the NUL separators (`shell::decode`) and mix stderr (a wsl.exe
@@ -2333,12 +2340,13 @@ pub(crate) mod tests {
         assert!(sums.entries.iter().any(|e| e.path == "apps/nextcloud/folder/000000"), "the app is in the file");
         assert_eq!(history[0].status, "partial");
         assert_eq!(history[0].skipped, 2);
-        assert_eq!(history[0].notes, ["apps/nextcloud/data/current (not a file or folder: left out)", "apps/nextcloud/run/db.sock (not a file or folder: left out)"]);
-        // The stream holds files and folders only, the rule a restore's extract keeps.
-        let restore_rule = include_str!("../scripts/app-restore.sh");
-        assert!(restore_rule.contains(r#"find "$staging/$id" \( -type l -o ! \( -type f -o -type d \) \)"#));
-        assert!(FOLDER_SH.contains(r#"find "$id" -xdev \( -type f -o -type d \) -print0"#) && FOLDER_SH.contains("--no-recursion -T -"));
-        assert!(NOT_FILES_SH.contains(r#"find "$id" -xdev ! \( -type f -o -type d \)"#));
+        assert_eq!(history[0].notes, [format!("apps/nextcloud/data/current{NOT_FILE_NOTE}"), format!("apps/nextcloud/run/db.sock{NOT_FILE_NOTE}")]);
+        // One rule (entry-rule.sh) for what the stream holds, what is named, and what a restore's
+        // extract accepts.
+        let rule = include_str!("../scripts/entry-rule.sh");
+        assert!(FOLDER_SH.starts_with(rule) && FOLDER_SH.contains("app_entries \"$id\" | tar") && FOLDER_SH.contains("--no-recursion -T -"));
+        assert!(NOT_FILES_SH.starts_with(rule) && NOT_FILES_SH.contains("not_app_entries \"$id\""));
+        assert!(include_str!("../scripts/app-restore.sh").contains(r#"bad=$(not_app_entries "$staging/$id" | tr '\0' '\n')"#));
     }
 
     /// An app's state is its subvolume, read whole (`FOLDER_SH`); its cache folder
