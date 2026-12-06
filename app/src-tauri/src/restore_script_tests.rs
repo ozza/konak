@@ -625,6 +625,53 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     assert_eq!(out.text.trim(), "absent");
 }
 
+/// A backup of an app's state (`FOLDER_SH`) whose folder holds a link, a fifo, an empty folder, a
+/// hard link, a name with a newline and a setuid file, extracted again (`extract`): the link and
+/// the fifo are left out and named (`NOT_FILES_SH`), everything else comes back, the hard link
+/// still one file, the setuid bit stripped. In a throwaway distro:
+/// `KONAK_TEST_DISTRO=konak-<name> cargo test a_backup_with_links_restores -- --ignored`. It works
+/// in temp folders of that distro, never in /var/lib/konak.
+#[test]
+#[ignore]
+fn a_backup_with_links_restores_in_a_distro() {
+    let distro = std::env::var("KONAK_TEST_DISTRO").expect("set KONAK_TEST_DISTRO");
+    assert!(distro.starts_with("konak-") && distro != "konak", "only a throwaway Konak distro");
+    let setup = r#"set -e
+r=/tmp/konak-folder-test; rm -rf "$r"; d=$r/apps/vaultwarden/vw-data; mkdir -p "$d/empty"
+echo A=1 > "$r/apps/vaultwarden/.env"
+echo a > "$d/file"; ln -s file "$d/link"; mkfifo "$d/fifo"; ln "$d/file" "$d/hard"
+printf x > "$d/new"$'\n'"line"; printf x > "$d/su"; chmod 4755 "$d/su"
+"#;
+    let made = shell::distro_script(&distro, setup, &[]);
+    assert!(made.ok, "{}", made.text);
+    let src = "export KONAK_ROOT=/tmp/konak-folder-test\n";
+    let listed = shell::distro_script(&distro, &format!("{src}{}", crate::backup::NOT_FILES_SH), &["vaultwarden"]);
+    let mut not_files: Vec<&str> = listed.text.split('\0').filter(|e| !e.is_empty()).collect();
+    not_files.sort();
+    let archive = shell::distro_read(&distro, &format!("{src}{}", crate::backup::FOLDER_SH), &["vaultwarden"], |out| {
+        let mut v = vec![];
+        out.read_to_end(&mut v).map_err(|e| e.to_string())?;
+        Ok(v)
+    })
+    .unwrap();
+    let dest = format!("export KONAK_ROOT=/tmp/konak-folder-out KONAK_RUN_DIR=/tmp\nfindmnt() {{ echo btrfs; }}\nrm -rf /tmp/konak-folder-out\nmkdir -p /tmp/konak-folder-out/apps/vaultwarden\n{RESTORE_SH}");
+    let mut w = shell::DistroWriter::start(&distro, &dest, &["extract", "vaultwarden", "vw-data"]).unwrap();
+    w.write_all(&archive).unwrap();
+    let extracted = w.finish();
+    let check = r#"o=/tmp/konak-folder-out/apps/vaultwarden/vw-data
+for n in file empty hard su link fifo; do if [ -e "$o/$n" ] || [ -L "$o/$n" ]; then echo "$n yes"; else echo "$n no"; fi; done
+if [ -f "$o/new"$'\n'"line" ]; then echo "newline yes"; else echo "newline no"; fi
+echo "links $(stat -c %h "$o/file")"; echo "su $(stat -c %a "$o/su")"
+rm -rf /tmp/konak-folder-test /tmp/konak-folder-out
+"#;
+    let seen = shell::distro_script(&distro, check, &[]);
+    assert!(listed.ok, "{}", listed.text);
+    assert_eq!(not_files, ["vw-data/fifo", "vw-data/link"]);
+    assert!(extracted.is_ok(), "{extracted:?}");
+    let lines: Vec<&str> = seen.text.lines().collect();
+    assert_eq!(lines, ["file yes", "empty yes", "hard yes", "su yes", "link no", "fifo no", "newline yes", "links 2", "su 755"], "{}", seen.text);
+}
+
 /// app-install.sh in `up` mode against stub docker-compose, podman and curl: the health timeout
 /// and the migration probe (`.env` exported, retried until it passes or the same deadline ends).
 #[test]
