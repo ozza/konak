@@ -1392,7 +1392,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     *ids_out = selected.iter().map(|a| a.id.clone()).collect();
     let id_refs: Vec<&str> = ids_out.iter().map(String::as_str).collect();
     let sizes = if id_refs.is_empty() { vec![] } else { apps.sizes(&id_refs).map_err(|e| fail("prepare", e))? };
-    let (files, missing) = user_files(paths, spec, &id_refs);
+    let (files, mut missing) = user_files(paths, spec, &id_refs);
+    // A ticked library that no installed app uses may simply never have been made: not noted.
+    missing.retain(|f| f.app.is_some() || state.apps.iter().any(|a| definition_of(paths, &a.id).is_some_and(|m| m.uses_library(f.step))));
     let (mut libraries, mut content) = (BTreeMap::new(), BTreeMap::new());
     for f in &files {
         let bytes = folder_size(&f.root);
@@ -1627,14 +1629,15 @@ struct UserFolder {
 /// This PC's content folders of app `id`, by storage variable: from its install record (the
 /// folders it was given), else the catalog entry's defaults; none for an app neither knows.
 pub(crate) fn content_folders(paths: &Paths, id: &str) -> BTreeMap<String, String> {
-    let def = match crate::records::load(paths, id) {
-        Ok(crate::records::Loaded::Known(r)) => r.definition,
-        _ => match crate::catalog::get(id) {
-            Some(m) => m.clone(),
-            None => return BTreeMap::new(),
-        },
-    };
-    crate::records::local_storage_paths(paths, &def)
+    definition_of(paths, id).map(|def| crate::records::local_storage_paths(paths, &def)).unwrap_or_default()
+}
+
+/// The app's definition: its install record's, else the catalog's.
+fn definition_of(paths: &Paths, id: &str) -> Option<crate::catalog::Manifest> {
+    match crate::records::load(paths, id) {
+        Ok(crate::records::Loaded::Known(r)) => Some(r.definition),
+        _ => crate::catalog::get(id).cloned(),
+    }
 }
 
 /// The user files of `spec`, in the order they are written: the content folders of each chosen
@@ -2400,9 +2403,28 @@ pub(crate) mod tests {
         let history = load_history(&paths);
         cleanup(&paths, &out);
         assert_eq!(history[0].status, "partial");
-        assert_eq!(history[0].notes, ["content/nextcloud/NC_FILES (folder missing: left out)", "media (folder missing: left out)"]);
+        assert_eq!(history[0].notes, ["content/nextcloud/NC_FILES (folder missing: left out)"], "no installed app uses Media: not noted");
         assert!(m.content.is_empty(), "{:?}", m.content);
         assert_eq!(m.libraries, BTreeMap::from([("photos".to_string(), 4)]));
+    }
+
+    /// A ticked library that an installed app uses and that is missing is noted.
+    #[test]
+    fn a_missing_library_an_app_uses_is_noted() {
+        let (paths, out) = konak_with_apps("run-missing-media", &["jellyfin"]);
+        let mut s = settings::load(&paths);
+        s.backup.include.libraries = vec!["media".into()];
+        settings::save(&paths, &s).unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("jellyfin", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, ["media (folder missing: left out)"]);
     }
 
     #[test]
