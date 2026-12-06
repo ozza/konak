@@ -78,6 +78,8 @@
         ca = false;
         libraries = [];
         content = [];
+        replaceLibraries = [];
+        replaceContent = [];
       }
       const left = payload.summary?.failed.filter((f) => f.error === "restore_app_data_left").map((f) => f.id) ?? [];
       if (left.length) leftData = [...new Set([...leftData, ...left])];
