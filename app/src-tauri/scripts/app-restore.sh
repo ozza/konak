@@ -156,8 +156,10 @@ case "$cmd" in
     mkdir -p "$staging"
     # A refused or failed extract leaves no staging folder behind.
     trap 'rm -rf --one-file-system "$staging"' EXIT
-    # GNU tar refuses members with "..", strips leading "/", and creates symlinks only at the end, so
-    # nothing is written outside the staging folder. Only user.* xattrs (and POSIX ACLs) come back:
+    # GNU tar refuses members with "..", strips leading "/", and makes a link that is absolute or
+    # holds ".." only at the end (a placeholder file until then, so nothing is written through
+    # one): nothing is written outside the staging folder. A relative link without ".." is made at
+    # once, and a later member through it lands in the folder it names, inside as well. Only user.* xattrs (and POSIX ACLs) come back:
     # trusted.* and security.* (file capabilities) are not taken from a backup file.
     tar -C "$staging" --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -
     top=("$staging"/* "$staging"/.[!.]* "$staging"/..?*)
@@ -169,8 +171,7 @@ case "$cmd" in
     # target stays inside the folder. Any other link could turn a state bind mount
     # (${FORGEJO_DATA}:/data) into a mount of anything in the distro, /mnt/c included, or send
     # app-install.sh's root writes to its target; device nodes, fifos and sockets have no place in an
-    # app folder either. A member whose path passes through a link member never gets here: GNU tar
-    # makes links last, from placeholder files, so such a member fails the extract above.
+    # app folder either. (A member written through an inside link, see above, is inside too.)
     bad=$(not_app_entries "$staging/$id" | tr '\0' '\n')
     [ -z "$bad" ] || { echo "the archive holds a link that leaves the folder, or something other than files, folders and links: $id/${bad%%$'\n'*}" >&2; exit 4; }
     # Hard links only between files of the folder itself: every link of a multiply linked file is in it.

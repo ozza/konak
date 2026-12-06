@@ -633,8 +633,6 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
         // Below it, a link that stays inside comes back as a link (entry-rule.sh).
         ("inside link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), file("vaultwarden/vw-data/a.license", 0o644), sym("vaultwarden/vw-data/a.map.license", "a.license")], true),
         ("escaping link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), sym("vaultwarden/vw-data/up", "../../x")], false),
-        // A member whose path passes through a link member: tar makes links last, so it fails.
-        ("through a link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data/real".to_string()), sym("vaultwarden/vw-data/l", "real"), file("vaultwarden/vw-data/l/x", 0o644)], false),
         ("char device", vec![top.clone(), dev("vaultwarden/null")], false),
         // Inside a bind source: a file at the top of the folder would be refused for its name.
         ("setuid stripped", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), file("vaultwarden/vw-data/su", 0o4755)], true),
@@ -653,6 +651,22 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     }
     let out = shell::distro_script(&distro, "stat -c %a /tmp/konak-extract-test/apps/vaultwarden/vw-data/su; rm -rf /tmp/konak-extract-test\n", &[]);
     assert_eq!(out.text.trim(), "755", "setuid bit stripped");
+
+    // A member whose path passes through an inside link: GNU tar makes a relative link without
+    // `..` at once and writes the member through it, into the folder the link names, which is
+    // inside too. Accepted: the file is in `real`, `l` is still a link.
+    let mut b = tar::Builder::new(vec![]);
+    let dir = |p: &str| (header(tar::EntryType::Directory, 0o755, 0), p.to_string());
+    for (mut h, p) in [top.clone(), dir("vaultwarden/vw-data"), dir("vaultwarden/vw-data/real"), sym("vaultwarden/vw-data/l", "real"), file("vaultwarden/vw-data/l/x", 0o644)] {
+        let body = vec![b'x'; h.size().unwrap() as usize];
+        b.append_data(&mut h, p, body.as_slice()).unwrap();
+    }
+    let mut w = shell::DistroWriter::start(&distro, &script, &["extract", "vaultwarden", "vw-data"]).unwrap();
+    w.write_all(&b.into_inner().unwrap()).unwrap();
+    let through = w.finish();
+    let out = shell::distro_script(&distro, "d=/tmp/konak-extract-test/apps/vaultwarden/vw-data; [ -f $d/real/x ] && [ -L $d/l ] && echo inside; rm -rf /tmp/konak-extract-test\n", &[]);
+    assert!(through.is_ok(), "through an inside link: {through:?}");
+    assert_eq!(out.text.trim(), "inside");
 
     // An extract cut off mid-stream on a header boundary: Konak kills wsl.exe, then `stop` ends
     // the Linux side, so nothing is moved into place behind the rollback's back.
