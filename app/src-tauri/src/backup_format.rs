@@ -60,6 +60,13 @@ pub struct Manifest {
     /// files. `None` in files of earlier builds.
     #[serde(default)]
     pub install_id: Option<String>,
+    /// Proof that this PC's Konak wrote the file: hex HMAC-SHA256 over
+    /// `install_id:created_unix:<apps digest>` (the SHA-256 of the ordered app ids and records, so
+    /// the proof vouches for exactly the records a restore may run) with the install key that never
+    /// leaves the PC (`backup::own_proof`). `None` in files of earlier builds, or when no key was
+    /// available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_proof: Option<String>,
     pub created_unix: u64,
     pub apps: Vec<AppManifest>,
     /// Estimated size of the Photos folder at the start of the backup; `None` when not included.
@@ -90,6 +97,10 @@ pub struct AppManifest {
     /// `None` in files made before records, or when the app's record could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<serde_json::Value>,
+    /// Set by `backup::inspect` only, never read from or written to a file: the backup's record has
+    /// an older revision than the one installed here.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub older_than_installed: bool,
 }
 
 /// The `image:` references of a compose file, in order.
@@ -525,6 +536,7 @@ pub(crate) mod tests {
             format: FORMAT,
             konak_version: "0.1.0".into(),
             install_id: None,
+            own_proof: None,
             created_unix: created,
             apps: vec![AppManifest {
                 id: "nextcloud".into(),
@@ -535,6 +547,7 @@ pub(crate) mod tests {
                 volumes: vec![VolumeManifest { name: "db".into(), podman_name: "nextcloud_db".into() }],
                 images: vec![],
                 record: None,
+                older_than_installed: false,
             }],
             photos_bytes: Some(3),
             media_bytes: None,

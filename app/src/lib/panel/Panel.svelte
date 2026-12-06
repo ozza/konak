@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appName, errorText, portSuffix, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type ScheduledRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -14,6 +14,7 @@
   import Notices from "./Notices.svelte";
   import RemoveDialog from "./RemoveDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
+  import UpdatesPage from "./UpdatesPage.svelte";
 
   const POLL_MS = 5000;
   const HOST_POLL_MS = 15000;
@@ -52,7 +53,16 @@
   let failed = $state<Record<string, Failure>>({});
   /** Bumped per app when an operation finishes, so its log preview reloads. */
   let versions = $state<Record<string, number>>({});
-  /** "host", "add" or an installed app's id. */
+  /** Every installed app's update state (`pending_updates`); reloaded when an operation ends. */
+  let updates = $state<PendingApp[] | null>(null);
+  /** The update or Undo each app runs, or the one that failed (kept until its failure is dismissed). */
+  let runs = $state<Record<string, UpdateRun>>({});
+  let updateCount = $derived(updates ? updates.filter(offered).length : null);
+  const loadUpdates = () =>
+    invoke<PendingApp[]>("pending_updates")
+      .then((u) => (updates = u))
+      .catch(() => (updates ??= []));
+  /** "host", "add", "settings", "updates" or an installed app's id. */
   let view = $state<string | null>(takeReturnView());
 
   /** A view to reopen after a reload the panel started itself (the language switch). */
@@ -74,7 +84,7 @@
   let showCert = $derived(catalog.some((m) => m.https) || (apps?.some((a) => a.https) ?? false));
   // Nothing picked yet, or the picked app was removed: the first app, else This PC.
   let shown = $derived(
-    view === "add" || view === "host" || view === "settings" || apps?.some((a) => a.id === view) ? view : apps === null ? null : (apps[0]?.id ?? "host"),
+    view === "add" || view === "host" || view === "settings" || view === "updates" || apps?.some((a) => a.id === view) ? view : apps === null ? null : (apps[0]?.id ?? "host"),
   );
   let current = $derived(apps?.find((a) => a.id === shown) ?? null);
 
@@ -119,6 +129,19 @@
     }
   }
 
+  const isUpdateOp = (op: Op): op is "update" | "undo" => op === "update" || op === "undo";
+
+  /** Starts an update or an Undo; its steps arrive as `update-progress` events. */
+  async function runUpdate(id: string, op: "update" | "undo", args: Record<string, unknown> = {}) {
+    failed = patch(failed, id, null);
+    runs = patch(runs, id, null);
+    try {
+      await invoke(op === "update" ? "update_app" : "undo_update", { id, ...args });
+    } catch (e) {
+      failed = patch(failed, id, { op, ...errorText(e) });
+    }
+  }
+
   let mainEl = $state<HTMLElement>();
   /** The app the Add app page shows after an AI agent's install was approved. */
   let addFocus = $state<string | null>(null);
@@ -127,9 +150,19 @@
     // Leaving the settings: a schedule turned off there clears the failed-schedule notice.
     if (view === "settings" && id !== "settings") loadScheduled();
     view = id;
+    if (id === "updates") loadUpdates();
     // In the stacked (narrow) layout the detail sits below the sidebar: bring it into view.
     await tick();
     if (mainEl && mainEl.getBoundingClientRect().top > window.innerHeight / 2) mainEl.scrollIntoView({ block: "start" });
+  }
+
+  /** From the Updates list: the app's page, scrolled to its update section. */
+  async function openUpdate(id: string) {
+    await select(id);
+    await tick();
+    const heading = document.querySelector<HTMLElement>("#update h2");
+    heading?.scrollIntoView({ block: "start" });
+    heading?.focus({ preventScroll: true });
   }
 
   onMount(() => {
@@ -143,6 +176,7 @@
     // Network category and firewall rules can change while Konak is not running; both reads are cheap.
     invoke("refresh_network");
     loadScheduled();
+    loadUpdates();
     // Poll only while the window is visible; the tray keeps Konak running when it is hidden.
     const visible = () => document.visibilityState === "visible";
     const timer = setInterval(() => visible() && refresh(), POLL_MS);
@@ -151,11 +185,31 @@
     document.addEventListener("visibilitychange", onVisible);
     const unlisten = listen<AppProgress>("app-progress", ({ payload: p }) => {
       busy = patch(busy, p.id, p.state === "running" ? p.op : null);
-      if (p.state === "failed") failed = patch(failed, p.id, { op: p.op, ...errorText(p.error) });
+      // An update or Undo is followed from the steps the app's chain takes (also when an AI agent
+      // started it); its failure comes from `update-progress`, whose text is redacted.
+      if (p.state === "running" && isUpdateOp(p.op)) {
+        const info = updates?.find((u) => u.id === p.id);
+        runs = patch(runs, p.id, { op: p.op, rows: runRows(p.op, info ? updateSteps(info.pending) : null), at: "check", state: "running" });
+      }
+      const run = isUpdateOp(p.op) ? runs[p.id] : undefined;
+      // A run whose last `update-progress` event did not arrive ends here.
+      if (run?.state === "running" && p.state !== "running") runs = patch(runs, p.id, p.state === "done" ? null : { ...run, state: "failed", failed: [...(run.failed ?? []), run.at] });
+      if (p.state === "failed" && !(run && run.state !== "running")) failed = patch(failed, p.id, { op: p.op, ...errorText(p.error) });
       if (p.state !== "running") {
         versions = { ...versions, [p.id]: (versions[p.id] ?? 0) + 1 };
         refresh();
+        if (["install", "remove", "restore", "update", "undo"].includes(p.op)) loadUpdates();
       }
+    });
+    const unlistenUpdate = listen<UpdateProgress>("update-progress", ({ payload: p }) => {
+      const run = runs[p.id];
+      if (!run) return;
+      runs = patch(runs, p.id, advance(run, p));
+      if (p.state === "done") {
+        // Shown as finished until the new update state is in, so the old offer does not flash back.
+        loadUpdates().finally(() => runs[p.id]?.state === "done" && (runs = patch(runs, p.id, null)));
+      }
+      if (p.state === "failed") failed = patch(failed, p.id, { op: run.op, ...errorText(p.error) });
     });
     // After the user approves an AI agent's request, show where its progress appears: the install
     // panel for an install, the app's page for everything else.
@@ -173,6 +227,7 @@
       document.removeEventListener("visibilitychange", onVisible);
       unlisten.then((f) => f());
       unlistenApproved.then((f) => f());
+      unlistenUpdate.then((f) => f());
     };
   });
 
@@ -200,7 +255,7 @@
   />
 
   <div class="flex flex-1 flex-wrap items-stretch">
-    <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} onselect={select} />
+    <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
       <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {webPorts} backupFailure={lastScheduled?.status === "failed" && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
@@ -220,6 +275,8 @@
           onopen={select}
           ondismiss={(id) => (failed = patch(failed, id, null))}
         />
+      {:else if shown === "updates"}
+        <UpdatesPage {updates} onopen={openUpdate} />
       {:else if shown === "settings"}
         <SettingsPage apps={apps ?? []} />
       {:else if shown === "host"}
@@ -235,7 +292,14 @@
           onop={(op) => run(current.id, op)}
           onlogs={() => (logsFor = current)}
           onremove={() => (removeFor = current)}
-          ondismiss={() => (failed = patch(failed, current.id, null))}
+          ondismiss={() => {
+            failed = patch(failed, current.id, null);
+            if (runs[current.id]?.state !== "running") runs = patch(runs, current.id, null);
+          }}
+          update={updates?.find((u) => u.id === current.id)}
+          run={runs[current.id]}
+          onupdate={(args) => runUpdate(current.id, "update", args)}
+          onundo={() => runUpdate(current.id, "undo")}
         />
       {:else}
         <p class="text-sm text-muted" role="status">{t("panel.loading")}</p>

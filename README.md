@@ -24,6 +24,9 @@ containers, the network names, the firewall and the certificates, and it can bac
 - **An app catalog.** The catalog is not decided yet; the apps in it today are there for testing. Each
   app is a compose file with images pinned by digest. Konak checks memory and network before an
   install. You finish most apps' own setup on this PC before other devices can reach them.
+- **App updates with Undo.** When a newer revision of an installed app is in the catalog, Konak shows
+  each step and asks before any step that needs your agreement. It keeps a copy of the app first, puts
+  it back if a step fails, and lets you undo the update for 7 days.
 - **Names instead of ports.** Every app gets a `.local` name announced over mDNS (`movies.local`,
   `photos.local`, …), and you can rename it. `http://konak.local` is a home page that lists your apps.
 - **HTTPS where it matters.** Apps that need a secure connection get certificates from Konak's own

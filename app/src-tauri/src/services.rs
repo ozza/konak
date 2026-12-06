@@ -19,6 +19,7 @@ use crate::paths::Paths;
 use crate::records::Serve;
 use crate::shell;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::Child;
@@ -375,6 +376,9 @@ pub struct Supervisor {
     /// them. Listening there without a rule would make Windows ask "allow access?", and Allow
     /// opens the program on Public networks too.
     lan_blocked: AtomicBool,
+    /// Apps whose route is taken out while an update works on them (`pause_route`); in memory only,
+    /// an update that did not finish is resumed by `update::recover` at the next start.
+    paused: Mutex<HashSet<String>>,
 }
 
 fn alive(c: &mut Option<Child>) -> bool {
@@ -408,6 +412,7 @@ impl Supervisor {
             rerender: OnceLock::new(),
             after_tick: OnceLock::new(),
             lan_blocked: AtomicBool::new(false),
+            paused: Mutex::new(HashSet::new()),
         })
     }
 
@@ -433,6 +438,27 @@ impl Supervisor {
     /// Set once, before `start`: how the claimed apps are re-rendered when the web ports change.
     pub fn set_rerender(&self, f: impl Fn(&Paths, WebPorts) -> Result<(), String> + Send + Sync + 'static) {
         let _ = self.rerender.set(Box::new(f));
+    }
+
+    /// Leaves the app's route (its Caddy site and mDNS name) out from the next tick on, until
+    /// `resume_route`; the caller ticks to apply it at once.
+    pub fn pause_route(&self, id: &str) {
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string());
+    }
+
+    pub fn resume_route(&self, id: &str) {
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
+    }
+
+    pub fn route_paused(&self, id: &str) -> bool {
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(id)
+    }
+
+    /// `routes` without the paused ones.
+    fn unpaused(&self, mut routes: Vec<Route>) -> Vec<Route> {
+        let paused = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        routes.retain(|r| !paused.contains(&r.id));
+        routes
     }
 
     /// The web ports Caddy serves on, for the panel.
@@ -651,6 +677,7 @@ impl Supervisor {
                 None => (vec![], vec![]),
             },
         };
+        let routes = self.unpaused(routes);
         let mut names = vec![HOME_NAME.to_string()];
         names.extend(routes.iter().map(|r| r.name.clone()));
         let ip = lan_ip();
@@ -865,7 +892,7 @@ mod tests {
     #[test]
     fn routes_use_serve() {
         use crate::installer::InstalledApp;
-        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false };
+        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
         let mut s = State::default();
         s.apps = vec![app("gone-from-catalog", "old"), app("other", "other")];
         let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![] });
@@ -876,9 +903,23 @@ mod tests {
     }
 
     #[test]
+    fn paused_routes_are_left_out_until_resumed() {
+        let paths = crate::settings::tests::temp_paths("route-pause");
+        let sup = Supervisor::new(paths.clone());
+        let all = vec![route("jellyfin", 17101, false), route("immich", 17102, false)];
+        sup.pause_route("jellyfin");
+        let paused: Vec<String> = sup.unpaused(all.clone()).into_iter().map(|r| r.id).collect();
+        sup.resume_route("jellyfin");
+        let resumed = sup.unpaused(all.clone());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(paused, ["immich"]);
+        assert_eq!(resumed, all);
+    }
+
+    #[test]
     fn unclaimed_apps_get_no_route() {
         use crate::installer::InstalledApp;
-        let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false };
+        let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false, last_update: None, skipped_revision: None };
         let mut s = State::default();
         s.apps = vec![app("jellyfin", "movies", true), app("forgejo", "git", false)];
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
@@ -889,7 +930,7 @@ mod tests {
     #[test]
     fn a_duplicate_name_drops_only_the_later_route() {
         use crate::installer::InstalledApp;
-        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false };
+        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
         let mut s = State::default();
         s.apps = vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")];
         let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));

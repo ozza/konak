@@ -9,7 +9,7 @@
 //! answer, validate again, run), with what it needs from the running Konak behind `Host`, so the
 //! tests can check that nothing runs without that approval.
 
-use crate::pipe::{Action, Outcome, Reply, Request};
+use crate::pipe::{Action, Outcome, Reply, Request, UpdatePlan};
 use serde::Serialize;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, PoisonError};
@@ -37,6 +37,10 @@ pub struct Payload {
     /// Rename target.
     pub name: Option<String>,
     pub delete_data: bool,
+    /// Update: from and to, each step with its breaking and security flags, and the downtime.
+    pub update: Option<UpdatePlan>,
+    /// Update: the disk space it needs (two copies of the app), when it could be measured.
+    pub disk_bytes: Option<u64>,
     pub expires_unix: u64,
 }
 
@@ -52,11 +56,13 @@ struct Key {
     app: String,
     name: Option<String>,
     delete_data: bool,
+    /// An update's target revision.
+    to: Option<u32>,
 }
 
 impl Key {
     fn of(p: &Payload) -> Self {
-        Key { op: p.op, app: p.app.clone(), name: p.name.clone(), delete_data: p.delete_data }
+        Key { op: p.op, app: p.app.clone(), name: p.name.clone(), delete_data: p.delete_data, to: p.update.as_ref().map(|u| u.to) }
     }
 }
 
@@ -163,6 +169,8 @@ pub trait Host {
     fn approved(&self, payload: &Payload);
     /// Runs the approved, re-checked action and waits for its result.
     fn run(&self, action: &Action) -> Reply;
+    /// The disk space an update of app `id` needs, for its dialog; `None` when it cannot be measured.
+    fn disk_bytes(&self, id: &str) -> Option<u64>;
 }
 
 fn reply(outcome: Outcome, error: impl Into<String>) -> Reply {
@@ -199,6 +207,8 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         Ok(id) => id,
         Err(e) => return (reply(Failed, e), None),
     };
+    // Measured before the clock starts: it may take a few seconds.
+    let disk_bytes = action.update.as_ref().and_then(|_| host.disk_bytes(&action.id));
     let now = host.now();
     let payload = Payload {
         id: id.clone(),
@@ -207,6 +217,8 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         app: action.id.clone(),
         name: action.name.clone(),
         delete_data: action.delete_data,
+        update: action.update.clone(),
+        disk_bytes,
         expires_unix: now + ANSWER_TIMEOUT_S,
     };
     let answer = match host.slot().lock().unwrap().open(payload.clone(), now) {
@@ -262,7 +274,7 @@ mod tests {
     use super::*;
 
     fn payload(id: &str, expires_unix: u64) -> Payload {
-        Payload { id: id.into(), requester: Some("konak.exe".into()), op: "remove", app: "jellyfin".into(), name: None, delete_data: true, expires_unix }
+        Payload { id: id.into(), requester: Some("konak.exe".into()), op: "remove", app: "jellyfin".into(), name: None, delete_data: true, update: None, disk_bytes: None, expires_unix }
     }
 
     #[test]
@@ -382,16 +394,18 @@ mod tests {
         closed: RefCell<Vec<String>>,
         approved: Cell<u32>,
         runs: RefCell<Vec<Action>>,
+        /// Apps whose disk need was measured for a dialog.
+        sized: RefCell<Vec<String>>,
     }
 
     const NOW: u64 = 1000;
 
     fn action() -> Action {
-        Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true }
+        Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true, update: None }
     }
 
     fn request() -> Request {
-        Request { op: Op::Remove, app: "movies".into(), name: None, delete_data: Some(true) }
+        Request { op: Op::Remove, app: "movies".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None }
     }
 
     fn fake(answer: Option<bool>) -> Fake {
@@ -407,6 +421,7 @@ mod tests {
             closed: RefCell::default(),
             approved: Cell::new(0),
             runs: RefCell::default(),
+            sized: RefCell::default(),
         }
     }
 
@@ -448,6 +463,10 @@ mod tests {
         fn run(&self, action: &Action) -> Reply {
             self.runs.borrow_mut().push(action.clone());
             Reply::new(Outcome::Done, None)
+        }
+        fn disk_bytes(&self, id: &str) -> Option<u64> {
+            self.sized.borrow_mut().push(id.into());
+            Some(6 << 30)
         }
     }
 
@@ -581,5 +600,52 @@ mod tests {
         // The dropped entry's sender is gone: its receiver reads as "no approval".
         assert!(old.recv().is_err());
         assert_eq!(s.current(101).unwrap().id, "b2");
+    }
+
+    fn update_action(to: u32) -> Action {
+        use crate::updates::Step;
+        let steps = vec![Step { from: Some(1), to: 2, breaking: false, security: true }, Step { from: Some(2), to, breaking: true, security: false }];
+        Action { op: Op::Update, id: "jellyfin".into(), name: None, delete_data: false, update: Some(UpdatePlan { from: Some(1), to, steps, accepted_breaking: vec![to], downtime_s: 420 }) }
+    }
+
+    fn update_request(to: u32) -> Request {
+        Request { op: Op::Update, app: "movies".into(), name: None, delete_data: None, to: Some(to), accept_breaking: Some(vec![to]) }
+    }
+
+    #[test]
+    fn pipe_update_needs_confirmation() {
+        // Denied: nothing runs; the dialog showed from, to, every step, the downtime and the disk need.
+        let f = fake(Some(false));
+        *f.validations.borrow_mut() = vec![Ok(update_action(3))];
+        let (r, _) = handle(&f, &update_request(3), None, Duration::from_secs(60));
+        assert_eq!(r.outcome, Outcome::Denied);
+        assert!(f.runs.borrow().is_empty());
+        let shown = f.shown.borrow()[0].clone();
+        assert_eq!((shown.op, shown.app.as_str()), ("update", "jellyfin"));
+        assert_eq!(shown.update, update_action(3).update);
+        assert_eq!(shown.disk_bytes, Some(6 << 30));
+        assert_eq!(*f.sized.borrow(), ["jellyfin"]);
+        let json = serde_json::to_value(&shown).unwrap();
+        assert_eq!(json["update"]["steps"][1], serde_json::json!({"from": 2, "to": 3, "breaking": true, "security": false}));
+        assert_eq!((json["update"]["from"].as_u64(), json["update"]["to"].as_u64(), json["update"]["downtime_s"].as_u64()), (Some(1), Some(3), Some(420)));
+        // The cooldown holds for that target only.
+        assert_eq!(reopen(&f).unwrap_err(), DECLINED_RECENTLY);
+        let other = Payload { id: "t4".into(), update: update_action(4).update, ..shown };
+        assert!(f.slot.lock().unwrap().open(other, NOW + 1).is_ok());
+        // Approved and unchanged: runs once, as shown.
+        let f = fake(Some(true));
+        *f.validations.borrow_mut() = vec![Ok(update_action(3))];
+        assert_eq!(handle(&f, &update_request(3), None, Duration::from_secs(60)).0, Reply::new(Outcome::Done, None));
+        assert_eq!(f.runs.borrow().as_slice(), [update_action(3)]);
+        // A plan that changed while the dialog was open never runs.
+        let f = fake(Some(true));
+        *f.validations.borrow_mut() = vec![Ok(update_action(3)), Ok(update_action(4))];
+        assert_eq!(handle(&f, &update_request(3), None, Duration::from_secs(60)).0.outcome, Outcome::Failed);
+        assert!(f.runs.borrow().is_empty());
+        // Other ops are not measured.
+        let f = fake(Some(false));
+        run(&f);
+        assert!(f.sized.borrow().is_empty());
+        assert_eq!(f.shown.borrow()[0].disk_bytes, None);
     }
 }

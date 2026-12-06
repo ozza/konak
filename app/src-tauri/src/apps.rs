@@ -369,7 +369,7 @@ fn redacted(paths: &Paths, text: &str) -> String {
 /// Renders the app under `name` for the web `ports` and, with `up`, (re)creates and starts it; with
 /// `hook`, runs it after the app is healthy. Without `up` only the files are written (a stopped app
 /// stays stopped) and `hook` is not run.
-fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
+pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     let mut mounts = String::new();
     for (var, kind) in &m.mounts {
         let dir = if kind == "photos" { &paths.photos } else { &paths.media };
@@ -380,7 +380,11 @@ fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opt
     let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
     let mode = if up { "up" } else { "render" };
-    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&mounts), &b64(hook), mode];
+    // The definition's own health timeout and migration probe, for every render (an update's
+    // steps need them; an install, rename or claim of a definition without a probe gets 300 s).
+    let timeout = m.health_timeout_s.to_string();
+    let probe = m.migration_probe.as_deref().unwrap_or("");
+    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&mounts), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
     crate::log(paths, &format!("install {} as {name}: {}", m.id, redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
@@ -425,7 +429,7 @@ fn windows_side_check(id: &str, port: u16, window: std::time::Duration) -> Resul
 }
 
 /// Whether an install or render error says the app was started but did not pass its health checks:
-/// app-install.sh's probe ("did not answer on <path> within 5 minutes") or `windows_side_check`.
+/// app-install.sh's probe ("did not answer on <path> within <n> seconds") or `windows_side_check`.
 pub(crate) fn health_failed(error: &str) -> bool {
     error.contains(" did not answer on ") || error.contains("does not answer from Windows")
 }
@@ -506,26 +510,57 @@ fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
     State::try_load(paths)?.apps.into_iter().find(|a| a.id == id).ok_or_else(|| "not_installed".into())
 }
 
+/// The definition `install` renders `id` from, and the record to save once it is up (`None`: keep
+/// the record there is). A repair renders from the install record. An app removed with "keep data"
+/// still has its record: the reinstall renders from it (the kept data belongs to that definition)
+/// and keeps it. Otherwise a new install renders from the catalog. A record a newer Konak wrote
+/// (`record_newer`) or that cannot be read (`record_unreadable`) refuses the install before
+/// anything runs.
+fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifest, Option<records::InstallRecord>), String> {
+    if state.apps.iter().any(|a| a.id == id) {
+        return Ok((definition(paths, id)?, None));
+    }
+    match records::load(paths, id)? {
+        Loaded::Known(rec) => Ok((rec.definition, None)),
+        Loaded::Newer { .. } => Err("record_newer".into()),
+        Loaded::Missing => {
+            let m = manifest(id)?.clone();
+            let rec = records::from_catalog(&m);
+            Ok((m, Some(rec)))
+        }
+    }
+}
+
 /// Installs an app, or re-renders and restarts an installed one under its current name (repair).
 pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
+    install_with(paths, id, &|state, base| pick_name(paths, state, id, base), &|m, name, claimed, ports| run_install(paths, m, name, claimed, None, ports, true))
+}
+
+/// Picks and reserves a name from a base (`pick_name`, which asks the LAN).
+type PickName<'a> = dyn Fn(&State, &str) -> Result<(String, Reservation), String> + 'a;
+/// Renders and starts an app: definition, name, claimed, web ports (`run_install`).
+type Render<'a> = dyn Fn(&Manifest, &str, bool, WebPorts) -> Result<(), String> + 'a;
+
+/// `install` with the name pick (a LAN check) and the render passed in, so it is tested without a
+/// network or a distro.
+fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render) -> Result<InstalledApp, String> {
+    refuse_unfinished_update(paths, id)?;
     let state = State::try_load(paths)?;
-    // A repair renders from the install record; a new install from the catalog.
-    let m = if state.apps.iter().any(|a| a.id == id) { definition(paths, id)? } else { manifest(id)?.clone() };
+    let (m, new_record) = install_definition(paths, &state, id)?;
     let m = &m;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
         None => {
-            let (name, r) = pick_name(paths, &state, id, &m.default_name)?;
+            let (name, r) = pick(&state, &m.default_name)?;
             (name, false, Some(r))
         }
     };
     let repair = reservation.is_none();
-    let rendered = run_install(paths, m, &name, claimed, None, render_ports(paths)?, true).and_then(|()| {
+    let rendered = render(m, &name, claimed, render_ports(paths)?).and_then(|()| {
         // Freeze the definition once the app is up, before it is listed as installed.
-        if repair {
-            Ok(())
-        } else {
-            records::save(paths, &records::from_catalog(m))
+        match &new_record {
+            Some(rec) if !repair => records::save(paths, rec),
+            _ => Ok(()),
         }
     });
     if let Err(e) = rendered {
@@ -550,7 +585,7 @@ pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
             None if repair => None,
             None => {
                 // New apps stay off the LAN until the user has created the admin account (`claim`).
-                let a = InstalledApp { id: id.into(), name: name.clone(), installed_unix: now(), claimed: false, stopped: false };
+                let a = InstalledApp { id: id.into(), name: name.clone(), installed_unix: now(), claimed: false, stopped: false, last_update: None, skipped_revision: None };
                 s.apps.push(a.clone());
                 Some(a)
             }
@@ -568,14 +603,32 @@ pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
     Ok(app)
 }
 
+/// `update_unfinished` while an update or Undo of the app did not finish (`update-inflight.json`
+/// names it): its recovery at the next start puts the pre-update copy back, which would overwrite
+/// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`). Panel
+/// and MCP both come through here.
+fn refuse_unfinished_update(paths: &Paths, id: &str) -> Result<(), String> {
+    match crate::update::inflight_app(paths) {
+        Some(i) if i == id => Err("update_unfinished".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Removes the app's containers; `delete_data` also deletes its data in the distro. Windows folders
-/// (media, photos) are never deleted.
+/// (media, photos) are never deleted. An update or Undo of the app that did not finish is cancelled
+/// once it is removed (`update::cancel_for_removal`): the way out when its recovery keeps failing.
+/// The caller resumes its route.
 pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> {
+    remove_with(paths, id, delete_data, &|mode| shell::distro_script(&paths.distro, REMOVE_SH, &[id, mode]))
+}
+
+/// `remove` with the removal script's runner passed in (its mode argument), so it is tested without a distro.
+fn remove_with(paths: &Paths, id: &str, delete_data: bool, run_remove: &dyn Fn(&str) -> shell::Out) -> Result<(), String> {
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
     let mode = if delete_data { "--delete-data" } else { "keep" };
-    let out = shell::distro_script(&paths.distro, REMOVE_SH, &[id, mode]);
+    let out = run_remove(mode);
     crate::log(paths, &format!("remove {id} ({mode}): {}", redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
         return Err(redacted(paths, &format!("remove of {id} failed: {}", tail(&out.text, 6))));
@@ -584,10 +637,15 @@ pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> 
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
     })?;
+    crate::update::cancel_for_removal(paths, id);
+    // "Keep data" keeps the record too: the kept data belongs to that definition, and a reinstall
+    // renders from it (`install_definition`). With the data the record goes.
     // The containers and the state are gone: a record file that cannot be deleted is only logged,
     // so the app does not stay half removed in the panel's eyes.
-    if let Err(e) = records::remove(paths, id) {
-        crate::log(paths, &format!("remove {id}: the install record was not deleted: {e}"));
+    if delete_data {
+        if let Err(e) = records::remove(paths, id) {
+            crate::log(paths, &format!("remove {id}: the install record was not deleted: {e}"));
+        }
     }
     Ok(())
 }
@@ -708,7 +766,17 @@ fn rerender_for_ports_with(
         return Ok(());
     }
     let mut failed = vec![];
+    // An app an update holds (or left half done) is not rendered from its record meanwhile: listed
+    // in `rerender` instead, and rendered when the update's route resumes (`rerender_postponed`),
+    // or repaired at the next start. The other apps go on.
+    let updating = crate::update::inflight_app(paths);
+    let mut postponed = None;
     for a in state.apps.iter().filter(|a| a.claimed) {
+        if updating.as_deref() == Some(a.id.as_str()) {
+            crate::log(paths, &format!("re-render of {} postponed: an update of it did not finish", a.id));
+            postponed = Some(a.id.clone());
+            continue;
+        }
         let m = match definition_with(paths, &a.id, read_compose) {
             Ok(m) => m,
             // A record that cannot be read may be a passing fault: the supervisor retries it.
@@ -732,7 +800,32 @@ fn rerender_for_ports_with(
     if !failed.is_empty() {
         return Err(failed.join("; "));
     }
-    update_state(paths, |s| s.rendered_ports = ports)
+    update_state(paths, |s| {
+        s.rendered_ports = ports;
+        if let Some(id) = postponed.filter(|id| !s.rerender.contains(id)) {
+            s.rerender.push(id);
+        }
+    })
+}
+
+/// Renders an app a web-port re-render postponed (listed in `rerender` by `rerender_for_ports`
+/// while an update held it) for the ports of now; called when that update's route resumes. A
+/// failure is logged and the app stays listed, so the next start repairs it.
+pub fn rerender_postponed(paths: &Paths, id: &str) {
+    rerender_postponed_with(paths, id, &|m, a| run_install(paths, m, &a.name, a.claimed, m.post_rename.as_deref(), render_ports(paths)?, !a.stopped))
+}
+
+/// `rerender_postponed` with the render of the app passed in, so it is tested without a distro.
+fn rerender_postponed_with(paths: &Paths, id: &str, render: &dyn Fn(&Manifest, &InstalledApp) -> Result<(), String>) {
+    let state = State::load(paths);
+    let Some(a) = state.apps.iter().find(|a| a.id == id).filter(|_| state.rerender.iter().any(|r| r == id)) else { return };
+    match definition(paths, id).and_then(|m| render(&m, a)) {
+        Ok(()) => match update_state(paths, |s| s.rerender.retain(|r| r != id)) {
+            Ok(()) => crate::log(paths, &format!("re-render of {id} for the web ports done")),
+            Err(e) => crate::log(paths, &format!("re-render of {id} done, but it stays listed for the next start: {e}")),
+        },
+        Err(e) => crate::log(paths, &format!("re-render of {id} failed, repaired at the next start: {}", redacted(paths, &e))),
+    }
 }
 
 /// Runs a docker-compose command for an installed app in its directory.
@@ -841,7 +934,7 @@ mod tests {
 
     fn state_with(apps: &[(&str, &str)]) -> State {
         let mut s = State::default();
-        s.apps = apps.iter().map(|(id, name)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 0, claimed: true, stopped: false }).collect();
+        s.apps = apps.iter().map(|(id, name)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
         s
     }
 
@@ -853,6 +946,129 @@ mod tests {
     fn write_newer_record(paths: &Paths, id: &str) {
         let json = format!(r#"{{"format":{},"definition":{{"port":17150,"health_path":"/h"}}}}"#, records::FORMAT + 1);
         write_record(paths, id, &json);
+    }
+
+    fn ran_ok() -> shell::Out {
+        shell::Out { ok: true, code: Some(0), text: String::new() }
+    }
+
+    #[test]
+    fn remove_keep_data_keeps_record() {
+        for (tag, delete_data) in [("keep", false), ("delete", true)] {
+            let paths = crate::settings::tests::temp_paths(&format!("remove-record-{tag}"));
+            state_with(&[("jellyfin", "media")]).save(&paths);
+            let mut rec = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+            crate::records::save(&paths, &rec).unwrap();
+            rec.definition.compose.push_str("\n# second\n");
+            crate::records::save(&paths, &rec).unwrap();
+            let file = paths.records_dir().join("jellyfin.json");
+            let prev = paths.records_dir().join("jellyfin.json.prev");
+            let modes = std::cell::RefCell::new(vec![]);
+            let r = remove_with(&paths, "jellyfin", delete_data, &|mode| {
+                modes.borrow_mut().push(mode.to_string());
+                ran_ok()
+            });
+            let (left, prev_left) = (crate::records::load(&paths, "jellyfin"), prev.is_file());
+            let still_listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(r, Ok(()), "{tag}");
+            assert!(!still_listed, "{tag}");
+            if delete_data {
+                assert_eq!(*modes.borrow(), ["--delete-data"]);
+                assert_eq!(left, Ok(Loaded::Missing), "the record goes with the data");
+                assert!(!prev_left && !file.exists());
+            } else {
+                assert_eq!(*modes.borrow(), ["keep"]);
+                assert_eq!(left, Ok(Loaded::Known(rec)), "the record stays with the data");
+                assert!(prev_left);
+            }
+        }
+    }
+
+    /// While an update of the app did not finish, install (repair too) refuses before anything runs;
+    /// other apps are not affected. Removing the app cancels the unfinished update once the removal
+    /// worked (a failed removal leaves it), keeping its copy file; then the app installs again.
+    #[test]
+    fn install_refuses_an_app_an_unfinished_update_names_and_remove_cancels_it() {
+        let paths = crate::settings::tests::temp_paths("unfinished-update");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let copy = paths.home.join("update-copies").join("jellyfin-1.konakbackup");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"c").unwrap();
+        let inflight = paths.home.join("update-inflight.json");
+        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "copy": copy, "old_record": null});
+        std::fs::write(&inflight, serde_json::to_vec(&body).unwrap()).unwrap();
+        let ran = std::cell::Cell::new(0);
+        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> {
+            ran.set(ran.get() + 1);
+            Ok(())
+        };
+        let install = |id: &str| install_with(&paths, id, &|_, base| Ok((base.to_string(), reserve(&paths, id, base)?)), &render);
+        let repaired = install("jellyfin");
+        let other = install("forgejo");
+        let ran_before_remove = ran.get();
+        let failed_remove = remove_with(&paths, "jellyfin", false, &|_| shell::Out { ok: false, code: Some(1), text: "no".into() });
+        let left_after_failure = inflight.is_file();
+        let removed = remove_with(&paths, "jellyfin", false, &|_| ran_ok());
+        let (left, copy_kept) = (inflight.is_file(), copy.is_file());
+        let reinstalled = install("jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(repaired.unwrap_err(), "update_unfinished");
+        assert!(other.is_ok(), "{other:?}");
+        assert_eq!(ran_before_remove, 1, "only the other app's install ran");
+        assert!(failed_remove.is_err() && left_after_failure, "a failed removal cancels nothing");
+        assert_eq!(removed, Ok(()));
+        assert!(!left && copy_kept, "the update is cancelled, its copy kept");
+        assert!(reinstalled.is_ok(), "{reinstalled:?}");
+    }
+
+    #[test]
+    fn reinstall_renders_kept_record() {
+        let paths = crate::settings::tests::temp_paths("reinstall-kept");
+        let state = state_with(&[]);
+        // Removed with "keep data": not in state.json, its record kept.
+        let mut kept = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        kept.definition.compose.push_str("\n# kept\n");
+        crate::records::save(&paths, &kept).unwrap();
+        let reinstall = install_definition(&paths, &state, "jellyfin");
+        let fresh = install_definition(&paths, &state, "forgejo");
+        write_newer_record(&paths, "immich");
+        write_record(&paths, "vaultwarden", "{oops");
+        let (newer, unreadable) = (install_definition(&paths, &state, "immich"), install_definition(&paths, &state, "vaultwarden"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(reinstall, Ok((kept.definition.clone(), None)), "rendered from the kept record, which is kept as it is");
+        let cat = catalog::get("forgejo").unwrap();
+        assert_eq!(fresh, Ok((cat.clone(), Some(crate::records::from_catalog(cat)))));
+        assert_eq!(newer, Err("record_newer".to_string()));
+        assert_eq!(unreadable, Err("record_unreadable".to_string()));
+    }
+
+    #[test]
+    fn install_over_a_kept_record_does_not_save_it_again() {
+        let paths = crate::settings::tests::temp_paths("reinstall-not-resaved");
+        let mut st = state_with(&[]);
+        st.done = true;
+        st.save(&paths);
+        let mut kept = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        kept.definition.compose.push_str("\n# kept\n");
+        crate::records::save(&paths, &kept).unwrap();
+        let file = paths.records_dir().join("jellyfin.json");
+        let before = std::fs::read(&file).unwrap();
+        let rendered = std::cell::RefCell::new(vec![]);
+        let r = install_with(&paths, "jellyfin", &|_, base| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &|m, name, _, _| {
+            rendered.borrow_mut().push((m.compose.clone(), name.to_string()));
+            Ok(())
+        });
+        let after = std::fs::read(&file).unwrap();
+        let prev = paths.records_dir().join("jellyfin.json.prev").exists();
+        let listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(*rendered.borrow(), [(kept.definition.compose.clone(), "jellyfin".to_string())]);
+        assert_eq!(after, before, "the kept record is not written again");
+        assert!(!prev && listed);
     }
 
     #[test]
@@ -916,8 +1132,8 @@ mod tests {
 
     #[test]
     fn health_failures_are_told_from_other_install_errors() {
-        assert!(INSTALL_SH.contains(r#"echo "$id did not answer on $health within 5 minutes""#), "the message health_failed looks for");
-        assert!(health_failed("install of immich failed: curl: (7) ...\nimmich did not answer on /api/server/ping within 5 minutes"));
+        assert!(INSTALL_SH.contains(r#"echo "$id did not answer on $health within $timeout seconds""#), "the message health_failed looks for");
+        assert!(health_failed("install of immich failed: curl: (7) ...\nimmich did not answer on /api/server/ping within 300 seconds"));
         assert!(health_failed(&windows_side_check("immich", 1, std::time::Duration::ZERO).unwrap_err()));
         assert!(!health_failed("install of immich failed: Error response from daemon: pull access denied"));
     }
@@ -939,7 +1155,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-claim-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false });
+        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = claim(&paths, "immich").unwrap_err();
         // The distro does not exist, so the re-render with claimed_env fails.
@@ -964,7 +1180,7 @@ mod tests {
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
         let mut s = State::default();
         s.rendered_ports = WebPorts::FALLBACKS[0];
-        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         heartbeat_on(&paths, WebPorts::FALLBACKS[0]);
         let renders = std::cell::RefCell::new(vec![]);
@@ -1028,7 +1244,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-torn-hb-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         // No heartbeat yet: 80/443, as before the first tick.
         assert_eq!(render_ports(&paths), Ok(WebPorts::STANDARD));
@@ -1052,8 +1268,8 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-stop-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false });
-        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true });
+        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = stop(&paths, "immich").unwrap_err();
         // The distro does not exist, so `down` and `up -d` fail.
@@ -1073,7 +1289,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-reserve-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false });
+        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let r = reserve(&paths, "forgejo", "code").unwrap();
         let clash = reserve(&paths, "immich", "code").err();
@@ -1246,7 +1462,7 @@ time="2026-11-24" level=warning msg="something""#;
         let render = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Err("render failed".into()) };
         let rerender_for_ports = |paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)| rerender_for_ports_with(paths, ports, on_app, &read, &render);
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false });
+        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let seen = std::cell::RefCell::new(vec![]);
         let on_app = |id: &str, _: &Result<(), String>| seen.borrow_mut().push(id.to_string());
@@ -1271,6 +1487,36 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(*seen.borrow(), ["forgejo"]);
     }
 
+    /// An app a port re-render postponed is rendered when its update's route resumes, and unlisted
+    /// only when that worked; an app not listed is left alone.
+    #[test]
+    fn a_postponed_rerender_runs_once_listed_and_stays_listed_on_failure() {
+        let paths = crate::settings::tests::temp_paths("rerender-postponed");
+        let mut s = state_with(&[("forgejo", "git"), ("jellyfin", "films")]);
+        s.rerender = vec!["forgejo".into()];
+        s.save(&paths);
+        for id in ["forgejo", "jellyfin"] {
+            crate::records::save(&paths, &crate::records::from_catalog(catalog::get(id).unwrap())).unwrap();
+        }
+        let rendered = std::cell::RefCell::new(vec![]);
+        let log = &rendered;
+        let render = |ok: bool| {
+            move |_: &Manifest, a: &InstalledApp| -> Result<(), String> {
+                log.borrow_mut().push(a.id.clone());
+                if ok { Ok(()) } else { Err("render failed".into()) }
+            }
+        };
+        rerender_postponed_with(&paths, "jellyfin", &render(true));
+        rerender_postponed_with(&paths, "forgejo", &render(false));
+        let failed = State::load(&paths).rerender;
+        rerender_postponed_with(&paths, "forgejo", &render(true));
+        let done = State::load(&paths).rerender;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(*rendered.borrow(), ["forgejo", "forgejo"]);
+        assert_eq!(failed, ["forgejo"]);
+        assert!(done.is_empty());
+    }
+
     #[test]
     fn rerender_for_ports_counts_an_unreadable_record_as_a_failure_and_skips_a_newer_one() {
         let ok = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Ok(()) };
@@ -1293,6 +1539,23 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(res.as_ref().is_err_and(|e| e.contains("record_unreadable")), "{res:?}");
         assert_eq!(State::load(&paths).rendered_ports, before, "retried by the supervisor");
         assert_eq!(crate::records::load(&paths, "forgejo"), Err("record_unreadable".to_string()));
+
+        // An app an unfinished update names is not rendered meanwhile, and fails nothing: the
+        // others are rendered and the ports recorded; it is listed for `rerender_postponed`.
+        let paths = crate::settings::tests::temp_paths("rerender-updating");
+        state_with(&[("forgejo", "git"), ("jellyfin", "films")]).save(&paths);
+        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"forgejo"}"#).unwrap();
+        let before = State::load(&paths).rendered_ports;
+        let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
+        let rendered = std::cell::RefCell::new(vec![]);
+        let res = rerender_for_ports_with(&paths, target, &none, &read, &|_, a, _| {
+            rendered.borrow_mut().push(a.id.clone());
+            Ok(())
+        });
+        let after = State::load(&paths);
+        assert_eq!(res, Ok(()));
+        assert_eq!(*rendered.borrow(), ["jellyfin"]);
+        assert_eq!((after.rendered_ports, after.rerender), (target, vec!["forgejo".to_string()]));
 
         let paths = setup("rerender-newer", Some("newer"));
         let before = State::load(&paths).rendered_ports;

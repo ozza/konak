@@ -20,6 +20,7 @@
     warn: "M12 9v4M12 17h.01M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
     x: "M6 6l12 12M18 6L6 18",
     back: "M15 18l-6-6 6-6",
+    forward: "M9 18l6-6-6-6",
   };
   export type IconName = keyof typeof PATHS;
 </script>

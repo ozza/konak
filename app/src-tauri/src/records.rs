@@ -2,7 +2,7 @@
 //! catalog changes never silently change a running app. A record file is never overwritten by a
 //! Konak that does not understand its format, and never replaced when it cannot be read.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +10,9 @@ use crate::catalog::Manifest;
 use crate::paths::Paths;
 use crate::settings::write_atomic;
 
-/// The record format this build writes and understands.
-pub const FORMAT: u32 = 1;
+/// The record format this build writes. It also reads format 1 (`decode`), which lacks the update
+/// fields of format 2.
+pub const FORMAT: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +21,75 @@ pub struct InstallRecord {
     /// The catalog revision the definition was taken from; `None` for records made without one.
     pub revision: Option<u32>,
     pub definition: Manifest,
+}
+
+/// A format-1 record: the definition with the field set it had before format 2, read as strictly.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRecordV1 {
+    #[allow(dead_code)]
+    format: u32,
+    revision: Option<u32>,
+    definition: ManifestV1,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestV1 {
+    id: String,
+    default_name: String,
+    revision: u32,
+    port: u16,
+    #[serde(default)]
+    https: bool,
+    #[serde(default)]
+    claim_at_install: bool,
+    health_path: String,
+    #[serde(default)]
+    secrets: Vec<String>,
+    #[serde(default)]
+    mounts: std::collections::BTreeMap<String, String>,
+    min_ram_mb: u32,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    claimed_env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    post_rename: Option<String>,
+    #[serde(default)]
+    compose: String,
+}
+
+impl From<InstallRecordV1> for InstallRecord {
+    /// Same revision; the fields format 2 added take their defaults (what a revision-1 definition has).
+    fn from(r: InstallRecordV1) -> Self {
+        let d = r.definition;
+        // Through serde so the format-2 defaults (`health_timeout_s`) are the ones `Manifest` declares.
+        let mut definition: Manifest = serde_json::from_value(serde_json::json!({
+            "id": d.id, "default_name": d.default_name, "revision": d.revision, "port": d.port, "health_path": d.health_path, "min_ram_mb": d.min_ram_mb,
+        }))
+        .expect("the required fields of a definition");
+        definition.https = d.https;
+        definition.claim_at_install = d.claim_at_install;
+        definition.secrets = d.secrets;
+        definition.mounts = d.mounts;
+        definition.env = d.env;
+        definition.claimed_env = d.claimed_env;
+        definition.post_rename = d.post_rename;
+        definition.compose = d.compose;
+        InstallRecord { format: FORMAT, revision: r.revision, definition }
+    }
+}
+
+/// A record of format 1 (converted to the current format, not written) or of the current format;
+/// any other format, or a record that does not read as its format, is an error.
+pub fn decode(value: serde_json::Value) -> Result<InstallRecord, String> {
+    match value.get("format").and_then(|f| f.as_u64()) {
+        Some(1) => serde_json::from_value::<InstallRecordV1>(value).map(InstallRecord::from).map_err(|e| e.to_string()),
+        Some(f) if f == u64::from(FORMAT) => serde_json::from_value::<InstallRecord>(value).map_err(|e| e.to_string()),
+        Some(f) => Err(format!("unknown format {f}")),
+        None => Err("no format".into()),
+    }
 }
 
 /// The part of a definition that routing and health checks need; read leniently so a newer
@@ -40,6 +110,8 @@ impl From<&Manifest> for Serve {
     }
 }
 
+// Short-lived return value of `load`; boxing the record would only add an allocation per load.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub enum Loaded {
     Known(InstallRecord),
@@ -173,8 +245,43 @@ pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
             .ok_or_else(|| unreadable(paths, id, "newer record without a readable definition"))?;
         return Ok(Loaded::Newer { format: format as u32, serve });
     }
-    let rec = serde_json::from_value::<InstallRecord>(value).map_err(|e| unreadable(paths, id, &e.to_string()))?;
+    let rec = decode(value).map_err(|e| unreadable(paths, id, &e))?;
     Ok(Loaded::Known(rec))
+}
+
+/// Rewrites every format-1 record as the current format (`save`, so `.prev` keeps the original
+/// bytes). Records of the current or a newer format and unreadable ones are left as they are; a
+/// failure leaves the format-1 file, which `load` still reads, and the next start tries again.
+pub fn migrate_all(paths: &Paths) {
+    for id in format_1_ids(paths) {
+        let line = match load(paths, &id) {
+            Ok(Loaded::Known(rec)) => match save(paths, &rec) {
+                Ok(()) => format!("format 1 -> {FORMAT}"),
+                Err(e) => format!("save failed: {e}"),
+            },
+            Ok(_) => continue,
+            Err(e) => format!("kept ({e})"),
+        };
+        crate::log(paths, &format!("record migrate {id}: {line}"));
+    }
+}
+
+/// The ids whose record file is of format 1 (what `migrate_all` rewrites).
+fn format_1_ids(paths: &Paths) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(paths.records_dir()) else { return vec![] };
+    let format = |path: &Path| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v.get("format")?.as_u64());
+    dir.filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json") && format(path) == Some(1))
+        .filter_map(|path| path.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .collect()
+}
+
+/// Whether `migrate_all` or `backfill_all` has anything to do: a format-1 record, or an installed
+/// app without a record. Reads files only (no distro call), so the start can skip the run guard
+/// when nothing needs it.
+pub fn migrate_or_backfill_due(paths: &Paths) -> bool {
+    !format_1_ids(paths).is_empty() || crate::installer::State::load(paths).apps.iter().any(|a| matches!(load(paths, &a.id), Ok(Loaded::Missing)))
 }
 
 /// Logs why a record is unreadable once per process and record; the supervisor tick, the app list
@@ -269,22 +376,98 @@ mod tests {
         paths.records_dir().join(format!("{}.json", id()))
     }
 
-    /// Pins the field names of a FORMAT 1 record. Changing them (or adding a catalog field) requires
+    /// Pins the field names of a FORMAT 2 record. Changing them (or adding a catalog field) requires
     /// bumping `FORMAT` and a migration: older Konaks read records with `deny_unknown_fields`.
     #[test]
-    fn format_1_field_names_are_pinned() {
-        assert_eq!(FORMAT, 1);
+    fn format_2_field_names_are_pinned() {
+        assert_eq!(FORMAT, 2);
         let mut r = from_catalog(&crate::catalog::all()[0]);
         // Every optional field present, so none is skipped in the output.
         r.definition.claimed_env.insert("A".into(), "1".into());
         r.definition.post_rename = Some("true".into());
+        r.definition.from = Some(1);
+        r.definition.migration_probe = Some("true".into());
         let v = serde_json::to_value(&r).unwrap();
         let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&v), ["definition", "format", "revision"]);
         assert_eq!(
             keys(&v["definition"]),
-            ["claim_at_install", "claimed_env", "compose", "default_name", "env", "health_path", "https", "id", "min_ram_mb", "mounts", "port", "post_rename", "revision", "secrets"]
+            [
+                "breaking",
+                "claim_at_install",
+                "claimed_env",
+                "compose",
+                "default_name",
+                "env",
+                "from",
+                "health_path",
+                "health_timeout_s",
+                "https",
+                "id",
+                "images",
+                "migration_probe",
+                "min_ram_mb",
+                "mounts",
+                "port",
+                "post_rename",
+                "revision",
+                "secrets",
+                "security"
+            ]
         );
+    }
+
+    /// Real format-1 records captured on the clean-PC VM (see testdata/records/format1).
+    const FORMAT1: [(&str, &str); 4] = [
+        ("jellyfin", include_str!("testdata/records/format1/jellyfin.json")),
+        ("nextcloud", include_str!("testdata/records/format1/nextcloud.json")),
+        ("immich", include_str!("testdata/records/format1/immich.json")),
+        ("forgejo", include_str!("testdata/records/format1/forgejo.json")),
+    ];
+
+    #[test]
+    fn format1_record_migrates_to_format2() {
+        for (id, text) in FORMAT1 {
+            let paths = temp_paths(&format!("rec-migrate-{id}"));
+            std::fs::create_dir_all(paths.records_dir()).unwrap();
+            let file = paths.records_dir().join(format!("{id}.json"));
+            std::fs::write(&file, text).unwrap();
+            let raw: serde_json::Value = serde_json::from_str(text).unwrap();
+
+            let Ok(Loaded::Known(rec)) = load(&paths, id) else { panic!("{id}: not Known") };
+            assert_eq!(rec.format, FORMAT, "{id}");
+            assert_eq!(rec.revision, raw["revision"].as_u64().map(|r| r as u32), "{id}");
+            let d = &rec.definition;
+            assert_eq!((d.from, d.breaking, d.security, d.health_timeout_s), (None, false, false, 300), "{id}");
+            assert!(d.images.is_empty() && d.migration_probe.is_none(), "{id}");
+            assert_eq!(serde_json::to_value(d).unwrap()["compose"], raw["definition"]["compose"], "{id}");
+            assert_eq!(std::fs::read(&file).unwrap(), text.as_bytes(), "{id}: load does not write");
+
+            migrate_all(&paths);
+            let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(written["format"], FORMAT, "{id}");
+            assert_eq!(std::fs::read(prev_file(&file)).unwrap(), text.as_bytes(), "{id}: .prev keeps the original");
+            assert_eq!(load(&paths, id), Ok(Loaded::Known(rec.clone())), "{id}");
+
+            // A second start finds nothing to migrate and leaves .prev alone.
+            migrate_all(&paths);
+            assert_eq!(std::fs::read(prev_file(&file)).unwrap(), text.as_bytes(), "{id}");
+            let _ = std::fs::remove_dir_all(&paths.home);
+        }
+    }
+
+    #[test]
+    fn migrate_all_leaves_unreadable_and_newer_records_alone() {
+        let paths = temp_paths("rec-migrate-skip");
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        let bad = r#"{"format":1,"revision":1,"definition":{"id":"jellyfin","future":1}}"#;
+        let newer = format!(r#"{{"format":{},"definition":{{"port":17101,"health_path":"/"}}}}"#, FORMAT + 1);
+        std::fs::write(paths.records_dir().join("jellyfin.json"), bad).unwrap();
+        std::fs::write(paths.records_dir().join("immich.json"), &newer).unwrap();
+        migrate_all(&paths);
+        assert_eq!(std::fs::read_to_string(paths.records_dir().join("jellyfin.json")).unwrap(), bad);
+        assert_eq!(std::fs::read_to_string(paths.records_dir().join("immich.json")).unwrap(), newer);
+        assert_eq!(std::fs::read_dir(paths.records_dir()).unwrap().count(), 2, "no .prev written");
     }
 
     #[test]
@@ -460,6 +643,23 @@ mod tests {
     #[test]
     fn backfill_unknown_app_is_none() {
         assert_eq!(backfill(None, "x"), None);
+    }
+
+    /// The start takes the run guard for the record upkeep only when this says there is some.
+    #[test]
+    fn migrate_or_backfill_due_sees_a_format_1_record_or_an_app_without_one() {
+        let paths = temp_paths("rec-due");
+        let id = id();
+        let nothing = migrate_or_backfill_due(&paths);
+        installed(&paths, &[&id]);
+        let missing = migrate_or_backfill_due(&paths);
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(path(&paths), FORMAT1.iter().find(|(i, _)| *i == id).map_or(FORMAT1[0].1, |f| f.1)).unwrap();
+        let format_1 = migrate_or_backfill_due(&paths);
+        migrate_all(&paths);
+        let done = migrate_or_backfill_due(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((nothing, missing, format_1, done), (false, true, true, false));
     }
 
     #[test]

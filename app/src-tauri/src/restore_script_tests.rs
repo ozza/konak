@@ -526,3 +526,66 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let out = shell::distro_script(&distro, "test -e /tmp/konak-extract-test/apps/vaultwarden && echo placed || echo absent; rm -rf /tmp/konak-extract-test\n", &[]);
     assert_eq!(out.text.trim(), "absent");
 }
+
+/// app-install.sh in `up` mode against stub docker-compose, podman and curl: the health timeout
+/// and the migration probe (`.env` exported, retried until it passes or the same deadline ends).
+#[test]
+fn install_waits_for_the_migration_probe_within_the_health_timeout() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let install_sh = include_str!("../scripts/app-install.sh");
+    let base = temp("install-probe");
+    let stubs = base.join("stubs");
+    std::fs::create_dir_all(&stubs).unwrap();
+    for tool in ["docker-compose", "podman", "curl"] {
+        std::fs::write(stubs.join(tool), "#!/bin/bash\nexit 0\n").unwrap();
+    }
+    let apps_dir = base.join("apps");
+    // Git's bash puts its own folders first in PATH, so the stubs go first inside the script.
+    let stub_dir = slash(&stubs);
+    let stub_dir = match stub_dir.split_once(":/") {
+        Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
+        None => stub_dir,
+    };
+    let install_sh = format!("PATH=\"{stub_dir}:$PATH\"
+{install_sh}");
+    let install_sh = install_sh.as_str();
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir))];
+    let (compose, dotenv) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
+    let common = ["forgejo", "17101", "/", compose.as_str(), dotenv.as_str(), "-", "-", "-", "up"];
+    let with = |timeout: &str, probe: &str| -> (i32, String) {
+        let mut args: Vec<&str> = common.to_vec();
+        let probe = if probe == "-" { "-".to_string() } else { b64(probe) };
+        args.extend([timeout, probe.as_str()]);
+        run(&bash, &base, install_sh, &args, &env, &[])
+    };
+    // Today's callers: nine arguments, the five-minute default, no probe.
+    let (legacy, legacy_text) = run(&bash, &base, install_sh, &common, &env, &[]);
+    // Passes on its second try, and only with .env exported.
+    let probe = "n=$(cat .tries 2>/dev/null || echo 0); echo $((n + 1)) > .tries; [ \"$KONAK_HOST\" = git.local ] && [ \"$n\" -ge 1 ]";
+    let (passed, passed_text) = with("300", probe);
+    let tries = std::fs::read_to_string(apps_dir.join("forgejo").join(".tries")).unwrap_or_default();
+    let (never, never_text) = with("1", "echo still migrating; exit 3");
+    let t0 = std::time::Instant::now();
+    let (hung, hung_text) = with("2", "sleep 60");
+    let hung_for = t0.elapsed();
+    let (bad, _) = with("soon", "-");
+    let (no_probe, no_probe_text) = with("60", "-");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(legacy, 0, "{legacy_text}");
+    assert!(legacy_text.contains("healthy after"), "{legacy_text}");
+    assert_eq!(passed, 0, "{passed_text}");
+    assert_eq!(tries.trim(), "2");
+    assert_eq!(never, 1, "{never_text}");
+    assert!(never_text.contains("forgejo migration probe did not pass within 1 seconds"), "{never_text}");
+    assert!(never_text.contains("still migrating"), "the probe's last words: {never_text}");
+    assert_eq!(hung, 1, "{hung_text}");
+    assert!(hung_text.contains("migration probe did not pass within 2 seconds"), "{hung_text}");
+    assert!(hung_for < std::time::Duration::from_secs(30), "a hanging probe is cut at the deadline: {hung_for:?}");
+    assert_eq!(bad, 2, "a timeout that is not a number is refused");
+    assert_eq!(no_probe, 0, "{no_probe_text}");
+}

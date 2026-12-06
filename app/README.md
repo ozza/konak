@@ -8,7 +8,8 @@ What it does today:
   - a reboot when WSL needs one, after which it resumes on its own;
   - its own Debian WSL distro with systemd, Podman, pinned docker-compose and Konak's boot unit;
   - Caddy and the mDNS responder on the LAN IP, serving Konak's home page at `http://konak.local`.
-- **Installs apps from the embedded catalog** (`src-tauri/catalog/<id>/`: `app.json` + upstream `compose.yml`, images pinned by digest). Each app gets a fixed host port in 17100–17199 bound to 127.0.0.1 in the distro and a `.local` name proxied by Caddy. Apps with `"https": true` are served with `tls internal` from Konak's own root CA, which is name-constrained to `.local`.
+- **Installs apps from the embedded catalog** (`src-tauri/catalog/<id>/`: `app.json` + upstream `compose.yml`, images pinned by digest; earlier revisions of an app in `<id>/old/<rev>/`, every published definition hashed in `catalog/revisions.lock`). Each app gets a fixed host port in 17100–17199 bound to 127.0.0.1 in the distro and a `.local` name proxied by Caddy. Apps with `"https": true` are served with `tls internal` from Konak's own root CA, which is name-constrained to `.local`.
+- **Updates apps along their revisions,** after a confirmation that lists every step: a copy of the app first, a rollback from it when a step fails, and Undo for 7 days.
 - **Then stays in the tray** and supervises the distro keepalive, Caddy and mDNS every 10 s, including when the LAN IP or the app list changes.
 
 ## Build
@@ -26,6 +27,12 @@ What it does today:
   - the generated `Caddyfile`, Caddy's storage (`caddy\`) and the `konak.local` page (`site\`);
   - the root CA (`ca\root.crt`, `ca\root.key`; the folder is readable by the current user only);
   - the supervisor heartbeat (`supervisor.json`);
+  - each app's install record, the definition it was rendered from (`records\<id>.json`, the previous one as `.prev`);
+  - the run marker an uninstall waits on (`op-running.json`);
+  - the install key that proves a backup or update copy was made here (`install-key.dpapi`) and the key
+    that encrypts update copies (`update-key.dpapi`), both DPAPI-protected for this Windows user and never exported;
+  - update copies kept for Undo (`update-copies\`), and the record of an update or Undo that has not finished
+    (`update-inflight.json`; the next start finishes it or rolls it back);
   - the distro disk (`wsl\`).
 - App data lives in the distro under `/var/lib/konak/apps/<id>/` (generated secrets in `.env`, mode 600).
 - Media goes in `%USERPROFILE%\Konak\Media`, photos in `%USERPROFILE%\Konak\Photos`.
@@ -73,9 +80,11 @@ The dev environment variables above (`KONAK_HOME`, `KONAK_DISTRO`) apply to it t
 | `mdns_check {name}` | Name syntax, use by Konak, and whether another LAN device answers to `<name>.local` |
 | `resources` | Free space on the Konak drive, distro disk size, host RAM, memory and disk inside the distro when running |
 | `diagnose` | ok/warn/fail, evidence and a suggested fix for: shared-namespace `FORWARD` policy, stale netavark rules, distro keepalive, port 80 owner, LAN adapter choice |
+| `pending_updates` | Per installed app: up to date, the update steps with their breaking and security flags (or why there is none), the last update, a skipped revision, and an estimate of downtime and disk space |
 
 Write tools, each confirmed in the Konak window: `install_app {app}`, `remove_app {app, delete_data?}`,
-`start_app {app}`, `stop_app {app}`, `restart_app {app}`, `rename_app {app, name}`, `claim_app {app}`.
+`start_app {app}`, `stop_app {app}`, `restart_app {app}`, `rename_app {app, name}`, `claim_app {app}`,
+`update_app {app, to, accept_breaking?}` (every breaking step up to `to` must be listed).
 A call waits for the answer (5 minutes) and then for the operation (up to 15 minutes) and returns
 `done`, `failed`, `denied`, `busy`, `invalid` or `running`.
 
@@ -88,10 +97,28 @@ How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/pane
 - The dialog names the requesting program (as it reports itself, unverified), the action and its
   consequence. Deny has the focus, Approve arms after 1.5 s, and Escape, closing the window or no answer
   in 5 minutes deny. An identical request denied in the last 2 minutes is refused without a dialog.
+- An update's dialog also lists each step, the downtime and the disk space, and Approve stays off until
+  the person ticks every breaking step. After the click Konak validates the request again and runs only
+  the plan it showed.
 - Every request and its outcome is written to `install.log`.
 - Limit: the click guards this channel only. A program running as the same user can still act outside
   it, for example by running `wsl` commands itself or by automating clicks; that is inherent to a
   same-user design.
+
+## Adding a catalog revision
+A published definition never changes; a change to an app is a new revision.
+1. Move the app's current `app.json` and `compose.yml` to `src-tauri/catalog/<id>/old/<rev>/`. Old
+   definitions stay: an install on any of them still needs its update path, so the lock never drops a line.
+2. Write the new files: `revision` one higher; `from`, the lowest revision that can update to it directly;
+   `breaking` when the person must agree (a major version or database change, a new volume, port or
+   secret; the tests check it against the diff); `security` for a security fix; `images`, the version of
+   every image (required above revision 1); a `migration_probe` for a database image; `health_timeout_s`
+   when the first start migrates for long.
+3. Add `apps.<id>.notes.<rev>` to both locale files (`src/locales/en.json` and `tr.json`).
+4. Run `cargo test --lib print_lock_lines -- --ignored --nocapture` and add the new line to
+   `src-tauri/catalog/revisions.lock`, keeping it sorted.
+5. Run `cargo test`, then `powershell -File scripts/release-check.ps1` (network) to check every image
+   digest and authored version against its registry.
 
 ## Uninstall
 Run the uninstaller from Windows Settings. Before it removes any file, it asks one question: also
@@ -99,7 +126,7 @@ delete all Konak data? The default is No. Silent (`/S`) and passive runs take No
 updates (`/UPDATE`) skip the cleanup. Then it runs `konak.exe --uninstall [--purge]`
 (`src-tauri/src/uninstall.rs`, hooked in through `src-tauri/windows/hooks.nsh`):
 
-While a backup, restore or startup recovery runs, the uninstall (and an update's `--stop`) waits up
+While a backup, restore, app update or startup recovery runs, the uninstall (and an update's `--stop`) waits up
 to 3 minutes, then refuses with exit code 3 and changes nothing. A script that needs that exit code
 must run the uninstaller in place, `uninstall.exe /S _?=<install folder>`: a plain `uninstall.exe /S`
 copies itself to a temp folder, runs from there and returns 0 at once (NSIS behaviour). After a

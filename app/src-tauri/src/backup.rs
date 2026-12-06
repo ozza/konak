@@ -17,7 +17,10 @@ use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
 use crate::settings::{self, Schedule};
 use crate::shell;
-use age::secrecy::SecretString;
+use age::secrecy::zeroize::Zeroize;
+use age::secrecy::{ExposeSecret, SecretBox, SecretString};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::io::{BufWriter, Write};
@@ -79,8 +82,10 @@ pub fn running_op() -> Option<String> {
 }
 
 /// While a backup or restore runs, `op-running.json` in the Konak home names this process, so an
-/// uninstall (another process) waits for it instead of stopping Konak in the middle of it.
-pub struct RunMarker(PathBuf);
+/// uninstall (another process) waits for it instead of stopping Konak in the middle of it. Markers
+/// nest: one made while another is held (an update's rollback is a restore) puts the outer one's
+/// content back when it is dropped.
+pub struct RunMarker(PathBuf, Option<Vec<u8>>);
 
 fn run_marker_file(paths: &Paths) -> PathBuf {
     paths.home.join("op-running.json")
@@ -89,16 +94,25 @@ fn run_marker_file(paths: &Paths) -> PathBuf {
 impl RunMarker {
     pub fn new(paths: &Paths, op: &str) -> RunMarker {
         let file = run_marker_file(paths);
+        // Only a marker of this process nests; one a gone process left is stale.
+        let outer = std::fs::read(&file).ok().filter(|b| serde_json::from_slice::<serde_json::Value>(b).ok().and_then(|v| v["pid"].as_u64()) == Some(u64::from(std::process::id())));
         if let Err(e) = settings::write_atomic(&file, serde_json::json!({ "pid": std::process::id(), "op": op }).to_string().as_bytes()) {
             crate::log(paths, &format!("{op}: cannot write {}: {e}", file.display()));
         }
-        RunMarker(file)
+        RunMarker(file, outer)
     }
 }
 
 impl Drop for RunMarker {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        match &self.1 {
+            Some(outer) => {
+                let _ = settings::write_atomic(&self.0, outer);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
     }
 }
 
@@ -631,11 +645,22 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
         e.code.to_string()
     })?;
     let mut manifest = b.manifest.clone();
+    // The proof stays in the file: nothing shown to the panel or an agent needs it.
+    manifest.own_proof = None;
     // The manifest is written before the apps: one this PC left out of the file (busy, could not be
     // stopped) is in it too. The history knows which apps the file holds.
     let history = load_history(paths);
     if let Some(h) = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, path)) {
         manifest.apps.retain(|a| h.apps.contains(&a.id));
+    }
+    // The restore dialog warns when an app's data would go back to an older revision than the one here.
+    for a in &mut manifest.apps {
+        let backed_up = a.record.as_ref().and_then(|r| r.get("revision")?.as_u64());
+        let here = match crate::records::load(paths, &a.id) {
+            Ok(crate::records::Loaded::Known(rec)) => rec.revision.map(u64::from),
+            _ => None,
+        };
+        a.older_than_installed = matches!((backed_up, here), (Some(b), Some(h)) if b < h);
     }
     let (mut crt, mut key) = (None, None);
     if manifest.konak_files.iter().any(|f| f == "ca/root.crt") {
@@ -706,6 +731,152 @@ pub fn install_id(paths: &Paths) -> String {
         }
     }
     id
+}
+
+fn install_key_file(paths: &Paths) -> PathBuf {
+    paths.home.join("install-key.dpapi")
+}
+
+/// This PC's install key: 32 random bytes, kept DPAPI-protected for the Windows user in the Konak
+/// home. It never leaves the PC: not in a backup, not in a log, not in any answer.
+type InstallKey = SecretBox<[u8; 32]>;
+
+/// Logs a problem with the install key once per process and Konak home (every backup and restore asks for the key).
+fn key_problem(paths: &Paths, why: &str) {
+    static LOGGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let first = {
+        let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !seen.contains(&paths.home);
+        if first {
+            seen.push(paths.home.clone());
+        }
+        first
+    };
+    if first {
+        crate::log(paths, &format!("install key: {why}; backups are not proven to be this PC's"));
+    }
+}
+
+/// The stored key; `Ok(None)` when there is no key file, an error when it cannot be read or unprotected.
+fn read_install_key(paths: &Paths) -> Result<Option<InstallKey>, String> {
+    let blob = match std::fs::read(install_key_file(paths)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read the key file: {e}")),
+    };
+    let mut plain = settings::dpapi::unprotect_bytes(&blob, settings::dpapi::KEY_ENTROPY).map_err(|e| format!("cannot unprotect the key file: {e}"))?;
+    let key = <[u8; 32]>::try_from(plain.as_slice()).ok().map(|k| SecretBox::new(Box::new(k)));
+    plain.zeroize();
+    key.map(Some).ok_or_else(|| "the key file does not hold a key".into())
+}
+
+/// The install key; with `create`, made on first need. Created with create-new semantics (a temp file
+/// hard-linked to the name), so two processes never make two keys: the one that loses uses the
+/// winner's. A key file that exists but cannot be read or unprotected is never replaced: `None`
+/// (no proof made, no backup own) until it can be read again.
+fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
+    match read_install_key(paths) {
+        Ok(Some(key)) => return Some(key),
+        Ok(None) if !create => return None,
+        Ok(None) => {}
+        Err(e) => {
+            key_problem(paths, &format!("{e} (kept as it is)"));
+            return None;
+        }
+    }
+    let mut bytes = Box::new([0u8; 32]);
+    if let Err(e) = getrandom::fill(bytes.as_mut_slice()) {
+        key_problem(paths, &format!("no random bytes for a key ({e})"));
+        return None;
+    }
+    let key = SecretBox::new(bytes);
+    let blob = match settings::dpapi::protect_with(key.expose_secret(), settings::dpapi::KEY_ENTROPY) {
+        Ok(b) => b,
+        Err(e) => {
+            key_problem(paths, &format!("cannot protect a new key ({e})"));
+            return None;
+        }
+    };
+    let file = install_key_file(paths);
+    // Unique per call: two threads of this process may make a key at once.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = paths.home.join(format!("install-key.new{}-{n}", std::process::id()));
+    let linked = settings::write_atomic(&tmp, &blob).and_then(|()| settings::link_new(&tmp, &file));
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Some(key),
+        // Another process or thread made it first: its key is the one.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read_install_key(paths) {
+            Ok(k) => k,
+            Err(e) => {
+                key_problem(paths, &format!("{e} (kept as it is)"));
+                None
+            }
+        },
+        Err(e) => {
+            key_problem(paths, &format!("cannot save a new key ({e})"));
+            None
+        }
+    }
+}
+
+/// Whether this PC's install key can be read (or made, on first need), so a file written now
+/// carries an `own_proof` and a restore of it trusts its records.
+pub fn install_key_available(paths: &Paths) -> bool {
+    install_key(paths, true).is_some()
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Hex SHA-256 of the canonical JSON of the manifest's ordered `[app id, record]` pairs (a missing
+/// record is `null`; the record as the file holds it), so the proof vouches for exactly the records
+/// a restore may run.
+fn apps_digest(apps: &[AppManifest]) -> String {
+    let pairs: Vec<(&str, &Option<serde_json::Value>)> = apps.iter().map(|a| (a.id.as_str(), &a.record)).collect();
+    let json = serde_json::to_vec(&pairs).expect("JSON values serialize");
+    Sha256::digest(&json).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn proof_mac(key: &[u8; 32], install_id: &str, created: u64, apps: &[AppManifest]) -> HmacSha256 {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(format!("{install_id}:{created}:{}", apps_digest(apps)).as_bytes());
+    mac
+}
+
+/// Hex HMAC-SHA256 with `key` over `install_id:created:<apps_digest>`.
+pub(crate) fn proof_with(key: &[u8; 32], install_id: &str, created: u64, apps: &[AppManifest]) -> String {
+    proof_mac(key, install_id, created, apps).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `own_proof` of a manifest this install writes, over its install id, time and apps' records
+/// (the key is made on first need); `None` when no key is available or the manifest has no install id.
+pub fn own_proof(paths: &Paths, m: &Manifest) -> Option<String> {
+    let id = m.install_id.as_deref()?;
+    let key = install_key(paths, true)?;
+    Some(proof_with(key.expose_secret(), id, m.created_unix, &m.apps))
+}
+
+/// Whether the manifest's `own_proof` was made with this PC's key over its install id, time and
+/// apps' records (constant-time compare). Without a key file none is made: nothing can be proven
+/// with a key made now.
+pub fn proves_own(paths: &Paths, m: &Manifest) -> bool {
+    let (Some(id), Some(proof)) = (m.install_id.as_deref(), m.own_proof.as_deref()) else { return false };
+    let Some(bytes) = unhex32(proof) else { return false };
+    let Some(key) = install_key(paths, false) else { return false };
+    proof_mac(key.expose_secret(), id, m.created_unix, &m.apps).verify_slice(&bytes).is_ok()
+}
+
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    let s = s.as_bytes();
+    if s.len() != 64 || !s.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in s.chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// A new id, and whether it is random (and so may be saved).
@@ -1097,6 +1268,20 @@ fn is_write_error(e: &str) -> bool {
     e.contains("backup_no_space") || e.contains("cannot write the backup file")
 }
 
+/// What one written file holds and where it goes: the scheduled and manual backups (`run`, with
+/// the settings of the day) and the copy an update makes of one app (`write`).
+pub struct CopySpec {
+    pub dir: PathBuf,
+    pub file_name: String,
+    pub passphrase: SecretString,
+    /// The installed apps to include, in `state.json` order.
+    pub apps: Vec<String>,
+    pub photos: bool,
+    pub media: bool,
+    /// The age scrypt work factor (`backup_format::SCRYPT_LOG_N`; lower in tests).
+    pub log_n: u8,
+}
+
 /// The run; on success the backup file and what it left out (from `checksums.json`, plus apps that
 /// were archived but did not start again).
 #[allow(clippy::too_many_arguments)]
@@ -1112,25 +1297,73 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     settings::check_location(paths, &loc).map_err(|e| fail("prepare", e))?;
     let dir = PathBuf::from(&loc);
     remove_stale_partials(paths, &dir);
+    let local = local_of(created).ok_or_else(|| fail("prepare", "cannot read the local time"))?;
+    let spec = CopySpec {
+        dir,
+        file_name: file_name(local),
+        passphrase: pw,
+        apps: included(paths, &state, &s.backup.include.apps).iter().map(|a| a.id.clone()).collect(),
+        photos: s.backup.include.photos,
+        media: s.backup.include.media,
+        log_n,
+    };
+    let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out)?;
+    prune(paths, &spec.dir, s.backup.keep as usize, &spec.passphrase, &final_path);
+    Ok((final_path, left_out))
+}
 
-    let selected = included(paths, &state, &s.backup.include.apps);
+/// Writes one file of the update's kind: the apps of `spec` (each at rest, as a backup does), never
+/// listed in the backup history and never pruned. Fails unless every app is in it whole; a failure
+/// leaves no file. The manifest carries this install's `own_proof`, so a restore of it trusts its records.
+pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -> Result<PathBuf, Failed> {
+    let ctx = Ctx { host, total: Cell::new(0), last: Cell::new(None) };
+    let created = now();
+    let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
+    let s = settings::load(paths);
+    let (mut partial, mut ids) = (None, vec![]);
+    let result = write_steps(paths, &ctx, apps, spec, &state, &s, created, &mut partial, &mut ids);
+    let remove = |p: &Path| {
+        if let Err(e) = std::fs::remove_file(p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::log(paths, &format!("copy: cannot remove {}: {e}", p.display()));
+            }
+        }
+    };
+    if let Some(p) = &partial {
+        remove(p);
+    }
+    let (file, left_out) = result?;
+    if ids != spec.apps || !left_out.is_empty() {
+        remove(&file);
+        let why = if left_out.is_empty() { format!("not every app could be copied ({} of {})", ids.join(","), spec.apps.join(",")) } else { left_out.join("; ") };
+        return Err(Failed { step: "app", app: spec.apps.first().cloned(), error: why });
+    }
+    Ok(file)
+}
+
+/// The file of `spec`, from the size check to its verified final name; with what it left out.
+#[allow(clippy::too_many_arguments)]
+fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state: &State, s: &settings::Settings, created: u64, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
+    let dir = &spec.dir;
+    let pw = &spec.passphrase;
+    let log_n = spec.log_n;
+    let selected: Vec<&InstalledApp> = state.apps.iter().filter(|a| spec.apps.contains(&a.id)).collect();
     *ids_out = selected.iter().map(|a| a.id.clone()).collect();
     let id_refs: Vec<&str> = ids_out.iter().map(String::as_str).collect();
     let sizes = if id_refs.is_empty() { vec![] } else { apps.sizes(&id_refs).map_err(|e| fail("prepare", e))? };
-    let photos = (s.backup.include.photos && paths.photos.is_dir()).then(|| folder_size(&paths.photos));
-    let media = (s.backup.include.media && paths.media.is_dir()).then(|| folder_size(&paths.media));
+    let photos = (spec.photos && paths.photos.is_dir()).then(|| folder_size(&paths.photos));
+    let media = (spec.media && paths.media.is_dir()).then(|| folder_size(&paths.media));
     let app_bytes = |a: &AppSize| a.folder + a.volumes.iter().map(|v| v.bytes).sum::<u64>();
     let total = sizes.iter().map(app_bytes).sum::<u64>() + photos.unwrap_or(0) + media.unwrap_or(0);
     ctx.total.set(total);
-    let free = free_space(&dir).map_err(|e| fail("prepare", e))?;
+    let free = free_space(dir).map_err(|e| fail("prepare", e))?;
     if free < total + SPACE_MARGIN {
-        crate::log(paths, &format!("backup: {free} bytes free in {loc}, about {total} needed"));
+        crate::log(paths, &format!("backup: {free} bytes free in {}, about {total} needed", dir.display()));
         return Err(fail("prepare", "backup_no_space"));
     }
 
-    let local = local_of(created).ok_or_else(|| fail("prepare", "cannot read the local time"))?;
-    let name = file_name(local);
-    let final_path = dir.join(&name);
+    let name = &spec.file_name;
+    let final_path = dir.join(name);
     let partial = dir.join(format!("{name}{PARTIAL}"));
     if final_path.exists() {
         return Err(fail("prepare", "backup_exists"));
@@ -1141,10 +1374,11 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     let ca = [("ca/root.crt", paths.ca_cert()), ("ca/root.key", paths.ca_key())];
     let mut konak_files: Vec<String> = ca.iter().filter(|(_, p)| p.is_file()).map(|(n, _)| n.to_string()).collect();
     konak_files.extend(["state.json".to_string(), "settings.json".to_string()]);
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         format: fmt::FORMAT,
         konak_version: env!("CARGO_PKG_VERSION").into(),
         install_id: Some(install_id(paths)),
+        own_proof: None,
         created_unix: created,
         apps: selected
             .iter()
@@ -1160,6 +1394,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
                     volumes: z.volumes.iter().map(|v| VolumeManifest { name: v.name.clone(), podman_name: v.podman_name.clone() }).collect(),
                     images,
                     record,
+                    older_than_installed: false,
                 }
             })
             .collect(),
@@ -1167,8 +1402,10 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
         media_bytes: media,
         konak_files,
     };
+    // Over the manifest as written: its install id, time and every app's record.
+    manifest.own_proof = own_proof(paths, &manifest);
     crate::log(paths, &format!("backup started: {} ({} apps, about {total} bytes)", partial.display(), manifest.apps.len()));
-    let mut w = Writer::new(BufWriter::with_capacity(1 << 20, file), &pw, &manifest, log_n).map_err(|e| fail("prepare", write_error(e)))?;
+    let mut w = Writer::new(BufWriter::with_capacity(1 << 20, file), pw, &manifest, log_n).map_err(|e| fail("prepare", write_error(e)))?;
 
     ctx.step("konak", None, w.bytes());
     let konak = |e| fail("konak", write_error(e));
@@ -1303,7 +1540,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
 
     // The whole file read back (decrypted, every checksum) before it gets its final name.
     ctx.step("verify", None, ctx.total.get());
-    let b = fmt::open(&partial, &pw).map_err(|e| fail("verify", e.to_string()))?;
+    let b = fmt::open(&partial, pw).map_err(|e| fail("verify", e.to_string()))?;
     let read_back = b.manifest.clone();
     b.for_each_entry(|_, _, _| if cancelled() { Err(CANCELLED.into()) } else { Ok(()) }).map_err(|e| fail("verify", e.to_string()))?;
     if read_back != manifest {
@@ -1313,7 +1550,6 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     ctx.step("finish", None, ctx.total.get());
     std::fs::rename(&partial, &final_path).map_err(|e| fail("finish", format!("cannot rename the finished backup: {e}")))?;
     *partial_out = None;
-    prune(paths, &dir, s.backup.keep as usize, &pw, &final_path);
     let mut left_out = sums.skipped;
     left_out.extend(not_started);
     ids_out.retain(|i| !absent.contains(i));
@@ -1344,6 +1580,29 @@ fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppS
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Makers racing for the first install key all end with the one key stored: the losers of
+    /// the create-new link read the winner's, never replace it.
+    #[test]
+    fn racing_makers_of_the_install_key_get_one_key() {
+        let paths = crate::settings::tests::temp_paths("install-key-race");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let keys: Vec<[u8; 32]> = std::thread::scope(|s| {
+            let makers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        *install_key(&paths, true).expect("a key").expose_secret()
+                    })
+                })
+                .collect();
+            makers.into_iter().map(|m| m.join().unwrap()).collect()
+        });
+        let stored = install_key(&paths, false).map(|k| *k.expose_secret());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(keys.iter().all(|k| Some(*k) == stored), "every maker got the stored key");
+    }
     use time::macros::datetime;
 
     /// Apps without a distro: `sizes` as given, and every folder and volume stream is `data`.
@@ -1681,7 +1940,7 @@ pub(crate) mod tests {
         st.done = true;
         for id in ["vaultwarden", "nextcloud"] {
             if !st.apps.iter().any(|a| a.id == id) {
-                st.apps.push(InstalledApp { id: id.into(), name: id.into(), installed_unix: now(), claimed: false, stopped: false });
+                st.apps.push(InstalledApp { id: id.into(), name: id.into(), installed_unix: now(), claimed: false, stopped: false, last_update: None, skipped_revision: None });
             }
         }
         st.save(&paths);
@@ -1777,7 +2036,7 @@ pub(crate) mod tests {
         // install), one it does not.
         let mut other = m.clone();
         other.created_unix = 5;
-        other.apps = vec![AppManifest { id: "forgejo".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![], record: None }];
+        other.apps = vec![AppManifest { id: "forgejo".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![], record: None, older_than_installed: false }];
         for (name, password) in [("konak-20250101-000000.konakbackup", "a long enough secret"), ("konak-20240101-000000.konakbackup", "another password!")] {
             let w = std::io::BufWriter::new(std::fs::File::create(out.join(name)).unwrap());
             let (mut f, _) = Writer::new(w, &SecretString::from(password.to_string()), &other, 10).unwrap().finish(5).unwrap();
@@ -1792,7 +2051,9 @@ pub(crate) mod tests {
         assert!(m.apps.is_empty() && m.media_bytes.is_none());
         let paths_in: Vec<&str> = sums.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths_in, ["manifest.json", "konak/state.json", "konak/settings.json", "photos/b.png", "photos/2026/a.jpg"]);
-        assert_eq!(inspected.manifest, m);
+        // The file is proven this PC's; inspect shows everything else of the manifest, not the proof.
+        assert!(m.own_proof.is_some());
+        assert_eq!(inspected.manifest, Manifest { own_proof: None, ..m.clone() });
         assert_eq!((inspected.ca_fingerprint, inspected.ca_valid), (None, false));
         assert_eq!(wrong.unwrap_err(), "backup_wrong_password");
         assert_eq!(listed.len(), 1);
@@ -1825,7 +2086,7 @@ pub(crate) mod tests {
         std::fs::write(paths.photos.join("p.jpg"), b"jpeg").unwrap();
         let mut st = State::default();
         st.done = true;
-        st.apps = ids.iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false }).collect();
+        st.apps = ids.iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
         st.save(&paths);
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
@@ -1962,6 +2223,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_copy_spec_writes_one_app_outside_the_history() {
+        let (paths, out) = konak_with_apps("copy-spec", &["nextcloud", "jellyfin"]);
+        let dir = temp_dir("copy-spec-dir");
+        // A backup of the user's in the same folder is neither counted nor pruned.
+        std::fs::write(dir.join("konak-20260101-000000.konakbackup"), b"other").unwrap();
+        let mut apps = FakeApps::new(false);
+        apps.sizes = vec![size("nextcloud", &["db"]), size("jellyfin", &[])];
+        let spec = |ids: &[&str]| CopySpec {
+            dir: dir.clone(),
+            file_name: "nextcloud-7.konakbackup".into(),
+            passphrase: SecretString::from("copy key".to_string()),
+            apps: ids.iter().map(|s| s.to_string()).collect(),
+            photos: false,
+            media: false,
+            log_n: 10,
+        };
+        let host = fake_host();
+        let r = write(&paths, &host, &apps, &spec(&["nextcloud"]));
+        let ghost = write(&paths, &host, &apps, &CopySpec { file_name: "ghost-7.konakbackup".into(), ..spec(&["ghost"]) });
+        let file = r.unwrap();
+        let b = fmt::open(&file, &SecretString::from("copy key".to_string())).unwrap();
+        let manifest = b.manifest.clone();
+        let sums = b.for_each_entry(|_, _, _| Ok(())).unwrap();
+        let own = proves_own(&paths, &manifest);
+        let (history, mut names) = (load_history(&paths), files_in(&dir));
+        names.sort();
+        cleanup(&paths, &out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(file, dir.join("nextcloud-7.konakbackup"));
+        assert_eq!(manifest.apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["nextcloud"]);
+        assert_eq!((manifest.photos_bytes, manifest.media_bytes), (None, None));
+        assert!(sums.entries.iter().all(|e| !e.path.starts_with("photos/") && !e.path.starts_with("apps/jellyfin")));
+        assert!(own, "the copy carries its own proof");
+        assert!(history.is_empty(), "never in the backup history");
+        assert_eq!(names, ["konak-20260101-000000.konakbackup", "nextcloud-7.konakbackup"], "nothing pruned, no partial left");
+        assert!(ghost.is_err(), "an app the copy cannot hold fails it");
+        assert!(sums.skipped.is_empty());
+    }
+
+    #[test]
+    fn run_markers_nest() {
+        let paths = crate::settings::tests::temp_paths("marker-nest");
+        let op = || std::fs::read(run_marker_file(&paths)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map(|v| v["op"].as_str().unwrap_or_default().to_string());
+        // A stale marker of another process is not nested into.
+        std::fs::write(run_marker_file(&paths), r#"{"pid":4294967295,"op":"restore"}"#).unwrap();
+        drop(RunMarker::new(&paths, "backup"));
+        let stale_gone = !run_marker_file(&paths).exists();
+        let outer = RunMarker::new(&paths, "update");
+        let inner = RunMarker::new(&paths, "restore");
+        let during = op();
+        drop(inner);
+        let after_inner = op();
+        drop(outer);
+        let after_outer = op();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(during.as_deref(), Some("restore"));
+        assert_eq!(after_inner.as_deref(), Some("update"), "the outer marker survives the inner one");
+        assert_eq!(after_outer, None);
+        assert!(stale_gone);
+    }
+
+    #[test]
     fn the_op_is_known_from_the_moment_the_guard_is_taken() {
         let g = test_guard();
         let during = running_op();
@@ -2018,8 +2341,8 @@ pub(crate) mod tests {
         let mut st = State::default();
         st.done = true;
         st.apps = vec![
-            InstalledApp { id: "jellyfin".into(), name: "jellyfin".into(), installed_unix: 1, claimed: true, stopped: true },
-            InstalledApp { id: "immich".into(), name: "immich".into(), installed_unix: 1, claimed: true, stopped: false },
+            InstalledApp { id: "jellyfin".into(), name: "jellyfin".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None },
+            InstalledApp { id: "immich".into(), name: "immich".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None },
         ];
         st.save(&paths);
         let apps = FakeApps::new(false);
@@ -2212,7 +2535,7 @@ pub(crate) mod tests {
         rec.definition.id = "ghost".into();
         crate::records::save(&paths, &rec).unwrap();
         let mut st = State::default();
-        st.apps = ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false }).collect();
+        st.apps = ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
         let ids: Vec<&str> = included(&paths, &st, &[]).iter().map(|a| a.id.as_str()).collect();
         let only: Vec<&str> = included(&paths, &st, &["ghost".to_string()]).iter().map(|a| a.id.as_str()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2229,7 +2552,7 @@ pub(crate) mod tests {
     ];
 
     fn app(id: &str) -> InstalledApp {
-        InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false }
+        InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }
     }
 
     fn state_of(ids: &[&str]) -> State {

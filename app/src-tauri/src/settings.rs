@@ -293,6 +293,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Gives the written file `tmp` the name `path` only when no file has it (a hard link: it fails
+/// with `AlreadyExists` instead of replacing one). What makes a key with create-new semantics.
+pub(crate) fn link_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
 // ---- Backup password ---------------------------------------------------------------------------
 
 pub const MIN_PASSWORD_CHARS: usize = 12;
@@ -353,6 +359,10 @@ pub mod dpapi {
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
     const ENTROPY: &[u8] = b"konak-backup-password-v1";
+    /// The install key's own entropy, so a key blob never unprotects as the backup password or back.
+    pub const KEY_ENTROPY: &[u8] = b"konak-install-key-v1";
+    /// The update key's own (`update.rs`), apart from the install key and the backup password.
+    pub const UPDATE_KEY_ENTROPY: &[u8] = b"konak-update-key-v1";
 
     fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
         CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
@@ -371,7 +381,12 @@ pub mod dpapi {
     }
 
     pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
-        let (input, entropy) = (blob(data), blob(ENTROPY));
+        protect_with(data, ENTROPY)
+    }
+
+    /// `protect` with another entropy value (`KEY_ENTROPY`).
+    pub fn protect_with(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+        let (input, entropy) = (blob(data), blob(entropy));
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
         // SAFETY: the input blobs point at live slices for the call; `out` receives a LocalAlloc buffer.
         let ok = unsafe { CryptProtectData(&input, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };
@@ -382,19 +397,42 @@ pub mod dpapi {
     }
 
     pub fn unprotect(data: &[u8]) -> Result<String, String> {
-        let (input, entropy) = (blob(data), blob(ENTROPY));
+        String::from_utf8(unprotect_bytes(data, ENTROPY)?).map_err(|_| "not text".to_string())
+    }
+
+    /// `unprotect` for binary secrets (a key) protected with `entropy`; the caller wipes the bytes when done.
+    pub fn unprotect_bytes(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+        let (input, entropy) = (blob(data), blob(entropy));
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
         // SAFETY: as in `protect`.
         let ok = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };
         if ok == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        String::from_utf8(take(out)).map_err(|_| "not text".to_string())
+        Ok(take(out))
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A key file that exists is never replaced, whatever the new one holds.
+    #[test]
+    fn link_new_never_replaces_a_file() {
+        let paths = temp_paths("link-new");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let (tmp, file) = (paths.home.join("key.new"), paths.home.join("key"));
+        std::fs::write(&file, b"first").unwrap();
+        std::fs::write(&tmp, b"second").unwrap();
+        let r = super::link_new(&tmp, &file);
+        let left = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        let fresh = super::link_new(&file, &tmp).is_ok() && std::fs::read(&tmp).unwrap() == b"first";
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(left, b"first");
+        assert!(fresh, "a free name is linked");
+    }
+
     use super::*;
 
     #[test]

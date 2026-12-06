@@ -9,5 +9,6 @@
   "secrets": [],
   "mounts": {},
   "min_ram_mb": 256,
-  "env": {}
+  "env": {},
+  "images": { "docker.io/vaultwarden/server": "1.37.5" }
 }

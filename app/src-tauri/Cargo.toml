@@ -25,6 +25,8 @@ rcgen = "0.14"
 x509-parser = { version = "0.18", features = ["verify"] }
 time = "0.3"
 sha2 = "0.10"
+# The proof that a backup was made on this PC (HMAC-SHA256; already in the tree through age).
+hmac = "0.12"
 base64 = "0.23"
 regex = "1"
 rmcp = { version = "3.11", features = ["server", "macros", "transport-io"] }

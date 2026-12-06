@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appName } from "./api";
+  import { appName, formatBytes, releaseNotes, UNDO_DAYS } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
 
@@ -12,12 +12,16 @@
   type Request = {
     id: string;
     requester: string | null;
-    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim";
+    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim" | "update";
     app: string;
     name: string | null;
     delete_data: boolean;
+    update: UpdatePlan | null;
+    disk_bytes: number | null;
     expires_unix: number;
   };
+  type Step = { from: number | null; to: number; breaking: boolean; security: boolean };
+  type UpdatePlan = { from: number | null; to: number; steps: Step[]; accepted_breaking: number[]; downtime_s: number };
 
   // Approve is armed only after the request has been on screen this long, and every new request
   // moves focus back to Deny, so a click or key meant for one request never lands on another.
@@ -34,6 +38,13 @@
   let destructive = $derived(pending?.op === "remove" && pending.delete_data);
   let effectKey = $derived(destructive ? "remove_delete" : pending?.op);
   let left = $derived(pending ? Math.max(0, Math.round(pending.expires_unix - now / 1000)) : 0);
+  let update = $derived(pending?.update ?? null);
+  // An update is approved only once the person has ticked every breaking step themselves; the
+  // agent's accept_breaking does not count here.
+  let ticked = $state<number[]>([]);
+  let allTicked = $derived(!update || update.steps.every((s) => !s.breaking || ticked.includes(s.to)));
+  let ready = $derived(armed && allTicked);
+  const revision = (r: number | null) => (r === null ? t("panel.mcp.update.unknown") : String(r));
   let countdown = $derived(`${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
 
   function clean(name: string): string {
@@ -45,6 +56,14 @@
   // The arming delay counts only while the window has focus: a request that arrives while Konak is
   // behind another window is not armed until the user has been looking at it for ARM_MS.
   let focused = $state(document.hasFocus());
+
+  // The ticks belong to one request: they reset when another request arrives, not when the window
+  // regains focus (the arming effect below re-runs then). A derived id changes only with the request.
+  let pendingId = $derived(pending?.id ?? null);
+  $effect(() => {
+    void pendingId;
+    ticked = [];
+  });
 
   $effect(() => {
     const id = pending?.id;
@@ -58,7 +77,7 @@
 
   /** Sends the answer once; the dialog closing afterwards finds no pending request and does nothing. */
   function answer(approve: boolean) {
-    if (!pending || (approve && !armed)) return;
+    if (!pending || (approve && !ready)) return;
     const id = pending.id;
     pending = null;
     answerError = null;
@@ -97,8 +116,39 @@
       class="rounded-lg border p-3 text-sm {destructive ? 'border-error-border bg-error-bg' : 'border-border bg-raised'}"
       role={destructive ? "alert" : undefined}
     >
-      {#if destructive}<span aria-hidden="true" class="mr-1">⚠</span>{/if}{t(`panel.mcp.effect.${effectKey}`, { app: label, name: pending.name ?? "" })}
+      {#if destructive}<span aria-hidden="true" class="mr-1">⚠</span>{/if}{t(`panel.mcp.effect.${effectKey}`, { app: label, name: pending.name ?? "", from: revision(update?.from ?? null), to: String(update?.to ?? "") })}
     </p>
+    {#if update}
+      <!-- Every step the update takes, each breaking and security one named in words. -->
+      <ul class="space-y-1 text-sm">
+        {#each update.steps as step (step.to)}
+          {@const notes = pending ? releaseNotes(pending.app, step.to) : null}
+          <li>
+            <span class="font-medium">{t("panel.mcp.update.step", { from: revision(step.from), to: String(step.to) })}</span>
+            <span class="block text-[13px] {notes ? '' : 'text-muted'}">{notes ?? t("panel.update.notes_none")}</span>
+            {#if step.breaking}
+              <span class="block text-error">⚠ {t("panel.mcp.update.breaking")}</span>
+              <label class="mt-1 flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={ticked.includes(step.to)}
+                  onchange={(e) => (ticked = e.currentTarget.checked ? [...ticked, step.to] : ticked.filter((r) => r !== step.to))}
+                  class="size-4 accent-accent"
+                />
+                {t("panel.mcp.update.accept")}
+              </label>
+            {/if}
+            {#if step.security}<span class="block text-muted">{t("panel.mcp.update.security")}</span>{/if}
+          </li>
+        {/each}
+      </ul>
+      <p class="text-sm">{t("panel.update.dialog.undo", { days: UNDO_DAYS })}</p>
+      <p class="text-sm text-muted">
+        {t("panel.mcp.update.downtime", { minutes: String(Math.max(1, Math.ceil(update.downtime_s / 60))) })}
+        {pending.disk_bytes === null ? t("panel.mcp.update.disk_unknown") : t("panel.mcp.update.disk", { size: formatBytes(pending.disk_bytes) })}
+      </p>
+      {#if !allTicked}<p class="text-sm font-medium">{t("panel.mcp.update.tick_all")}</p>{/if}
+    {/if}
     <p class="text-sm font-medium">{t("panel.mcp.check")}</p>
     <p class="text-xs text-muted" aria-live="off">{t("panel.mcp.countdown", { time: countdown })}</p>
   {/if}
@@ -108,7 +158,7 @@
     {#key pending?.id}
       <!-- svelte-ignore a11y_autofocus -->
       <button type="button" class="btn" autofocus bind:this={denyButton} onclick={() => answer(false)}>{t("panel.mcp.deny")}</button>
-      <button type="button" class={destructive ? "btn-danger" : "btn-primary"} disabled={!armed} onclick={() => answer(true)}>{t("panel.mcp.approve")}</button>
+      <button type="button" class={destructive ? "btn-danger" : "btn-primary"} disabled={!ready} onclick={() => answer(true)}>{t("panel.mcp.approve")}</button>
     {/key}
   {/snippet}
 </Dialog>

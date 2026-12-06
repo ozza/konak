@@ -112,13 +112,32 @@
     "backup_not_running": "No backup is running.",
     "restore_app_data_left": "Data from an earlier copy of this app is still on this PC. To restore over it, tick the box above that names it and start the restore again; that data is then deleted.",
     "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it.",
-    "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app."
+    "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app.",
+    "restore_update_konak_first": "This backup was made with a newer version of this app. Update Konak first.",
+    "restore_record_not_trusted": "Konak cannot confirm which version of this app the backup was made with, so this app was not restored. Restore it on the PC that made the backup, or with a Konak that has that app version.",
+    "update_running": "An app update is already running.",
+    "update_app_stopped": "This app is stopped. Start it first: an update starts it to check that it works.",
+    "update_breaking_not_accepted": "This update has steps that need your agreement. Tick each one, then try again.",
+    "update_no_copy_key": "Konak cannot read the key that protects its update copies, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why. If an app is offline because of this, remove that app (its data is kept) and restore it from a backup.",
+    "update_no_install_key": "Konak cannot read its install key, which proves that an update copy is its own, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "update_no_path": "There is no update path from the version this app runs. It keeps running as it is.",
+    "update_no_record": "Konak does not know yet how this app was set up, so it cannot update it. Restart Konak, then try again.",
+    "update_no_space": "There is not enough free disk space for this update. Konak needs room for a copy of the app. Free up space, then try again.",
+    "update_not_in_catalog": "This app is no longer in Konak's catalog, so there is no update for it.",
+    "update_not_installed": "This app is not installed.",
+    "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
+    "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app (its data is kept) and restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "update_up_to_date": "This app is already up to date.",
+    "undo_unavailable": "This update can no longer be undone: its copy has expired or is missing, or the earlier version is no longer on this PC.",
+    "undo_no_space": "There is not enough free disk space to undo this update. The app keeps running as it is. Free up space, then try again.",
+    "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."
   },
   "tray": {
     "open": "Open Konak",
     "quit": "Quit Konak",
     "quit_refused_backup": "A backup is running. Quitting now would leave an app stopped. Wait until it is done, or cancel it on the Settings page, then quit Konak.",
-    "quit_refused_restore": "A restore is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak."
+    "quit_refused_restore": "A restore is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak.",
+    "quit_refused_update": "An app update is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak."
   },
   "home": {
     "apps": "Apps",
@@ -162,7 +181,9 @@
       "start": "Starting…",
       "stop": "Stopping…",
       "backup": "Backing up…",
-      "restore": "Restoring…"
+      "restore": "Restoring…",
+      "update": "Updating…",
+      "undo": "Undoing the update…"
     },
     "failed": {
       "install": "Install failed. Konak stopped the app and kept its data, so you can try again.",
@@ -173,7 +194,9 @@
       "start": "Start failed.",
       "stop": "Stop failed.",
       "backup": "Backup of this app failed.",
-      "restore": "Restore of this app failed."
+      "restore": "Restore of this app failed.",
+      "update": "Update failed.",
+      "undo": "Undo failed."
     },
     "dismiss": "Dismiss",
     "actions": {
@@ -276,7 +299,9 @@
       "host_attention": "Needs attention",
       "apps": "Apps · {n}",
       "no_match": "No app matches the search.",
-      "setup_needed": "Setup needed"
+      "setup_needed": "Setup needed",
+      "updates_sub": "{n} available",
+      "updates_none": "No updates to install"
     },
     "host": {
       "title": "This PC",
@@ -466,7 +491,8 @@
         "stop": "Stop {app}?",
         "restart": "Restart {app}?",
         "rename": "Rename {app}?",
-        "claim": "Make {app} available on your network?"
+        "claim": "Make {app} available on your network?",
+        "update": "Update {app}?"
       },
       "intro": "An AI agent asks Konak to do this through its MCP connection.",
       "requester": "The requesting program calls itself {requester}; Konak cannot verify this.",
@@ -478,7 +504,19 @@
         "stop": "{app} stops. Nobody can use it until it is started again. Its data is kept.",
         "restart": "{app} restarts and is unavailable for a short time.",
         "rename": "{app} moves to the new address {name}.local. Bookmarks and phone apps that use the old address stop working.",
-        "claim": "{app} becomes reachable from every device on your home network. Do this only after you have created its admin account."
+        "claim": "{app} becomes reachable from every device on your home network. Do this only after you have created its admin account.",
+        "update": "{app} is updated from revision {from} to {to}. Konak keeps a copy of the app first and puts it back if any step fails. The app is unavailable while it updates."
+      },
+      "update": {
+        "unknown": "unknown",
+        "step": "Revision {from} → {to}",
+        "breaking": "Breaking change: the app may work differently afterwards.",
+        "security": "Security fix",
+        "downtime": "The app may be unavailable for up to {minutes} min.",
+        "disk": "Needs about {size} of free disk space.",
+        "disk_unknown": "The disk space it needs could not be measured now.",
+        "accept": "I accept this breaking change",
+        "tick_all": "Tick every breaking change to approve."
       },
       "check": "Approve only if you asked an AI agent for this.",
       "countdown": "Denied automatically in {time}.",
@@ -583,7 +621,8 @@
       "status_cancelled": "Cancelled",
       "left_out": "Left out:",
       "busy_restore": "A restore is running.",
-      "busy_recover": "Konak is finishing an interrupted backup or restore."
+      "busy_recover": "Konak is finishing an interrupted backup, restore or update.",
+      "busy_update": "An app update is running."
     },
     "restore": {
       "title": "Restore from a backup",
@@ -614,10 +653,10 @@
         "restore_ca_untrusted": "Konak's certificate from the backup was not restored, and this PC no longer trusts its current one: use 'Trust on this PC' under the certificate settings.",
         "restore_ca_failed": "Konak's certificate from the backup was not restored; this PC keeps its current one.",
         "restore_settings_kept": "Your settings on this PC were kept; settings in the backup were not applied.",
+        "restore_record_not_saved": "The app was restored, but Konak could not save its install record. See the log.",
         "restore_volume_ignored": "The backup had app data this version of the app does not use; it was left out.",
         "restore_app_older": "An app was restored from a backup made with an older database version. If it does not start, restore it with the Konak version that made the backup.",
-        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty.",
-        "restore_definition_from_catalog": "The backup came from another Konak and its app settings were not used; the app was set up from this Konak's catalog."
+        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty."
       },
       "log_saved": "The app's log was saved to:",
       "password_needed": "Enter the password this backup was made with.",
@@ -631,17 +670,95 @@
       "ca_windows": "If this PC trusts its current Konak certificate, Windows asks you to confirm removing it first.",
       "running_elsewhere": "A restore is running. Its progress is in the restore window.",
       "needs_photos": "Files of {apps} are in the Photos folder. Restore that folder too, unless the files are already there; otherwise the app may miss them or not start.",
-      "needs_media": "Files of {apps} are in the Media folder. Restore that folder too, unless the files are already there; otherwise the app may miss them."
+      "needs_media": "Files of {apps} are in the Media folder. Restore that folder too, unless the files are already there; otherwise the app may miss them.",
+      "older_than_installed": "This backup has an older version of {app}. Its data goes back to that version, and an update will be offered afterwards."
     },
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",
       "backup_open": "Backup settings"
+    },
+    "updates": {
+      "title": "Updates",
+      "intro": "Apps with a newer version. Konak never updates an app on its own: open one to see what changes and update it.",
+      "none": "There is no update to install.",
+      "undone": "you undid this update"
+    },
+    "update": {
+      "title": "Update",
+      "available": "Update available: revision {from} → {to}",
+      "badge": {
+        "security": "Security fix",
+        "breaking": "Breaking change"
+      },
+      "notes": "What's new",
+      "notes_none": "No release notes for this revision.",
+      "button": "Update to revision {to}",
+      "stopped": "Start the app to update it: Konak checks that each new revision starts and works.",
+      "skipped": "Konak does not suggest it again; you can still install it here.",
+      "unknown_version": "Konak does not know which revision this app runs, so the update to revision {to} is one step, treated as a breaking change.",
+      "no_path": "No path from here: this app runs revision {rev}, and this Konak has no update that starts from it. The app keeps running; a later Konak may offer one.",
+      "record_newer": "This app was set up by a newer Konak, so this one does not update it. The app keeps running; update Konak to get its updates.",
+      "not_in_catalog": "No longer updated: this app is not in Konak's catalog any more. It keeps running, and start, stop, backup and remove still work.",
+      "offline": {
+        "update": "{app} is offline after a failed update. Konak tries again at its next start; the pre-update copy is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
+        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the pre-update copy is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
+        "no_copy": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup."
+      },
+      "run": {
+        "update": {
+          "running": "Updating. The app is unavailable for part of it.",
+          "failed": "The update did not finish.",
+          "done": "The update is finished.",
+          "as_before": "The app is as it was before the update."
+        },
+        "undo": {
+          "running": "Undoing the update.",
+          "failed": "The Undo did not finish.",
+          "done": "The update was undone."
+        }
+      },
+      "step": {
+        "check": "Checking the update",
+        "preflight": "Checking free disk space",
+        "pull": "Downloading the new version",
+        "stop": "Stopping the app",
+        "copy": "Keeping a copy of the app",
+        "render": "Revision {rev}: starting and checking",
+        "commit": "Finishing",
+        "rollback": "Putting the copy back",
+        "undo": "Putting the pre-update copy back",
+        "recover": "Finishing an earlier update"
+      },
+      "dialog": {
+        "title": "Update {app}?",
+        "intro": "{app} is updated from revision {from} to {to}, one step at a time:",
+        "steps": "Update steps",
+        "copy": "Before it changes anything, Konak stops the app and keeps a copy of it. If a step fails, Konak puts the copy back and the app runs as before.",
+        "undo": "You can undo the update for {days} days.",
+        "tick_all": "Tick every breaking change to update.",
+        "cancel": "Cancel",
+        "confirm": "Update"
+      },
+      "undo": {
+        "available": "Updated from revision {from} to {to} on {date}. You can undo it until {until}.",
+        "button": "Undo update",
+        "title": "Undo the update of {app}?",
+        "body": "{app} goes back to revision {from}, as it was just before the update.",
+        "warning": "Changes made in the app since the update are lost. Your Photos and Media folders are not rewound.",
+        "stopped": "The app is stopped now; after the Undo it is running again.",
+        "cancel": "Cancel",
+        "confirm": "Undo update"
+      },
+      "skipped_heading": "Revision {from} → {to} (undone)"
     }
   },
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device."
+      "description": "Watch your movies, shows and music on any device.",
+      "notes": {
+        "2": "Same Jellyfin 12.4, now pinned by its multi-platform image. Nothing changes for you."
+      }
     },
     "immich": {
       "name": "Immich",

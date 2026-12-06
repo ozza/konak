@@ -1,7 +1,7 @@
 <script lang="ts">
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { t, locale } from "$lib/i18n";
-  import { appName, formatBytes, type AppInfo, type AppStats, type Failure, type Op } from "./api";
+  import { appName, formatBytes, type AppInfo, type AppStats, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
   import Icon from "./Icon.svelte";
@@ -11,6 +11,7 @@
   import StatusBadge from "./StatusBadge.svelte";
   import Containers from "./Containers.svelte";
   import ClaimBanner from "./ClaimBanner.svelte";
+  import UpdateSection from "./UpdateSection.svelte";
 
   let {
     app,
@@ -23,6 +24,10 @@
     onlogs,
     onremove,
     ondismiss,
+    update,
+    run,
+    onupdate,
+    onundo,
   }: {
     app: AppInfo;
     apps: AppInfo[];
@@ -34,6 +39,10 @@
     onlogs: () => void;
     onremove: () => void;
     ondismiss: () => void;
+    update: PendingApp | undefined;
+    run: UpdateRun | undefined;
+    onupdate: (args: { to: number; acceptedBreaking: number[]; expectedFrom: number | null }) => void;
+    onundo: () => void;
   } = $props();
 
   let renaming = $state(false);
@@ -95,15 +104,17 @@
     </div>
   {/if}
 
-  {#if busy}
+  <!-- An update or Undo shows its own progress and failure in the update section. -->
+  {#if busy && !(run && (busy === "update" || busy === "undo"))}
     <p class="flex items-center gap-2 text-sm text-link" role="status"><Icon name="restart" />{t(`panel.busy.${busy}`)}</p>
   {/if}
-  {#if failed}
+  {#if failed && !(run && (failed.op === "update" || failed.op === "undo"))}
     <FailureNote failure={failed} {ondismiss} />
   {/if}
   {#if !app.claimed}
     <ClaimBanner {app} disabled={!!busy} onclaim={() => onop("claim")} />
   {/if}
+  <UpdateSection {app} info={update} {busy} {run} failure={failed && run && (failed.op === "update" || failed.op === "undo") ? failed : undefined} {onupdate} {onundo} {ondismiss} />
 
   <div class="grid grid-cols-[repeat(auto-fit,minmax(260px,1fr))] gap-4">
     <div class="card">
