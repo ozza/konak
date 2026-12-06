@@ -280,7 +280,7 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
 fn preflight(paths: &Paths, t: &dyn UpdateTarget, id: &str, images: u64) -> Result<(), Failed> {
     let pre = |e: String| fail("preflight", e);
     let bytes = t.app_bytes(id).map_err(pre)?;
-    let short = crate::restore::short_of_space(paths, bytes.saturating_add(images), &[(&paths.home, bytes)], &|| t.free_distro(), &|d| t.free_windows(d)).map_err(pre)?;
+    let short = crate::restore::short_of_space(paths, crate::restore::restore_bytes(bytes).saturating_add(images), &[(&paths.home, bytes)], &|| t.free_distro(), &|d| t.free_windows(d)).map_err(pre)?;
     if let Some(why) = short {
         crate::log(paths, &format!("update {id}: not enough room for the copy and its rollback ({bytes} bytes of app data, {images} kept for images): {why}"));
         return Err(fail("preflight", "update_no_space"));
@@ -653,7 +653,7 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
         }
     }
     // The restore of the copy checks this too, but only after the route is closed.
-    match crate::restore::short_of_space(paths, bytes, &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
+    match crate::restore::short_of_space(paths, crate::restore::restore_bytes(bytes), &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
         Ok(None) => {}
         Ok(Some(why)) => {
             crate::log(paths, &format!("undo {id}: not enough room to restore the copy ({bytes} bytes): {why}"));
@@ -1444,15 +1444,16 @@ mod tests {
     /// What the rollback's restore keeps free beyond the data (`restore::short_of_space`).
     const RESTORE_MARGIN: u64 = GIB + crate::backup::SPACE_MARGIN;
 
-    /// Before the pull, room for the rollback's restore of the copy (app + 1 GiB in the distro; on
-    /// the VHDX's Windows volume app + 1 GiB + 64 MiB), the copy itself (about the app's size, on
+    /// Before the pull, room for the rollback's restore of the copy (twice the app + 1 GiB in the
+    /// distro: `restore::restore_bytes`; on the VHDX's Windows volume twice the app + 1 GiB + 64 MiB),
+    /// the copy itself (about the app's size, on
     /// the Konak home's volume, here the same one) and an allowance for the images not pulled yet.
     #[test]
     fn no_space_refused_before_anything() {
         let paths = konak("space");
         let app = GIB;
-        let need_distro = app + IMAGE_ALLOWANCE + GIB;
-        let need_windows = app + IMAGE_ALLOWANCE + RESTORE_MARGIN + app;
+        let need_distro = 2 * app + IMAGE_ALLOWANCE + GIB;
+        let need_windows = 2 * app + IMAGE_ALLOWANCE + RESTORE_MARGIN + app;
         let t = Fake { free_windows: need_windows - 1, ..Fake::new() };
         let win = go(&paths, &t, &req(2, &[]));
         let win_calls = t.calls();
@@ -1472,10 +1473,10 @@ mod tests {
     #[test]
     fn no_space_after_the_pull_is_refused_before_the_stop() {
         let paths = konak("space-after-pull");
-        let t = Fake { after_pull_distro: Some(GIB + GIB - 1), ..Fake::new() };
+        let t = Fake { after_pull_distro: Some(2 * GIB + GIB - 1), ..Fake::new() };
         let r = go(&paths, &t, &req(2, &[]));
         let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
-        let t2 = Fake { after_pull_distro: Some(GIB + GIB), ..Fake::new() };
+        let t2 = Fake { after_pull_distro: Some(2 * GIB + GIB), ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("preflight", "update_no_space"));
@@ -1876,10 +1877,10 @@ mod tests {
     #[test]
     fn undo_without_room_is_refused_before_anything() {
         let (paths, unix) = updated("undo-space");
-        let t = Fake { free_distro: GIB + GIB - 1, ..Fake::new() };
+        let t = Fake { free_distro: 2 * GIB + GIB - 1, ..Fake::new() };
         let r = undo_go(&paths, &t, unix + 1, &|_| Ok((old_record(), GIB)));
         let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
-        let t2 = Fake { free_distro: GIB + GIB, free_windows: GIB + RESTORE_MARGIN, ..Fake::new() };
+        let t2 = Fake { free_distro: 2 * GIB + GIB, free_windows: 2 * GIB + RESTORE_MARGIN, ..Fake::new() };
         let enough = undo_go(&paths, &t2, unix + 1, &|_| Ok((old_record(), GIB)));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("check", "undo_no_space"));

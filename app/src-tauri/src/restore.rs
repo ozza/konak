@@ -1279,9 +1279,9 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     walked.map_err(|e| fail(VERIFY, if e.code == "backup_restore_failed" { "backup_damaged" } else { e.code }))
 }
 
-/// What a restore writes, per destination: the distro (the chosen apps' folders and volumes) and
-/// the Windows folders of the chosen user files. The sizes are the archive's, so a merge that finds
-/// identical files needs less. `restore_no_space` when a destination lacks room for its part plus
+/// What a restore writes, per destination: the distro (the chosen apps' folders and volumes, twice:
+/// `restore_bytes`) and the Windows folders of the chosen user files. The sizes are the archive's,
+/// so a merge that finds identical files needs less. `restore_no_space` when a destination lacks room for its part plus
 /// a margin; nothing has been changed then (`short_of_space`).
 fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeMap<String, Result<BTreeMap<String, String>, String>>, sizes: &[(String, u64)]) -> Result<(), String> {
     let mut apps = 0u64;
@@ -1309,13 +1309,21 @@ fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeM
         }
     }
     let others: Vec<(&Path, u64)> = folders.iter().map(|(d, n)| (d.as_path(), *n)).collect();
-    match short_of_space(paths, apps, &others, &|| target.distro_free(), &|d| target.windows_free(d))? {
+    match short_of_space(paths, restore_bytes(apps), &others, &|| target.distro_free(), &|d| target.windows_free(d))? {
         None => Ok(()),
         Some(why) => {
             log(paths, &format!("restore: {why}"));
             Err("restore_no_space".into())
         }
     }
+}
+
+/// The distro room a restore of `apps` bytes of app data takes at its peak: the archive is unpacked
+/// in a staging folder on the distro's ext4, then moved into the state store (a file on that same
+/// ext4), so both copies exist at once. Too little room there fills the outer disk under the store,
+/// and btrfs then turns every app's state read-only.
+pub(crate) fn restore_bytes(apps: u64) -> u64 {
+    apps.saturating_mul(2)
 }
 
 /// The room a restore needs, shared by the restore's own check and an update's preflight (whose
@@ -3174,10 +3182,11 @@ mod tests {
         let photo = vec![7u8; 100_000];
         write_backup(&file, &[app("nextcloud", "cloud-f", false, &["db", "nextcloud"])], None, &[("big.jpg", &photo)]);
         let host = FakeHost::default();
-        // The app's streams are 3000 + 2 * 5000 bytes: just below them plus the margin is too little.
-        let tight_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 12_000), ..Default::default() };
+        // The app's streams are 3000 + 2 * 5000 bytes, twice (staged, then moved into the store):
+        // just below that plus the margin is too little.
+        let tight_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 25_999), ..Default::default() };
         let no_distro = restore(&paths, &host, &tight_distro, &request(&file, &["nextcloud"], false, false));
-        let enough_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 13_000), ..Default::default() };
+        let enough_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 26_000), ..Default::default() };
         let ok = restore(&paths, &host, &enough_distro, &request(&file, &["nextcloud"], false, false));
         let tight_photos = FakeTarget { windows_free: Some(crate::backup::SPACE_MARGIN + 99_999), ..Default::default() };
         let no_photos = restore(&paths, &host, &tight_photos, &request(&file, &[], false, true));
@@ -3344,12 +3353,12 @@ mod tests {
         write_backup(&file, &[app("nextcloud", "cloud-h", false, &["db", "nextcloud"])], None, &[("big.jpg", &[7u8; 100_000])]);
         // The ext4 inside the VHDX has plenty (`df` sees its virtual size); the Windows volume under it does not.
         let margins = DISTRO_MARGIN + crate::backup::SPACE_MARGIN;
-        let tight = FakeTarget { windows_free: Some(margins + 12_000), ..Default::default() };
+        let tight = FakeTarget { windows_free: Some(margins + 25_999), ..Default::default() };
         let apps_only = restore(&paths, &FakeHost::default(), &tight, &request(&file, &["nextcloud"], false, false));
-        let enough = FakeTarget { windows_free: Some(margins + 13_000), ..Default::default() };
+        let enough = FakeTarget { windows_free: Some(margins + 26_000), ..Default::default() };
         let ok = restore(&paths, &FakeHost::default(), &enough, &request(&file, &["nextcloud"], false, false));
         // Photos on the same volume count together with the apps.
-        let shared = FakeTarget { windows_free: Some(margins + 13_000 + 99_999), ..Default::default() };
+        let shared = FakeTarget { windows_free: Some(margins + 26_000 + 99_999), ..Default::default() };
         let both = restore(&paths, &FakeHost::default(), &shared, &request(&file, &["nextcloud"], true, true));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(apps_only.unwrap_err(), fail(CHECK, "restore_no_space"));
