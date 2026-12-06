@@ -3,7 +3,7 @@
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
 // ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=update shows the step list). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
-// Immich (stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
+// Immich (stopped, and it stays stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
 // rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the restart of
 // the old app before a snapshot (offline, no snapshot), ?undofail fails an Undo there. ?offline starts with
@@ -286,7 +286,6 @@ export function installMock() {
           const undoFailed = () => setUpdate(a.id, { offline: true, offline_cause: "undo" });
           return updateRun(a.id, "undo", ["check", "undo", "done"], q.has("undofail") ? "undo" : null, q.has("undofail") ? "the snapshot could not be rewound" : null, () => {
             setUpdate(a.id, { pending: { kind: "steps", steps: [{ from: last.from, to: last.to, breaking: false, security: false }] }, last_update: null, skipped_revision: last.to, estimate: { downtime_s: 300, disk_bytes: null } });
-            apps = apps.map((x) => (x.id === a.id ? { ...x, stopped: false, status: "running", containers: containers[x.id] ?? [] } : x));
           }, 1200, undoFailed);
         }
         case "mcp_answer":

@@ -108,8 +108,8 @@
     "restore_path_refused": "Yedekte Konak'ın yazmayacağı bir dosya yolu var.",
     "restore_file_changed": "Yedek dosyası geri yükleme sırasında değişti.",
     "restore_some_failed": "Bazı kısımlar geri yüklenemedi.",
-    "restore_app_unhealthy": "Uygulama geri yüklemeden sonra düzgün başlamadı, bu yüzden Konak önceki halini geri koydu.",
-    "restore_app_failed": "Bu uygulama geri yüklenemedi; Konak önceki halini geri koydu.",
+    "restore_app_unhealthy": "Uygulama geri yüklemeden sonra düzgün başlamadı, bu yüzden Konak önceki hâlini geri koydu.",
+    "restore_app_failed": "Bu uygulama geri yüklenemedi; Konak önceki hâlini geri koydu.",
     "backup_app_failed": "Bu uygulama yedeklenemedi.",
     "backup_failed": "Yedekleme tamamlanmadı.",
     "restore_no_space": "Bu geri yükleme için yeterli boş disk alanı yok. Yer açın ya da daha az öğe geri yükleyin.",
@@ -136,7 +136,7 @@
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
     "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
-    "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen halinin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
+    "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
   },
   "tray": {
@@ -524,7 +524,7 @@
         "breaking": "Uyumu bozan değişiklik: uygulama sonrasında farklı çalışabilir.",
         "security": "Güvenlik düzeltmesi",
         "downtime": "Uygulama en fazla {minutes} dakika kullanılamayabilir.",
-        "disk": "Yeni sürümü indirmek için yaklaşık {size} boş disk alanı gerekir.",
+        "disk": "Yeni sürümü indirip kurmak için en az {size} boş disk alanı gerekir.",
         "disk_unknown": "Gereken disk alanı şu an ölçülemedi.",
         "accept": "Bu uyumu bozan değişikliği kabul ediyorum",
         "tick_all": "Onaylamak için uyumu bozan her değişikliği işaretleyin."
@@ -737,7 +737,7 @@
           "running": "Güncelleniyor. Uygulama bir süre kullanılamaz.",
           "failed": "Güncelleme tamamlanmadı.",
           "done": "Güncelleme tamamlandı.",
-          "as_before": "Uygulama güncellemeden önceki haliyle duruyor."
+          "as_before": "Uygulama güncellemeden önceki hâliyle duruyor."
         },
         "undo": {
           "running": "Güncelleme geri alınıyor.",
@@ -761,7 +761,7 @@
         "title": "{app} güncellensin mi?",
         "intro": "{app}, revizyon {from} sürümünden {to} sürümüne adım adım güncellenir:",
         "steps": "Güncelleme adımları",
-        "snapshot": "Konak hiçbir şeyi değiştirmeden önce uygulamayı durdurur ve ayarlarının ile veritabanlarının şu anki hâlini kaydeder. Bir adım başarısız olursa o hâli geri koyar ve uygulama eskisi gibi çalışır. Dosya klasörlerinize hiç dokunulmaz.",
+        "snapshot": "Konak hiçbir şeyi değiştirmeden önce uygulamayı durdurur ve ayarlarının ve veritabanlarının şu anki hâlini kaydeder. Bir adım başarısız olursa o hâli geri koyar ve uygulama eskisi gibi çalışır. Dosya klasörlerinize hiç dokunulmaz.",
         "undo": "Güncellemeyi {days} gün boyunca geri alabilirsiniz.",
         "tick_all": "Güncellemek için her uyumsuz değişikliği işaretleyin.",
         "cancel": "Vazgeç",
@@ -771,9 +771,9 @@
         "available": "{date} tarihinde revizyon {from} sürümünden {to} sürümüne güncellendi. {until} tarihine kadar geri alabilirsiniz.",
         "button": "Güncellemeyi geri al",
         "title": "{app} güncellemesi geri alınsın mı?",
-        "body": "{app}, güncellemeden hemen önceki haline, revizyon {from} sürümüne döner.",
+        "body": "{app}, güncellemeden hemen önceki hâline, revizyon {from} sürümüne döner.",
         "warning": "Uygulamanın ayarları ve veritabanları güncellemeden önceki hâline döner; bunlarda güncellemeden bu yana yapılan değişiklikler kaybolur. Dosya klasörleri (Fotoğraflar ve Medya gibi) ile uygulamanın Windows klasörleri geri sarılmaz.",
-        "stopped": "Uygulama şu an durdurulmuş; geri almadan sonra yeniden çalışır.",
+        "stopped": "Uygulama şu an durdurulmuş ve geri almadan sonra da durdurulmuş kalır.",
         "cancel": "Vazgeç",
         "confirm": "Güncellemeyi geri al"
       },

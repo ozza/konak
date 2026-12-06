@@ -524,7 +524,7 @@
         "breaking": "Breaking change: the app may work differently afterwards.",
         "security": "Security fix",
         "downtime": "The app may be unavailable for up to {minutes} min.",
-        "disk": "Needs about {size} of free disk space to download the new version.",
+        "disk": "Needs at least {size} of free disk space to download and install the new version.",
         "disk_unknown": "The disk space it needs could not be measured now.",
         "accept": "I accept this breaking change",
         "tick_all": "Tick every breaking change to approve."
@@ -761,7 +761,7 @@
         "title": "Update {app}?",
         "intro": "{app} is updated from revision {from} to {to}, one step at a time:",
         "steps": "Update steps",
-        "snapshot": "Before it changes anything, Konak stops the app and saves the current state of its settings and databases. If a step fails, Konak puts that state back and the app runs as before. Your files folders are never touched.",
+        "snapshot": "Before it changes anything, Konak stops the app and saves the current state of its settings and databases. If a step fails, Konak puts that state back and the app runs as before. The folders that hold your files are never touched.",
         "undo": "You can undo the update for {days} days.",
         "tick_all": "Tick every breaking change to update.",
         "cancel": "Cancel",
@@ -772,8 +772,8 @@
         "button": "Undo update",
         "title": "Undo the update of {app}?",
         "body": "{app} goes back to revision {from}, as it was just before the update.",
-        "warning": "The app's settings and databases go back to how they were before the update; changes made in them since are lost. Its files folders (such as Photos and Media) and the app's Windows folders are not rewound.",
-        "stopped": "The app is stopped now; after the Undo it is running again.",
+        "warning": "The app's settings and databases go back to how they were before the update; changes made in them since are lost. The folders that hold your files (such as Photos and Media) and the app's Windows folders are not rewound.",
+        "stopped": "The app is stopped now and stays stopped after the Undo.",
         "cancel": "Cancel",
         "confirm": "Undo update"
       },
