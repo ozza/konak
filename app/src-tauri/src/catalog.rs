@@ -136,6 +136,16 @@ pub(crate) fn valid_env_name(s: &str) -> bool {
     !b.is_empty() && b[0].is_ascii_uppercase() && b.iter().all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
+/// Names special to bash, the dynamic linker, the docker CLI or docker-compose. `.env` is exported
+/// into the root shells that run an app's hooks (after `DOCKER_HOST` is set), and docker-compose
+/// reads `COMPOSE_*` from it: a storage variable named `PATH` would make every hook command run
+/// from a folder the app's container writes.
+fn reserved_env_name(s: &str) -> bool {
+    const NAMES: [&str; 8] = ["PATH", "HOME", "IFS", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH"];
+    const PREFIXES: [&str; 4] = ["LD_", "BASH_", "DOCKER_", "COMPOSE_"];
+    NAMES.contains(&s) || PREFIXES.iter().any(|p| s.starts_with(p))
+}
+
 pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
     let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
     let err = |msg: &str| Err(format!("{id}: {msg}"));
@@ -173,9 +183,9 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if !(1..=86400).contains(&m.health_timeout_s) {
         return err("health_timeout_s must be 1-86400");
     }
-    // KONAK_* names are set by Konak itself.
+    // KONAK_* names are set by Konak itself; reserved ones would change the shells and tools.
     let mut names: Vec<&String> = m.secrets.iter().chain(m.storage.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
-    if let Some(bad) = names.iter().find(|n| !valid_env_name(n) || n.starts_with("KONAK_")) {
+    if let Some(bad) = names.iter().find(|n| !valid_env_name(n) || n.starts_with("KONAK_") || reserved_env_name(n)) {
         return err(&format!("bad env var name {bad}"));
     }
     let total = names.len();
@@ -1435,6 +1445,22 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert_eq!(storage_vars(&m), ["CACHE", "DATA", "FILES", "MEDIA"]);
         assert!(serde_json::from_str::<Storage>(r#"{"role":"state","path":"a","owner":1}"#).is_err(), "unknown field");
         assert!(serde_json::from_str::<Storage>(r#"{"role":"other","path":"a"}"#).is_err(), "unknown role");
+    }
+
+    /// Names special to bash, ld.so, docker or compose are refused for every kind of variable.
+    #[test]
+    fn reserved_env_names_refused() {
+        for name in ["PATH", "HOME", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "LD_PRELOAD", "DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES"] {
+            let storage = format!(r#"{{"{name}":{{"role":"state","path":"data"}}}}"#);
+            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+            let e = parse("demo", &json, MIN).unwrap_err();
+            assert!(e.contains(&format!("bad env var name {name}")), "{name}: {e}");
+            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"env":{{"{name}":"x"}}}}"#);
+            assert!(parse("demo", &json, MIN).unwrap_err().contains("bad env var name"), "{name} in env");
+        }
+        for ok in ["PATHS", "HOME_DIR", "DATA_PATH", "MY_LD_X"] {
+            assert!(!reserved_env_name(ok), "{ok}");
+        }
     }
 
     /// Only exactly `${VAR}`: a sub-folder of a container-writable folder could be swapped for a
