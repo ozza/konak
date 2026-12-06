@@ -93,9 +93,110 @@ fn uninstall_env<'a>(var: &'a dyn Fn(&str) -> Option<String>) -> impl Fn(&str) -
     move |k| if !dev && OVERRIDES.contains(&k) { None } else { var(k) }
 }
 
+/// Marks folder `dir` case-sensitive (`FileCaseSensitiveInfo`, the per-folder flag WSL's drvfs
+/// `case=dir` sets on the folders Linux makes), so `A` and `a` in it stay two files. Needs no admin
+/// rights when the user may write the folder's attributes and delete its children; fails on a disk
+/// that is not NTFS, or without WSL's file system support.
+pub fn set_case_sensitive(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileCaseSensitiveInfo, SetFileInformationByHandle, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    };
+    /// FILE_CS_FLAG_CASE_SENSITIVE_DIR
+    const CASE_SENSITIVE_DIR: u32 = 1;
+    let fail = |e: std::io::Error| format!("{} could not be made case-sensitive: {e}", dir.display());
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated path; the handle is closed below.
+    let h = unsafe { CreateFileW(wide.as_ptr(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(fail(std::io::Error::last_os_error()));
+    }
+    let info = FILE_CASE_SENSITIVE_INFO { Flags: CASE_SENSITIVE_DIR };
+    // SAFETY: `info` lives for the call and its size is passed.
+    let ok = unsafe { SetFileInformationByHandle(h, FileCaseSensitiveInfo, (&raw const info).cast(), std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32) };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: `h` is the handle opened above.
+    unsafe { CloseHandle(h) };
+    if ok == 0 {
+        return Err(fail(err));
+    }
+    Ok(())
+}
+
+thread_local! {
+    static CASE_FLAG_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `create_dir_all` for a folder under a content folder or library (or that folder itself): every
+/// folder it makes is marked case-sensitive (`set_case_sensitive`), since folders made from Windows
+/// do not get drvfs `case=dir`'s flag. A folder that cannot take the flag is still made; the first
+/// such reason on this thread waits in `take_case_flag_failure` for the caller to log.
+pub fn create_dirs_case_sensitive(dir: &std::path::Path) -> std::io::Result<()> {
+    let missing: Vec<&std::path::Path> = dir.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
+    // One level at a time, each marked while still empty: Windows refuses the flag on a folder
+    // that holds anything (ERROR_DIR_NOT_EMPTY).
+    for made in missing.into_iter().rev() {
+        match std::fs::create_dir(made) {
+            Ok(()) => {
+                if let Err(e) = set_case_sensitive(made) {
+                    CASE_FLAG_FAILURE.with(|f| f.borrow_mut().get_or_insert(e).clone());
+                }
+            }
+            // Made meanwhile by someone else: theirs, left as it is.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && made.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The first reason a folder made by `create_dirs_case_sensitive` on this thread could not be
+/// marked case-sensitive since the last call; cleared by the call.
+pub fn take_case_flag_failure() -> Option<String> {
+    CASE_FLAG_FAILURE.with(|f| f.borrow_mut().take())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folders made are case-sensitive where the disk allows it (two files `A` and `a`); where
+    /// it does not, they are still made and the reason waits for the caller's log.
+    #[test]
+    fn made_folders_are_case_sensitive_or_say_why() {
+        let base = std::env::temp_dir().join(format!("konak-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = take_case_flag_failure();
+        let leaf = base.join("a").join("b");
+        create_dirs_case_sensitive(&leaf).unwrap();
+        let made = leaf.is_dir();
+        let failure = take_case_flag_failure();
+        let two = match failure {
+            None => {
+                std::fs::write(leaf.join("A"), "upper").unwrap();
+                std::fs::write(leaf.join("a"), "lower").unwrap();
+                Some(std::fs::read_to_string(leaf.join("A")).unwrap())
+            }
+            Some(_) => None,
+        };
+        // Existing folders are left as they are; nothing is pending afterwards.
+        create_dirs_case_sensitive(&leaf).unwrap();
+        let again = take_case_flag_failure();
+        let not_a_folder = set_case_sensitive(&base.join("missing"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made);
+        if let Some(upper) = two {
+            assert_eq!(upper, "upper", "A and a are two files");
+        } else {
+            eprintln!("case flag not settable here: {failure:?}");
+        }
+        assert_eq!(again, None);
+        assert!(not_a_folder.is_err());
+    }
 
     #[test]
     fn verbatim_resource_dirs_become_plain() {

@@ -655,7 +655,8 @@ pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !parts.iter().all(|c| component_ok(c)) {
         return Err(format!("restore_path_refused: {rel}"));
     }
-    std::fs::create_dir_all(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    // Folders made here are marked case-sensitive, as drvfs case=dir marks those apps make.
+    crate::paths::create_dirs_case_sensitive(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
     let real_root = std::fs::canonicalize(root).map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
     let mut cur = root.to_path_buf();
     for c in &parts[..parts.len() - 1] {
@@ -663,7 +664,7 @@ pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
         match std::fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(format!("restore_path_refused: {rel}")),
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir(&cur).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
             Err(e) => return Err(format!("cannot read {}: {e}", cur.display())),
         }
     }
@@ -1265,7 +1266,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = fmt::open(file, &pw).map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary };
+        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false };
         walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
@@ -1474,6 +1475,8 @@ struct Walk<'a> {
     current: Current,
     seen: Vec<String>,
     summary: &'a mut Summary,
+    /// A folder could not be marked case-sensitive and that is logged (once per restore).
+    case_flag_logged: bool,
 }
 
 impl Walk<'_> {
@@ -1544,6 +1547,13 @@ impl Walk<'_> {
     /// One user file's result in its folder's `FolderResult` (`summary.content` for an app's
     /// content, keyed by `app`; else `summary.libraries`).
     fn count_file(&mut self, step: &'static str, app: Option<&str>, key: &str, result: Result<Merged, String>) {
+        // Once per restore: on a disk that cannot hold the flag every folder fails the same way.
+        if let Some(e) = crate::paths::take_case_flag_failure() {
+            if !self.case_flag_logged {
+                self.case_flag_logged = true;
+                log(self.ctx.paths, &format!("restore {step} {key}: {e}; file names that differ only in case share one file there"));
+            }
+        }
         let slots = if app.is_some() { &mut self.summary.content } else { &mut self.summary.libraries };
         let first = !slots.contains_key(key);
         let f = slots.entry(key.to_string()).or_default();
@@ -3629,6 +3639,29 @@ mod tests {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
+    }
+
+    /// The folders a restore of user files makes are case-sensitive (drvfs case=dir marks only the
+    /// ones Linux makes), so `Report.pdf` and `report.pdf` stay two files. Where the disk cannot
+    /// hold the flag, the files still come back (as a merge) and the reason is waiting to be logged.
+    #[test]
+    fn folders_a_restore_makes_are_case_sensitive() {
+        let base = temp_dir("case-restore");
+        let root = base.join("cloud");
+        let _ = crate::paths::take_case_flag_failure();
+        let upper = merge_file(&root, "user/files/Report.pdf", &mut &b"upper"[..]);
+        let failure = crate::paths::take_case_flag_failure();
+        let lower = merge_file(&root, "user/files/report.pdf", &mut &b"lower"[..]);
+        let names = names_in(&root.join("user").join("files"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(upper, Ok(Merged::Written));
+        if failure.is_none() {
+            assert_eq!(lower, Ok(Merged::Written));
+            assert_eq!(names, ["Report.pdf", "report.pdf"]);
+        } else {
+            eprintln!("case flag not settable here: {failure:?}");
+            assert_eq!(lower, Ok(Merged::KeptBoth));
+        }
     }
 
     #[test]
