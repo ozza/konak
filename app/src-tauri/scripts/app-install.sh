@@ -19,10 +19,13 @@
 #   migration_probe_b64: bash run in the app folder with .env exported, every 5 s until it exits 0
 set -euo pipefail
 dash() { [ "$1" = "-" ] && echo "" || echo "$1"; }
-id="$1" port="$2" health="$3"
-compose=$(dash "$4" | base64 -d) env=$(dash "$5" | base64 -d) secrets=$(dash "$6")
-storage=$(dash "$7" | base64 -d) hook=$(dash "${8:--}" | base64 -d) mode="${9:-up}"
-timeout="${10:-300}" probe=$(dash "${11:--}" | base64 -d)
+id="$1" port="$2" health="$3" secrets=$(dash "$6") mode="${9:-up}" timeout="${10:-300}"
+# One decode per command: set -e sees only the last command substitution of a line.
+compose=$(dash "$4" | base64 -d)
+env=$(dash "$5" | base64 -d)
+storage=$(dash "$7" | base64 -d)
+hook=$(dash "${8:--}" | base64 -d)
+probe=$(dash "${11:--}" | base64 -d)
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
 [[ "$port" =~ ^[0-9]+$ ]] || { echo "bad port: $port" >&2; exit 2; }
 [[ "$mode" = up || "$mode" = render ]] || { echo "bad mode: $mode" >&2; exit 2; }

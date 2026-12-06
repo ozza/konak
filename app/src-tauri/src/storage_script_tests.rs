@@ -656,7 +656,14 @@ fn install_writes_storage_paths_to_env() {
         let args = ["nextcloud", "17103", "/", &b64("services: {}"), "-", "-", &b64(line), "-", "render"];
         refused.push((line, run(&bash, &base, install_sh, &args, &env, &[])));
     }
+    // A storage argument that does not decode stops the script; the app is never rendered without it.
+    std::fs::remove_file(apps.join("nextcloud").join(".env")).unwrap();
+    let bad_args = ["nextcloud", "17103", "/", &b64("services: {}"), "-", "-", "%%%", "-", "render"];
+    let (bad_b64, bad_b64_text) = run(&bash, &base, install_sh, &bad_args, &env, &[]);
+    let rendered_anyway = apps.join("nextcloud").join(".env").exists();
     let _ = std::fs::remove_dir_all(&base);
+    assert_ne!(bad_b64, 0, "{bad_b64_text}");
+    assert!(!rendered_anyway, "{bad_b64_text}");
     assert_eq!(missing, 3, "{missing_text}");
     assert!(missing_text.contains("storage.sh app-create"), "{missing_text}");
     assert!(!made_without, "no plain app folder is made");
