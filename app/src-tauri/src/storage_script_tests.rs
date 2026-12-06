@@ -334,8 +334,10 @@ fn is_store_reads_all_of_losetup() {
     assert_eq!(created, 0, "{created_text}");
 }
 
-/// Mounts made in a `wsl -d` shell's own namespace are not seen by systemd or Podman, so the script
-/// re-enters PID 1's, both run from a file and fed through stdin (`shell::distro_script`), once.
+/// A `wsl -d` session has its own mount namespace, where the mounts systemd makes later (the store,
+/// an app's folders) are not seen, so every distro script re-enters PID 1's first
+/// (`shell::PID1_NS_SH`, put before each by `distro_script`, `distro_read` and `DistroWriter`): run
+/// from a file, fed through stdin (the rest of the script is not lost), or run with `bash -c`, once.
 #[test]
 fn runs_in_pid1_mount_namespace() {
     let Some(bash) = git_bash() else {
@@ -343,14 +345,16 @@ fn runs_in_pid1_mount_namespace() {
         return;
     };
     let (base, mut env) = setup(&bash, "storage-ns");
-    // Two different namespaces: `self` and PID 1 point at different files.
+    // Two different namespaces: `self` and PID 1 point at different files; PID 1 is systemd.
     let proc_dir = base.join("proc");
     for p in ["self", "1"] {
         std::fs::create_dir_all(proc_dir.join(p).join("ns")).unwrap();
         std::fs::write(proc_dir.join(p).join("ns").join("mnt"), p).unwrap();
     }
+    std::fs::write(proc_dir.join("1").join("comm"), "systemd\n").unwrap();
     env.push(("KONAK_PROC", slash(&proc_dir)));
-    let (code, text) = run(&bash, &base, STORAGE_SH, &["ensure"], &env, &[]);
+    let script = format!("{}{STORAGE_SH}", crate::shell::PID1_NS_SH);
+    let (code, text) = run(&bash, &base, &script, &["ensure"], &env, &[]);
     let from_file = log(&base);
     std::fs::remove_file(base.join("fake.log")).unwrap();
     let mut cmd = Command::new(&bash);
@@ -360,11 +364,33 @@ fn runs_in_pid1_mount_namespace() {
     }
     let mut child = cmd.spawn().unwrap();
     // bash may exit before reading the end of the script; a closed pipe is not a failure here.
-    let _ = child.stdin.take().unwrap().write_all(STORAGE_SH.replace("\r\n", "\n").as_bytes());
+    let _ = child.stdin.take().unwrap().write_all(script.replace("\r\n", "\n").as_bytes());
     let out = child.wait_with_output().unwrap();
     let from_stdin = log(&base);
     let created = base.join("root").join("apps").join("forgejo").is_dir();
+    // `bash -c` (DistroWriter): the same string again, with its arguments; stdin stays the data.
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let work = b64("read -r data; echo \"work $* $data\" >> \"$FAKE_LOG\"\n");
+    let mut cmd = Command::new(&bash);
+    cmd.args(["-c", &crate::shell::writer_command(), "konak", &work, "one", "two"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"payload\n").unwrap();
+    let writer_out = child.wait_with_output().unwrap();
+    let from_c = log(&base);
+    // PID 1 is not systemd yet (the first setup steps): nothing is re-entered.
+    std::fs::write(proc_dir.join("1").join("comm"), "init\n").unwrap();
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (early, early_text) = run(&bash, &base, &script, &["app-create", "immich"], &env, &[]);
+    let before_systemd = log(&base);
     let _ = std::fs::remove_dir_all(&base);
+    assert!(writer_out.status.success(), "{}", String::from_utf8_lossy(&writer_out.stderr));
+    assert_eq!(count(&from_c, "nsenter --target 1 --mount -- bash -c "), 1, "{from_c}");
+    assert!(from_c.lines().any(|l| l == "work one two payload"), "{from_c}");
+    assert_eq!(early, 0, "{early_text}");
+    assert!(!before_systemd.contains("nsenter"), "{before_systemd}");
     assert_eq!(code, 0, "{text}");
     assert_eq!(count(&from_file, "nsenter --target 1 --mount -- bash "), 1, "{from_file}");
     assert!(from_file.contains("mkfs.btrfs"), "the work ran after the re-entry: {from_file}");

@@ -22,6 +22,32 @@ pub fn hidden(program: &str) -> Command {
     cmd
 }
 
+/// Put before every script Konak runs in its distro (`script_input`, `writer_command`): once
+/// systemd is PID 1, the script re-enters PID 1's mount namespace. A `wsl -d` session has its own
+/// private one, made when the distro started, so a mount systemd makes later (the state store,
+/// an app's drvfs units) is not seen there until the distro restarts. Before systemd runs (the
+/// first setup steps) nothing changes. Fed through stdin (`bash -s`), bash reads a pipe one byte at
+/// a time, so this whole `if` is consumed and the new bash reads the rest of the script; run with
+/// `bash -c`, the same string is run again; run from a file, the file. Once only
+/// (`KONAK_IN_PID1_NS`). KONAK_PROC only exists so the prelude can be tested outside the distro.
+pub(crate) const PID1_NS_SH: &str = r#"if [ -z "${KONAK_IN_PID1_NS:-}" ] && [ "$(cat "${KONAK_PROC:-/proc}/1/comm" 2>/dev/null)" = systemd ] && [ "$(stat -Lc %i "${KONAK_PROC:-/proc}/self/ns/mnt" 2>/dev/null)" != "$(stat -Lc %i "${KONAK_PROC:-/proc}/1/ns/mnt" 2>/dev/null)" ]; then
+  export KONAK_IN_PID1_NS=1
+  if [ -n "${BASH_EXECUTION_STRING:-}" ]; then exec nsenter --target 1 --mount -- bash -c "$BASH_EXECUTION_STRING" "$0" "$@"; fi
+  if [ -n "${BASH_SOURCE[0]:-}" ]; then exec nsenter --target 1 --mount -- bash "${BASH_SOURCE[0]}" "$@"; fi
+  exec nsenter --target 1 --mount -- bash -s -- "$@"
+fi
+"#;
+
+/// What `distro_script` and `distro_read` feed bash: `PID1_NS_SH`, then the script with LF endings.
+fn script_input(script: &str) -> String {
+    format!("{PID1_NS_SH}{}", script.replace("\r\n", "\n"))
+}
+
+/// The `bash -c` string `DistroWriter` runs: `PID1_NS_SH`, then `RUN_B64`.
+pub(crate) fn writer_command() -> String {
+    format!("{PID1_NS_SH}{RUN_B64}")
+}
+
 pub struct Out {
     pub ok: bool,
     pub code: Option<i32>,
@@ -47,8 +73,9 @@ pub fn run(program: &str, args: &[&str]) -> Out {
 /// Runs a bash script as root inside the distro, fed through stdin. `--exec` starts bash directly:
 /// with `--`, wsl.exe joins the arguments into one line for the login shell, which re-parses them.
 pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
+    let input = script_input(script);
     #[cfg(test)]
-    if let Some(out) = fake::distro_script(script, args) {
+    if let Some(out) = fake::distro_script(&input, args) {
         // As `decode` does with real output: no NUL survives.
         return Out { text: out.text.replace('\0', ""), ..out };
     }
@@ -64,10 +91,9 @@ pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
         Ok(c) => c,
         Err(e) => return Out { ok: false, code: None, text: format!("cannot start wsl.exe: {e}") },
     };
-    // Scripts are authored with LF endings; strip any CR that git or an editor may have added.
-    let body = script.replace("\r\n", "\n");
+    // Scripts are authored with LF endings; `script_input` strips any CR git or an editor added.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body.as_bytes());
+        let _ = stdin.write_all(input.as_bytes());
     }
     match child.wait_with_output() {
         Ok(o) => Out {
@@ -85,9 +111,10 @@ pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
 /// end of stderr, even when `read` succeeded (a stream cut short by a failing command).
 pub fn distro_read<T>(distro: &str, script: &str, args: &[&str], read: impl FnOnce(&mut dyn std::io::Read) -> Result<T, String>) -> Result<T, String> {
     use std::io::Read;
+    let input = script_input(script);
     // The fake's text is the raw stdout; a failed run is an error with it.
     #[cfg(test)]
-    if let Some(out) = fake::distro_script(script, args) {
+    if let Some(out) = fake::distro_script(&input, args) {
         let value = read(&mut out.text.as_bytes())?;
         return if out.ok { Ok(value) } else { Err(format!("exit {:?}: {}", out.code, tail(&out.text, 4))) };
     }
@@ -101,7 +128,7 @@ pub fn distro_read<T>(distro: &str, script: &str, args: &[&str], read: impl FnOn
         .spawn()
         .map_err(|e| format!("cannot start wsl.exe: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.replace("\r\n", "\n").as_bytes());
+        let _ = stdin.write_all(input.as_bytes());
     }
     let mut stderr = child.stderr.take();
     let errors = std::thread::spawn(move || {
@@ -145,7 +172,8 @@ impl DistroWriter {
     pub fn start(distro: &str, script: &str, args: &[&str]) -> Result<Self, String> {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(script.replace("\r\n", "\n"));
-        let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-c", RUN_B64, "konak", &b64];
+        let command = writer_command();
+        let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-c", &command, "konak", &b64];
         full.extend_from_slice(args);
         let mut child = hidden("wsl.exe")
             .args(&full)
@@ -308,8 +336,15 @@ pub(crate) mod fake {
         }
     }
 
-    pub(super) fn distro_script(script: &str, args: &[&str]) -> Option<Out> {
-        RUNNER.with(|r| r.borrow().as_ref().map(|f| f(script, args)))
+    /// `input` is what bash would be fed: every distro script must start with the namespace
+    /// prelude; the runner gets the script after it.
+    pub(super) fn distro_script(input: &str, args: &[&str]) -> Option<Out> {
+        RUNNER.with(|r| {
+            r.borrow().as_ref().map(|f| {
+                let script = input.strip_prefix(super::PID1_NS_SH).expect("a distro script runs without the PID 1 namespace prelude");
+                f(script, args)
+            })
+        })
     }
 
     /// Ends the fake when dropped.
@@ -359,6 +394,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         };
         assert!(exited, "the child outlived its job");
+    }
+
+    /// Every way Konak runs a script in its distro starts with the PID 1 namespace prelude: what
+    /// `distro_script` and `distro_read` feed bash (the fake runner also refuses a script without
+    /// it), and `DistroWriter`'s `bash -c` string. `spawn_hidden` and `run` start no distro script
+    /// (the keepalive's `sleep`, `systemctl is-system-running`, wsl.exe's own verbs).
+    #[test]
+    fn every_distro_script_enters_pid1_namespace() {
+        assert!(script_input("echo x\r\n").starts_with(PID1_NS_SH) && script_input("echo x\r\n").ends_with("echo x\n"));
+        assert!(writer_command().starts_with(PID1_NS_SH) && writer_command().ends_with(RUN_B64));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = seen.clone();
+        let guard = fake::distro(move |script, _| {
+            log.borrow_mut().push(script.to_string());
+            Out { ok: true, code: Some(0), text: String::new() }
+        });
+        let _ = distro_script("konak-nonexistent", "echo a\n", &[]);
+        let _ = distro_read("konak-nonexistent", "echo b\n", &[], |_| Ok(()));
+        drop(guard);
+        assert_eq!(*seen.borrow(), ["echo a\n", "echo b\n"], "the runner gets the script after the prelude");
     }
 
     /// Unit tests cannot start wsl.exe: a distro call fails as with a missing distro.

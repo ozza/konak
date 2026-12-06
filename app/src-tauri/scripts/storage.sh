@@ -30,18 +30,9 @@
 #                   removed, then the store is unmounted and its unit and file deleted. Windows
 #                   folders are only unmounted; a unit that cannot be stopped, or whose folder is
 #                   still mounted after it stopped, stops the rest with every unit file kept.
-# KONAK_ROOT, KONAK_ETC, KONAK_MNT and KONAK_PROC only exist so the script can be tested outside the distro.
-
-# systemd and Podman use PID 1's mount namespace; a `wsl -d` shell has its own, where a mount is
-# not seen by them. So the script re-enters PID 1's namespace first, once. Fed through stdin
-# (`shell::distro_script`), the new bash reads the rest of the script from there: bash reads a pipe
-# one byte at a time, so this whole `if` is consumed and nothing after it.
-proc=${KONAK_PROC:-/proc}
-if [ -z "${KONAK_IN_PID1_NS:-}" ] && [ "$(stat -Lc %i "$proc/self/ns/mnt" 2>/dev/null)" != "$(stat -Lc %i "$proc/1/ns/mnt" 2>/dev/null)" ]; then
-  export KONAK_IN_PID1_NS=1
-  if [ -n "${BASH_SOURCE[0]:-}" ]; then exec nsenter --target 1 --mount -- bash "${BASH_SOURCE[0]}" "$@"; fi
-  exec nsenter --target 1 --mount -- bash -s -- "$@"
-fi
+# KONAK_ROOT, KONAK_ETC and KONAK_MNT only exist so the script can be tested outside the distro.
+# It runs in PID 1's mount namespace, where systemd and Podman see its mounts: Konak puts
+# shell::PID1_NS_SH before every distro script.
 set -euo pipefail
 # [[:cntrl:]] and the ranges below in the C locale's meaning.
 export LC_ALL=C
