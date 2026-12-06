@@ -228,7 +228,9 @@ pub struct AppFailure {
     /// catalog's definitions of the app),
     /// `restore_aside_exists`, `restore_no_free_name`, `busy`, `backup_damaged`,
     /// `restore_path_refused`, `restore_app_unhealthy` (started, but it did not pass its health
-    /// checks), `restore_app_failed` (anything else).
+    /// checks), `storage_folder_missing: <folder>` (a Windows folder of the app is missing; the
+    /// folder is part of the error, which the panel words with it), `restore_app_failed` (anything
+    /// else).
     pub error: String,
     /// The technical text behind `error`, redacted; for details on demand.
     pub detail: Option<String>,
@@ -238,6 +240,12 @@ pub struct AppFailure {
 }
 
 fn app_failure(id: &str, error: &str, log: Option<String>) -> AppFailure {
+    if error.starts_with(apps::FOLDER_MISSING) {
+        // What a rollback added after it (`; rolling back failed: ...`) goes to the details.
+        let (missing, rest) = error.split_once("; ").unwrap_or((error, ""));
+        let detail = Some(rest).filter(|r| !r.is_empty()).map(|r| crate::redact::Redactor::new(vec![]).apply(r));
+        return AppFailure { id: id.to_string(), error: missing.to_string(), detail, log };
+    }
     let (error, detail) = crate::redact::code_and_detail(error, "restore_app_failed");
     AppFailure { id: id.to_string(), error, detail, log }
 }
@@ -2012,7 +2020,12 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
     // The restored .env is in place: its secrets are masked in the log from here, those the
     // backup's definition names too (its record is not on disk yet).
     load_redactor(target, &t.def.secrets);
-    target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped).map_err(|e| format!("{}: {e}", if apps::health_failed(&e) { "restore_app_unhealthy" } else { "restore_app_failed" }))?;
+    // A missing Windows folder keeps its own code, so the panel names the folder to bring back.
+    target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped).map_err(|e| match () {
+        _ if e.starts_with(apps::FOLDER_MISSING) => e,
+        _ if apps::health_failed(&e) => format!("restore_app_unhealthy: {e}"),
+        _ => format!("restore_app_failed: {e}"),
+    })?;
     let hook = rewind_hook(&t.def);
     let pending = hook.is_some() && t.am.stopped;
     let note = match hook {
@@ -3174,6 +3187,27 @@ mod tests {
         assert_eq!(summary.restored.len(), 2);
         assert!(summary.notes.contains(&"restore_volume_ignored"), "{:?}", summary.notes);
         assert!(!calls.iter().any(|c| c.starts_with("volume ")), "{calls:?}");
+    }
+
+    /// A restore that fails because a Windows folder of the app is missing reports that code with
+    /// the folder (the panel words it), not a generic failure; a rollback's own trouble goes to the
+    /// details.
+    #[test]
+    fn a_missing_folder_is_reported_with_its_code() {
+        let f = app_failure("jellyfin", r"storage_folder_missing: D:\Films", None);
+        assert_eq!((f.error.as_str(), f.detail), (r"storage_folder_missing: D:\Films", None));
+        let f = app_failure("jellyfin", r"storage_folder_missing: D:\Films; rolling back failed: x", None);
+        assert_eq!((f.error.as_str(), f.detail.as_deref()), (r"storage_folder_missing: D:\Films", Some("rolling back failed: x")));
+        let f = app_failure("jellyfin", "restore_app_failed: install of jellyfin failed: x", None);
+        assert_eq!(f.error, "restore_app_failed");
+        // Through a whole restore whose render meets the missing folder.
+        let (paths, file) = setup("folder-missing", &[]);
+        write_backup(&file, &[app("vaultwarden", "vault-fm", false, &[])], None, &[]);
+        let target = FakeTarget { up_error: Some(r"storage_folder_missing: D:\Vault".into()), ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.failed.len(), 1, "{summary:?}");
+        assert_eq!(summary.failed[0].error, r"storage_folder_missing: D:\Vault");
     }
 
     #[test]
