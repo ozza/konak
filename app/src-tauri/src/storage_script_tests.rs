@@ -44,6 +44,8 @@ exit 0
         "btrfs",
         "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume delete') rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
     ),
+    // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
+    ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
     // Runs the command after `--`, as nsenter does once it entered the namespace.
     ("nsenter", "echo \"nsenter $*\" >> \"$FAKE_LOG\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"),
 ];
@@ -124,7 +126,7 @@ fn ensure_creates_store_once() {
         &format!("What={root}/state.img"),
         &format!("Where={root}/apps"),
         "Type=btrfs",
-        "Options=loop,noatime",
+        "Options=loop,noatime,nosuid,nodev,discard=async",
         "WantedBy=multi-user.target",
     ] {
         assert!(unit_text.lines().any(|l| l == line), "{line} in\n{unit_text}");
@@ -281,6 +283,11 @@ fn app_create_and_delete() {
     let subvols = base.join("fake").join("subvols");
     let mut list = std::fs::read_to_string(&subvols).unwrap();
     list.push_str(&format!("{apps}/forgejo@pre\n"));
+    // The copies a restore set aside and never committed: the old subvolume and its volumes folder.
+    std::fs::create_dir_all(root.join("apps").join("forgejo.before-restore")).unwrap();
+    list.push_str(&format!("{apps}/forgejo.before-restore\n"));
+    std::fs::create_dir_all(root.join("apps").join("forgejo.before-restore-volumes").join("db")).unwrap();
+    std::fs::write(root.join("apps").join("forgejo.before-restore-volumes").join("db").join("data"), "x").unwrap();
     std::fs::write(&subvols, list).unwrap();
     let (d, dt) = run(&bash, &base, STORAGE_SH, &["app-delete", "forgejo"], &env, &[]);
     let left = std::fs::read_dir(root.join("apps")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>();
@@ -301,6 +308,7 @@ fn app_create_and_delete() {
     assert_eq!(count(&log, &format!("btrfs subvolume create {apps}/forgejo")), 1, "the second create is a no-op: {log}");
     assert_eq!(d, 0, "{dt}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@pre\n")), "{log}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo.before-restore\n")), "{log}");
     assert_eq!(left, ["immich"], "the other app is untouched");
     assert!(cache_gone);
     assert_eq!((bad, bad_del), (2, 2), "{bad_text}");
@@ -434,14 +442,14 @@ fn mount_units_written_with_owner_mode_ro() {
         "Type=oneshot",
         "RemainAfterExit=yes",
         "ExecStartPre=/bin/mkdir -p /mnt/konak/nextcloud/files",
-        r#"ExecStart=/bin/mount -t drvfs "D:\\Konak Data\\100%%\\$$HOME\\it's" /mnt/konak/nextcloud/files -o uid=33,gid=33,metadata,umask=007"#,
+        r#"ExecStart=/bin/mount -t drvfs "D:\\Konak Data\\100%%\\$$HOME\\it's" /mnt/konak/nextcloud/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,umask=007"#,
         "ExecStop=/bin/umount /mnt/konak/nextcloud/files",
         "WantedBy=multi-user.target",
         r"# Windows folder: D:\Konak Data\100%\$HOME\it's",
     ] {
         assert!(has_line(&files, line), "{line} in\n{files}");
     }
-    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "C:\\Users\\u\\Konak\\Media" /mnt/konak/nextcloud/media -o uid=1000,gid=1000,metadata,umask=022,ro"#), "{media}");
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "C:\\Users\\u\\Konak\\Media" /mnt/konak/nextcloud/media -o uid=1000,gid=1000,metadata,case=dir,nosuid,nodev,umask=022,ro"#), "{media}");
     assert!(log.contains("systemctl daemon-reload\n"), "{log}");
     assert!(log.contains("systemctl enable konak-mount-nextcloud-files.service konak-mount-nextcloud-media.service\n"), "{log}");
     assert!(!log.contains("systemctl start"), "written only: {log}");
@@ -510,8 +518,8 @@ fn same_folder_two_owners() {
     let log = log(&base);
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
-    assert!(has_line(&one, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app/files -o uid=33,gid=33,metadata,umask=007"#), "{one}");
-    assert!(has_line(&two, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app-two/files -o uid=999,gid=999,metadata,umask=007"#), "{two}");
+    assert!(has_line(&one, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,umask=007"#), "{one}");
+    assert!(has_line(&two, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app-two/files -o uid=999,gid=999,metadata,case=dir,nosuid,nodev,umask=007"#), "{two}");
     assert!(!one_after);
     assert_eq!(two_after, two);
     assert!(log.contains("systemctl disable --now konak-mount-app-files.service\n"), "{log}");
@@ -844,7 +852,7 @@ fn changed_units_remount_while_stopped_and_unstoppable_units_stay() {
     assert!(!ps_failed_log.contains("try-restart") && pending_after_ps_fail, "{ps_failed_log}");
     assert_eq!((c1, c2, c3, c4), (0, 0, 0, 0), "{t1}\n{t2}\n{t3}\n{t4}");
     assert!(has_line(&media, "# Windows folder: E:"), "{media}");
-    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,umask=000,ro"#), "{media}");
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,case=dir,nosuid,nodev,umask=000,ro"#), "{media}");
     assert!(stopped_log.contains("systemctl try-restart konak-mount-app-files.service\n"), "{stopped_log}");
     assert!(!running_log.contains("try-restart"), "{running_log}");
     assert!(t3.contains("applies at its next start: konak-mount-app-files.service"), "{t3}");
@@ -1015,4 +1023,89 @@ fn boot_clears_pending_remounts() {
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(code, 0, "{text}");
     assert!(!left);
+}
+
+/// When the store did not mount at boot, konak-boot.service failed with it; an ensure that mounts
+/// the store runs it again, so the apps start. An ensure that finds the store mounted does not.
+#[test]
+fn ensure_runs_boot_again_when_it_mounted_the_store() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-boot-again");
+    // First setup: konak-boot.service is not installed yet.
+    let (c1, t1) = run(&bash, &base, STORAGE_SH, &["ensure"], &env, &[]);
+    let first_log = log(&base);
+    std::fs::write(base.join("etc").join("systemd").join("system").join("konak-boot.service"), "[Unit]\n").unwrap();
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (c2, t2) = run(&bash, &base, STORAGE_SH, &["ensure"], &env, &[]);
+    let mounted_log = log(&base);
+    unmount(&base);
+    std::fs::remove_file(base.join("fake.log")).unwrap();
+    let (c3, t3) = run(&bash, &base, STORAGE_SH, &["ensure"], &env, &[]);
+    let remounted_log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
+    assert!(!first_log.contains("konak-boot"), "{first_log}");
+    assert!(!mounted_log.contains("konak-boot"), "{mounted_log}");
+    assert!(remounted_log.contains("systemctl start konak-boot.service\n"), "{remounted_log}");
+}
+
+/// A unit that stops while its folder stays mounted (umount failed: the folder is in use) is not
+/// taken for stopped: keep-data and delete-data removals fail with the folder named and remove no
+/// unit, and a unit an update dropped stays.
+#[test]
+fn a_folder_still_mounted_keeps_its_unit() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-still-mounted");
+    let mnt = base.join("mnt");
+    env.push(("KONAK_MNT", slash(&mnt)));
+    let spec = b64("FILES\t33\t0770\trw\tC:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n");
+    let (c1, t1) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &spec], &env, &[]);
+    let mut busy = env.clone();
+    let media = slash(&mnt.join("app").join("media"));
+    busy.push(("FAKE_MOUNTED", media.clone()));
+    let (disable, disable_text) = run(&bash, &base, STORAGE_SH, &["mounts-disable", "app"], &busy, &[]);
+    let (remove, remove_text) = run(&bash, &base, STORAGE_SH, &["mounts-remove", "app"], &busy, &[]);
+    let kept = !mount_unit(&base, "konak-mount-app-files.service").is_empty() && !mount_unit(&base, "konak-mount-app-media.service").is_empty();
+    let (write, write_text) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("FILES\t33\t0770\trw\tC:\\Files\n")], &busy, &[]);
+    let dropped_kept = !mount_unit(&base, "konak-mount-app-media.service").is_empty();
+    // Unmounted at last: the removal goes through.
+    let (removed, removed_text) = run(&bash, &base, STORAGE_SH, &["mounts-remove", "app"], &env, &[]);
+    let gone = mount_unit(&base, "konak-mount-app-files.service").is_empty() && mount_unit(&base, "konak-mount-app-media.service").is_empty();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(c1, 0, "{t1}");
+    assert_eq!(disable, 1, "{disable_text}");
+    assert!(disable_text.contains(&format!("{media} is still mounted")), "{disable_text}");
+    assert_eq!(remove, 1, "{remove_text}");
+    assert!(kept, "{remove_text}");
+    assert_eq!(write, 0, "{write_text}");
+    assert!(dropped_kept && write_text.contains("kept konak-mount-app-media.service"), "{write_text}");
+    assert_eq!(removed, 0, "{removed_text}");
+    assert!(gone);
+}
+
+/// A drive root is named with its backslash when its mount fails, at start and at boot.
+#[test]
+fn a_missing_drive_root_is_named_with_its_backslash() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-drive-root");
+    let (c1, t1) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &b64("MEDIA\t0\t0777\tro\tE:\\\n")], &env, &[]);
+    env.push(("FAKE_FAIL_UNITS", "konak-mount-app-media.service".to_string()));
+    let (start, start_text) = run(&bash, &base, STORAGE_SH, &["mounts-start", "app"], &env, &[]);
+    std::fs::write(base.join("fake").join("ps"), "c1 app\n").unwrap();
+    let (boot, boot_text) = run(&bash, &base, BOOT_SH, &[], &env, &[]);
+    let reason = std::fs::read_to_string(base.join("root").join("boot-skipped").join("app")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((c1, boot), (0, 0), "{t1}\n{boot_text}");
+    assert_eq!(start, 5, "{start_text}");
+    assert!(start_text.lines().any(|l| l == r"storage_folder_missing: E:\"), "{start_text}");
+    assert_eq!(reason, "storage_folder_missing: E:\\\n");
 }

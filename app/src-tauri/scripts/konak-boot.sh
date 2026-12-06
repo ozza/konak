@@ -25,6 +25,8 @@ app_ready() {
     if ! systemctl is-active --quiet "$n"; then
       echo "konak-boot: $1 not started: $n is not active"
       win=$(sed -n 's/^# Windows folder: //p' "$f" | head -n 1)
+      # The comment drops a trailing backslash; a drive root gets it back.
+      if [[ "$win" =~ ^[A-Za-z]:$ ]]; then win+='\'; fi
       mkdir -p "$root/boot-skipped"
       printf 'storage_folder_missing: %s\n' "$win" > "$root/boot-skipped/$1"
       return 1

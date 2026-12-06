@@ -6,22 +6,26 @@
 #                   set up); exit 4 ("stray files") when the image exists but files sit in the
 #                   unmounted mountpoint. Nothing is changed in either case. With --retry (the panel's
 #                   Retry) the store is mounted over stray files anyway: they are hidden, not deleted,
-#                   and their names are printed for Konak's log.
+#                   and their names are printed for Konak's log. When this run mounted the store (it
+#                   failed at boot), konak-boot.service is started again: it failed with the mount.
 #   app-create <id> the app's subvolume (a no-op when it is one) and its cache folder; prints
 #                   `created` when it made the subvolume now, `existed` when it was there
-#   app-delete <id> the app's subvolume, its snapshots (<id>@*) and its cache folder
+#   app-delete <id> the app's subvolume, its snapshots (<id>@*), the copies a restore set aside
+#                   (<id>.before-restore, <id>.before-restore-volumes) and its cache folder
 #   cache-delete <id> the app's cache folder only (rebuildable; a keep-data removal)
 #   mounts-write <id> <spec_b64> [start]
 #                   one oneshot unit per "VAR<TAB>owner<TAB>mode<TAB>ro|rw<TAB>C:\folder" line of the
 #                   spec, mounting the folder at /mnt/konak/<id>/<var lowercased> with that owner as uid
-#                   and gid and the umask the mode leaves; enabled for boot. The app's units the spec
+#                   and gid and the umask the mode leaves, case-sensitive, nosuid and nodev; enabled
+#                   for boot. The app's units the spec
 #                   no longer names are stopped and removed. With `start`, then `mounts-start`.
 #   mounts-start <id> starts the app's mount units; exit 5 with "storage_folder_missing: <folder>"
 #                   when one fails (its Windows folder is missing, or its disk is gone); once all
 #                   are started, the reason konak-boot gave for skipping the app is removed
 #   mounts-disable <id> stops and disables the app's mount units (the unit files stay)
 #   mounts-remove <id>  stops and removes them, and their mount points when empty; never deletes
-#                   anything inside a mount point
+#                   anything inside a mount point. Both fail when a folder is still mounted after
+#                   its unit stopped (umount failed: the folder is in use), and then remove nothing.
 #   uninstall       Konak is uninstalled with its data: every app's mount units are stopped and
 #                   removed, then the store is unmounted and its unit and file deleted. Windows
 #                   folders are only unmounted; a unit that cannot be stopped, or whose folder is
@@ -102,11 +106,26 @@ start_units() {
     if [ -e "$pending/$n" ]; then remount_pending "$n"; fi
     systemctl start "$n" && continue
     win=$(sed -n 's/^# Windows folder: //p' "$units/$n" | head -n 1)
+    # The comment drops a trailing backslash; a drive root gets it back.
+    if [[ "$win" =~ ^[A-Za-z]:$ ]]; then win+='\'; fi
     echo "storage_folder_missing: $win" >&2
     exit 5
   done
   # Every mount is up: the reason konak-boot gave for skipping the app is void.
   rm -f -- "$root/boot-skipped/$1"
+}
+# Stops and disables units $@. A oneshot unit whose umount failed still stops (systemctl says
+# success), so each unit's folder is checked as well: one still mounted is named, with status 1.
+stop_units() {
+  local n point
+  systemctl disable --now "$@" || return 1
+  for n in "$@"; do
+    point=$(sed -n 's|^ExecStop=/bin/umount ||p' "$units/$n" | head -n 1)
+    if [ -n "$point" ] && mountpoint -q "$point"; then
+      echo "$point is still mounted after $n stopped" >&2
+      return 1
+    fi
+  done
 }
 
 case "${1:-}" in
@@ -117,7 +136,9 @@ case "${1:-}" in
     # One ensure at a time (Konak's start and an install step could overlap).
     exec 9> "$root/.storage.lock"
     flock 9
+    was_mounted=1
     if ! is_store; then
+      was_mounted=""
       entries=""
       if [ -e "$apps" ]; then entries=$(ls -A -- "$apps") || { echo "cannot read $apps" >&2; exit 1; }; fi
       if [ -n "$entries" ]; then
@@ -153,7 +174,7 @@ Before=konak-boot.service podman.service
 What=$img
 Where=$apps
 Type=btrfs
-Options=loop,noatime
+Options=loop,noatime,nosuid,nodev,discard=async
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -163,6 +184,10 @@ EOF
     # A failed start is reported below, with the one exit code that means "not mounted".
     systemctl enable --now "$unit" || echo "systemctl could not start $unit" >&2
     is_store || { echo "the state store did not mount at $apps" >&2; exit 1; }
+    # The store did not mount at boot, so konak-boot.service failed with it and no app started.
+    if [ -z "$was_mounted" ] && [ -f "$units/konak-boot.service" ]; then
+      systemctl start konak-boot.service || echo "konak-boot.service did not run" >&2
+    fi
     ;;
   app-create)
     id=$(app_id "${2:-}")
@@ -183,7 +208,7 @@ EOF
   app-delete)
     id=$(app_id "${2:-}")
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
-    for s in "$apps/$id" "$apps/$id"@*; do
+    for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes"; do
       # A link at that name is removed itself, never followed.
       if [ -L "$s" ]; then rm -f -- "$s"; continue; fi
       [ -e "$s" ] || continue
@@ -216,7 +241,8 @@ EOF
       esc=${win//\\/\\\\}
       esc=${esc//%/%%}
       esc=${esc//\$/\$\$}
-      opts=uid=$owner,gid=$owner,metadata,umask=$(printf '%03o' $((8#777 & ~8#$mode)))
+      # case=dir: folders Linux makes are case-sensitive, so `A` and `a` stay two files.
+      opts=uid=$owner,gid=$owner,metadata,case=dir,nosuid,nodev,umask=$(printf '%03o' $((8#777 & ~8#$mode)))
       if [ "$access" = ro ]; then opts=$opts,ro; fi
       names+=("konak-mount-$id-$lc.service")
       texts+=("[Unit]
@@ -245,7 +271,7 @@ WantedBy=multi-user.target")
     # that cannot be stopped (its folder is still in use) stays, and is named.
     for n in $(app_units "$id"); do
       if [[ " ${names[*]} " != *" $n "* ]]; then
-        if systemctl disable --now "$n"; then
+        if stop_units "$n"; then
           rm -f -- "${units:?}/$n"
         else
           echo "kept $n: it could not be stopped" >&2
@@ -267,14 +293,14 @@ WantedBy=multi-user.target")
   mounts-disable)
     id=$(app_id "${2:-}")
     mapfile -t names < <(app_units "$id")
-    if [ "${#names[@]}" -gt 0 ]; then systemctl disable --now "${names[@]}"; fi
+    if [ "${#names[@]}" -gt 0 ]; then stop_units "${names[@]}"; fi
     ;;
   mounts-remove)
     id=$(app_id "${2:-}")
     mapfile -t names < <(app_units "$id")
     if [ "${#names[@]}" -gt 0 ]; then
       # Stopped first (unmounted); a unit that cannot be stopped stops the removal.
-      systemctl disable --now "${names[@]}"
+      stop_units "${names[@]}"
       for n in "${names[@]}"; do rm -f -- "${units:?}/$n"; done
       systemctl daemon-reload
       # Only empty folders: rmdir never deletes what a still-mounted folder holds.
@@ -291,16 +317,9 @@ WantedBy=multi-user.target")
       if [ -f "$f" ]; then names+=("${f##*/}"); fi
     done
     if [ "${#names[@]}" -gt 0 ]; then
-      # Unmounted first; set -e ends here when one cannot be stopped.
-      systemctl disable --now "${names[@]}"
-      # A folder still mounted after its unit stopped keeps every unit file, and the store.
-      for n in "${names[@]}"; do
-        point=$(sed -n 's|^ExecStop=/bin/umount ||p' "$units/$n" | head -n 1)
-        if [ -n "$point" ] && mountpoint -q "$point"; then
-          echo "$point is still mounted after $n stopped; nothing removed" >&2
-          exit 1
-        fi
-      done
+      # Unmounted first; one that cannot be stopped, or whose folder is still mounted after it
+      # stopped, keeps every unit file, and the store.
+      stop_units "${names[@]}" || { echo "nothing removed" >&2; exit 1; }
       for n in "${names[@]}"; do rm -f -- "${units:?}/$n"; done
     fi
     if [ -f "$units/$unit" ]; then systemctl disable --now "$unit"; fi
