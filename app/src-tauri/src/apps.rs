@@ -1206,7 +1206,6 @@ pub(crate) fn snapshot(paths: &Paths, id: &str, name: &str) -> Result<(), String
 }
 
 /// App `id`'s state replaced by a writable copy of its snapshot `name`, which stays.
-#[allow(dead_code)] // callers arrive with the update and backup flows
 pub(crate) fn revert(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
     snapshot_call(paths, "revert", "revert", id, name)
 }
@@ -1502,18 +1501,15 @@ mod tests {
 
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;
     /// other apps are not affected. Removing the app cancels the unfinished update once the removal
-    /// worked (a failed removal leaves it), keeping its copy file; then the app installs again.
+    /// worked (a failed removal leaves it); then the app installs again.
     #[test]
     fn install_refuses_an_app_an_unfinished_update_names_and_remove_cancels_it() {
         let paths = crate::settings::tests::temp_paths("unfinished-update");
         let mut st = state_with(&[("jellyfin", "media")]);
         st.done = true;
         st.save(&paths);
-        let copy = paths.home.join("update-copies").join("jellyfin-1.konakbackup");
-        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-        std::fs::write(&copy, b"c").unwrap();
         let inflight = paths.home.join("update-inflight.json");
-        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "copy": copy, "old_record": null});
+        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "snapshot": "update-1", "old_record": null});
         std::fs::write(&inflight, serde_json::to_vec(&body).unwrap()).unwrap();
         let ran = std::cell::Cell::new(0);
         let render = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> {
@@ -1527,7 +1523,7 @@ mod tests {
         let failed_remove = remove_with(&paths, "jellyfin", false, &|_, _| shell::Out { ok: false, code: Some(1), text: "no".into() });
         let left_after_failure = inflight.is_file();
         let removed = remove_with(&paths, "jellyfin", false, &|_, _| ran_ok());
-        let (left, copy_kept) = (inflight.is_file(), copy.is_file());
+        let left = inflight.is_file();
         let reinstalled = install("jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(repaired.unwrap_err(), "update_unfinished");
@@ -1535,7 +1531,7 @@ mod tests {
         assert_eq!(ran_before_remove, 1, "only the other app's install ran");
         assert!(failed_remove.is_err() && left_after_failure, "a failed removal cancels nothing");
         assert_eq!(removed, Ok(()));
-        assert!(!left && copy_kept, "the update is cancelled, its copy kept");
+        assert!(!left, "the update is cancelled");
         assert!(reinstalled.is_ok(), "{reinstalled:?}");
     }
 
@@ -1826,8 +1822,7 @@ mod tests {
         use crate::update::UpdateTarget as _;
         let paths = crate::settings::tests::temp_paths("start-mounts-first");
         state_with(&[("jellyfin", "films")]).save(&paths);
-        let guard = crate::backup::tests::test_guard();
-        let update_target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()), &guard);
+        let update_target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()));
         type Start<'a> = (&'static str, &'a dyn Fn() -> Result<(), String>, &'static str);
         let starts: [Start; 4] = [
             ("restart", &|| restart(&paths, "jellyfin"), "compose restart"),
@@ -1845,7 +1840,6 @@ mod tests {
                 results.push((what, missing, compose, r, calls));
             }
         }
-        drop(guard);
         let _ = std::fs::remove_dir_all(&paths.home);
         for (what, missing, compose, r, calls) in results {
             if missing {

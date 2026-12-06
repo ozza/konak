@@ -846,12 +846,6 @@ fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
     }
 }
 
-/// Whether this PC's install key can be read (or made, on first need), so a file written now
-/// carries an `own_proof` and a restore of it trusts its records.
-pub fn install_key_available(paths: &Paths) -> bool {
-    install_key(paths, true).is_some()
-}
-
 type HmacSha256 = Hmac<Sha256>;
 
 /// Hex SHA-256 of the canonical JSON of the manifest's ordered `[app id, record]` pairs (a missing

@@ -46,7 +46,7 @@ pub struct InstalledApp {
     pub skipped_revision: Option<u32>,
 }
 
-/// An update kept for Undo: its pre-update copy (a file name in `update-copies`) and when it ended.
+/// An update kept for Undo: its pre-update snapshot (`copy` holds the snapshot's name) and when it ended.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LastUpdate {
     pub from: Option<u32>,

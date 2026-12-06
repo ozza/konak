@@ -614,8 +614,8 @@ mod tests {
         // A record without a revision: one breaking step to the newest definition.
         crate::records::save(&paths, &crate::records::InstallRecord { revision: None, ..crate::records::from_catalog(newest) }).unwrap();
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
-        // An Undo of jellyfin that did not finish: offline, with its copy kept.
-        let inflight = json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "undoing", "copy": home.join("c.konakbackup"), "old_record": null});
+        // An Undo of jellyfin that did not finish: offline, with its snapshot kept.
+        let inflight = json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "undoing", "snapshot": "update-1", "old_record": null});
         std::fs::write(home.join("update-inflight.json"), inflight.to_string()).unwrap();
         let asked = std::cell::RefCell::new(vec![]);
         let sizes = |ids: &[&str]| {

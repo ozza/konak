@@ -1066,7 +1066,7 @@ fn spawn_update_op(
     spawn_op_notify(app, id, op, done, move |p| {
         let _awake = backup::KeepAwake::new();
         let k = handle.state::<Konak>();
-        let target = update::DistroUpdateTarget(p, k.sup.clone(), &guard);
+        let target = update::DistroUpdateTarget(p, k.sup.clone());
         let host = ProgressHost(handle.clone());
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(p, &host, &target, &guard))) {
             Ok(r) => r,
@@ -1189,7 +1189,7 @@ fn restore_backup(
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
-    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), for_update: false };
+    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false) };
     restore::precheck(&paths, &req)?;
     let guard = backup::Guard::acquire("restore")?;
     log(&paths, &format!("restore of {} starting", req.path));
@@ -1290,7 +1290,9 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 sup.start()
             },
             || {
-                let Some(guard) = guard.as_ref() else { return };
+                if guard.is_none() {
+                    return;
+                }
                 let _awake = backup::KeepAwake::new();
                 // Seen by an uninstall or the installer's `--stop`, which wait for it instead of
                 // cutting a rollback in the middle.
@@ -1299,9 +1301,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 // left half done goes back to its previous data.
                 backup::recover(&paths, &backup::DistroApps(&paths));
                 restore::recover(&paths, &restore::DistroTarget(&paths));
-                // An update that did not finish is undone from its copy, or finished at its commit;
-                // after the restore's recovery, since an update's rollback is a restore.
-                update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone(), guard));
+                // An update that did not finish is rewound to its snapshot, or finished at its commit.
+                update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone()));
             },
         );
         if let Err(e) = &started {
@@ -1671,7 +1672,7 @@ mod tests {
     /// list then.
     #[test]
     fn every_backend_code_has_a_text() {
-        const PENDING: &[&str] = &[];
+        const PENDING: &[&str] = &["update_after_state_rewind_failed"];
         let sources = [
             include_str!("backup.rs"),
             include_str!("backup_format.rs"),

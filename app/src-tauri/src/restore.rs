@@ -123,10 +123,6 @@ pub struct Request {
     pub replace_content: Vec<String>,
     /// Restore the backup's root CA too (an explicit choice; only on a Konak with no apps).
     pub ca: bool,
-    /// The restore is an update's rollback or Undo (`update::DistroUpdateTarget`): the app an
-    /// unfinished update names is the one it puts back. Any other restore refuses that app
-    /// (`update_unfinished`), so the update's recovery never overwrites it later.
-    pub for_update: bool,
 }
 
 /// `restore-progress` event payload: the contract's fields, plus `summary` on the final event.
@@ -1155,9 +1151,9 @@ fn rewind_hook(def: &AppDef) -> Option<&str> {
 /// `own`: the backup was made by this Konak install (`own_backup`).
 fn refusals(target: &dyn Target, state: &State, m: &Manifest, req: &Request, own: bool, unfinished_update: Option<&str>) -> Vec<AppFailure> {
     let refused = |id: &str| -> Option<String> {
-        // An update or Undo of this app did not finish: its recovery would put the pre-update copy
-        // back over whatever this restore writes.
-        if !req.for_update && unfinished_update == Some(id) {
+        // An update or Undo of this app did not finish: its recovery would rewind the app's state
+        // over whatever this restore writes.
+        if unfinished_update == Some(id) {
             return Some("update_unfinished".into());
         }
         let Some(mut am) = m.apps.iter().find(|a| a.id == id).cloned() else { return Some("restore_app_not_in_backup".into()) };
@@ -1346,13 +1342,13 @@ fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeM
 /// in a staging folder on the distro's ext4, then moved into the state store (a file on that same
 /// ext4), so both copies exist at once. Too little room there fills the outer disk under the store,
 /// and btrfs then turns every app's state read-only.
+#[allow(dead_code)] // the restore's own check takes it up again with the in-store staging
 pub(crate) fn restore_bytes(apps: u64) -> u64 {
     apps.saturating_mul(2)
 }
 
-/// The room a restore needs, shared by the restore's own check and an update's preflight (whose
-/// rollback is a restore), so the two never drift: `apps` bytes of app data into the distro, and
-/// `others` bytes into Windows folders (Photos, Media; an update's copy in the Konak home).
+/// The room a restore needs: `apps` bytes of app data into the distro, and `others` bytes into
+/// Windows folders (Photos, Media).
 ///
 /// The apps' part needs room inside the distro (its ext4) plus `DISTRO_MARGIN`, and also on the
 /// Windows volume of the distro's VHDX, which grows (and never shrinks), with the distro's margin on
@@ -1599,7 +1595,7 @@ impl Walk<'_> {
         if !self.req.apps.iter().any(|a| a == id) {
             return skip;
         }
-        if !self.req.for_update && crate::update::inflight_app(self.ctx.paths).as_deref() == Some(id) {
+        if crate::update::inflight_app(self.ctx.paths).as_deref() == Some(id) {
             self.record_failure(id, "update_unfinished".into());
             return skip;
         }
@@ -2516,7 +2512,7 @@ mod tests {
     }
 
     /// While an update of the app did not finish, a restore refuses it before anything changes (its
-    /// recovery would put the pre-update copy back over it); the update's own rollback does not.
+    /// recovery would rewind the app's state over it).
     #[test]
     fn a_restore_refuses_an_app_an_unfinished_update_names() {
         let (paths, file) = setup("update-unfinished", &[("vaultwarden", "vault", false)]);
@@ -2525,13 +2521,10 @@ mod tests {
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let refused = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], true, false));
         let untouched = target.defs.borrow().is_empty();
-        let target2 = FakeTarget::default();
-        let rollback = restore(&paths, &FakeHost::default(), &target2, &Request { for_update: true, ..request(&file, &["vaultwarden"], true, false) });
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = refused.unwrap_err();
         assert_eq!((f.step, f.error.as_str()), (CHECK, "update_unfinished"));
         assert!(untouched);
-        assert_eq!(rollback.map(|s| s.restored.len()), Ok(1), "the update's own restore goes through");
     }
 
     /// The catalog's vaultwarden record with a `post_rename` of its own (run as root on a rename).
