@@ -156,7 +156,9 @@ pub fn is_plain_folder(p: &std::path::Path) -> bool {
 /// folders made from Windows do not get drvfs `case=dir`'s flag; missing folders above `top` are
 /// made plainly (they are the user's, not the app's). A folder that cannot take the flag is still
 /// made; the first such reason on this thread waits in `take_case_flag_failure` for the caller to
-/// log. Anything but a plain folder at `dir` in the end is an error, as with `create_dir_all`.
+/// log. Anything but a folder at `dir` in the end is an error, as with `create_dir_all`; an
+/// existing junction, link or mounted volume the user made for a content folder, library or restore
+/// root counts as a folder (it is followed). Only folders this call makes must be plain.
 pub fn create_dirs_case_sensitive(dir: &std::path::Path, top: &std::path::Path) -> std::io::Result<()> {
     let missing: Vec<&std::path::Path> = dir.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
     // One level at a time, each marked while still empty: Windows refuses the flag on a folder
@@ -175,7 +177,7 @@ pub fn create_dirs_case_sensitive(dir: &std::path::Path, top: &std::path::Path) 
             Err(e) => return Err(e),
         }
     }
-    if !is_plain_folder(dir) {
+    if !dir.is_dir() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a folder", dir.display())));
     }
     Ok(())
@@ -262,7 +264,9 @@ mod tests {
         }
     }
 
-    /// A junction is never taken for a plain folder, and the flag is never set through one.
+    /// A junction is never taken for a plain folder and the flag is never set through one; but a
+    /// junction the user made for a content folder, library or restore root is used as the folder
+    /// (it already exists, so it is not marked), and folders below it are made.
     #[test]
     fn a_junction_is_not_a_plain_folder() {
         let base = std::env::temp_dir().join(format!("konak-case-junction-{}", std::process::id()));
@@ -272,12 +276,16 @@ mod tests {
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(base.join("target")).output().unwrap();
         let (plain_target, plain_link) = (is_plain_folder(&base.join("target")), is_plain_folder(&link));
         let flag = set_case_sensitive(&link);
-        let through = create_dirs_case_sensitive(&link, &link);
+        let _ = take_case_flag_failure();
+        let existing = create_dirs_case_sensitive(&link, &link);
+        let below = create_dirs_case_sensitive(&link.join("sub"), &link);
+        let sub_made = base.join("target").join("sub").is_dir();
         let _ = std::fs::remove_dir_all(&base);
         assert!(made.status.success(), "{made:?}");
         assert!(plain_target && !plain_link);
         assert!(flag.unwrap_err().contains("link or junction"));
-        assert!(through.is_err(), "a junction at the folder path is refused");
+        assert!(existing.is_ok(), "an existing junction is the user's folder: {existing:?}");
+        assert!(below.is_ok() && sub_made, "{below:?}");
     }
 
     #[test]
