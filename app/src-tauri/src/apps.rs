@@ -487,10 +487,13 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
         let missing = || format!("storage_folder_missing: {folder}");
         if make && (start || saved.is_none()) {
             // Made from Windows, so drvfs case=dir does not mark it: Konak does.
-            crate::paths::create_dirs_case_sensitive(std::path::Path::new(&folder)).map_err(|_| missing())?;
+            let dir = std::path::Path::new(&folder);
+            let made = crate::paths::create_dirs_case_sensitive(dir, dir);
+            // Taken before an error returns, so it is never logged later under another name.
             if let Some(e) = crate::paths::take_case_flag_failure() {
                 crate::log(paths, &format!("storage {var}: {e}; file names that differ only in case share one file there"));
             }
+            made.map_err(|_| missing())?;
         } else if start && !std::path::Path::new(&folder).is_dir() {
             return Err(missing());
         }

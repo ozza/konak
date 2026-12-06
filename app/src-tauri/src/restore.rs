@@ -666,7 +666,7 @@ pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err(format!("restore_path_refused: {rel}"));
     }
     // Folders made here are marked case-sensitive, as drvfs case=dir marks those apps make.
-    crate::paths::create_dirs_case_sensitive(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    crate::paths::create_dirs_case_sensitive(root, root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
     let real_root = std::fs::canonicalize(root).map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
     let mut cur = root.to_path_buf();
     for c in &parts[..parts.len() - 1] {
@@ -674,7 +674,7 @@ pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
         match std::fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(format!("restore_path_refused: {rel}")),
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur, root).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
             Err(e) => return Err(format!("cannot read {}: {e}", cur.display())),
         }
     }

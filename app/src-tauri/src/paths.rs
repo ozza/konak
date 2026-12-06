@@ -96,12 +96,14 @@ fn uninstall_env<'a>(var: &'a dyn Fn(&str) -> Option<String>) -> impl Fn(&str) -
 /// Marks folder `dir` case-sensitive (`FileCaseSensitiveInfo`, the per-folder flag WSL's drvfs
 /// `case=dir` sets on the folders Linux makes), so `A` and `a` in it stay two files. Needs no admin
 /// rights when the user may write the folder's attributes and delete its children; fails on a disk
-/// that is not NTFS, or without WSL's file system support.
+/// that is not NTFS, or without WSL's file system support. A link or junction (a reparse point) is
+/// refused, never followed: the flag never lands on a folder one was swapped in for.
 pub fn set_case_sensitive(dir: &std::path::Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileCaseSensitiveInfo, SetFileInformationByHandle, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+        CreateFileW, FileCaseSensitiveInfo, GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
     };
     /// FILE_CS_FLAG_CASE_SENSITIVE_DIR
     const CASE_SENSITIVE_DIR: u32 = 1;
@@ -111,9 +113,19 @@ pub fn set_case_sensitive(dir: &std::path::Path) -> Result<(), String> {
     }
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated path; the handle is closed below.
-    let h = unsafe { CreateFileW(wide.as_ptr(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
+    let h = unsafe { CreateFileW(wide.as_ptr(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE {
         return Err(fail(std::io::Error::last_os_error()));
+    }
+    // What the handle is, not what the path was when it was looked at.
+    // SAFETY: `attrs` is written by the call.
+    let mut attrs: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let read = unsafe { GetFileInformationByHandle(h, &mut attrs) };
+    let plain_folder = read != 0 && attrs.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 && attrs.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    if !plain_folder {
+        // SAFETY: `h` is the handle opened above.
+        unsafe { CloseHandle(h) };
+        return Err(format!("{} is a link or junction, not a plain folder", dir.display()));
     }
     let info = FILE_CASE_SENSITIVE_INFO { Flags: CASE_SENSITIVE_DIR };
     // SAFETY: `info` lives for the call and its size is passed.
@@ -131,25 +143,40 @@ thread_local! {
     static CASE_FLAG_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `create_dir_all` for a folder under a content folder or library (or that folder itself): every
-/// folder it makes is marked case-sensitive (`set_case_sensitive`), since folders made from Windows
-/// do not get drvfs `case=dir`'s flag. A folder that cannot take the flag is still made; the first
-/// such reason on this thread waits in `take_case_flag_failure` for the caller to log.
-pub fn create_dirs_case_sensitive(dir: &std::path::Path) -> std::io::Result<()> {
+/// Whether `p` is a folder itself, not a link or junction to one (no reparse point).
+pub fn is_plain_folder(p: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    /// FILE_ATTRIBUTE_REPARSE_POINT
+    const REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE_POINT == 0)
+}
+
+/// `create_dir_all` for `dir`, which is `top` (a content folder or library) or lies below it:
+/// every folder it makes at or below `top` is marked case-sensitive (`set_case_sensitive`), since
+/// folders made from Windows do not get drvfs `case=dir`'s flag; missing folders above `top` are
+/// made plainly (they are the user's, not the app's). A folder that cannot take the flag is still
+/// made; the first such reason on this thread waits in `take_case_flag_failure` for the caller to
+/// log. Anything but a plain folder at `dir` in the end is an error, as with `create_dir_all`.
+pub fn create_dirs_case_sensitive(dir: &std::path::Path, top: &std::path::Path) -> std::io::Result<()> {
     let missing: Vec<&std::path::Path> = dir.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
     // One level at a time, each marked while still empty: Windows refuses the flag on a folder
     // that holds anything (ERROR_DIR_NOT_EMPTY).
     for made in missing.into_iter().rev() {
         match std::fs::create_dir(made) {
-            Ok(()) => {
+            Ok(()) if made.starts_with(top) => {
                 if let Err(e) = set_case_sensitive(made) {
                     CASE_FLAG_FAILURE.with(|f| f.borrow_mut().get_or_insert(e).clone());
                 }
             }
-            // Made meanwhile by someone else: theirs, left as it is.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && made.is_dir() => {}
+            Ok(()) => {}
+            // Made meanwhile by someone else: theirs, left as it is; a link or junction raced in is
+            // refused, so nothing is made through it.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && is_plain_folder(made) => {}
             Err(e) => return Err(e),
         }
+    }
+    if !is_plain_folder(dir) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a folder", dir.display())));
     }
     Ok(())
 }
@@ -172,7 +199,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let _ = take_case_flag_failure();
         let leaf = base.join("a").join("b");
-        create_dirs_case_sensitive(&leaf).unwrap();
+        create_dirs_case_sensitive(&leaf, &base).unwrap();
         let made = leaf.is_dir();
         let failure = take_case_flag_failure();
         let two = match failure {
@@ -184,7 +211,7 @@ mod tests {
             Some(_) => None,
         };
         // Existing folders are left as they are; nothing is pending afterwards.
-        create_dirs_case_sensitive(&leaf).unwrap();
+        create_dirs_case_sensitive(&leaf, &base).unwrap();
         let again = take_case_flag_failure();
         let not_a_folder = set_case_sensitive(&base.join("missing"));
         let _ = std::fs::remove_dir_all(&base);
@@ -196,6 +223,61 @@ mod tests {
         }
         assert_eq!(again, None);
         assert!(not_a_folder.is_err());
+    }
+
+    /// A file where the folder should be is an error (as with `create_dir_all`), not a folder.
+    #[test]
+    fn a_file_at_the_folder_path_is_refused() {
+        let base = std::env::temp_dir().join(format!("konak-case-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("Films"), "a file").unwrap();
+        let r = create_dirs_case_sensitive(&base.join("Films"), &base.join("Films"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    /// Only the content folder or library (`top`) and what is made below it get the flag; a missing
+    /// folder above it is made plainly.
+    #[test]
+    fn folders_above_the_top_are_made_plainly() {
+        let base = std::env::temp_dir().join(format!("konak-case-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = take_case_flag_failure();
+        let (above, top) = (base.join("New"), base.join("New").join("Films"));
+        create_dirs_case_sensitive(&top.join("sub"), &top).unwrap();
+        let failure = take_case_flag_failure();
+        let count = |dir: &std::path::Path| {
+            std::fs::write(dir.join("X"), "upper").unwrap();
+            std::fs::write(dir.join("x"), "lower").unwrap();
+            std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file()).count()
+        };
+        let (above_files, top_files, sub_files) = (count(&above), count(&top), count(&top.join("sub")));
+        let _ = std::fs::remove_dir_all(&base);
+        if failure.is_none() {
+            assert_eq!((above_files, top_files, sub_files), (1, 2, 2), "only the top and below are case-sensitive");
+        } else {
+            eprintln!("case flag not settable here: {failure:?}");
+            assert_eq!(above_files, 1);
+        }
+    }
+
+    /// A junction is never taken for a plain folder, and the flag is never set through one.
+    #[test]
+    fn a_junction_is_not_a_plain_folder() {
+        let base = std::env::temp_dir().join(format!("konak-case-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("target")).unwrap();
+        let link = base.join("link");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(base.join("target")).output().unwrap();
+        let (plain_target, plain_link) = (is_plain_folder(&base.join("target")), is_plain_folder(&link));
+        let flag = set_case_sensitive(&link);
+        let through = create_dirs_case_sensitive(&link, &link);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "{made:?}");
+        assert!(plain_target && !plain_link);
+        assert!(flag.unwrap_err().contains("link or junction"));
+        assert!(through.is_err(), "a junction at the folder path is refused");
     }
 
     #[test]
