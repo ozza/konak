@@ -6,7 +6,7 @@
 //! app-delete's symlink rule is not exercised here.
 
 use super::*;
-use crate::restore::script_tests::{git_bash, run, slash, temp};
+use crate::restore::script_tests::{git_bash, no_time_zone, run, slash, temp};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -590,7 +590,7 @@ fn install_writes_storage_paths_to_env() {
     let install_sh = include_str!("../scripts/app-install.sh");
     let base = temp("install-storage");
     let (apps, cache) = (base.join("apps"), base.join("cache"));
-    let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache))];
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache)), no_time_zone(&base)];
     let storage = "STATE_DIR\t/var/lib/konak/apps/nextcloud/state\nTHUMBS\t/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES\t/mnt/konak/nextcloud/nc_files\n";
     let args = ["nextcloud", "17103", "/", &b64("services: {}"), &b64("KONAK_HOST=nc.local"), "-", &b64(storage), "-", "render"];
     // The app folder is the subvolume storage.sh app-create makes; the script never makes it.

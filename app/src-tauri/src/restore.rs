@@ -2930,7 +2930,7 @@ mod tests {
                 "folder nextcloud",
                 "up nextcloud files-a claimed=true up=true",
                 // Its state came back without its content (files): the rescan runs before the commit.
-                "rewind nextcloud docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ files:scan --all </dev/null\n",
+                "rewind nextcloud occ() { docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nocc files:scan --all\nocc files:scan-app-data\n",
                 "commit nextcloud",
             ]
         );

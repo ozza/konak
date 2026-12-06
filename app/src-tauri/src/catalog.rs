@@ -1608,6 +1608,17 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(validate(&with_storage(under_data, "", MIN)).unwrap_err().contains("nest"));
     }
 
+    /// Container targets may nest (a cache bound inside a library's mount, as Immich's thumbnails
+    /// sit under /data): the sources are separate declared variables.
+    #[test]
+    fn nested_container_targets_accepted() {
+        let storage = r#"{"DATA":{"role":"state","path":"data"},"THUMBS":{"role":"cache","path":"thumbs"},"P":{"role":"library","library":"photos","access":"rw","owner":0,"mode":"0770"}}"#;
+        let compose = svc("      - ${P}:/data\n      - ${THUMBS}:/data/thumbs\n      - ${DATA}:/data/profile\n");
+        let m = with_storage(storage, r#""runs_as":[0,0],"after_state_rewind":"true","#, &compose);
+        assert_eq!(check_contract(&m), Ok(()));
+        assert_eq!(validate(&m), Ok(()));
+    }
+
     #[test]
     fn bad_mode_rejected() {
         for (mode, ok) in [("0700", true), ("0777", true), ("0750", true), ("0600", false), ("777", false), ("0778", false), ("01777", false), ("abc", false), ("", false)] {

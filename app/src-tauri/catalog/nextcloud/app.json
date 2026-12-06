@@ -13,7 +13,7 @@
     "NC_REDIS": { "role": "state", "path": "redis" }
   },
   "runs_as": [33, 33],
-  "after_state_rewind": "docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ files:scan --all </dev/null\n",
+  "after_state_rewind": "occ() { docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nocc files:scan --all\nocc files:scan-app-data\n",
   "min_ram_mb": 1024,
   "env": {
     "NEXTCLOUD_DATA_DIR": "/srv/nextcloud/data",

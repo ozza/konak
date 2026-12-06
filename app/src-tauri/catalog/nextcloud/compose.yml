@@ -6,7 +6,7 @@
 # replaces the named volumes: /var/www/html (code, config, apps), the database and Redis are state;
 # the users' files are content, a Windows folder mounted at /srv/nextcloud owned by www-data (33)
 # with mode 0770, and NEXTCLOUD_DATA_DIR (/srv/nextcloud/data) is a subfolder of it, which
-# Nextcloud makes and keeps at 0770 itself.
+# Nextcloud makes and keeps at 0770 itself. Its log goes to config/ on the state side (NC_logfile).
 ---
 services:
   # Note: PostgreSQL is an external service. You can find more information about the configuration here:
@@ -41,6 +41,9 @@ services:
     environment:
       - POSTGRES_HOST=db
       - REDIS_HOST=redis
+      # Konak: Nextcloud's log (an NC_<key> override of config.php) stays with the state, not in the
+      # users' files; config/ is closed to the web by its own .htaccess.
+      - NC_logfile=/var/www/html/config/nextcloud.log
     env_file:
       - .env
     depends_on:
@@ -54,6 +57,8 @@ services:
       - ${NC_HTML}:/var/www/html:z
       - ${NC_FILES}:/srv/nextcloud
       # NOTE: The `volumes` config of the `cron` and `app` containers must match
+    environment:
+      - NC_logfile=/var/www/html/config/nextcloud.log
     entrypoint: /cron.sh
     # Konak: busybox crond runs as PID 1 and ignores SIGTERM, so every stop waited the full timeout
     # (60 s) and then killed it. It keeps no state of its own; a killed job runs again next time.

@@ -18,6 +18,20 @@ pub(crate) fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// A `BASH_ENV` entry that puts fakes of timedatectl and readlink first on PATH, both knowing no
+/// time zone, so app-install.sh writes `KONAK_TZ=UTC` whatever the host has. (Git's bash.exe puts
+/// /usr/bin before the inherited PATH, so PATH is set inside each bash.)
+pub(crate) fn no_time_zone(base: &Path) -> (&'static str, String) {
+    let shim = base.join("tz-shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    for tool in ["timedatectl", "readlink"] {
+        std::fs::write(shim.join(tool), "#!/bin/bash\nexit 1\n").unwrap();
+    }
+    let first = base.join("tz-first.sh");
+    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
+    ("BASH_ENV", slash(&first))
+}
+
 /// Runs `script` with `args`, `stdin` as its input and `env`; the exit code and the output.
 pub(crate) fn run(bash: &Path, dir: &Path, script: &str, args: &[&str], env: &[(&str, String)], stdin: &[u8]) -> (i32, String) {
     let file = dir.join("script.sh");
@@ -447,7 +461,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     std::fs::hard_link(&victim, dir.join("compose.yml")).unwrap();
     std::fs::hard_link(&victim_env, dir.join(".env")).unwrap();
     std::fs::write(dir.join(".env.new"), b"left over").unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps_dir))];
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), no_time_zone(&base)];
     let (compose_b64, env_b64) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
     let args = ["forgejo", "17101", "/", &compose_b64, &env_b64, "FORGEJO_SECRET_KEY", "-", "-", "render"];
     let (code, text) = run(&bash, &base, install_sh, &args, &env, &[]);

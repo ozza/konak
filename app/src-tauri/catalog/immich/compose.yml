@@ -1,10 +1,13 @@
 # Immich v3.4.2: the release docker-compose.yml, with images pinned by digest (immich-server and
 # immich-machine-learning v3.4.2; valkey and postgres digests are upstream's own) and the port bound
 # to 127.0.0.1:${KONAK_PORT}. Konak writes the example.env values to .env and owns the storage:
-# UPLOAD_LOCATION (/data: originals, thumbnails, encoded videos) is the Photos library,
-# DB_DATA_LOCATION and VALKEY_DATA are state, MODEL_CACHE (the downloaded ML models, upstream's
-# model-cache volume) is cache. The time zone comes from Konak's KONAK_TZ instead of a bind of
-# /etc/localtime.
+# UPLOAD_LOCATION (/data: the originals in upload/ and library/) is the Photos library; on top of it,
+# as Immich's custom-locations guide documents, THUMB_LOCATION (/data/thumbs) and
+# ENCODED_VIDEO_LOCATION (/data/encoded-video) are cache, PROFILE_LOCATION (/data/profile, profile
+# pictures) and BACKUP_LOCATION (/data/backups, Immich's own database dumps) are state, so nothing
+# generated lands in the Photos folder. DB_DATA_LOCATION and VALKEY_DATA are state, MODEL_CACHE (the
+# downloaded ML models, upstream's model-cache volume) is cache. The time zone comes from Konak's
+# KONAK_TZ instead of a bind of /etc/localtime.
 name: immich
 
 services:
@@ -17,6 +20,11 @@ services:
     volumes:
       # Do not edit the next line. If you want to change the media storage location on your system, edit the value of UPLOAD_LOCATION in the .env file
       - ${UPLOAD_LOCATION}:/data
+      # Konak: the separate locations of docs.immich.app/guides/custom-locations.
+      - ${THUMB_LOCATION}:/data/thumbs
+      - ${ENCODED_VIDEO_LOCATION}:/data/encoded-video
+      - ${PROFILE_LOCATION}:/data/profile
+      - ${BACKUP_LOCATION}:/data/backups
     env_file:
       - .env
     environment:
