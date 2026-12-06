@@ -7,8 +7,10 @@
 #                   unmounted mountpoint. Nothing is changed in either case. With --retry (the panel's
 #                   Retry) the store is mounted over stray files anyway: they are hidden, not deleted,
 #                   and their names are printed for Konak's log.
-#   app-create <id> the app's subvolume (a no-op when it is one) and its cache folder
+#   app-create <id> the app's subvolume (a no-op when it is one) and its cache folder; prints
+#                   `created` when it made the subvolume now, `existed` when it was there
 #   app-delete <id> the app's subvolume, its snapshots (<id>@*) and its cache folder
+#   cache-delete <id> the app's cache folder only (rebuildable; a keep-data removal)
 #   mounts-write <id> <spec_b64> [start]
 #                   one oneshot unit per "VAR<TAB>owner<TAB>mode<TAB>ro|rw<TAB>C:\folder" line of the
 #                   spec, mounting the folder at /mnt/konak/<id>/<var lowercased> with that owner as uid
@@ -21,7 +23,8 @@
 #                   anything inside a mount point
 #   uninstall       Konak is uninstalled with its data: every app's mount units are stopped and
 #                   removed, then the store is unmounted and its unit and file deleted. Windows
-#                   folders are only unmounted; a unit that cannot be stopped stops the rest.
+#                   folders are only unmounted; a unit that cannot be stopped, or whose folder is
+#                   still mounted after it stopped, stops the rest with every unit file kept.
 # KONAK_ROOT, KONAK_ETC, KONAK_MNT and KONAK_PROC only exist so the script can be tested outside the distro.
 
 # systemd and Podman use PID 1's mount namespace; a `wsl -d` shell has its own, where a mount is
@@ -159,11 +162,18 @@ EOF
   app-create)
     id=$(app_id "${2:-}")
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
+    made=existed
     if ! btrfs subvolume show "$apps/$id" >/dev/null 2>&1; then
       [ ! -e "$apps/$id" ] || { echo "$apps/$id exists and is not a subvolume" >&2; exit 1; }
       btrfs subvolume create "$apps/$id" >/dev/null
+      made=created
     fi
     mkdir -p "$root/cache/$id"
+    echo "$made"
+    ;;
+  cache-delete)
+    id=$(app_id "${2:-}")
+    rm -rf -- "${root:?}/cache/$id"
     ;;
   app-delete)
     id=$(app_id "${2:-}")
@@ -278,6 +288,14 @@ WantedBy=multi-user.target")
     if [ "${#names[@]}" -gt 0 ]; then
       # Unmounted first; set -e ends here when one cannot be stopped.
       systemctl disable --now "${names[@]}"
+      # A folder still mounted after its unit stopped keeps every unit file, and the store.
+      for n in "${names[@]}"; do
+        point=$(sed -n 's|^ExecStop=/bin/umount ||p' "$units/$n" | head -n 1)
+        if [ -n "$point" ] && mountpoint -q "$point"; then
+          echo "$point is still mounted after $n stopped; nothing removed" >&2
+          exit 1
+        fi
+      done
       for n in "${names[@]}"; do rm -f -- "${units:?}/$n"; done
     fi
     if [ -f "$units/$unit" ]; then systemctl disable --now "$unit"; fi
@@ -287,7 +305,7 @@ WantedBy=multi-user.target")
     echo "app storage removed"
     ;;
   *)
-    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove <id> | uninstall" >&2
+    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove|cache-delete <id> | uninstall" >&2
     exit 64
     ;;
 esac

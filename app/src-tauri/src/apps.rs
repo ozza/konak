@@ -685,12 +685,16 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: 
         }
     };
     let repair = reservation.is_none();
+    // Whether this install made the app's subvolume (app-create says `created`); only then may its
+    // failure delete it.
+    let mut made_subvolume = false;
     if !repair {
         let out = run(crate::installer::STORAGE_SH, &["app-create", id]);
-        crate::log(paths, &format!("install {id}: app storage: {}", tail(&out.text, 2)));
+        crate::log(paths, &format!("install {id}: app storage: {}", redacted(paths, &tail(&out.text, 2))));
         if !out.ok {
-            return Err(format!("install of {id} failed: its app storage could not be made: {}", tail(&out.text, 4)));
+            return Err(redacted(paths, &format!("install of {id} failed: its app storage could not be made: {}", tail(&out.text, 4))));
         }
+        made_subvolume = out.text.lines().map(str::trim).any(|l| l == "created");
     }
     let rendered = render(m, &name, claimed, render_ports(paths)?).and_then(|()| {
         // Freeze the definition once the app is up, before it is listed as installed.
@@ -702,8 +706,9 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: 
     if let Err(e) = rendered {
         if !repair {
             // The containers may already run, holding the port and RAM, while the panel shows the app
-            // as not installed. A fresh app (no record) loses what this install made; kept data stays.
-            let fresh = new_record.is_some();
+            // as not installed. A fresh app (no record, subvolume made just now) loses what this
+            // install made; a subvolume that was there before (kept data, a leftover) stays.
+            let fresh = new_record.is_some() && made_subvolume;
             match run_remove_steps(paths, id, fresh, run, "failed install cleanup") {
                 Ok(()) => crate::log(paths, &format!("install of {id} failed; {}", if fresh { "what it made is removed" } else { "containers removed, kept data stays" })),
                 Err(c) => crate::log(paths, &format!("install of {id} failed, and so did its cleanup: {c}")),
@@ -761,8 +766,9 @@ pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> 
     remove_with(paths, id, delete_data, &|script, args| shell::distro_script(&paths.distro, script, args))
 }
 
-/// The scripts that remove app `id`, in order, with their arguments. Keep data: the containers go
-/// and the mount units are disabled (kept on disk); the subvolume and cache stay. Delete data:
+/// The scripts that remove app `id`, in order, with their arguments. Keep data: the containers go,
+/// the mount units are disabled (kept on disk) and the cache (rebuildable) is deleted; the
+/// subvolume stays. Delete data:
 /// containers and volumes go, the mount units are removed (unmounted first), then the subvolume,
 /// its snapshots and the cache (`app-delete`). Neither deletes anything in a Windows folder.
 pub(crate) fn remove_steps(id: &str, delete_data: bool) -> Vec<(&'static str, Vec<String>)> {
@@ -771,7 +777,7 @@ pub(crate) fn remove_steps(id: &str, delete_data: bool) -> Vec<(&'static str, Ve
     if delete_data {
         vec![(REMOVE_SH, args(&[id, "--delete-data"])), (storage, args(&["mounts-remove", id])), (storage, args(&["app-delete", id]))]
     } else {
-        vec![(REMOVE_SH, args(&[id, "keep"])), (storage, args(&["mounts-disable", id]))]
+        vec![(REMOVE_SH, args(&[id, "keep"])), (storage, args(&["mounts-disable", id])), (storage, args(&["cache-delete", id]))]
     }
 }
 
@@ -1171,7 +1177,7 @@ mod tests {
                 assert_eq!(left, Ok(Loaded::Missing), "the record goes with the data");
                 assert!(!prev_left && !file.exists());
             } else {
-                assert_eq!(*calls.borrow(), [call("remove", &["jellyfin", "keep"]), call("storage", &["mounts-disable", "jellyfin"])], "the subvolume and cache are kept");
+                assert_eq!(*calls.borrow(), [call("remove", &["jellyfin", "keep"]), call("storage", &["mounts-disable", "jellyfin"]), call("storage", &["cache-delete", "jellyfin"])], "the subvolume is kept, the cache (rebuildable) goes");
                 assert_eq!(left, Ok(Loaded::Known(rec)), "the record stays with the data");
                 assert!(prev_left);
             }
@@ -1193,8 +1199,9 @@ mod tests {
     }
 
     /// A failed new install removes what it made: containers and volumes, mount units, subvolume and
-    /// cache; never a Windows folder. A failed reinstall over kept data only takes it back to the
-    /// removed-with-kept-data state, and a failed repair changes nothing.
+    /// cache; never a Windows folder. A subvolume it did not make (app-create says `existed`), or a
+    /// reinstall over kept data, only goes back to the removed-with-kept-data state, and a failed
+    /// repair changes nothing.
     #[test]
     fn a_failed_new_install_removes_only_what_it_made() {
         let paths = crate::settings::tests::temp_paths("install-failed-cleanup");
@@ -1207,11 +1214,16 @@ mod tests {
         let pick = |id: &'static str| move |_: &State, base: &str| Ok((base.to_string(), reserve(p, id, base)?));
         let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> { Err("forgejo did not answer on / within 300 seconds".into()) };
         let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> { Ok(()) };
-        let run_ok = |_: &str, _: &[&str]| ran_ok();
+        // app-create says whether it made the subvolume now.
+        let run_ok = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "created\n".into() } } else { ran_ok() };
+        let existed = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "existed\n".into() } } else { ran_ok() };
 
         let fresh = Calls::default();
         let r_fresh = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&fresh, &run_ok));
         let fresh_record = crate::records::load(&paths, "forgejo");
+        // No record, but the subvolume was there before this install (a leftover): never deleted.
+        let leftover = Calls::default();
+        let r_leftover = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&leftover, &existed));
         let kept = Calls::default();
         let r_kept = install_with(&paths, "jellyfin", &pick("jellyfin"), &failing, &recorder(&kept, &run_ok));
         let kept_record = crate::records::load(&paths, "jellyfin");
@@ -1220,7 +1232,7 @@ mod tests {
         // The subvolume cannot be made: nothing renders, nothing is deleted.
         let refused = Calls::default();
         let rendered = std::cell::Cell::new(false);
-        let r_refused = install_with(&paths, "vaultwarden", &pick("vaultwarden"), &|_, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted".into() }));
+        let r_refused = install_with(&paths, "vaultwarden", &pick("vaultwarden"), &|_, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted token=s3cr3t-value".into() }));
         let good = Calls::default();
         let r_good = install_with(&paths, "forgejo", &pick("forgejo"), &ok, &recorder(&good, &run_ok));
         let listed: Vec<String> = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect();
@@ -1232,12 +1244,22 @@ mod tests {
             [call("storage", &["app-create", "forgejo"]), call("remove", &["forgejo", "--delete-data"]), call("storage", &["mounts-remove", "forgejo"]), call("storage", &["app-delete", "forgejo"])]
         );
         assert_eq!(fresh_record, Ok(Loaded::Missing));
+        assert!(r_leftover.is_err());
+        assert!(!leftover.borrow().iter().any(|(_, a)| a[0] == "app-delete"), "{:?}", leftover.borrow());
+        assert_eq!(
+            *leftover.borrow(),
+            [call("storage", &["app-create", "forgejo"]), call("remove", &["forgejo", "keep"]), call("storage", &["mounts-disable", "forgejo"]), call("storage", &["cache-delete", "forgejo"])]
+        );
         assert!(r_kept.is_err());
-        assert_eq!(*kept.borrow(), [call("storage", &["app-create", "jellyfin"]), call("remove", &["jellyfin", "keep"]), call("storage", &["mounts-disable", "jellyfin"])], "kept data is never deleted");
+        assert_eq!(
+            *kept.borrow(),
+            [call("storage", &["app-create", "jellyfin"]), call("remove", &["jellyfin", "keep"]), call("storage", &["mounts-disable", "jellyfin"]), call("storage", &["cache-delete", "jellyfin"])],
+            "kept data is never deleted"
+        );
         assert!(matches!(kept_record, Ok(Loaded::Known(_))));
         assert!(r_repair.is_err());
         assert!(repair.borrow().is_empty(), "a repair deletes nothing: {:?}", repair.borrow());
-        assert!(r_refused.as_ref().is_err_and(|e| e.contains("not mounted")), "{r_refused:?}");
+        assert!(r_refused.as_ref().is_err_and(|e| e.contains("not mounted") && !e.contains("s3cr3t-value")), "{r_refused:?}");
         assert!(!rendered.get());
         assert_eq!(*refused.borrow(), [call("storage", &["app-create", "vaultwarden"])]);
         assert!(r_good.is_ok(), "{r_good:?}");

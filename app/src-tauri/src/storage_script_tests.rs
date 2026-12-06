@@ -270,6 +270,8 @@ fn app_create_and_delete() {
     assert_eq!(code, 0, "{text}");
     let (c1, t1) = run(&bash, &base, STORAGE_SH, &["app-create", "forgejo"], &env, &[]);
     let (c2, t2) = run(&bash, &base, STORAGE_SH, &["app-create", "forgejo"], &env, &[]);
+    // A failed install deletes the subvolume only when it made it: app-create says which.
+    let answers = (t1.trim().to_string(), t2.trim().to_string());
     let (c3, t3) = run(&bash, &base, STORAGE_SH, &["app-create", "immich"], &env, &[]);
     let created = root.join("apps").join("forgejo").is_dir() && root.join("cache").join("forgejo").is_dir();
     // A snapshot of forgejo, as a later update would take it.
@@ -293,6 +295,7 @@ fn app_create_and_delete() {
     assert!(!early_dir);
     assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
     assert!(created);
+    assert_eq!(answers, ("created".to_string(), "existed".to_string()));
     assert_eq!(count(&log, &format!("btrfs subvolume create {apps}/forgejo")), 1, "the second create is a no-op: {log}");
     assert_eq!(d, 0, "{dt}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@pre\n")), "{log}");
@@ -692,15 +695,17 @@ fn trace_file_tools(base: &Path) {
     for tool in ["mount", "umount", "docker-compose"] {
         std::fs::write(shim.join(tool), format!("#!/bin/bash\necho \"{tool} $*\" >> \"$FAKE_LOG\"\nexit 0\n")).unwrap();
     }
+    // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
+    std::fs::write(shim.join("mountpoint"), "#!/bin/bash\necho \"mountpoint $*\" >> \"$FAKE_LOG\"\ncase \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n").unwrap();
 }
 
 /// The logged commands that name a Windows folder's mount point, a drvfs path (`/mnt/<drive>`) or
-/// Konak's mount root, other than unmounting it or removing it when empty.
+/// Konak's mount root, other than unmounting it, checking it is unmounted or removing it when empty.
 fn touches_windows_folders(log: &str, mnt: &Path) -> Vec<String> {
     let mnt = slash(mnt);
     log.lines()
         .filter(|l| l.contains(&mnt) || l.contains("/mnt/"))
-        .filter(|l| !l.starts_with("umount ") && !l.starts_with("rmdir "))
+        .filter(|l| !l.starts_with("umount ") && !l.starts_with("rmdir ") && !l.starts_with("mountpoint "))
         .map(str::to_string)
         .collect()
 }
@@ -750,7 +755,7 @@ fn remove_delete_data_never_touches_windows_folders() {
     let kept = run_steps("jellyfin", false);
     let keep_log = log(&base);
     let left: Vec<String> = std::fs::read_dir(root.join("apps")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    let cache = (root.join("cache").join("nextcloud").exists(), root.join("cache").join("jellyfin").is_dir());
+    let cache = (root.join("cache").join("nextcloud").exists(), root.join("cache").join("jellyfin").exists());
     let units = (mount_unit(&base, "konak-mount-nextcloud-files.service").is_empty(), mount_unit(&base, "konak-mount-jellyfin-files.service").is_empty());
     let doc = std::fs::read_to_string(mnt.join("nextcloud").join("files").join("doc.txt")).ok();
     let empty_point = mnt.join("nextcloud").join("media").exists();
@@ -766,7 +771,7 @@ fn remove_delete_data_never_touches_windows_folders() {
     assert!(!delete_log.contains("/var/lib/konak/apps"), "the app folder goes only through app-delete: {delete_log}");
     assert_eq!(touches_windows_folders(&keep_log, &mnt), Vec::<String>::new());
     assert_eq!(left, ["jellyfin"], "keep data keeps the subvolume");
-    assert_eq!(cache, (false, true), "the cache goes only with the data");
+    assert_eq!(cache, (false, false), "the cache is rebuildable: it goes in both modes");
     assert_eq!(units, (true, false), "keep data leaves the units on disk");
     assert!(keep_log.contains("systemctl disable --now konak-mount-jellyfin-files.service konak-mount-jellyfin-media.service\n"), "{keep_log}");
     assert!(!keep_log.contains("subvolume delete") && !keep_log.contains("--volumes"), "{keep_log}");
@@ -801,6 +806,11 @@ fn uninstall_keeps_windows_folders() {
     busy.push(("FAKE_FAIL_STOP", "konak-mount-nextcloud-files.service".to_string()));
     let (busy_code, busy_text) = run(&bash, &base, STORAGE_SH, &["uninstall"], &busy, &[]);
     let busy_store = root.join("state.img").is_file() && unit(&base).is_file();
+    // A unit that stopped but left its folder mounted: its unit files stay, the store too.
+    let mut mounted = env.clone();
+    mounted.push(("FAKE_MOUNTED", slash(&mnt.join("nextcloud").join("files"))));
+    let (mounted_code, mounted_text) = run(&bash, &base, STORAGE_SH, &["uninstall"], &mounted, &[]);
+    let mounted_kept = !mount_unit(&base, "konak-mount-nextcloud-files.service").is_empty() && root.join("state.img").is_file() && unit(&base).is_file();
     std::fs::remove_file(base.join("fake.log")).unwrap();
     let (code, text) = run(&bash, &base, STORAGE_SH, &["uninstall"], &env, &[]);
     let log = log(&base);
@@ -810,6 +820,9 @@ fn uninstall_keeps_windows_folders() {
     let _ = std::fs::remove_dir_all(&base);
     assert_ne!(busy_code, 0, "{busy_text}");
     assert!(busy_store, "{busy_text}");
+    assert_ne!(mounted_code, 0, "{mounted_text}");
+    assert!(mounted_text.contains("still mounted"), "{mounted_text}");
+    assert!(mounted_kept, "{mounted_text}");
     assert_eq!(code, 0, "{text}");
     assert!(log.contains("systemctl disable --now konak-mount-jellyfin-media.service konak-mount-nextcloud-files.service konak-mount-nextcloud-media.service\n"), "{log}");
     assert!(log.contains("systemctl disable --now var-lib-konak-apps.mount\n"), "{log}");

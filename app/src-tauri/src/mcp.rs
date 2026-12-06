@@ -143,6 +143,20 @@ fn heartbeat_json(paths: &Paths) -> Value {
     }
 }
 
+/// The app list for MCP clients, without the Windows folders: their paths hold the user name, and
+/// MCP output may reach a cloud model. The panel gets them (`list_apps`).
+fn apps_json(list: Vec<apps::AppInfo>) -> Value {
+    let mut v = serde_json::to_value(list).unwrap_or_default();
+    if let Some(items) = v.as_array_mut() {
+        for item in items {
+            if let Some(o) = item.as_object_mut() {
+                o.remove("folders");
+            }
+        }
+    }
+    v
+}
+
 fn status(paths: &Paths, d: &Distro) -> Value {
     let s = State::load(paths);
     let steps: Vec<Value> = STEPS
@@ -154,7 +168,7 @@ fn status(paths: &Paths, d: &Distro) -> Value {
         .collect();
     let ports = active_ports(paths);
     let apps = if d.running {
-        serde_json::to_value(apps::list(paths)).unwrap_or_default()
+        apps_json(apps::list(paths))
     } else {
         s.apps
             .iter()
@@ -380,6 +394,29 @@ pub fn serve(paths: Paths) {
 mod tests {
     use super::*;
     use crate::installer::InstalledApp;
+
+    /// Windows folder paths hold the user name and may reach a cloud model: never in MCP output.
+    #[test]
+    fn app_list_carries_no_windows_folders() {
+        let app = apps::AppInfo {
+            id: "nextcloud".into(),
+            name: "cloud".into(),
+            url: "http://cloud.local".into(),
+            local_url: "http://127.0.0.1:17103".into(),
+            https: false,
+            port: 17103,
+            installed_unix: 0,
+            claimed: true,
+            stopped: false,
+            status: "running",
+            containers: vec![],
+            folders: vec![r"C:\Users\someone\Konak\Data\cloud".into()],
+        };
+        let v = apps_json(vec![app]);
+        assert_eq!(v[0]["id"], "nextcloud");
+        assert!(v[0].get("folders").is_none(), "{v}");
+        assert!(!v.to_string().contains("someone"), "{v}");
+    }
 
     #[test]
     fn argument_validation() {

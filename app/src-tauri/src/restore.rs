@@ -363,7 +363,7 @@ impl Target for DistroTarget<'_> {
         // extract refuses one that holds anything).
         let out = shell::distro_script(&self.0.distro, crate::installer::STORAGE_SH, &["app-create", id]);
         if !out.ok {
-            return Err(format!("app storage for {id} could not be made: {}", shell::tail(&out.text, 4)));
+            return Err(crate::redact::Redactor::load(self.0).apply(&format!("app storage for {id} could not be made: {}", shell::tail(&out.text, 4))));
         }
         // The definition's bind sources must come back as real folders (or not at all).
         let mut args = vec!["extract", id];
