@@ -965,3 +965,56 @@ fn aside_extract_and_rollback_refuse_without_the_store() {
     assert_eq!(left.2, s(&[("nextcloud_db/pg.txt", "old db")]));
     assert!(left.3.is_empty(), "nothing extracted");
 }
+
+/// `update::DOWN_SH` (the first step of an update's rewind): with the app folder gone (Konak ended
+/// inside storage.sh revert, between its delete and its rename) it still succeeds, removing what
+/// carries the project label, so the revert that repairs the folder is reached; with a compose
+/// file it runs `down --remove-orphans` there first. A bad id is refused.
+#[test]
+fn the_rewind_down_script_works_without_the_app_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("rewind-down");
+    let log = base.join("calls.log");
+    let fakes = base.join("fakes.sh");
+    std::fs::write(
+        &fakes,
+        format!(
+            "docker-compose() {{ echo \"compose $(basename \"$PWD\") $*\" >> '{l}'; }}
+podman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then echo c1; fi; }}
+",
+            l = slash(&log)
+        ),
+    )
+    .unwrap();
+    let apps = base.join("apps");
+    std::fs::create_dir_all(&apps).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&fakes))];
+    let calls = || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        text.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let (gone_code, gone) = run(&bash, &base, crate::update::DOWN_SH, &["jellyfin"], &env, &[]);
+    let gone_calls = calls();
+    std::fs::create_dir_all(apps.join("jellyfin")).unwrap();
+    std::fs::write(apps.join("jellyfin").join("compose.yml"), "services: {}
+").unwrap();
+    let (here_code, here) = run(&bash, &base, crate::update::DOWN_SH, &["jellyfin"], &env, &[]);
+    let here_calls = calls();
+    let (bad_code, _) = run(&bash, &base, crate::update::DOWN_SH, &["../x"], &env, &[]);
+    let _ = std::fs::remove_dir_all(&base);
+    let sweep = [
+        "podman ps -aq --filter label=com.docker.compose.project=jellyfin",
+        "podman rm -f -t 60 c1",
+        "podman network ls -q --filter label=com.docker.compose.project=jellyfin",
+    ];
+    assert_eq!(gone_code, 0, "{gone}");
+    assert_eq!(gone_calls, sweep, "no compose file: by label only");
+    assert_eq!(here_code, 0, "{here}");
+    assert_eq!(here_calls[0], "compose jellyfin -f compose.yml -p jellyfin down --remove-orphans -t 60");
+    assert_eq!(here_calls[1..], sweep);
+    assert_eq!(bad_code, 2);
+}

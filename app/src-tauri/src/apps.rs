@@ -1797,6 +1797,34 @@ mod tests {
         (calls, guard)
     }
 
+    /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
+    /// storage.sh revert, between its delete and its rename): stopping the new containers never
+    /// needs the folder. The fake fails any script that cds into the app folder unconditionally.
+    #[test]
+    fn a_rewind_reaches_the_revert_without_the_app_folder() {
+        use crate::update::UpdateTarget as _;
+        let paths = crate::settings::tests::temp_paths("rewind-no-folder");
+        state_with(&[("jellyfin", "films")]).save(&paths);
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let seen = calls.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            let call = if script == crate::installer::STORAGE_SH { format!("storage {}", args.join(" ")) } else if script == crate::update::DOWN_SH { "down".into() } else { "other".into() };
+            seen.borrow_mut().push(call);
+            if script.contains("cd /var/lib/konak/apps/\"$1\"
+") {
+                return shell::Out { ok: false, code: Some(1), text: "cd: /var/lib/konak/apps/jellyfin: No such file or directory".into() };
+            }
+            ran_ok()
+        });
+        let target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()));
+        let old = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        let _ = target.rewind("jellyfin", "update-1", &old, "films", true);
+        drop(fake);
+        let calls: Vec<String> = calls.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(calls[..2], ["down".to_string(), "storage revert jellyfin update-1".to_string()], "{calls:?}");
+    }
+
     /// The snapshot wrappers call storage.sh with the id and name, and map exit 5 to the not-ready code.
     #[test]
     fn snapshot_wrappers_call_storage_and_map_exit_codes() {

@@ -672,6 +672,28 @@ echo pulled
 
 const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib/konak </dev/null | tail -n 1\n";
 
+/// Stops and removes app `$1`'s containers before its rewind, the way app-restore.sh's
+/// `remove_containers` does: `down --remove-orphans` from its compose file when there is one (so a
+/// service only the new revision has goes too), then whatever still carries the project label. It
+/// never needs the app folder: Konak may have ended inside storage.sh revert, between its delete
+/// and its rename, and only the revert that follows puts the folder back. KONAK_APPS_DIR only
+/// exists so the script can be tested outside the distro.
+pub(crate) const DOWN_SH: &str = r#"set -euo pipefail
+id="$1"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+dir="${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id"
+export DOCKER_HOST=unix:///run/podman/podman.sock
+unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
+label="label=com.docker.compose.project=$id"
+if [ -f "$dir/compose.yml" ]; then
+  # Up to a minute per container for a clean database shutdown; what it leaves, the label finds.
+  (cd "$dir" && docker-compose -f compose.yml -p "$id" down --remove-orphans -t 60 </dev/null) || echo "compose down of $id failed; removing its containers by label" >&2
+fi
+for c in $(podman ps -aq --filter "$label" </dev/null); do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
+for n in $(podman network ls -q --filter "$label" </dev/null); do podman network rm -f "$n" </dev/null >/dev/null; done
+echo down
+"#;
+
 const IMAGES_SH: &str = r#"set -euo pipefail
 for ref in "$@"; do
   [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || { echo "bad image reference: $ref" >&2; exit 2; }
@@ -718,7 +740,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
     }
     fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool) -> Result<Option<&'static str>, String> {
         // The new revision's containers go first: none may write into the state while it is swapped.
-        let down = crate::apps::compose(self.0, id, "down");
+        let down = shell::distro_script(&self.0.distro, DOWN_SH, &[id]);
         if !down.ok {
             return Err(format!("down of {id} failed: {}", shell::tail(&down.text, 6)));
         }
