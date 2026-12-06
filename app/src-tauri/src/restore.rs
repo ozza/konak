@@ -1,5 +1,5 @@
-//! The restore engine: brings apps, the local CA and the Photos/Media folders back from a backup
-//! file (`backup_format`) into this Konak, a fresh install or one that runs already.
+//! The restore engine: brings apps, the local CA and user files (apps' content folders, libraries)
+//! back from a backup file (`backup_format`) into this Konak, a fresh install or one that runs already.
 //!
 //! Order of a run (the progress steps):
 //! 1. `restore_check`: the file is opened (password, manifest) and the choice is checked against the
@@ -12,20 +12,25 @@
 //! 3. `restore_konak`: the CA rule (`ca_action`). `settings.json` and the backup password are never
 //!    restored.
 //! 4. A second pass over the file, in archive order:
-//!    - `restore_photos` / `restore_media` (only when asked): merged into the configured folders,
-//!      never deleting or overwriting a file (`merge_file`);
+//!    - `restore_content` (an app's content, only when asked) into this PC's content folders of that
+//!      app (its record here, else the defaults; never the backup's paths), and `restore_photos` /
+//!      `restore_media` (a library, only when asked) into its folder here: merged, never deleting or
+//!      overwriting a file (`merge_file`); with Replace for that folder the backed-up file takes its
+//!      path and the one here is kept beside it (`replace_file`); nothing is deleted either way;
 //!    - `restore_app`: each chosen app, one at a time and in the busy set (op `restore`): its
 //!      existing data (only with `replace`) is set aside in the distro, its folder is unpacked, its
 //!      volumes are imported, it is rendered for this PC's active web ports under its backed-up name
 //!      (or `-2`, `-3`, ... when that name is taken), started with the install's health checks
 //!      unless it was stopped, and added to `state.json`. Only then is the set-aside copy deleted;
 //!      a failure saves the containers' logs, puts the old data back and starts the old app again.
-//!      One app's failure never stops the others.
+//!      One app's failure never stops the others. An app whose state comes back without all of its
+//!      user files (its content or a writable library not in the backup or not chosen) runs its
+//!      `after_state_rewind` hook once it is up, before it is reachable; a failed hook is a note.
 //!
-//!    An app that mounts Photos or Media (Immich checks its folders at start) must find them
-//!    restored before it starts. When a chosen folder comes after such an app in the file (backups
-//!    write the apps' data first, so a folder never holds less than their databases reference),
-//!    the folders get a pass of their own first.
+//!    An app must find its chosen user files restored before it starts (some check their folders at
+//!    start). When they come after the app in the file (backups write the apps' data first, so a
+//!    folder never holds less than their databases reference), the folders get a pass of their own
+//!    first.
 //!
 //! Errors the panel explains are short codes (`restore_app_exists`, ...), with the technical text
 //! apart (`detail`); `Summary` lists the result.
@@ -47,6 +52,7 @@ use crate::shell;
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -68,9 +74,14 @@ pub(crate) const CHECK: &str = "restore_check";
 const VERIFY: &str = "restore_verify";
 const KONAK: &str = "restore_konak";
 const APP: &str = "restore_app";
-const PHOTOS: &str = "restore_photos";
-const MEDIA: &str = "restore_media";
+const CONTENT: &str = "restore_content";
+/// The step of each library (`catalog::LIBRARIES`).
+const LIBRARY_STEPS: [(&str, &str); 2] = [("media", "restore_media"), ("photos", "restore_photos")];
 const DONE: &str = "restore_done";
+
+fn library_step(library: &str) -> &'static str {
+    LIBRARY_STEPS.iter().find(|(l, _)| *l == library).map_or("restore_library", |(_, s)| s)
+}
 
 thread_local! {
     /// The redactor of this thread's restore (or recovery): the installed apps' secrets, loaded
@@ -91,7 +102,7 @@ fn log(paths: &Paths, msg: &str) {
 
 // ---- Request, progress, result ---------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Request {
     pub path: String,
     /// Empty: the stored backup password.
@@ -100,8 +111,14 @@ pub struct Request {
     /// The apps the user agreed to restore over what is here (an installed app, or data a removal
     /// kept), each named in the dialog's Replace box. Any other app with data here is refused.
     pub replace: Vec<String>,
-    pub photos: bool,
-    pub media: bool,
+    /// Libraries to restore (`catalog::LIBRARIES`).
+    pub libraries: Vec<String>,
+    /// Apps whose content folders to restore (with or without the app itself).
+    pub content: Vec<String>,
+    /// Of `libraries` and `content`: the folders where the backed-up files take their paths
+    /// (`replace_file`) instead of being merged; the user ticked Replace for each.
+    pub replace_libraries: Vec<String>,
+    pub replace_content: Vec<String>,
     /// Restore the backup's root CA too (an explicit choice; only on a Konak with no apps).
     pub ca: bool,
     /// The restore is an update's rollback or Undo (`update::DistroUpdateTarget`): the app an
@@ -115,8 +132,8 @@ pub struct Request {
 pub struct Progress {
     /// running | done | failed
     pub state: &'static str,
-    /// restore_check | restore_verify | restore_konak | restore_app | restore_photos |
-    /// restore_media | restore_done
+    /// restore_check | restore_verify | restore_konak | restore_app | restore_content (with
+    /// `app`) | restore_photos | restore_media | restore_done
     pub step: &'static str,
     pub app: Option<String>,
     pub done_bytes: Option<u64>,
@@ -132,15 +149,20 @@ pub struct Progress {
 pub struct Summary {
     pub restored: Vec<Restored>,
     pub failed: Vec<AppFailure>,
-    pub photos: Option<FolderResult>,
-    pub media: Option<FolderResult>,
+    /// Per restored library.
+    pub libraries: BTreeMap<String, FolderResult>,
+    /// Per app whose content was restored.
+    pub content: BTreeMap<String, FolderResult>,
     /// Codes: `restore_volume_ignored` (a volume the catalog's compose does not declare for that
     /// app), `restore_volume_missing` (a volume the catalog declares that the backup does not have:
     /// it starts empty), `restore_app_older` (a database image older than this Konak's can take
     /// over by itself; the app may not start), `restore_ca_restored`, `restore_ca_kept` (chosen, but
     /// this Konak has apps), `restore_ca_invalid` (not a root as Konak makes it), `restore_ca_failed`
     /// (also: this PC still trusts the current root), `restore_settings_kept`,
-    /// `restore_record_not_saved` (the app was restored, but its install record could not be written).
+    /// `restore_record_not_saved` (the app was restored, but its install record could not be written),
+    /// `restore_after_state_rewind_failed` (the app's state came back without its files and its
+    /// check of them failed; see the log), `restore_after_state_rewind_not_run` (the same for an
+    /// app restored stopped: it cannot run until the app starts).
     pub notes: Vec<&'static str>,
 }
 
@@ -185,6 +207,9 @@ pub struct FolderResult {
     /// Files already there with other content: kept, and the backed-up one written next to it as
     /// `name (restored).ext`.
     pub kept_both: u64,
+    /// With Replace: files already there with other content, now the backed-up one; the one that
+    /// was there is kept as `name (before restore).ext`.
+    pub replaced: u64,
     pub failed: u64,
     /// The first failure's reason.
     pub error: Option<String>,
@@ -281,6 +306,8 @@ pub trait Target {
     fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool) -> Result<(), String>;
     /// Starts the app's own containers again after a rollback (it was running before).
     fn start_old(&self, id: &str) -> Result<(), String>;
+    /// Runs the definition's `after_state_rewind` `hook` for the app (up and healthy); its output.
+    fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String>;
     /// The app's containers' recent logs, redacted.
     fn app_logs(&self, id: &str) -> Result<String, String>;
     fn name_free_on_lan(&self, name: &str) -> Result<bool, String>;
@@ -379,6 +406,9 @@ impl Target for DistroTarget<'_> {
     fn start_old(&self, id: &str) -> Result<(), String> {
         let out = apps::compose(self.0, id, "up -d --remove-orphans");
         out.ok.then_some(()).ok_or_else(|| format!("start of {id} failed: {}", shell::tail(&out.text, 4)))
+    }
+    fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
+        apps::run_hook(self.0, &def.id, hook)
     }
     fn app_logs(&self, id: &str) -> Result<String, String> {
         let out = apps::compose(self.0, id, &format!("logs --no-color --timestamps --tail {LOG_LINES}"));
@@ -577,8 +607,13 @@ pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
 
 /// `name (restored).ext`, `name (restored 2).ext`, ...
 pub fn restored_name(dest: &Path, n: u32) -> PathBuf {
+    tagged_name(dest, "restored", n)
+}
+
+/// `name (<tag>).ext`, `name (<tag> 2).ext`, ...
+fn tagged_name(dest: &Path, tag: &str, n: u32) -> PathBuf {
     let stem = dest.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let tag = if n == 1 { " (restored)".to_string() } else { format!(" (restored {n})") };
+    let tag = if n == 1 { format!(" ({tag})") } else { format!(" ({tag} {n})") };
     let name = match dest.extension() {
         Some(ext) => format!("{stem}{tag}.{}", ext.to_string_lossy()),
         None => format!("{stem}{tag}"),
@@ -639,6 +674,8 @@ pub enum Merged {
     Written,
     Identical,
     KeptBoth,
+    /// `replace_file`: the backed-up file took the path; the one there is kept beside it.
+    Replaced,
 }
 
 /// Temporary name next to `dest`; `.partial` at the end, so a backup running meanwhile skips it.
@@ -714,6 +751,48 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
     Err(format!("{}: too many restored copies", dest.display()))
 }
 
+/// `merge_file` for a folder the user chose to replace: the backed-up file takes `rel`. Nothing
+/// there: written; the same content: left alone; a file with other content: renamed to
+/// `name (before restore).ext` (the first free one) and the backed-up file written in its place.
+/// Never deletes or overwrites a file; a folder or link at `rel` is merged as `merge_file` does.
+pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
+    let dest = safe_target(root, rel)?;
+    let is_file = std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    if !is_file {
+        return merge_file(root, rel, data);
+    }
+    let temp = temp_for(&dest);
+    let io_err = |e: io::Error| format!("{}: {e}", dest.display());
+    let result = (|| {
+        if write_if_different(&dest, &temp, data).map_err(io_err)? {
+            return Ok(Merged::Identical);
+        }
+        for n in 1..=1000 {
+            match move_new(&dest, &tagged_name(&dest, "before restore", n)) {
+                Ok(()) => {
+                    return match move_new(&temp, &dest) {
+                        Ok(()) => Ok(Merged::Replaced),
+                        // Created meanwhile: the backed-up file goes next to it instead.
+                        Err(e) if exists_error(&e) => (1..=1000).find_map(|k| match move_new(&temp, &restored_name(&dest, k)) {
+                            Ok(()) => Some(Ok(Merged::KeptBoth)),
+                            Err(e) if exists_error(&e) => None,
+                            Err(e) => Some(Err(io_err(e))),
+                        }).unwrap_or_else(|| Err(format!("{}: too many restored copies", dest.display()))),
+                        Err(e) => Err(io_err(e)),
+                    };
+                }
+                Err(e) if exists_error(&e) => continue,
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        Err(format!("{}: too many earlier copies", dest.display()))
+    })();
+    if result.is_err() || matches!(result, Ok(Merged::Identical)) {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Compares `data` with the file at `dest` as it is read. Returns true when they are the same;
 /// otherwise `temp` holds all of `data` (the prefix that matched is copied from `dest`).
 fn write_if_different(dest: &Path, temp: &Path, data: &mut dyn Read) -> io::Result<bool> {
@@ -779,47 +858,46 @@ struct Verified {
     ca: Option<(String, String)>,
     /// Every entry's path and size, from `checksums.json`.
     sizes: Vec<(String, u64)>,
-    /// Where things come in the file: each app's first entry, and the first Photos and Media entry.
+    /// Where things come in the file: each app's first entry, and the first entry of each
+    /// library and of each app's content.
     order: Order,
 }
 
 #[derive(Default)]
 struct Order {
     apps: Vec<(String, usize)>,
-    photos: Option<usize>,
-    media: Option<usize>,
+    libraries: BTreeMap<String, usize>,
+    content: BTreeMap<String, usize>,
 }
 
 impl Order {
     fn note(&mut self, e: &Entry, index: usize) {
         match e {
             Entry::AppFolder { app, .. } | Entry::AppVolume { app, .. } if !self.apps.iter().any(|(a, _)| a == app) => self.apps.push((app.clone(), index)),
-            Entry::Photos(_) => {
-                self.photos.get_or_insert(index);
+            Entry::Library { library, .. } => {
+                self.libraries.entry(library.clone()).or_insert(index);
             }
-            Entry::Media(_) => {
-                self.media.get_or_insert(index);
+            Entry::Content { app, .. } => {
+                self.content.entry(app.clone()).or_insert(index);
             }
             _ => {}
         }
     }
 
-    /// Whether the file has a chosen folder after an entry of a chosen app that mounts it (a file
-    /// written before Photos and Media came first): then the folders need a pass of their own
-    /// before the apps start.
+    /// Whether the file has chosen user files after an entry of a chosen app that uses them (its
+    /// own content; a library its definition mounts), as backups write them: then the folders
+    /// need a pass of their own before the apps start.
     fn folders_late(&self, req: &Request) -> bool {
-        let late = |kind: &str, first: Option<usize>| {
-            first.is_some_and(|f| {
-                self.apps.iter().any(|(id, i)| *i < f && req.apps.contains(id) && catalog::get(id).is_some_and(|m| m.uses_library(kind)))
-            })
-        };
-        (req.photos && late("photos", self.photos)) || (req.media && late("media", self.media))
+        let app_before = |first: usize, uses: &dyn Fn(&str) -> bool| self.apps.iter().any(|(id, i)| *i < first && req.apps.contains(id) && uses(id));
+        let library = |l: &String| self.libraries.get(l).is_some_and(|&f| app_before(f, &|id| catalog::get(id).is_some_and(|m| m.uses_library(l))));
+        let content = |a: &String| self.content.get(a).is_some_and(|&f| app_before(f, &|id| id == a));
+        req.libraries.iter().any(library) || req.content.iter().any(content)
     }
 }
 
 fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
     let manifest = backup.manifest.clone();
-    let estimate = manifest.apps.iter().map(|a| a.size_bytes).sum::<u64>() + manifest.photos_bytes.unwrap_or(0) + manifest.media_bytes.unwrap_or(0);
+    let estimate = manifest.apps.iter().map(|a| a.size_bytes).sum::<u64>() + manifest.libraries.values().sum::<u64>() + manifest.content.values().sum::<u64>();
     ctx.total.set(estimate);
     let count = Cell::new(0u64);
     let (mut crt, mut key) = (None, None);
@@ -882,7 +960,7 @@ impl Ctx<'_> {
 }
 
 fn chosen_something(req: &Request) -> bool {
-    !req.apps.is_empty() || req.photos || req.media || req.ca
+    !req.apps.is_empty() || !req.libraries.is_empty() || !req.content.is_empty() || req.ca
 }
 
 /// The quick checks `restore_backup` answers at once.
@@ -928,7 +1006,7 @@ pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, 
             let (code, detail) = crate::redact::code_and_detail(&f.error, "backup_restore_failed");
             (Some(code), detail)
         }
-        Ok(()) if !summary.failed.is_empty() || [&summary.photos, &summary.media].iter().any(|f| f.as_ref().is_some_and(|f| f.failed > 0)) => (Some("restore_some_failed".to_string()), None),
+        Ok(()) if !summary.failed.is_empty() || summary.libraries.values().chain(summary.content.values()).any(|f| f.failed > 0) => (Some("restore_some_failed".to_string()), None),
         Ok(()) => (None, None),
     };
     log(paths, &format!("restore finished in {:.0} s: {}", t0.elapsed().as_secs_f64(), serde_json::to_string(&summary).unwrap_or_default()));
@@ -947,9 +1025,38 @@ pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, 
     }
 }
 
-/// The request as far as the backup can serve it: Photos, Media and the CA only when it has them.
+/// The request as far as the backup can serve it: user files and the CA only when it has them.
 fn narrowed(req: &Request, m: &Manifest) -> Request {
-    Request { photos: req.photos && m.photos_bytes.is_some(), media: req.media && m.media_bytes.is_some(), ca: req.ca && m.konak_files.iter().any(|f| f == "ca/root.crt"), ..req.clone() }
+    Request {
+        libraries: req.libraries.iter().filter(|l| m.libraries.contains_key(*l)).cloned().collect(),
+        content: req.content.iter().filter(|a| m.content.contains_key(*a)).cloned().collect(),
+        ca: req.ca && m.konak_files.iter().any(|f| f == "ca/root.crt"),
+        ..req.clone()
+    }
+}
+
+/// Where each chosen app's content goes on this PC: its content folders by storage variable, from
+/// the app's definition in the backup (as a restore of the app uses it) and this PC's record of it,
+/// else the defaults (`records::local_storage_paths`), never the backup's paths. An app whose
+/// definition cannot be used gets the reason instead.
+fn content_roots(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> BTreeMap<String, Result<BTreeMap<String, String>, String>> {
+    req.content
+        .iter()
+        .map(|id| {
+            let roots = m.apps.iter().find(|a| &a.id == id).ok_or_else(|| "restore_app_not_in_backup".to_string()).and_then(|am| restore_definition(am, own)).map(|(def, _)| records::local_storage_paths(paths, &def));
+            (id.clone(), roots)
+        })
+        .collect()
+}
+
+/// Whether app `def` comes back without some of its user files: a content folder, or a library it
+/// writes to, not in `req` (not chosen, or not in the backup). Then its `after_state_rewind` runs.
+fn files_left_behind(def: &AppDef, req: &Request) -> bool {
+    def.storage.values().any(|s| match s {
+        catalog::Storage::Content { .. } => !req.content.contains(&def.id),
+        catalog::Storage::Library { library, access: catalog::Access::Rw, .. } => !req.libraries.contains(library),
+        _ => false,
+    })
 }
 
 /// The chosen apps the restore would refuse, told from the manifest, the app's definition (the
@@ -1047,10 +1154,25 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         return Err(fail(CHECK, "restore_nothing_chosen"));
     }
 
+    let roots = content_roots(paths, &backup.manifest, req, own);
+
     ctx.step(VERIFY, None, 0);
     let v = verify(backup, ctx)?;
-    log(paths, &format!("restore: {} verified ({} apps in it; chosen {:?}, replace {:?}, photos {}, media {})", file.display(), v.manifest.apps.len(), req.apps, req.replace, req.photos, req.media));
-    check_space(paths, target, req, &v.sizes).map_err(|e| fail(CHECK, e))?;
+    log(
+        paths,
+        &format!(
+            "restore: {} verified ({} apps in it; chosen {:?}, replace {:?}, libraries {:?} (replace {:?}), content {:?} (replace {:?}))",
+            file.display(),
+            v.manifest.apps.len(),
+            req.apps,
+            req.replace,
+            req.libraries,
+            req.replace_libraries,
+            req.content,
+            req.replace_content
+        ),
+    );
+    check_space(paths, target, req, &roots, &v.sizes).map_err(|e| fail(CHECK, e))?;
 
     ctx.step(KONAK, None, 0);
     restore_ca(paths, ctx.host, target, &v, req.ca, state.apps.is_empty(), summary);
@@ -1058,11 +1180,11 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         summary.notes.push("restore_settings_kept");
     }
 
-    // The second read, in archive order; Photos and Media first in a pass of their own when an app
-    // that mounts them comes before them in the file.
+    // The second read, in archive order; user files first in a pass of their own when an app that
+    // uses them comes before them in the file.
     let passes = if v.order.folders_late(req) {
-        log(paths, "restore: Photos/Media come after the apps in this file; restoring them first in a pass of their own");
-        vec![Request { apps: vec![], ca: false, ..req.clone() }, Request { photos: false, media: false, ..req.clone() }]
+        log(paths, "restore: user files come after the apps in this file; restoring them first in a pass of their own");
+        vec![Request { apps: vec![], ca: false, ..req.clone() }, Request { libraries: vec![], content: vec![], ..req.clone() }]
     } else {
         vec![req.clone()]
     };
@@ -1075,7 +1197,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = fmt::open(file, &pw).map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary };
+        let mut walk = Walk { ctx, target, req: pass, whole: req, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary };
         walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
@@ -1098,20 +1220,36 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
 }
 
 /// What a restore writes, per destination: the distro (the chosen apps' folders and volumes) and
-/// the Photos and Media folders (when chosen). The sizes are the archive's, so a merge that finds
+/// the Windows folders of the chosen user files. The sizes are the archive's, so a merge that finds
 /// identical files needs less. `restore_no_space` when a destination lacks room for its part plus
 /// a margin; nothing has been changed then (`short_of_space`).
-fn check_space(paths: &Paths, target: &dyn Target, req: &Request, sizes: &[(String, u64)]) -> Result<(), String> {
-    let (mut apps, mut photos, mut media) = (0u64, 0u64, 0u64);
+fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeMap<String, Result<BTreeMap<String, String>, String>>, sizes: &[(String, u64)]) -> Result<(), String> {
+    let mut apps = 0u64;
+    let mut folders: Vec<(PathBuf, u64)> = vec![];
+    let mut add = |dir: PathBuf, size: u64| match folders.iter_mut().find(|(d, _)| *d == dir) {
+        Some(f) => f.1 += size,
+        None => folders.push((dir, size)),
+    };
     for (path, size) in sizes {
         match fmt::parse_entry(path) {
             Some(Entry::AppFolder { app, .. } | Entry::AppVolume { app, .. }) if req.apps.contains(&app) => apps += size,
-            Some(Entry::Photos(_)) if req.photos => photos += size,
-            Some(Entry::Media(_)) if req.media => media += size,
+            Some(Entry::Library { library, .. }) if req.libraries.contains(&library) => {
+                if let Some(dir) = paths.library(&library) {
+                    add(dir.clone(), *size);
+                }
+            }
+            Some(Entry::Content { app, var, .. }) => {
+                if let Some(Ok(roots)) = roots.get(&app) {
+                    if let Some(dir) = roots.get(&var) {
+                        add(PathBuf::from(dir), *size);
+                    }
+                }
+            }
             _ => {}
         }
     }
-    match short_of_space(paths, apps, &[(&paths.photos, photos), (&paths.media, media)], &|| target.distro_free(), &|d| target.windows_free(d))? {
+    let others: Vec<(&Path, u64)> = folders.iter().map(|(d, n)| (d.as_path(), *n)).collect();
+    match short_of_space(paths, apps, &others, &|| target.distro_free(), &|d| target.windows_free(d))? {
         None => Ok(()),
         Some(why) => {
             log(paths, &format!("restore: {why}"));
@@ -1237,6 +1375,8 @@ struct Turn {
     ignored_volumes: Vec<String>,
     /// `bring_up` was called: a failure from here on saves the containers' logs.
     up_tried: bool,
+    /// The app comes back without some of its user files: its `after_state_rewind` runs once it is up.
+    rewind: bool,
 }
 
 enum Current {
@@ -1249,7 +1389,12 @@ enum Current {
 struct Walk<'a> {
     ctx: &'a Ctx<'a>,
     target: &'a dyn Target,
+    /// This pass's part of the request.
     req: &'a Request,
+    /// The whole request: which user files come back in this run, whatever the pass.
+    whole: &'a Request,
+    /// This PC's content folders of each chosen app (`content_roots`).
+    roots: &'a BTreeMap<String, Result<BTreeMap<String, String>, String>>,
     manifest: &'a Manifest,
     count: &'a Cell<u64>,
     current: Current,
@@ -1286,40 +1431,66 @@ impl Walk<'_> {
                     }
                 }
             }
-            Entry::Photos(rel) | Entry::Media(rel) => {
+            Entry::Library { library, rel } => {
                 self.end_current();
-                let photos = matches!(e, Entry::Photos(_));
-                let (wanted, root, step) = if photos { (self.req.photos, &self.ctx.paths.photos, PHOTOS) } else { (self.req.media, &self.ctx.paths.media, MEDIA) };
-                if wanted {
-                    let result = merge_file(root, rel, &mut t);
+                if self.req.libraries.contains(library) {
+                    let root = self.ctx.paths.library(library).cloned().ok_or_else(|| format!("unknown library {library}"));
+                    let replace = self.req.replace_libraries.contains(library);
+                    let result = root.and_then(|root| if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) });
                     if let Some(read) = t.error.take() {
                         return Err(read);
                     }
-                    let slot = if photos { &mut self.summary.photos } else { &mut self.summary.media };
-                    let first = slot.is_none();
-                    let f = slot.get_or_insert_with(FolderResult::default);
-                    match result {
-                        Ok(Merged::Written) => f.written += 1,
-                        Ok(Merged::Identical) => f.identical += 1,
-                        Ok(Merged::KeptBoth) => f.kept_both += 1,
-                        Err(err) => {
-                            f.failed += 1;
-                            if f.error.is_none() {
-                                log(self.ctx.paths, &format!("restore {step}: {err}"));
-                                f.error = Some(err);
-                            }
-                        }
+                    self.count_file(library_step(library), None, library, result);
+                }
+            }
+            Entry::Content { app, var, rel } => {
+                self.end_current();
+                if self.req.content.contains(app) {
+                    let root = match self.roots.get(app) {
+                        Some(Ok(r)) => r.get(var).cloned().ok_or_else(|| format!("{var} is not a content folder of {app} here")),
+                        Some(Err(e)) => Err(e.clone()),
+                        None => Err("restore_app_not_in_backup".into()),
+                    };
+                    let replace = self.req.replace_content.contains(app);
+                    let result = root.and_then(|root| {
+                        let root = PathBuf::from(root);
+                        if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) }
+                    });
+                    if let Some(read) = t.error.take() {
+                        return Err(read);
                     }
-                    if first {
-                        self.ctx.step(step, None, self.count.get());
-                    } else {
-                        self.ctx.bytes(step, None, self.count.get());
-                    }
+                    self.count_file(CONTENT, Some(app), app, result);
                 }
             }
             _ => self.end_current(),
         }
         io::copy(&mut t, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// One user file's result in its folder's `FolderResult` (`summary.content` for an app's
+    /// content, keyed by `app`; else `summary.libraries`).
+    fn count_file(&mut self, step: &'static str, app: Option<&str>, key: &str, result: Result<Merged, String>) {
+        let slots = if app.is_some() { &mut self.summary.content } else { &mut self.summary.libraries };
+        let first = !slots.contains_key(key);
+        let f = slots.entry(key.to_string()).or_default();
+        match result {
+            Ok(Merged::Written) => f.written += 1,
+            Ok(Merged::Identical) => f.identical += 1,
+            Ok(Merged::KeptBoth) => f.kept_both += 1,
+            Ok(Merged::Replaced) => f.replaced += 1,
+            Err(err) => {
+                f.failed += 1;
+                if f.error.is_none() {
+                    log(self.ctx.paths, &format!("restore {step} {key}: {err}"));
+                    f.error = Some(err);
+                }
+            }
+        }
+        if first {
+            self.ctx.step(step, app, self.count.get());
+        } else {
+            self.ctx.bytes(step, app, self.count.get());
+        }
     }
 
     /// Starts app `id`'s turn: checks, name, and its old data set aside (with `replace`).
@@ -1403,7 +1574,8 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false }));
+        let rewind = files_left_behind(&def, self.whole);
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, rewind }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -1472,8 +1644,11 @@ impl Walk<'_> {
         let id = t.am.id.clone();
         let result = complete(self.ctx, self.target, &mut t);
         match result {
-            Ok(()) => {
+            Ok(note) => {
                 let paths = self.ctx.paths;
+                if let Some(note) = note.filter(|n| !self.summary.notes.contains(n)) {
+                    self.summary.notes.push(note);
+                }
                 // The record is written only once the turn can no longer be rolled back, so a crash
                 // never leaves the backup's record next to rolled-back data. The mark that says so
                 // carries the record, so a crash from here on still ends with it (`recover`). A save
@@ -1735,8 +1910,10 @@ fn image_versions(cm: &catalog::Manifest, am: &AppManifest) -> ImageVersions {
     out
 }
 
-/// The app's data is all in: render, start, check, and record it.
-fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<(), String> {
+/// The app's data is all in: render, start, check, run its `after_state_rewind` when its state came
+/// back without its files (before `state.json` lists it, so before it is reachable), and record
+/// it. A note for the summary when that hook failed or could not run.
+fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'static str>, String> {
     let id = t.am.id.clone();
     if let Some((s, sink)) = t.sink.take() {
         sink.finish().map_err(|e| format!("{} of {id}: {e}", stage_name(&s)))?;
@@ -1756,6 +1933,23 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<(), String> 
     // backup's definition names too (its record is not on disk yet).
     load_redactor(target, &t.def.secrets);
     target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped).map_err(|e| format!("{}: {e}", if apps::health_failed(&e) { "restore_app_unhealthy" } else { "restore_app_failed" }))?;
+    let note = match t.def.after_state_rewind.as_deref().filter(|_| t.rewind) {
+        None => None,
+        Some(_) if t.am.stopped => {
+            log(ctx.paths, &format!("restore {id}: after_state_rewind not run: the app was restored stopped"));
+            Some("restore_after_state_rewind_not_run")
+        }
+        Some(hook) => match target.after_state_rewind(&t.def, hook) {
+            Ok(out) => {
+                log(ctx.paths, &format!("restore {id}: after_state_rewind done: {}", shell::tail(&out, 3)));
+                None
+            }
+            Err(e) => {
+                log(ctx.paths, &format!("restore {id}: after_state_rewind failed: {e}"));
+                Some("restore_after_state_rewind_failed")
+            }
+        },
+    };
     let (name, claimed, stopped) = (t.name.clone(), t.am.claimed, t.am.stopped);
     apps::update_state(ctx.paths, |s| {
         s.rerender.retain(|r| *r != id);
@@ -1767,7 +1961,8 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<(), String> 
             }
             None => s.apps.push(InstalledApp { id: id.clone(), name, installed_unix: now(), claimed, stopped, last_update: None, skipped_revision: None }),
         }
-    })
+    })?;
+    Ok(note)
 }
 
 /// The app's backed-up name, or with `-2`, `-3`, ... when that one is taken by another installed
@@ -1829,6 +2024,8 @@ mod tests {
         commit_view: Option<(PathBuf, PathBuf)>,
         /// `bring_up` makes a directory here (a record save that then fails).
         block_record: Option<PathBuf>,
+        /// `after_state_rewind` fails.
+        fail_rewind: bool,
     }
 
     struct FakeSink {
@@ -1923,6 +2120,13 @@ mod tests {
         fn start_old(&self, id: &str) -> Result<(), String> {
             self.call(format!("start_old {id}"));
             Ok(())
+        }
+        fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
+            self.call(format!("rewind {} {hook}", def.id));
+            if self.fail_rewind {
+                return Err("occ: database locked".into());
+            }
+            Ok("scanned".into())
         }
         fn app_logs(&self, id: &str) -> Result<String, String> {
             self.call(format!("logs {id}"));
@@ -2044,8 +2248,8 @@ mod tests {
             own_proof: None,
             created_unix: 1,
             apps: apps.to_vec(),
-            photos_bytes: (!photos.is_empty()).then_some(photos.iter().map(|p| p.1.len() as u64).sum()),
-            media_bytes: None,
+            libraries: if photos.is_empty() { BTreeMap::new() } else { BTreeMap::from([("photos".to_string(), photos.iter().map(|p| p.1.len() as u64).sum())]) },
+            content: BTreeMap::new(),
             konak_files: ca.iter().flat_map(|_| ["ca/root.crt".to_string(), "ca/root.key".to_string()]).chain(["state.json".into(), "settings.json".into()]).collect(),
         };
         if let Some(p) = proven_by {
@@ -2090,8 +2294,65 @@ mod tests {
         (paths, file)
     }
 
+    /// `photos`: the Photos library is chosen too.
     fn request(file: &Path, apps: &[&str], replace: bool, photos: bool) -> Request {
-        Request { path: file.to_string_lossy().to_string(), password: "the backup password".into(), apps: apps.iter().map(|a| a.to_string()).collect(), replace: if replace { apps.iter().map(|a| a.to_string()).collect() } else { vec![] }, photos, media: false, ca: false, for_update: false }
+        Request {
+            path: file.to_string_lossy().to_string(),
+            password: "the backup password".into(),
+            apps: apps.iter().map(|a| a.to_string()).collect(),
+            replace: if replace { apps.iter().map(|a| a.to_string()).collect() } else { vec![] },
+            libraries: if photos { vec!["photos".into()] } else { vec![] },
+            ..Request::default()
+        }
+    }
+
+    /// A backup of `apps` made by this PC's Konak, with user files at their entry paths
+    /// (`content/<app>/<VAR>/<rel>`, `photos/<rel>`) after the apps, as a backup writes them.
+    fn write_backup_with_files(paths: &Paths, path: &Path, apps: &[AppManifest], files: &[(&str, &[u8])]) {
+        let mut m = Manifest {
+            format: fmt::FORMAT,
+            konak_version: "0.1.0".into(),
+            install_id: Some(crate::backup::install_id(paths)),
+            own_proof: None,
+            created_unix: 1,
+            apps: apps.to_vec(),
+            libraries: BTreeMap::new(),
+            content: BTreeMap::new(),
+            konak_files: vec!["state.json".into()],
+        };
+        for (entry, body) in files {
+            let n = body.len() as u64;
+            match fmt::parse_entry(entry) {
+                Some(Entry::Content { app, .. }) => *m.content.entry(app).or_default() += n,
+                Some(Entry::Library { library, .. }) => *m.libraries.entry(library).or_default() += n,
+                other => panic!("not a user file: {entry} {other:?}"),
+            }
+        }
+        m.own_proof = crate::backup::own_proof(paths, &m);
+        let file = io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut w = fmt::Writer::new(file, &pw("the backup password"), &m, TEST_LOG_N).unwrap();
+        for a in apps {
+            w.add_stream(&format!("apps/{}/folder", a.id), stream(&a.id, 3000).as_slice(), 1, &mut |_| {}).unwrap();
+        }
+        w.add_bytes("konak/state.json", b"{}", 0o600, 1).unwrap();
+        w.add_bytes("konak/settings.json", b"{}", 0o600, 1).unwrap();
+        for (entry, body) in files {
+            w.add_reader(entry, body.len() as u64, *body, 0o644, 1).unwrap();
+        }
+        let (mut f, _) = w.finish(1).unwrap();
+        f.flush().unwrap();
+    }
+
+    /// The catalog's vaultwarden definition with one content folder (`FILES`) and an
+    /// `after_state_rewind` hook, as a record of this PC's own backup (so it is trusted).
+    fn app_with_content(name: &str, stopped: bool) -> AppManifest {
+        let mut rec = foreign_record();
+        rec.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.definition.runs_as = Some((33, 33));
+        rec.definition.after_state_rewind = Some("occ files:scan --all".into());
+        let mut a = app("vaultwarden", name, stopped, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        a
     }
 
     fn restore(paths: &Paths, host: &FakeHost, target: &FakeTarget, req: &Request) -> Result<Summary, Failed> {
@@ -2605,7 +2866,7 @@ mod tests {
         let target = FakeTarget { probes: HashMap::from([("jellyfin".to_string(), Probe { folder: true, ..Default::default() })]), ..Default::default() };
         let refused = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo", "jellyfin", "immich"], false, false));
         // Media chosen, but the backup has none: nothing left to restore.
-        let nothing = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &Request { media: true, ..request(&file, &[], false, false) });
+        let nothing = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &Request { libraries: vec!["media".into()], ..request(&file, &[], false, false) });
         // Replace agreed for Vaultwarden only: Jellyfin's kept data is still refused.
         let host2 = FakeHost::default();
         let target2 = FakeTarget { probes: target.probes.clone(), ..Default::default() };
@@ -2858,10 +3119,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(marker, b"marker");
             assert!(summary.failed.is_empty(), "{:?}", summary.failed);
-            assert_eq!(summary.photos.as_ref().map(|p| p.written), Some(2));
+            assert_eq!(summary.libraries.get("photos").map(|p| p.written), Some(2));
             let ups: Vec<String> = target.calls.borrow().iter().filter(|c| c.starts_with("up ") || c.starts_with("seen ")).cloned().collect();
             assert_eq!(ups, ["up forgejo git-p claimed=true up=true", "seen .immich true", "up immich immich-p claimed=true up=true", "seen .immich true"], "photos_first {photos_first}");
-            assert!(steps.contains(&PHOTOS) && steps.contains(&APP) && *steps.last().unwrap() == DONE, "{steps:?}");
+            assert!(steps.contains(&library_step("photos")) && steps.contains(&APP) && *steps.last().unwrap() == DONE, "{steps:?}");
             results.push(last.total_bytes.unwrap());
         }
         // Apps first: read twice after the verify (the folders' pass, then the apps'); Photos first: once.
@@ -3094,7 +3355,7 @@ mod tests {
     #[test]
     fn a_missing_chunk_fails_the_app() {
         let (paths, file) = setup("chunk", &[]);
-        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, own_proof: None, created_unix: 1, apps: vec![app("forgejo", "git-c", false, &[])], photos_bytes: None, media_bytes: None, konak_files: vec![] };
+        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, own_proof: None, created_unix: 1, apps: vec![app("forgejo", "git-c", false, &[])], libraries: BTreeMap::new(), content: BTreeMap::new(), konak_files: vec![] };
         let f = io::BufWriter::new(std::fs::File::create(&file).unwrap());
         let mut w = fmt::Writer::new(f, &pw("the backup password"), &m, TEST_LOG_N).unwrap();
         w.add_bytes("apps/forgejo/folder/000000", b"first", 0o600, 1).unwrap();
@@ -3215,10 +3476,86 @@ mod tests {
         let a = std::fs::read(paths.photos.join("2026").join("a.jpg")).unwrap();
         let after = names_in(&paths.photos);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!((skipped.photos, before), (None, vec!["b.jpg".to_string()]));
-        assert_eq!(done.photos, Some(FolderResult { written: 1, identical: 0, kept_both: 1, failed: 0, error: None }));
+        assert_eq!((skipped.libraries.get("photos"), before), (None, vec!["b.jpg".to_string()]));
+        assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
+    }
+
+    /// An app's state restored without its content (not in the backup, or not chosen) runs the
+    /// app's `after_state_rewind` once it is up and before it is reachable; a failure is a note,
+    /// a stopped app cannot run it (a note too); restored with its content, nothing runs.
+    #[test]
+    fn restore_state_without_content_runs_after_state_rewind() {
+        let case = |tag: &str, files: &[(&str, &[u8])], content: bool, stopped: bool, fail_rewind: bool| {
+            let (paths, file) = setup(&format!("rewind-{tag}"), &[]);
+            write_backup_with_files(&paths, &file, &[app_with_content("vault-rw", stopped)], files);
+            let host = FakeHost::default();
+            let target = FakeTarget { fail_rewind, ..Default::default() };
+            let req = Request { content: if content { vec!["vaultwarden".into()] } else { vec![] }, ..request(&file, &["vaultwarden"], false, false) };
+            let summary = restore(&paths, &host, &target, &req).unwrap();
+            let in_state = State::load(&paths).apps.iter().any(|a| a.id == "vaultwarden");
+            let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!((summary.restored.len(), summary.failed.len(), in_state), (1, 0, true), "{tag}: {summary:?}");
+            let calls: Vec<String> = target.calls.borrow().iter().filter(|c| c.starts_with("up ") || c.starts_with("rewind ")).cloned().collect();
+            (calls, summary.notes, log)
+        };
+        let up = "up vaultwarden vault-rw claimed=true up=true".to_string();
+        let rewind = "rewind vaultwarden occ files:scan --all".to_string();
+        let doc: &[(&str, &[u8])] = &[("content/vaultwarden/FILES/doc.txt", b"doc")];
+        let (calls, notes, log) = case("none-in-backup", &[], false, false, false);
+        assert_eq!(calls, [up.clone(), rewind.clone()], "after the app is up");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(log.contains("after_state_rewind"), "the result is logged: {log}");
+        let (calls, notes, _) = case("not-chosen", doc, false, false, false);
+        assert_eq!((calls, notes), (vec![up.clone(), rewind.clone()], vec![]));
+        let (calls, notes, _) = case("with-content", doc, true, false, false);
+        assert_eq!((calls, notes), (vec![up.clone()], vec![]), "restored with its content: nothing to rescan");
+        let (calls, notes, _) = case("hook-fails", &[], false, false, true);
+        assert_eq!((calls, notes), (vec![up, rewind], vec!["restore_after_state_rewind_failed"]), "a note, not a failed restore");
+        let (calls, notes, _) = case("stopped", &[], false, true, false);
+        assert_eq!((calls, notes), (vec!["up vaultwarden vault-rw claimed=true up=false".to_string()], vec!["restore_after_state_rewind_not_run"]));
+    }
+
+    /// An app's content goes into this PC's content folder of that app (its record here, else the
+    /// default), never the backup's: merged by default; with Replace the backed-up file takes the
+    /// path and the one here is kept beside it. Nothing is deleted either way.
+    #[test]
+    fn content_is_merged_or_replaced_in_this_pcs_folder() {
+        let files: &[(&str, &[u8])] = &[("content/vaultwarden/FILES/a.txt", b"backup"), ("content/vaultwarden/FILES/b.txt", b"same"), ("content/vaultwarden/FILES/sub/c.txt", b"new")];
+        let run = |tag: &str, replace: bool| {
+            let (paths, file) = setup(&format!("content-{tag}"), &[]);
+            let here = paths.home.join("Here");
+            std::fs::create_dir_all(&here).unwrap();
+            std::fs::write(here.join("a.txt"), b"mine").unwrap();
+            std::fs::write(here.join("b.txt"), b"same").unwrap();
+            std::fs::write(here.join("only-here.txt"), b"x").unwrap();
+            let mut rec: InstallRecord = serde_json::from_value(app_with_content("vault-c", false).record.unwrap()).unwrap();
+            rec.storage_paths.insert("FILES".into(), here.to_string_lossy().into_owned());
+            crate::records::save(&paths, &rec).unwrap();
+            write_backup_with_files(&paths, &file, &[app_with_content("vault-c", false)], files);
+            let req = Request { content: vec!["vaultwarden".into()], replace_content: if replace { vec!["vaultwarden".into()] } else { vec![] }, ..request(&file, &[], false, false) };
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &req).unwrap();
+            let read = |n: &str| std::fs::read_to_string(here.join(n)).unwrap_or_default();
+            let got = (names_in(&here), read("a.txt"), read("a (restored).txt"), read("a (before restore).txt"), read("sub/c.txt"));
+            let default_made = paths.data.exists();
+            let steps: Vec<&str> = host.events.borrow().iter().map(|e| e.step).collect();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(!default_made, "{tag}: the default folder is not used when the record names one");
+            assert!(steps.contains(&"restore_content"), "{tag}: {steps:?}");
+            assert!(target.calls.borrow().is_empty(), "{tag}: no app touched: {:?}", target.calls.borrow());
+            (summary.content.get("vaultwarden").cloned(), got)
+        };
+        let (merged, (names, a, restored, before, c)) = run("merge", false);
+        assert_eq!(merged, Some(FolderResult { written: 1, identical: 1, kept_both: 1, replaced: 0, failed: 0, error: None }));
+        assert_eq!(names, ["a (restored).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
+        assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("mine", "backup", "", "new"));
+        let (replaced, (names, a, restored, before, c)) = run("replace", true);
+        assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None }));
+        assert_eq!(names, ["a (before restore).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
+        assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("backup", "", "mine", "new"));
     }
 
     #[test]
@@ -3293,7 +3630,7 @@ mod tests {
         assert_eq!((none.ca_fingerprint, none.ca_valid), (None, false));
         // The contract's field names, next to the manifest's.
         let json = serde_json::to_value(&good).unwrap();
-        assert!(json["ca_fingerprint"].is_string() && json["ca_valid"] == true && json["format"] == 1);
+        assert!(json["ca_fingerprint"].is_string() && json["ca_valid"] == true && json["format"] == fmt::FORMAT);
     }
 
     #[test]
@@ -3338,8 +3675,8 @@ mod tests {
             own_proof: None,
             created_unix: 42,
             apps: vec![with_record("vaultwarden"), app("forgejo", "git", false, &[])],
-            photos_bytes: None,
-            media_bytes: None,
+            libraries: BTreeMap::new(),
+            content: BTreeMap::new(),
             konak_files: vec![],
         };
         let proof = crate::backup::own_proof(&paths, &base);
@@ -3487,10 +3824,19 @@ mod tests {
     }
 
     #[test]
+    fn every_library_has_its_restore_step() {
+        for l in catalog::LIBRARIES {
+            assert_eq!(library_step(l), format!("restore_{l}"));
+        }
+    }
+
+    #[test]
     fn a_ca_only_restore_is_a_choice() {
-        let req = |ca| Request { path: String::new(), password: String::new(), apps: vec![], replace: vec![], photos: false, media: false, ca, for_update: false };
+        let req = |ca| Request { ca, ..Request::default() };
         assert!(!chosen_something(&req(false)));
         assert!(chosen_something(&req(true)));
+        assert!(chosen_something(&Request { content: vec!["nextcloud".into()], ..Request::default() }));
+        assert!(chosen_something(&Request { libraries: vec!["media".into()], ..Request::default() }));
     }
 
     #[test]

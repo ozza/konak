@@ -7,7 +7,7 @@
 
   const message = (e: string) => errorText(e).message ?? errorText(e).details;
   const note = (code: string) => (has(`panel.restore.note.${code}`) ? t(`panel.restore.note.${code}`) : code);
-  const folder = (r: FolderResult) => t("panel.restore.folder_result", { written: r.written, identical: r.identical, kept: r.kept_both, failed: r.failed });
+  const folder = (r: FolderResult) => t("panel.restore.folder_result", { written: r.written, identical: r.identical, kept: r.kept_both, replaced: r.replaced, failed: r.failed });
 </script>
 
 <div class="flex flex-col gap-2 text-sm">
@@ -36,7 +36,7 @@
       {/each}
     </ul>
   {/if}
-  {#if summary.photos}<p>{t("panel.restore.photos_done")}: {folder(summary.photos)}</p>{/if}
-  {#if summary.media}<p>{t("panel.restore.media_done")}: {folder(summary.media)}</p>{/if}
+  {#each Object.entries(summary.libraries) as [l, r] (l)}<p>{has(`panel.restore.${l}_done`) ? t(`panel.restore.${l}_done`) : l}: {folder(r)}</p>{/each}
+  {#each Object.entries(summary.content) as [a, r] (a)}<p>{t("panel.restore.content_done", { app: appName(a) })}: {folder(r)}</p>{/each}
   {#each summary.notes as n (n)}<p class="text-xs text-muted">{note(n)}</p>{/each}
 </div>

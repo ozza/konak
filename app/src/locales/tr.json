@@ -74,6 +74,7 @@
     "settings_time": "03:00 gibi bir saat girin.",
     "settings_weekday": "Haftanın bir gününü seçin.",
     "settings_keep": "1 ile 100 arasında yedek saklayın.",
+    "settings_unknown_library": "Seçilen klasörlerden biri Konak'ın bildiği bir klasör değil.",
     "settings_unknown_app": "Seçilen uygulamalardan biri kurulu değil.",
     "settings_location_relative": "Tam bir klasör yolu seçin.",
     "settings_location_missing": "Bu klasör yok.",
@@ -591,7 +592,12 @@
       "password_change_note": "Bu değişiklikten önce alınan yedekler yalnızca eski parolayla açılır. Konak onları kendiliğinden silmez.",
       "folder_used_by": "Kullanan: {apps}.",
       "folder_unused": "Şu an kurulu hiçbir uygulama kullanmıyor.",
-      "photos_left_out": "{apps} fotoğrafları yedeklerinizde yok. Yedeklemek için Fotoğraflar klasörünü işaretleyin."
+      "library_left_out": "{apps} uygulamasının {folder} içinde tuttuğu dosyalar yedeklerinizde yok. Yedeklemek için işaretleyin.",
+      "include_files": "Dosyalarınız",
+      "include_files_hint": "Uygulamaların ayarları ve veritabanları her zaman yedeklenir. Dosyalarınız yalnızca burada işaretlerseniz yedeklenir.",
+      "include_libraries": "Ortak klasörler",
+      "include_content": "Her uygulamanın dosyaları",
+      "include_content_hint": "Bir uygulamada tuttuğunuz, onun kendi klasöründeki dosyalar."
     },
     "backup": {
       "now": "Şimdi yedekle",
@@ -621,7 +627,10 @@
         "restore_app": "Uygulama geri yükleniyor",
         "restore_photos": "Fotoğraflar klasörü geri yükleniyor",
         "restore_media": "Medya klasörü geri yükleniyor",
-        "restore_done": "Tamamlandı"
+        "restore_done": "Tamamlandı",
+        "content": "Uygulamanın dosyaları kopyalanıyor",
+        "restore_content": "Uygulamanın dosyaları geri yükleniyor",
+        "restore_library": "Ortak klasör geri yükleniyor"
       },
       "cancel": "Yedeklemeyi iptal et",
       "cancelled": "Yedekleme iptal edildi. Dosya tutulmadı.",
@@ -654,7 +663,12 @@
       "renamed": "{from}.local adı burada zaten kullanılıyor, bu yüzden artık {to}.local.",
       "photos_done": "Fotoğraflar klasörü",
       "media_done": "Medya klasörü",
-      "folder_result": "{written} eklendi, {identical} zaten vardı, {kept} için iki kopya tutuldu, {failed} başarısız",
+      "folder_result": "{written} eklendi, {identical} zaten vardı, {kept} için iki kopya tutuldu, {replaced} değiştirildi, {failed} başarısız",
+      "content": "{app} dosyaları ({size})",
+      "content_done": "{app} dosyaları",
+      "content_not_chosen": "{apps} dosyaları geri yüklenmez; buradakiler olduğu gibi kalır. Uygulamanın ayarları geri gelince Konak dosyalarını kontrol etmesini sağlar.",
+      "replace_files": "Aynı adlı dosyaların yerine koy",
+      "replace_files_hint": "Yedekteki dosya onun yerini alır; buradaki dosya yanında \"ad (geri yüklemeden önce)\" olarak tutulur. Hiçbir şey silinmez.",
       "note": {
         "restore_ca_restored": "Yedekteki Konak sertifikası geri geldi; ona güvenen cihazlar çalışmaya devam eder.",
         "restore_ca_kept": "Bu Konak'ın zaten kendi sertifikası vardı, o korundu. Eski sertifikaya güvenen cihazların bu bilgisayarın sertifikasını kurması gerekir.",
@@ -665,7 +679,9 @@
         "restore_record_not_saved": "Uygulama geri yüklendi ama Konak kurulum kaydını kaydedemedi. Ayrıntılar günlükte.",
         "restore_volume_ignored": "Yedekte, uygulamanın bu sürümünün kullanmadığı veriler vardı; bunlar dışarıda bırakıldı.",
         "restore_app_older": "Bir uygulama, daha eski bir veritabanı sürümüyle alınmış bir yedekten geri yüklendi. Başlamazsa, yedeği alan Konak sürümüyle geri yükleyin.",
-        "restore_volume_missing": "Yedekte, uygulamanın bu sürümünün eklediği bir bölümün verisi yok; o bölüm buradaki verisini korur, yoksa boş başlar."
+        "restore_volume_missing": "Yedekte, uygulamanın bu sürümünün eklediği bir bölümün verisi yok; o bölüm buradaki verisini korur, yoksa boş başlar.",
+        "restore_after_state_rewind_failed": "Bir uygulamanın ayarları dosyaları olmadan geri geldi ve dosyalarını kontrolü tamamlanamadı. Uygulama çalışıyor; günlüğe bakın.",
+        "restore_after_state_rewind_not_run": "Bir uygulamanın ayarları dosyaları olmadan geri geldi. Durdurulmuş olarak geri yüklendiği için Konak dosyalarını kontrol ettiremedi; başlattıktan sonra uygulamada dosyalarını kontrol edin."
       },
       "log_saved": "Uygulamanın kaydı şuraya kaydedildi:",
       "password_needed": "Bu yedeğin alındığı parolayı girin.",

@@ -612,3 +612,24 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     assert_eq!(bad, 2, "a timeout that is not a number is refused");
     assert_eq!(no_probe, 0, "{no_probe_text}");
 }
+
+/// An empty app folder (the subvolume a failed removal left, or one `storage.sh app-create` just
+/// made) is no data: the restore needs no Replace for it. One that holds anything is data.
+#[test]
+fn an_empty_app_folder_is_no_data() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("probe-empty");
+    let env = fake_env(&base, "");
+    let app = base.join("root").join("apps").join("nextcloud");
+    std::fs::create_dir_all(&app).unwrap();
+    let (code, empty) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
+    std::fs::write(app.join(".env"), "A=1").unwrap();
+    let (_, full) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{empty}");
+    assert_eq!(parse_probe(&empty).map(|p| p.folder), Ok(false), "{empty}");
+    assert_eq!(parse_probe(&full).map(|p| p.folder), Ok(true), "{full}");
+}

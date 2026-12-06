@@ -961,8 +961,9 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
             file_name: name.to_string_lossy().to_string(),
             passphrase: copy_passphrase(self.0)?,
             apps: vec![id.to_string()],
-            photos: false,
-            media: false,
+            // The app's state only: its user files stay where they are through an update.
+            libraries: vec![],
+            content: vec![],
             log_n: crate::backup_format::SCRYPT_LOG_N,
         };
         crate::backup::write(self.0, &CopyHost, &crate::backup::DistroApps(self.0), &spec).map(|_| ()).map_err(|f| format!("copy failed at {}: {}", f.step, f.error))
@@ -980,10 +981,8 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
             password,
             apps: vec![id.to_string()],
             replace: vec![id.to_string()],
-            photos: false,
-            media: false,
-            ca: false,
             for_update: true,
+            ..crate::restore::Request::default()
         };
         copy_restored(id, crate::restore::run(self.0, &RollbackHost(&self.1), &crate::restore::DistroTarget(self.0), self.2, &req))
     }

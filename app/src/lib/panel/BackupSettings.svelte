@@ -2,7 +2,7 @@
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { t } from "$lib/i18n";
   import { invoke } from "@tauri-apps/api/core";
-  import { appName, folderUsers, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings } from "./api";
+  import { appName, contentApps, folderUsers, folderWriters, formatBytes, LIBRARIES, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings, type UserFileSizes } from "./api";
   import BackupPassword from "./BackupPassword.svelte";
   import BackupRun from "./BackupRun.svelte";
 
@@ -31,8 +31,17 @@
     return ids.length ? t("panel.settings.folder_used_by", { apps: ids.map(appName).join(", ") }) : t("panel.settings.folder_unused");
   };
   let chosenApps = $derived(b.include.apps.length > 0);
-  // Apps in the backup whose photos are not: media can be had again, photos usually cannot.
-  let withoutPhotos = $derived(b.include.photos ? [] : folderUsers("photos", apps.map((a) => a.id).filter((a) => !chosenApps || b.include.apps.includes(a)), catalog));
+  let inBackup = $derived(apps.map((a) => a.id).filter((a) => !chosenApps || b.include.apps.includes(a)));
+  // Per unticked library, the apps in the backup that write their own files there (those usually
+  // cannot be had again; a read-only library such as films can).
+  let leftOut = $derived(LIBRARIES.filter((l) => !b.include.libraries.includes(l)).map((l) => [l, folderWriters(l, inBackup, catalog)] as const).filter(([, w]) => w.length));
+  let withContent = $derived(contentApps(apps.map((a) => a.id), catalog));
+  // What each user-file choice would add now; measured once per visit (large folders take a moment).
+  let sizes = $state<UserFileSizes | null>(null);
+  $effect(() => {
+    invoke<UserFileSizes>("user_file_sizes").then((z) => (sizes = z), () => {});
+  });
+  const sizeOf = (bytes: number | null | undefined) => (bytes == null ? "" : ` · ${formatBytes(bytes)}`);
   let ready = $derived(!!b.location && b.password_set);
   const id = $props.id();
   const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0];
@@ -68,10 +77,13 @@
     if (includeError) input.checked = b.include.apps.includes(appId);
   }
 
-  async function setFolder(key: "photos" | "media", input: HTMLInputElement) {
+  // Libraries and apps' content: a list each, nothing in it by default.
+  async function toggleFiles(list: "libraries" | "content", key: string, input: HTMLInputElement) {
     const on = input.checked;
-    includeError = await update((x) => ({ include: { ...x.include, [key]: on } }));
-    if (includeError) input.checked = b.include[key];
+    includeError = await update((x) => ({
+      include: { ...x.include, [list]: on ? [...new Set([...x.include[list], key])] : x.include[list].filter((k) => k !== key) },
+    }));
+    if (includeError) input.checked = b.include[list].includes(key);
   }
 
   const setAllApps = async (all: boolean) =>
@@ -200,17 +212,31 @@
         {/each}
       </div>
     {/if}
-    <label class="mt-1 flex items-start gap-2.5 text-sm">
-      <input type="checkbox" checked={b.include.photos} onchange={(e) => setFolder("photos", e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 accent-accent" />
-      <span>{t("panel.settings.include_photos")}<span class="block text-xs text-muted">{t("panel.settings.include_photos_hint")} {users("photos")}</span></span>
-    </label>
-    {#if withoutPhotos.length}
-      <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.settings.photos_left_out", { apps: withoutPhotos.map(appName).join(", ") })}</p>
+  </fieldset>
+
+  <fieldset class="flex flex-col gap-2">
+    <legend class="mb-1 text-sm font-medium">{t("panel.settings.include_files")}</legend>
+    <p class="text-xs text-muted">{t("panel.settings.include_files_hint")}</p>
+    <p class="mt-1 text-[13px] font-medium">{t("panel.settings.include_libraries")}</p>
+    {#each LIBRARIES as l (l)}
+      <label class="flex items-start gap-2.5 text-sm">
+        <input type="checkbox" checked={b.include.libraries.includes(l)} onchange={(e) => toggleFiles("libraries", l, e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 accent-accent" />
+        <span>{t(`panel.settings.include_${l}`)}<span class="text-xs text-muted">{sizeOf(sizes?.libraries[l])}</span><span class="block text-xs text-muted">{t(`panel.settings.include_${l}_hint`)} {users(l as FolderKind)}</span></span>
+      </label>
+    {/each}
+    {#each leftOut as [l, writers] (l)}
+      <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.settings.library_left_out", { apps: writers.map(appName).join(", "), folder: t(`panel.settings.include_${l}`) })}</p>
+    {/each}
+    {#if withContent.length}
+      <p class="mt-1 text-[13px] font-medium">{t("panel.settings.include_content")}</p>
+      <p class="text-xs text-muted">{t("panel.settings.include_content_hint")}</p>
+      {#each withContent as a (a)}
+        <label class="flex items-center gap-2.5 text-sm">
+          <input type="checkbox" checked={b.include.content.includes(a)} onchange={(e) => toggleFiles("content", a, e.currentTarget as HTMLInputElement)} class="size-4 accent-accent" />
+          {appName(a)}<span class="text-xs text-muted">{sizeOf(sizes?.content[a])}</span>
+        </label>
+      {/each}
     {/if}
-    <label class="flex items-start gap-2.5 text-sm">
-      <input type="checkbox" checked={b.include.media} onchange={(e) => setFolder("media", e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 accent-accent" />
-      <span>{t("panel.settings.include_media")}<span class="block text-xs text-muted">{t("panel.settings.include_media_hint")} {users("media")}</span></span>
-    </label>
     {#if includeError}<p class="text-xs text-error" role="alert">{includeError}</p>{/if}
   </fieldset>
 

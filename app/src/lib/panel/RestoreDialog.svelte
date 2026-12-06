@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { has, locale, t } from "$lib/i18n";
-  import { appName, errorText, folderUsers, formatBytes, type AppInfo, type BackupManifest, type BackupProgress, type FolderKind, type Manifest } from "./api";
+  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, type AppInfo, type BackupManifest, type BackupProgress, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
 
@@ -17,8 +17,12 @@
   // The apps the Replace box named when it was ticked: the consent covers exactly those, so a box
   // that names other apps (another choice, or data a refusal found) is unticked again.
   let replaceFor = $state<string[] | null>(null);
-  let photos = $state(false);
-  let media = $state(false);
+  // User files to bring back (libraries by name, apps' content by app id), none by default; the
+  // "replace" lists name the chosen folders where the backed-up files take their paths.
+  let libraries = $state<string[]>([]);
+  let content = $state<string[]>([]);
+  let replaceLibraries = $state<string[]>([]);
+  let replaceContent = $state<string[]>([]);
   let ca = $state(false);
   let error = $state<string | null>(null);
   let busy = $state(false);
@@ -26,6 +30,8 @@
   let progress = $state<BackupProgress | null>(null);
   const id = $props.id();
   let catalog = $state<Manifest[]>([]);
+  // Chosen apps with content of their own that is not chosen: their files stay as they are here.
+  let withoutFiles = $derived(contentApps(chosen, catalog).filter((a) => !content.includes(a)));
   $effect(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c), () => {});
   });
@@ -54,7 +60,11 @@
     if (!open) return;
     file = manifest = progress = error = null;
     password = "";
-    photos = media = ca = starting = false;
+    ca = starting = false;
+    libraries = [];
+    content = [];
+    replaceLibraries = [];
+    replaceContent = [];
     replaceFor = null;
     leftData = [];
     const off = listen<BackupProgress>("restore-progress", ({ payload }) => {
@@ -65,7 +75,9 @@
       if (payload.state === "failed" && payload.summary?.restored.length) {
         const failedIds = payload.summary.failed.map((f) => f.id);
         chosen = chosen.filter((a) => failedIds.includes(a));
-        photos = media = ca = false;
+        ca = false;
+        libraries = [];
+        content = [];
       }
       const left = payload.summary?.failed.filter((f) => f.error === "restore_app_data_left").map((f) => f.id) ?? [];
       if (left.length) leftData = [...new Set([...leftData, ...left])];
@@ -100,13 +112,38 @@
     progress = null;
     starting = true;
     try {
-      await invoke("restore_backup", { path: file, password, apps: chosen, replace: replace ? clashes : [], photos, media, ca: ca && caAllowed });
+      await invoke("restore_backup", {
+        path: file,
+        password,
+        apps: chosen,
+        replace: replace ? clashes : [],
+        libraries,
+        content,
+        replaceLibraries: replaceLibraries.filter((l) => libraries.includes(l)),
+        replaceContent: replaceContent.filter((a) => content.includes(a)),
+        ca: ca && caAllowed,
+      });
     } catch (err) {
       starting = false;
       error = message(err);
     }
   }
 </script>
+
+<!-- One user-file choice: its box, and once ticked, whether the backed-up files take their paths. -->
+{#snippet files(label: string, key: string, list: string[], set: (v: string[]) => void, replaced: string[], setReplaced: (v: string[]) => void)}
+  <div class="flex flex-col gap-1">
+    <label class="flex items-center gap-2.5 text-sm">
+      <input type="checkbox" checked={list.includes(key)} onchange={(e) => set(e.currentTarget.checked ? [...list, key] : list.filter((k) => k !== key))} class="size-4 accent-accent" />{label}
+    </label>
+    {#if list.includes(key)}
+      <label class="ml-7 flex items-start gap-2.5 text-xs">
+        <input type="checkbox" checked={replaced.includes(key)} onchange={(e) => setReplaced(e.currentTarget.checked ? [...replaced, key] : replaced.filter((k) => k !== key))} class="mt-0.5 size-3.5 shrink-0 accent-accent" />
+        <span class="flex flex-col gap-0.5">{t("panel.restore.replace_files")}<span class="text-muted">{t("panel.restore.replace_files_hint")}</span></span>
+      </label>
+    {/if}
+  </div>
+{/snippet}
 
 <Dialog {open} title={t("panel.restore.title")} dismissable={!running} onclose={() => !running && onclose()}>
   {#if !manifest}
@@ -134,23 +171,26 @@
           {appName(a.id)} <span class="text-xs text-muted">{a.name}.local · {formatBytes(a.size_bytes)}</span>
         </label>
       {/each}
-      {#if manifest.photos_bytes !== null}
-        <label class="flex items-center gap-2.5 text-sm"><input type="checkbox" bind:checked={photos} class="size-4 accent-accent" />{t("panel.restore.photos", { size: formatBytes(manifest.photos_bytes) })}</label>
-      {/if}
-      {#if manifest.media_bytes !== null}
-        <label class="flex items-center gap-2.5 text-sm"><input type="checkbox" bind:checked={media} class="size-4 accent-accent" />{t("panel.restore.media", { size: formatBytes(manifest.media_bytes) })}</label>
-      {/if}
+      {#each LIBRARIES.filter((l) => manifest!.libraries[l] !== undefined) as l (l)}
+        {@render files(t(`panel.restore.${l}`, { size: formatBytes(manifest.libraries[l]) }), l, libraries, (v) => (libraries = v), replaceLibraries, (v) => (replaceLibraries = v))}
+      {/each}
+      {#each Object.keys(manifest.content) as a (a)}
+        {@render files(t("panel.restore.content", { app: appName(a), size: formatBytes(manifest.content[a]) }), a, content, (v) => (content = v), replaceContent, (v) => (replaceContent = v))}
+      {/each}
       {#each manifest.apps.filter((a) => a.older_than_installed && chosen.includes(a.id)) as a (a.id)}
         <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.restore.older_than_installed", { app: appName(a.id) })}</p>
       {/each}
-      {#if photos || media}<p class="text-xs text-muted">{t("panel.restore.folders_merge")}</p>{/if}
-      <!-- Apps that mount a shared folder keep files there their data refers to (Immich will not even start without its Photos). -->
-      {#each [["photos", photos, manifest.photos_bytes], ["media", media, manifest.media_bytes]] as [kind, picked, bytes] (kind)}
+      {#if libraries.length || content.length}<p class="text-xs text-muted">{t("panel.restore.folders_merge")}</p>{/if}
+      <!-- Apps that mount a shared folder keep files there their data refers to (some will not even start without them). -->
+      {#each LIBRARIES as kind (kind)}
         {@const needing = folderUsers(kind as FolderKind, chosen, catalog)}
-        {#if needing.length && bytes !== null && !picked}
+        {#if needing.length && manifest.libraries[kind] !== undefined && !libraries.includes(kind)}
           <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.needs_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
         {/if}
       {/each}
+      {#if withoutFiles.length}
+        <p class="text-xs text-muted" role="status">{t("panel.restore.content_not_chosen", { apps: withoutFiles.map(appName).join(", ") })}</p>
+      {/if}
       {#if caOffered}
         <label class="flex items-start gap-2.5 text-sm">
           <input type="checkbox" bind:checked={ca} disabled={!caAllowed} aria-describedby="{id}-ca-hint" class="mt-0.5 size-4 shrink-0 accent-accent" />
@@ -193,7 +233,7 @@
   {#snippet actions()}
     <button type="button" class="btn" disabled={running} onclick={onclose}>{progress && progress.state !== "running" ? t("panel.logs.close") : t("panel.rename.cancel")}</button>
     {#if manifest && (canStart || running)}
-      <button type="button" class={clashes.length ? "btn-danger" : "btn-primary"} disabled={running || chosen.length + Number(photos) + Number(media) === 0 || (clashes.length > 0 && !replace)} onclick={restore}>
+      <button type="button" class={clashes.length ? "btn-danger" : "btn-primary"} disabled={running || chosen.length + libraries.length + content.length === 0 || (clashes.length > 0 && !replace)} onclick={restore}>
         {t("panel.restore.start")}
       </button>
     {/if}

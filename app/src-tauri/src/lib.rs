@@ -1147,16 +1147,35 @@ impl restore::Host for RestoreHost {
     }
 }
 
+/// What each user-file choice of the backup settings would add to a backup now (sizes of the
+/// libraries and of each installed app's content folders).
+#[tauri::command]
+async fn user_file_sizes(app: AppHandle) -> Result<backup::UserFileSizes, String> {
+    blocking(app, backup::user_file_sizes).await
+}
+
 /// Starts a restore; progress arrives as `restore-progress` events, the last one with a summary.
-/// An empty `password` uses the stored one. `ca` (default false): also restore the backup's root
-/// CA, only on a Konak with no apps.
+/// An empty `password` uses the stored one. `libraries` and `content` (app ids): the user files to
+/// restore, merged unless named in `replace_libraries` / `replace_content`. `ca` (default false):
+/// also restore the backup's root CA, only on a Konak with no apps.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn restore_backup(app: AppHandle, path: String, password: String, apps: Vec<String>, replace: Vec<String>, photos: bool, media: bool, ca: Option<bool>) -> Result<(), String> {
+fn restore_backup(
+    app: AppHandle,
+    path: String,
+    password: String,
+    apps: Vec<String>,
+    replace: Vec<String>,
+    libraries: Vec<String>,
+    content: Vec<String>,
+    replace_libraries: Vec<String>,
+    replace_content: Vec<String>,
+    ca: Option<bool>,
+) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready()?;
     let paths = app.state::<Konak>().paths.clone();
-    let req = restore::Request { path, password, apps, replace, photos, media, ca: ca.unwrap_or(false), for_update: false };
+    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), for_update: false };
     restore::precheck(&paths, &req)?;
     let guard = backup::Guard::acquire("restore")?;
     log(&paths, &format!("restore of {} starting", req.path));
@@ -1512,6 +1531,7 @@ pub fn run() {
             last_scheduled_backup,
             list_backups,
             inspect_backup,
+            user_file_sizes,
             restore_backup,
             pending_updates,
             update_app,

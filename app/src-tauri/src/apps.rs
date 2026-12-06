@@ -519,6 +519,31 @@ pub(crate) fn render_restored(paths: &Paths, m: &Manifest, name: &str, claimed: 
     run_install(paths, m, name, claimed, m.post_rename.as_deref(), render_ports(paths)?, up)
 }
 
+/// Runs a definition hook (`after_state_rewind`) for an app that is up, the way app-install.sh runs
+/// `post_rename`: bash in the app folder with its `.env` exported, docker-compose on Podman's socket.
+/// KONAK_APPS_DIR only exists so the script can be tested outside the distro.
+pub(crate) const HOOK_SH: &str = r#"set -euo pipefail
+id="$1" hook=$(printf '%s' "$2" | base64 -d)
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+cd "${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id"
+export DOCKER_HOST=unix:///run/podman/podman.sock
+unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
+# .env is exported line by line instead of sourced, so values are never run as shell code.
+while IFS= read -r line; do if [ -n "$line" ]; then export "$line"; fi; done < .env
+bash -euo pipefail -c "$hook" </dev/null 2>&1
+"#;
+
+/// Runs `hook` for app `id` (`HOOK_SH`); its output, redacted, or why it failed.
+pub(crate) fn run_hook(paths: &Paths, id: &str, hook: &str) -> Result<String, String> {
+    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook)]);
+    let text = redacted(paths, &tail(&out.text, 6));
+    if out.ok {
+        Ok(text)
+    } else {
+        Err(format!("the hook of {id} failed: {text}"))
+    }
+}
+
 /// How long the published port may take to answer from Windows once the app itself answered.
 const PORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 

@@ -21,11 +21,25 @@ export type AppInfo = {
   folders: string[];
 };
 /** A catalog storage entry (`catalog::Storage`); only library entries matter to the panel. */
-export type Storage = { role: "state" | "cache" | "content" | "library"; library?: string };
+export type Storage = { role: "state" | "cache" | "content" | "library"; library?: string; access?: "ro" | "rw" };
 export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; storage?: Record<string, Storage> };
 
 /** Konak's shared Windows folders (`catalog::LIBRARIES`); apps mount them as library storage, none owns them. */
 export type FolderKind = "photos" | "media";
+export const LIBRARIES: FolderKind[] = ["photos", "media"];
+
+/** The apps among `ids` whose catalog entry writes to the `kind` folder (their files there cannot be had again). */
+export function folderWriters(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
+  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "library" && s.library === kind && s.access === "rw")).map((m) => m.id);
+}
+
+/** The apps among `ids` with a content folder of their own. */
+export function contentApps(ids: string[], catalog: Manifest[]): string[] {
+  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "content")).map((m) => m.id);
+}
+
+/** `user_file_sizes`: bytes each user-file choice adds to a backup now; null when the folder does not exist. */
+export type UserFileSizes = { libraries: Record<string, number | null>; content: Record<string, number | null> };
 
 /** The apps among `ids` whose catalog entry mounts the `kind` folder, in catalog order. */
 export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
@@ -62,8 +76,8 @@ export type Settings = {
     location: string | null;
     schedule: Schedule;
     keep: number;
-    /** `apps` empty = every installed app. */
-    include: { apps: string[]; photos: boolean; media: boolean };
+    /** `apps` empty = every installed app. User files (libraries, apps' content) only when listed; none by default. */
+    include: { apps: string[]; libraries: string[]; content: string[] };
     /** Read-only: whether a backup password is stored. */
     password_set: boolean;
   };
@@ -95,15 +109,16 @@ export type BackupManifest = {
   created_unix: number;
   /** `older_than_installed`: the app's revision in the backup is older than the one installed here (absent: false). */
   apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number; older_than_installed?: boolean }[];
-  photos_bytes: number | null;
-  media_bytes: number | null;
+  /** The user files in the backup and their sizes: libraries by name, content by app id. */
+  libraries: Record<string, number>;
+  content: Record<string, number>;
   /** Konak files in the backup, e.g. "ca/root.crt". */
   konak_files: string[];
   /** SHA-256 of the backup root certificate, when it has one; `ca_valid`: it passes the restore check. */
   ca_fingerprint: string | null;
   ca_valid: boolean;
 };
-export type FolderResult = { written: number; identical: number; kept_both: number; failed: number; error: string | null };
+export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null };
 export type BackupProgress = {
   state: "running" | "done" | "failed" | "cancelled";
   step: string;
@@ -121,8 +136,8 @@ export type BackupProgress = {
     restored: { id: string; name: string; renamed_from: string | null }[];
     /** `log`: a saved, redacted container log of the failed app. */
     failed: { id: string; error: string; detail: string | null; log: string | null }[];
-    photos: FolderResult | null;
-    media: FolderResult | null;
+    libraries: Record<string, FolderResult>;
+    content: Record<string, FolderResult>;
     notes: string[];
   };
 };

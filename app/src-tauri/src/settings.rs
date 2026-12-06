@@ -47,13 +47,43 @@ pub struct Schedule {
     pub weekday: u8,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
+/// What a backup holds. An app's state (settings, databases) is always in with the app; its cache
+/// never is. User files are in only when ticked: none is by default (owner's decision, 2026-12-05).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(from = "IncludeFile")]
 pub struct Include {
     /// App ids to back up; empty means every installed app.
     pub apps: Vec<String>,
-    pub photos: bool,
-    pub media: bool,
+    /// Libraries (`catalog::LIBRARIES`) whose folder is backed up, once each.
+    pub libraries: Vec<String>,
+    /// App ids whose content folders are backed up (with the app, when the app is backed up).
+    pub content: Vec<String>,
+}
+
+/// `Include` as read from a file: earlier builds stored the Photos and Media choices as `photos`
+/// and `media`; a ticked one is the same choice as that library ticked now.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct IncludeFile {
+    apps: Vec<String>,
+    libraries: Vec<String>,
+    content: Vec<String>,
+    photos: bool,
+    media: bool,
+}
+
+impl From<IncludeFile> for Include {
+    fn from(f: IncludeFile) -> Self {
+        let mut libraries = f.libraries;
+        for (library, on) in [("photos", f.photos), ("media", f.media)] {
+            if on {
+                libraries.push(library.to_string());
+            }
+        }
+        libraries.sort();
+        libraries.dedup();
+        Include { apps: f.apps, libraries, content: f.content }
+    }
 }
 
 impl Default for Settings {
@@ -71,14 +101,6 @@ impl Default for BackupSettings {
 impl Default for Schedule {
     fn default() -> Self {
         Schedule { kind: "daily".into(), time: "03:00".into(), weekday: 0 }
-    }
-}
-
-impl Default for Include {
-    /// Both shared folders are out until the user picks them: no app owns them, and which apps use them
-    /// (the catalog's library storage) is shown next to each choice.
-    fn default() -> Self {
-        Include { apps: vec![], photos: false, media: false }
     }
 }
 
@@ -210,8 +232,11 @@ fn validate_fields(paths: &Paths, s: &Settings) -> Result<(), String> {
     }
     // An app the catalog no longer has is still backed up while it is installed (its record serves it).
     let installed = |id: &str| crate::installer::State::try_load(paths).is_ok_and(|st| st.apps.iter().any(|a| a.id == id)) && crate::apps::serve(paths, id).is_some();
-    if b.include.apps.iter().any(|id| crate::catalog::get(id).is_none() && !installed(id)) {
+    if b.include.apps.iter().chain(&b.include.content).any(|id| crate::catalog::get(id).is_none() && !installed(id)) {
         return Err("settings_unknown_app".into());
+    }
+    if b.include.libraries.iter().any(|l| !crate::catalog::LIBRARIES.contains(&l.as_str())) {
+        return Err("settings_unknown_library".into());
     }
     Ok(())
 }
@@ -227,8 +252,10 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 pub fn save(paths: &Paths, new: &Settings) -> Result<Settings, String> {
     let mut new = new.clone();
     new.backup.location = new.backup.location.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
-    new.backup.include.apps.sort();
-    new.backup.include.apps.dedup();
+    for list in [&mut new.backup.include.apps, &mut new.backup.include.libraries, &mut new.backup.include.content] {
+        list.sort();
+        list.dedup();
+    }
     validate_fields(paths, &new)?;
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let old = load(paths);
@@ -470,7 +497,7 @@ pub(crate) mod tests {
         let b = &s.backup;
         assert_eq!((b.location.as_deref(), b.keep, b.password_set), (None, 7, false));
         assert_eq!(b.schedule, Schedule { kind: "daily".into(), time: "03:00".into(), weekday: 0 });
-        assert_eq!(b.include, Include { apps: vec![], photos: false, media: false });
+        assert_eq!(b.include, Include { apps: vec![], libraries: vec![], content: vec![] });
         // Fields missing from an older file take their defaults.
         let partial: Settings = serde_json::from_str(r#"{"language":"tr","backup":{"keep":3}}"#).unwrap();
         assert_eq!((partial.language.as_str(), partial.autostart, partial.backup.keep), ("tr", true, 3));
@@ -478,6 +505,29 @@ pub(crate) mod tests {
         // password_set from the panel is ignored.
         let sent: Settings = serde_json::from_str(r#"{"backup":{"password_set":true}}"#).unwrap();
         assert!(!sent.backup.password_set);
+    }
+
+    /// No user files (libraries, an app's content) are in backups until the user ticks them.
+    #[test]
+    fn content_and_libraries_unticked_by_default() {
+        let paths = temp_paths("unticked");
+        let fresh = load(&paths);
+        let partial: Settings = serde_json::from_str(r#"{"backup":{"include":{"apps":["jellyfin"]}}}"#).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for s in [Settings::default(), fresh, partial] {
+            assert!(s.backup.include.libraries.is_empty() && s.backup.include.content.is_empty(), "{:?}", s.backup.include);
+        }
+    }
+
+    /// A settings file of an earlier build with Photos or Media ticked keeps that choice, as libraries.
+    #[test]
+    fn photos_and_media_choices_of_an_older_file_become_libraries() {
+        let old: Settings = serde_json::from_str(r#"{"backup":{"include":{"apps":[],"photos":true,"media":false}}}"#).unwrap();
+        assert_eq!(old.backup.include, Include { apps: vec![], libraries: vec!["photos".into()], content: vec![] });
+        let both: Include = serde_json::from_str(r#"{"photos":true,"media":true,"libraries":["photos"]}"#).unwrap();
+        assert_eq!(both.libraries, ["media", "photos"]);
+        let written = serde_json::to_value(&old.backup.include).unwrap();
+        assert_eq!(written, serde_json::json!({"apps": [], "libraries": ["photos"], "content": []}), "the old fields are not written again");
     }
 
     #[test]
@@ -525,6 +575,9 @@ pub(crate) mod tests {
             (with(&|s| s.backup.keep = 101), Some("settings_keep")),
             (with(&|s| s.backup.keep = 100), None),
             (with(&|s| s.backup.include.apps = vec!["jellyfin".into(), "nosuch".into()]), Some("settings_unknown_app")),
+            (with(&|s| s.backup.include.content = vec!["nosuch".into()]), Some("settings_unknown_app")),
+            (with(&|s| s.backup.include.libraries = vec!["photos".into(), "music".into()]), Some("settings_unknown_library")),
+            (with(&|s| s.backup.include.libraries = vec!["photos".into(), "media".into()]), None),
             (with(&|s| s.backup.location = Some("backups".into())), Some("settings_location_relative")),
             (with(&|s| s.backup.location = Some(r"\\?\C:\x".into())), Some("settings_location_relative")),
             (with(&|s| s.backup.location = Some(r"\\wsl.localhost\konak\var\lib\konak\apps\jellyfin\config".into())), Some("settings_location_wsl")),
@@ -554,11 +607,14 @@ pub(crate) mod tests {
         let paths = temp_paths("save");
         let mut s = Settings { language: "en".into(), autostart: true, ..Settings::default() };
         s.backup.include.apps = vec!["nextcloud".into(), "jellyfin".into(), "nextcloud".into()];
+        s.backup.include.libraries = vec!["photos".into(), "media".into(), "photos".into()];
+        s.backup.include.content = vec!["nextcloud".into(), "nextcloud".into()];
         s.backup.password_set = true;
         let saved = save(&paths, &s).unwrap();
         let text = std::fs::read_to_string(file(&paths)).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(saved.backup.include.apps, ["jellyfin", "nextcloud"]);
+        assert_eq!((saved.backup.include.libraries.as_slice(), saved.backup.include.content.as_slice()), (&["media".to_string(), "photos".to_string()][..], &["nextcloud".to_string()][..]));
         assert!(!saved.backup.password_set, "no password stored");
         assert_eq!(saved.language, "en");
         assert!(text.contains("\"password_set\": false"));

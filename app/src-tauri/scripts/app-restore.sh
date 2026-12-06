@@ -1,5 +1,7 @@
 # Restore helpers for one app (see restore.rs). Args: command id [more]
-#   probe id [podman volume names]   what exists: the folder, set-aside copies, the app's volumes
+#   probe id [podman volume names]   what exists: the folder (an empty one is no data: the
+#                                    subvolume storage.sh app-create makes, or one a failed removal
+#                                    left), set-aside copies, the app's volumes
 #   aside id [kept podman names]     removes the containers, records the app's volumes in
 #                                    <id>.before-restore-volumes/.volumes, then moves the folder to
 #                                    <id>.before-restore and every volume's content, but the kept
@@ -90,7 +92,9 @@ remove_containers() {
 case "$cmd" in
   probe)
     shift 2
-    echo "folder $([ -e "$dir" ] && echo 1 || echo 0)"
+    held=0
+    if [ -L "$dir" ] || { [ -e "$dir" ] && ! { [ -d "$dir" ] && [ -z "$(ls -A -- "$dir")" ]; }; }; then held=1; fi
+    echo "folder $held"
     echo "aside $([ -e "$aside" ] || [ -e "$vaside" ] && echo 1 || echo 0)"
     echo "volumes $(project_volumes | grep -c . || true)"
     for v in "$@"; do

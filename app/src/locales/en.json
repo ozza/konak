@@ -74,6 +74,7 @@
     "settings_time": "Enter a time such as 03:00.",
     "settings_weekday": "Choose a day of the week.",
     "settings_keep": "Keep between 1 and 100 backups.",
+    "settings_unknown_library": "One of the chosen folders is not a folder Konak knows.",
     "settings_unknown_app": "One of the chosen apps is not installed.",
     "settings_location_relative": "Choose a full folder path.",
     "settings_location_missing": "That folder does not exist.",
@@ -591,7 +592,12 @@
       "password_change_note": "Backups made before this change still open only with the old password. Konak does not delete them automatically.",
       "folder_used_by": "Used by {apps}.",
       "folder_unused": "No installed app uses it now.",
-      "photos_left_out": "The photos of {apps} are not in your backups. Tick Photos folder to back them up."
+      "library_left_out": "Files {apps} keep in the {folder} are not in your backups. Tick it to back them up.",
+      "include_files": "Your files",
+      "include_files_hint": "Apps' settings and databases are always backed up. Your files are backed up only if you tick them here.",
+      "include_libraries": "Shared folders",
+      "include_content": "Files of each app",
+      "include_content_hint": "The files you keep in an app, in its own folder."
     },
     "backup": {
       "now": "Back up now",
@@ -621,7 +627,10 @@
         "restore_app": "Restoring app",
         "restore_photos": "Restoring the Photos folder",
         "restore_media": "Restoring the Media folder",
-        "restore_done": "Done"
+        "restore_done": "Done",
+        "content": "Copying the app's files",
+        "restore_content": "Restoring the app's files",
+        "restore_library": "Restoring a shared folder"
       },
       "cancel": "Cancel backup",
       "cancelled": "Backup cancelled. No file was kept.",
@@ -654,7 +663,12 @@
       "renamed": "Its name {from}.local is already used here, so it is now {to}.local.",
       "photos_done": "Photos folder",
       "media_done": "Media folder",
-      "folder_result": "{written} added, {identical} already there, {kept} kept both copies, {failed} failed",
+      "folder_result": "{written} added, {identical} already there, {kept} kept both copies, {replaced} replaced, {failed} failed",
+      "content": "Files of {app} ({size})",
+      "content_done": "Files of {app}",
+      "content_not_chosen": "The files of {apps} are not restored; the ones here stay as they are. Once the app's settings are back, Konak lets it check its files.",
+      "replace_files": "Replace files that have the same name",
+      "replace_files_hint": "The backed-up file takes its place; the one here is kept next to it as \"name (before restore)\". Nothing is deleted.",
       "note": {
         "restore_ca_restored": "Konak's certificate from the backup is back, so devices that trusted it keep working.",
         "restore_ca_kept": "This Konak already has its own certificate, so it was kept. Devices that trusted the old one need this PC's certificate.",
@@ -665,7 +679,9 @@
         "restore_record_not_saved": "The app was restored, but Konak could not save its install record. See the log.",
         "restore_volume_ignored": "The backup had app data this version of the app does not use; it was left out.",
         "restore_app_older": "An app was restored from a backup made with an older database version. If it does not start, restore it with the Konak version that made the backup.",
-        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty."
+        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty.",
+        "restore_after_state_rewind_failed": "An app's settings came back without its files, and its check of the files did not finish. The app runs; see the log.",
+        "restore_after_state_rewind_not_run": "An app's settings came back without its files. It was restored stopped, so Konak could not have it check its files; once you start it, run a check of its files in the app."
       },
       "log_saved": "The app's log was saved to:",
       "password_needed": "Enter the password this backup was made with.",
