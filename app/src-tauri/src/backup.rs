@@ -270,11 +270,7 @@ impl Apps for DistroApps<'_> {
         parse_sizes(&out.text, ids)
     }
     fn not_files(&self, id: &str) -> Result<Vec<String>, String> {
-        let out = shell::distro_script(&self.0.distro, NOT_FILES_SH, &[id]);
-        if !out.ok {
-            return Err(format!("listing the folder of {id} failed: {}", shell::tail(&out.text, 4)));
-        }
-        Ok(split_not_files(&out.text))
+        not_files_in(&self.0.distro, NOT_FILES_SH, id)
     }
     fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
         shell::distro_read(&self.0.distro, FOLDER_SH, &[id], |out| read(out))
@@ -1142,9 +1138,22 @@ find "$id" -xdev ! \( -type f -o -type d \) -printf '%P\0' </dev/null
 /// The end of the note for an entry of an app's state that is neither a file nor a folder.
 pub(crate) const NOT_FILE_NOTE: &str = " (not a file or folder: left out)";
 
+/// Runs `script` (`NOT_FILES_SH`, or a test's variant of it) for app `id` and reads its raw
+/// stdout: `distro_script` would drop the NUL separators (`shell::decode`) and mix stderr (a wsl.exe
+/// notice) in with the entries.
+pub(crate) fn not_files_in(distro: &str, script: &str, id: &str) -> Result<Vec<String>, String> {
+    let bytes = shell::distro_read(distro, script, &[id], |out| {
+        let mut v = vec![];
+        out.read_to_end(&mut v).map_err(|e| e.to_string())?;
+        Ok(v)
+    })
+    .map_err(|e| format!("listing the folder of {id} failed: {e}"))?;
+    Ok(split_not_files(&bytes))
+}
+
 /// `NOT_FILES_SH`'s output: one entry per NUL-ended path, a newline inside a name kept.
-fn split_not_files(text: &str) -> Vec<String> {
-    text.split('\0').filter(|e| !e.is_empty()).map(str::to_string).collect()
+fn split_not_files(bytes: &[u8]) -> Vec<String> {
+    bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect()
 }
 
 /// At most this many left-out entries of one app are named in a backup's notes.
@@ -2292,6 +2301,18 @@ pub(crate) mod tests {
         assert_eq!((history[0].status.as_str(), history[0].skipped), ("ok", 0));
     }
 
+    /// The distro's list of entries that are not files or folders is read raw: its NUL separators
+    /// survive (`distro_script` drops every NUL) and nothing on stderr becomes an entry.
+    #[test]
+    fn not_files_are_read_with_their_separators() {
+        let paths = crate::settings::tests::temp_paths("not-files-raw");
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "vw-data/fifo\0vw-data/link\0".into() });
+        let listed = DistroApps(&paths).not_files("vaultwarden");
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(listed, Ok(vec!["vw-data/fifo".to_string(), "vw-data/link".to_string()]));
+    }
+
     /// An entry of an app's state that is neither a file nor a folder (a link, a socket) is left
     /// out of the stream with a note naming it, and the run is partial: the app itself is backed up,
     /// and its backup stays restorable (a restore takes files and folders only).
@@ -2335,7 +2356,7 @@ pub(crate) mod tests {
         }
         let (code, out) = run(&bash, &base, FOLDER_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
         let (listed, names) = run(&bash, &base, NOT_FILES_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
-        assert_eq!(split_not_files("data/current\0odd\nname\0"), ["data/current", "odd\nname"]);
+        assert_eq!(split_not_files(b"data/current\0odd\nname\0"), ["data/current", "odd\nname"]);
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!((code, listed), (0, 0), "{out}{names}");
         assert_eq!(names, "", "files and folders only");

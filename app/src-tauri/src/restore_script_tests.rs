@@ -645,8 +645,8 @@ printf x > "$d/new"$'\n'"line"; printf x > "$d/su"; chmod 4755 "$d/su"
     let made = shell::distro_script(&distro, setup, &[]);
     assert!(made.ok, "{}", made.text);
     let src = "export KONAK_ROOT=/tmp/konak-folder-test\n";
-    let listed = shell::distro_script(&distro, &format!("{src}{}", crate::backup::NOT_FILES_SH), &["vaultwarden"]);
-    let mut not_files: Vec<&str> = listed.text.split('\0').filter(|e| !e.is_empty()).collect();
+    // Read as Konak reads it (`DistroApps::not_files`), with the test's root.
+    let mut not_files = crate::backup::not_files_in(&distro, &format!("{src}{}", crate::backup::NOT_FILES_SH), "vaultwarden").unwrap();
     not_files.sort();
     let archive = shell::distro_read(&distro, &format!("{src}{}", crate::backup::FOLDER_SH), &["vaultwarden"], |out| {
         let mut v = vec![];
@@ -665,7 +665,6 @@ echo "links $(stat -c %h "$o/file")"; echo "su $(stat -c %a "$o/su")"
 rm -rf /tmp/konak-folder-test /tmp/konak-folder-out
 "#;
     let seen = shell::distro_script(&distro, check, &[]);
-    assert!(listed.ok, "{}", listed.text);
     assert_eq!(not_files, ["vw-data/fifo", "vw-data/link"]);
     assert!(extracted.is_ok(), "{extracted:?}");
     let lines: Vec<&str> = seen.text.lines().collect();

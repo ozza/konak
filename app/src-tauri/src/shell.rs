@@ -49,7 +49,8 @@ pub fn run(program: &str, args: &[&str]) -> Out {
 pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
     #[cfg(test)]
     if let Some(out) = fake::distro_script(script, args) {
-        return out;
+        // As `decode` does with real output: no NUL survives.
+        return Out { text: out.text.replace('\0', ""), ..out };
     }
     let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-s", "--"];
     full.extend_from_slice(args);
@@ -84,6 +85,12 @@ pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
 /// end of stderr, even when `read` succeeded (a stream cut short by a failing command).
 pub fn distro_read<T>(distro: &str, script: &str, args: &[&str], read: impl FnOnce(&mut dyn std::io::Read) -> Result<T, String>) -> Result<T, String> {
     use std::io::Read;
+    // The fake's text is the raw stdout; a failed run is an error with it.
+    #[cfg(test)]
+    if let Some(out) = fake::distro_script(script, args) {
+        let value = read(&mut out.text.as_bytes())?;
+        return if out.ok { Ok(value) } else { Err(format!("exit {:?}: {}", out.code, tail(&out.text, 4))) };
+    }
     let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-s", "--"];
     full.extend_from_slice(args);
     let mut child = hidden("wsl.exe")
@@ -314,7 +321,8 @@ pub(crate) mod fake {
         }
     }
 
-    /// `distro_script` calls on this thread are answered by `f` (script, args) until the guard drops.
+    /// `distro_script` and `distro_read` calls on this thread are answered by `f` (script, args)
+    /// until the guard drops; for `distro_read` the text is the raw stdout.
     pub(crate) fn distro(f: impl Fn(&str, &[&str]) -> Out + 'static) -> Guard {
         RUNNER.with(|r| *r.borrow_mut() = Some(Box::new(f)));
         Guard
