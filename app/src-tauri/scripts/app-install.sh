@@ -3,7 +3,8 @@
 # this way). Empty arguments are passed as "-" because wsl.exe may drop empty strings.
 # Args: id port health_path compose_b64 env_b64 secrets storage_b64 [post_hook_b64] [mode]
 #       [health_timeout_s] [migration_probe_b64]
-#   env_b64:    KEY=VALUE lines, already templated by Konak (KONAK_HOST, KONAK_URL, KONAK_PORT, ...)
+#   env_b64:    KEY=VALUE lines, already templated by Konak (KONAK_HOST, KONAK_URL, KONAK_PORT, ...);
+#               the script adds KONAK_TZ, the distro's time zone
 #   secrets:    space-separated var names; a missing one gets `openssl rand -hex 32`
 #   storage_b64: "VAR<TAB>path" lines, written to .env: /var/lib/konak/apps/<id>/<path> (state) and
 #               /var/lib/konak/cache/<id>/<path> (cache), both made here inside the app's subvolume
@@ -54,6 +55,16 @@ while IFS=$'\t' read -r var path extra; do
   storage_env+="$var=$path"$'\n'
 done <<< "$storage"
 
+# The time zone, written as KONAK_TZ for composes to read (`TZ: ${KONAK_TZ}`) instead of binding the
+# distro's /etc/localtime, which WSL keeps in step with Windows. Only an IANA zone name is written.
+zone_ok() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$ ]]; }
+tz=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+if ! zone_ok "$tz"; then
+  tz=$(readlink /etc/localtime 2>/dev/null || true)
+  if [[ "$tz" == */zoneinfo/* ]]; then tz=${tz##*/zoneinfo/}; else tz=""; fi
+  zone_ok "$tz" || tz=UTC
+fi
+
 # The app folder is the app's subvolume in the state store; a plain folder made here would hold
 # state no snapshot covers.
 [ -d "$dir" ] || { echo "the app folder $dir does not exist (storage.sh app-create makes it)" >&2; exit 3; }
@@ -75,6 +86,7 @@ envtmp=$(mktemp "$dir/.env.XXXXXX")
   umask 077
   {
     if [ -n "$env" ]; then printf '%s\n' "$env"; fi
+    printf 'KONAK_TZ=%s\n' "$tz"
     printf '%s' "$storage_env"
     for s in $secrets; do
       val=$(grep -m1 "^$s=" .env 2>/dev/null | cut -d= -f2- || true)

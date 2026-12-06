@@ -782,10 +782,7 @@
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Filmlerinizi, dizilerinizi ve müziğinizi her cihazda izleyin.",
-      "notes": {
-        "2": "Aynı Jellyfin 12.4; artık çok platformlu imajıyla sabitlendi. Sizin için bir şey değişmiyor."
-      }
+      "description": "Filmlerinizi, dizilerinizi ve müziğinizi her cihazda izleyin."
     },
     "immich": {
       "name": "Immich",

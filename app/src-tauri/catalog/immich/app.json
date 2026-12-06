@@ -7,12 +7,15 @@
   "health_path": "/api/server/ping",
   "secrets": ["DB_PASSWORD"],
   "storage": {
-    "STATE_DIR": { "role": "state", "path": "state" },
-    "UPLOAD_LOCATION": { "role": "library", "library": "photos", "access": "rw", "owner": 0, "mode": "0777" }
+    "DB_DATA_LOCATION": { "role": "state", "path": "postgres" },
+    "MODEL_CACHE": { "role": "cache", "path": "model-cache" },
+    "UPLOAD_LOCATION": { "role": "library", "library": "photos", "access": "rw", "owner": 0, "mode": "0770" },
+    "VALKEY_DATA": { "role": "state", "path": "valkey" }
   },
+  "runs_as": [0, 0],
+  "after_state_rewind": "# Immich has no command that checks its media folder against its database: immich-admin offers\n# none, and library scans cover external libraries only (the Photos folder is its upload folder).\n# The admin's job pages regenerate what is missing; nothing runs here.\ntrue\n",
   "min_ram_mb": 6144,
   "env": {
-    "DB_DATA_LOCATION": "./postgres",
     "IMMICH_VERSION": "v3.4.2",
     "DB_USERNAME": "postgres",
     "DB_DATABASE_NAME": "immich",

@@ -1,7 +1,10 @@
-# Immich v3.4.2: the release docker-compose.yml, unmodified except that images are pinned by digest
-# (immich-server and immich-machine-learning v3.4.2; valkey and postgres digests are upstream's own)
-# and the port binds 127.0.0.1:${KONAK_PORT}. Konak writes the example.env values to .env:
-# UPLOAD_LOCATION is the Windows Photos folder, DB_DATA_LOCATION stays on the distro's ext4 disk.
+# Immich v3.4.2: the release docker-compose.yml, with images pinned by digest (immich-server and
+# immich-machine-learning v3.4.2; valkey and postgres digests are upstream's own) and the port bound
+# to 127.0.0.1:${KONAK_PORT}. Konak writes the example.env values to .env and owns the storage:
+# UPLOAD_LOCATION (/data: originals, thumbnails, encoded videos) is the Photos library,
+# DB_DATA_LOCATION and VALKEY_DATA are state, MODEL_CACHE (the downloaded ML models, upstream's
+# model-cache volume) is cache. The time zone comes from Konak's KONAK_TZ instead of a bind of
+# /etc/localtime.
 name: immich
 
 services:
@@ -14,9 +17,10 @@ services:
     volumes:
       # Do not edit the next line. If you want to change the media storage location on your system, edit the value of UPLOAD_LOCATION in the .env file
       - ${UPLOAD_LOCATION}:/data
-      - /etc/localtime:/etc/localtime:ro
     env_file:
       - .env
+    environment:
+      TZ: ${KONAK_TZ}
     ports:
       - '127.0.0.1:${KONAK_PORT}:2283'
     depends_on:
@@ -35,7 +39,7 @@ services:
     #   file: hwaccel.ml.yml
     #   service: cpu # set to one of [armnn, cuda, rocm, openvino, openvino-wsl, rknn] for accelerated inference - use the `-wsl` version for WSL2 where applicable
     volumes:
-      - model-cache:/cache
+      - ${MODEL_CACHE}:/cache
     env_file:
       - .env
     environment:
@@ -47,6 +51,8 @@ services:
   redis:
     container_name: immich_redis
     image: docker.io/valkey/valkey:9@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd
+    volumes:
+      - ${VALKEY_DATA}:/data
     healthcheck:
       test: redis-cli ping | grep -q PONG || exit 1
     restart: always
@@ -68,6 +74,3 @@ services:
     restart: always
     healthcheck:
       disable: false
-
-volumes:
-  model-cache:

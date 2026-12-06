@@ -1839,7 +1839,7 @@ fn own_backup(paths: &Paths, m: &Manifest) -> bool {
     crate::backup::proves_own(paths, m)
 }
 
-/// Sets the app's volumes to those the definition's compose declares for it (less `SKIP_VOLUMES`),
+/// Sets the app's volumes to those the definition's compose declares for it,
 /// with the Podman names docker-compose gives them (`<id>_<name>`), never the manifest's names.
 /// Returns the manifest's other volumes (ignored), and the declared ones the backup does not have
 /// (made before the definition declared them: the app starts with them empty, as a new install does).
@@ -1847,7 +1847,7 @@ fn own_backup(paths: &Paths, m: &Manifest) -> bool {
 /// manifest lists but the file lacks is (`complete`).
 fn catalog_volumes(m: &catalog::Manifest, am: &mut AppManifest) -> (Vec<String>, Vec<String>) {
     let id = am.id.clone();
-    let declared: Vec<String> = m.named_volumes().into_iter().filter(|v| !crate::backup::SKIP_VOLUMES.contains(&(id.as_str(), v.as_str()))).collect();
+    let declared = m.named_volumes();
     let mut ignored = vec![];
     let mut kept: Vec<VolumeManifest> = vec![];
     for v in std::mem::take(&mut am.volumes) {
@@ -2441,13 +2441,16 @@ mod tests {
     /// embedded definition is restored on that definition, never on the newest.
     #[test]
     fn a_record_without_a_revision_equal_to_an_older_definition_is_restored_on_it() {
-        let r1 = catalog::definition("jellyfin", 1).unwrap();
-        assert!(catalog::get("jellyfin").unwrap().revision > 1, "jellyfin has a newer revision than 1");
+        // The test catalog's demo app has revisions 1 and 2.
+        let cat = catalog::parse_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/catalog")).unwrap();
+        let defs = cat.definitions("demo");
+        let r1 = defs[0];
+        assert!(cat.get("demo").unwrap().revision > 1, "demo has a newer revision than 1");
         let mut rec = records::from_catalog(r1);
         rec.revision = None;
-        let mut am = app("jellyfin", "films", false, &[]);
+        let mut am = app("demo", "films", false, &[]);
         am.record = Some(serde_json::to_value(&rec).unwrap());
-        assert_eq!(restore_definition(&am, false), Ok((r1.clone(), records::from_catalog(r1))));
+        assert_eq!(restore_definition_with(&am, false, &defs), Ok((r1.clone(), records::from_catalog(r1))));
     }
 
     #[test]
@@ -2473,6 +2476,9 @@ mod tests {
         let backup_rec = || {
             let mut rec = foreign_record();
             rec.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+            // Content comes with who the app runs as and its rewind hook (`catalog::check_contract`).
+            rec.definition.runs_as = Some((33, 33));
+            rec.definition.after_state_rewind = Some("true".into());
             rec.storage_paths.insert("FILES".into(), r"Z:\OtherPC\files".into());
             rec
         };
@@ -2804,7 +2810,7 @@ mod tests {
     fn new_apps_are_restored_and_renamed_when_their_name_is_taken() {
         // Jellyfin is installed as "vault-n" here; "cloud-n" answers on the LAN.
         let (paths, file) = setup("rename", &[("jellyfin", "vault-n", false)]);
-        let apps = [app("vaultwarden", "vault-n", false, &[]), app("nextcloud", "cloud-n", true, &["db", "nextcloud"])];
+        let apps = [app("vaultwarden", "vault-n", false, &[]), app("nextcloud", "cloud-n", true, &[])];
         write_backup(&file, &apps, None, &[]);
         let host = FakeHost::default();
         let target = FakeTarget { lan_taken: vec!["cloud-n".into()], ..Default::default() };
@@ -2819,7 +2825,8 @@ mod tests {
             ]
         );
         assert!(summary.failed.is_empty());
-        assert_eq!(summary.notes, ["restore_settings_kept"]);
+        // Nextcloud's state came back without its content (files): its rescan waits for its start.
+        assert_eq!(summary.notes, ["restore_settings_kept", "restore_after_state_rewind_pending"]);
         assert_eq!(
             *target.calls.borrow(),
             [
@@ -2834,15 +2841,13 @@ mod tests {
                 "lan cloud-n",
                 "lan cloud-n-2",
                 "folder nextcloud",
-                "volume nextcloud nextcloud_db",
-                "volume nextcloud nextcloud_nextcloud",
                 // Stopped in the backup: rendered, not started.
                 "up nextcloud cloud-n-2 claimed=true up=false",
             ]
         );
         let data = target.data.borrow();
         assert_eq!(data["vaultwarden/folder"], stream("vaultwarden", 3000));
-        assert_eq!(data["nextcloud/nextcloud_db"], stream("nextcloud_db", 5000));
+        assert_eq!(data["nextcloud/folder"], stream("nextcloud", 3000));
         let names: Vec<(&str, &str, bool)> = state.apps.iter().map(|a| (a.id.as_str(), a.name.as_str(), a.stopped)).collect();
         assert_eq!(names, [("jellyfin", "vault-n", false), ("vaultwarden", "vault-n-2", false), ("nextcloud", "cloud-n-2", true)]);
         let last = host.events.borrow().last().cloned().unwrap();
@@ -2892,7 +2897,7 @@ mod tests {
     #[test]
     fn a_replaced_app_is_moved_aside_and_put_back_when_the_restore_fails() {
         let (paths, file) = setup("aside", &[("vaultwarden", "vault-a", false), ("nextcloud", "cloud-a", false)]);
-        let apps = [app("vaultwarden", "vault-a", false, &[]), app("nextcloud", "files-a", false, &["db", "nextcloud"])];
+        let apps = [app("vaultwarden", "vault-a", false, &[]), app("nextcloud", "files-a", false, &[])];
         write_backup(&file, &apps, None, &[]);
         let host = FakeHost::default();
         let target = FakeTarget { fail_up: vec!["vaultwarden".into()], ..Default::default() };
@@ -2923,9 +2928,9 @@ mod tests {
                 "lan files-a",
                 "aside nextcloud",
                 "folder nextcloud",
-                "volume nextcloud nextcloud_db",
-                "volume nextcloud nextcloud_nextcloud",
                 "up nextcloud files-a claimed=true up=true",
+                // Its state came back without its content (files): the rescan runs before the commit.
+                "rewind nextcloud docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ files:scan --all </dev/null\n",
                 "commit nextcloud",
             ]
         );
@@ -2935,46 +2940,34 @@ mod tests {
         assert_eq!(*host.released.borrow(), [("vaultwarden".to_string(), false), ("nextcloud".to_string(), true)]);
     }
 
+    /// Volume names come from the definition's compose, never from the manifest. No catalog
+    /// definition declares a named volume any more (`catalog::check_contract`), so a backup's
+    /// volumes are all ignored; the mapping itself is checked on a definition that declares two.
     #[test]
     fn volume_names_come_from_the_catalog_not_the_manifest() {
-        let (paths, file) = setup("volumes", &[]);
+        let mut def = catalog::get("nextcloud").unwrap().clone();
+        def.compose = "services: {}\nvolumes:\n  db:\n  nextcloud:\n".into();
         // The manifest points nextcloud's db at Immich's volume and adds a volume of its own.
         let mut nc = app("nextcloud", "cloud-v", false, &["db", "nextcloud", "pgdata"]);
         nc.volumes[0].podman_name = "immich_pgdata".into();
-        // Forgejo declares no volumes; one in the backup is ignored too.
-        let fj = app("forgejo", "git-v", false, &["extra"]);
-        // Nextcloud without its file volume (a catalog that declared it later): restored, the volume
-        // starts empty; one app never makes the whole run "damaged".
-        let short = app("nextcloud", "cloud-s", false, &["db"]);
-        write_backup(&file, &[nc, fj], None, &[]);
+        let (ignored, missing) = catalog_volumes(&def, &mut nc);
+        let kept: Vec<(&str, &str)> = nc.volumes.iter().map(|v| (v.name.as_str(), v.podman_name.as_str())).collect();
+        assert_eq!((ignored, missing), (vec!["pgdata".to_string()], vec![]));
+        assert_eq!(kept, [("db", "nextcloud_db"), ("nextcloud", "nextcloud_nextcloud")]);
+        // Without its file volume (declared later): that one is missing, it starts empty.
+        let mut short = app("nextcloud", "cloud-s", false, &["db"]);
+        assert_eq!(catalog_volumes(&def, &mut short), (vec![], vec!["nextcloud".to_string()]));
+
+        let (paths, file) = setup("volumes", &[]);
+        write_backup(&file, &[app("nextcloud", "cloud-v", false, &["db", "nextcloud"]), app("forgejo", "git-v", false, &["extra"])], None, &[]);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let summary = restore(&paths, &host, &target, &request(&file, &["nextcloud", "forgejo"], false, false)).unwrap();
         let calls = target.calls.borrow().clone();
-        let (paths2, file2) = setup("volumes-short", &[]);
-        write_backup(&file2, &[short], None, &[]);
-        let (host2, target2) = (FakeHost::default(), FakeTarget::default());
-        let short_run = restore(&paths2, &host2, &target2, &request(&file2, &["nextcloud"], false, false));
-        // Over an installed Nextcloud, the volume the backup lacks keeps its data (never set aside).
-        let (paths3, file3) = setup("volumes-short-replace", &[("nextcloud", "cloud-s", false)]);
-        write_backup(&file3, &[app("nextcloud", "cloud-s", false, &["db"])], None, &[]);
-        let (host3, target3) = (FakeHost::default(), FakeTarget::default());
-        let replaced = restore(&paths3, &host3, &target3, &request(&file3, &["nextcloud"], true, false));
         let _ = std::fs::remove_dir_all(&paths.home);
-        let _ = std::fs::remove_dir_all(&paths2.home);
-        let _ = std::fs::remove_dir_all(&paths3.home);
-        assert!(replaced.unwrap().failed.is_empty());
-        assert!(target3.calls.borrow().iter().any(|c| c == "aside nextcloud nextcloud_nextcloud"), "{:?}", target3.calls.borrow());
         assert!(summary.failed.is_empty(), "{:?}", summary.failed);
-        assert_eq!(summary.notes, ["restore_settings_kept", "restore_volume_ignored"]);
-        let volumes: Vec<&String> = calls.iter().filter(|c| c.starts_with("volume ")).collect();
-        assert_eq!(volumes, ["volume nextcloud nextcloud_db", "volume nextcloud nextcloud_nextcloud"]);
-        assert!(!calls.iter().any(|c| c.contains("immich") || c.contains("pgdata") || c.contains("extra")), "{calls:?}");
-        let summary2 = short_run.unwrap();
-        assert!(summary2.failed.is_empty(), "{:?}", summary2.failed);
-        assert_eq!(summary2.restored.len(), 1);
-        assert_eq!(summary2.notes, ["restore_settings_kept", "restore_volume_missing"]);
-        let volumes2: Vec<String> = target2.calls.borrow().iter().filter(|c| c.starts_with("volume ")).cloned().collect();
-        assert_eq!(volumes2, ["volume nextcloud nextcloud_db"]);
+        assert_eq!(summary.restored.len(), 2);
+        assert!(summary.notes.contains(&"restore_volume_ignored"), "{:?}", summary.notes);
+        assert!(!calls.iter().any(|c| c.starts_with("volume ")), "{calls:?}");
     }
 
     #[test]

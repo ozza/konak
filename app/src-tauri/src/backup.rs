@@ -42,8 +42,6 @@ pub(crate) const SPACE_MARGIN: u64 = 64 << 20;
 /// How long an app's turn waits for another operation on it to end.
 const BUSY_WAIT: Duration = Duration::from_secs(10 * 60);
 const HISTORY_MAX: usize = 30;
-/// Named volumes that are not backed up (re-downloadable).
-pub(crate) const SKIP_VOLUMES: &[(&str, &str)] = &[("immich", "model-cache")];
 
 // ---- One run at a time ---------------------------------------------------------------------------
 
@@ -1005,9 +1003,6 @@ pub fn parse_sizes(text: &str, ids: &[&str]) -> Result<Vec<AppSize>, String> {
         match f[..] {
             ["F", id, n] => app(&mut out, id)?.folder = n.parse().unwrap_or(0),
             ["V", id, podman, name, n] => {
-                if SKIP_VOLUMES.contains(&(id, name)) {
-                    continue;
-                }
                 app(&mut out, id)?.volumes.push(VolumeSize { podman_name: podman.into(), name: name.into(), bytes: n.parse().unwrap_or(0) });
             }
             // Tool warnings (podman prints some on stderr, which follows stdout here).
@@ -1834,12 +1829,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sizes_are_parsed_and_the_model_cache_is_skipped() {
+    fn sizes_are_parsed() {
         let text = "F nextcloud 4096\nV nextcloud nextcloud_db db 1000\nV nextcloud nextcloud_nextcloud nextcloud 2000\nF immich 50\nV immich immich_model-cache model-cache 999999\ntime=\"x\" level=warning msg=\"y\"\nend\n";
         let s = parse_sizes(text, &["nextcloud", "immich"]).unwrap();
         assert_eq!(s[0].folder, 4096);
         assert_eq!(s[0].volumes.iter().map(|v| (v.podman_name.as_str(), v.name.as_str(), v.bytes)).collect::<Vec<_>>(), [("nextcloud_db", "db", 1000), ("nextcloud_nextcloud", "nextcloud", 2000)]);
-        assert_eq!((s[1].folder, s[1].volumes.len()), (50, 0));
+        assert_eq!((s[1].folder, s[1].volumes.len()), (50, 1));
         assert!(parse_sizes("F nextcloud 1\n", &["nextcloud"]).is_err(), "no end line");
         assert!(parse_sizes("V nextcloud x Bad/Name 1\nend\n", &["nextcloud"]).is_err());
     }

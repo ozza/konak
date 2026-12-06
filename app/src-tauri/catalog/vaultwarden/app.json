@@ -8,8 +8,9 @@
   "health_path": "/alive",
   "secrets": [],
   "storage": {
-    "STATE_DIR": { "role": "state", "path": "state" }
+    "VW_DATA": { "role": "state", "path": "data" }
   },
+  "runs_as": [0, 0],
   "min_ram_mb": 256,
   "env": {},
   "images": { "docker.io/vaultwarden/server": "1.37.5" }

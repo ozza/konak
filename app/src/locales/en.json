@@ -782,10 +782,7 @@
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device.",
-      "notes": {
-        "2": "Same Jellyfin 12.4, now pinned by its multi-platform image. Nothing changes for you."
-      }
+      "description": "Watch your movies, shows and music on any device."
     },
     "immich": {
       "name": "Immich",

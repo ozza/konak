@@ -468,7 +468,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     assert_eq!(victim_after, "[interop]\nenabled=false\n", "compose.yml was written through the link");
     assert_eq!(victim_env_after, "FORGEJO_SECRET_KEY=kept\n", ".env was written through the link");
     assert_eq!(compose, "services: {}\n");
-    assert_eq!(dotenv, "KONAK_HOST=git.local\nFORGEJO_SECRET_KEY=kept\n");
+    assert_eq!(dotenv, "KONAK_HOST=git.local\nKONAK_TZ=UTC\nFORGEJO_SECRET_KEY=kept\n");
     assert_eq!(names, [".env", "compose.yml"], "no temp files, no .env.new");
     assert_ne!(code2, 0, "{text2}");
     assert!(inside.is_empty(), "{inside:?}");

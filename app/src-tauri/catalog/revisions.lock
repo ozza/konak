@@ -1,9 +1,8 @@
 # <id> <revision> <sha256 of the definition's canonical JSON, see catalog::definition_hash>
 # A published definition never changes: add a revision instead. Regenerate lines with
 #   cargo test --lib print_lock_lines -- --ignored --nocapture
-forgejo 1 620c8ede1823331a2e3f7ab56ae4121c684a957b30e423e20a2bfa96ffd05101
-immich 1 89cc291341e92da592319265f966aed3c9dfb230ed0d24af227e77c7ba2c5b59
-jellyfin 1 d6aa615e1ea0ddbd67204ec8fdbe94d5544bee1c54c8945771aa9ffda27e39ce
-jellyfin 2 a0b86e511c3fd2878e66bec83054b72530c1d6343e45256ecf7c8a65b74868bd
-nextcloud 1 ca294ff149bea4f82283bebf609ac6b5cf467811a779f2ba50553edf7d098c77
-vaultwarden 1 9322dac2ff2825906f28f4fb12eb77a8477256e5bc18dd6105853196f812ed97
+forgejo 1 6a0414e41931b665c2a5594209eef0f4663d238a4b90e8355cff7e5ecb801a11
+immich 1 60fe30ae06becc010b867a39670e287cbb672a3eeaa415934db6f0a986c3fe77
+jellyfin 1 09569fcf6ff11c9d15126ff4d925e7f1bd7d755d028d93cd91381a0e8fc0e84a
+nextcloud 1 bde48630c4f63351949b2853240dc1255cd6209e3d990b9326c52a6859fc28d2
+vaultwarden 1 67ed39cea7d6c6b2fc4b83c1292d35e449adbf0415b84ceac643cb9a4b193156

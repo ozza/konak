@@ -145,8 +145,8 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
 }
 
 /// Everything a definition must satisfy, whether it comes from the embedded catalog or from a
-/// backup's record: ids and names that are safe in paths and scripts, ports, env names, images
-/// pinned by digest, the app port on 127.0.0.1.
+/// backup's record: ids and names that are safe in paths and scripts, ports, env names, storage
+/// (`validate_storage`, `check_contract`), images pinned by digest, the app port on 127.0.0.1.
 pub fn validate(m: &Manifest) -> Result<(), String> {
     let err = |msg: &str| Err(msg.to_string());
     if !valid_label(&m.id) {
@@ -208,11 +208,13 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
             return err("the app port must bind 127.0.0.1");
         }
     }
-    check_images_and_ports(&m.compose)
+    check_images_and_ports(&m.compose)?;
+    check_contract(m)
 }
 
 /// The shape of each storage entry: relative paths without `.`/`..` steps, a known library, a mode
-/// of 0700-0777; and at least one state entry (an app without one would have nothing to snapshot).
+/// of 0700-0777; at least one state entry (an app without one would have nothing to snapshot); no
+/// state or cache path inside another of the same role.
 fn validate_storage(m: &Manifest) -> Result<(), String> {
     let mode_ok = |mode: &str| mode.len() == 4 && mode.starts_with("07") && mode.bytes().skip(2).all(|b| (b'0'..=b'7').contains(&b));
     let path_ok = |p: &str| !p.is_empty() && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
@@ -230,6 +232,24 @@ fn validate_storage(m: &Manifest) -> Result<(), String> {
     }
     if !m.storage.values().any(|s| matches!(s, Storage::State { .. })) {
         return Err("storage needs at least one state entry".into());
+    }
+    // A path inside another of the same role would be bound twice and belong to two variables.
+    let places: Vec<(&str, &str, &str)> = m
+        .storage
+        .iter()
+        .filter_map(|(var, s)| match s {
+            Storage::State { path } => Some((var.as_str(), "state", path.as_str())),
+            Storage::Cache { path } => Some((var.as_str(), "cache", path.as_str())),
+            _ => None,
+        })
+        .collect();
+    let within = |x: &str, y: &str| x == y || y.strip_prefix(x).is_some_and(|r| r.starts_with('/'));
+    for (i, (a, role_a, pa)) in places.iter().enumerate() {
+        for (b, role_b, pb) in &places[i + 1..] {
+            if role_a == role_b && (within(pa, pb) || within(pb, pa)) {
+                return Err(format!("storage {a} and {b}: {role_a} paths {pa} and {pb} nest"));
+            }
+        }
     }
     Ok(())
 }
@@ -537,7 +557,7 @@ fn short_source(entry: &str) -> String {
 /// The storage contract a definition's compose file must meet: it binds only `${VAR}` or
 /// `${VAR}/sub` of a declared storage variable (no named volume, no `./` folder, no host path,
 /// nothing `compose_bind_sources` refuses), and content or a writable library comes with `runs_as`
-/// and `after_state_rewind`. Kept out of `validate` until the catalog is rewritten under it (Task 6).
+/// and `after_state_rewind`. Part of `validate`.
 pub fn check_contract(m: &Manifest) -> Result<(), String> {
     for source in compose_bind_sources(&m.compose)? {
         let s = source.as_str();
@@ -949,26 +969,6 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             assert!(m.compose.contains("@sha256:"), "{} has no pinned image", m.id);
             assert!(PORT_RANGE.contains(&m.port));
         }
-    }
-
-    #[test]
-    fn named_volumes_of_the_catalog() {
-        let vols = |id: &str| get(id).unwrap().named_volumes();
-        assert_eq!(vols("nextcloud"), ["db", "nextcloud"]);
-        assert_eq!(vols("immich"), ["model-cache"]);
-        for id in ["forgejo", "jellyfin", "vaultwarden"] {
-            assert!(vols(id).is_empty(), "{id}");
-        }
-    }
-
-    #[test]
-    fn bind_sources_of_the_catalog() {
-        let binds = |id: &str| get(id).unwrap().bind_sources();
-        assert_eq!(binds("forgejo"), ["forgejo"]);
-        assert_eq!(binds("jellyfin"), ["cache", "config"]);
-        assert_eq!(binds("vaultwarden"), ["vw-data"]);
-        assert_eq!(binds("immich"), ["postgres"]);
-        assert!(binds("nextcloud").is_empty());
     }
 
     fn testdata_catalog() -> Catalog {
@@ -1582,15 +1582,37 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             assert_eq!(check_contract(&with_storage(storage, r#""runs_as":[33,33],"after_state_rewind":"true","#, &compose)), Ok(()));
         }
         assert_eq!(check_contract(&with_storage(ro, "", &compose)), Ok(()), "a read-only library needs neither");
-        // Schema-level validation does not ask for them (until the catalog is rewritten, Task 6).
-        assert_eq!(validate(&with_storage(rw, "", &compose)), Ok(()));
+        // validate enforces the contract.
+        assert!(validate(&with_storage(rw, "", &compose)).unwrap_err().contains("runs_as"));
+        assert!(validate(&with_storage(STATE, "", &svc("      - ./data:/a\n"))).unwrap_err().contains("./ path"));
+        assert!(validate(&with_storage(STATE, "", &svc("      - /etc/localtime:/etc/localtime:ro\n"))).unwrap_err().contains("host path"));
+        assert_eq!(validate(&with_storage(rw, r#""runs_as":[33,33],"after_state_rewind":"true","#, &compose)), Ok(()));
+    }
+
+    #[test]
+    fn nested_storage_paths_rejected() {
+        let two = |role: &str, a: &str, b: &str| format!(r#"{{"DATA":{{"role":"state","path":"data"}},"A":{{"role":"{role}","path":"{a}"}},"B":{{"role":"{role}","path":"{b}"}}}}"#);
+        for role in ["state", "cache"] {
+            for (a, b) in [("x", "x/y"), ("x/y", "x"), ("x", "x"), ("x/y", "x/y/z/w")] {
+                let e = validate(&with_storage(&two(role, a, b), "", MIN)).unwrap_err();
+                assert!(e.contains("nest"), "{role} {a} {b}: {e}");
+            }
+            for (a, b) in [("x", "xy"), ("x/y", "x/z"), ("xy", "x")] {
+                assert_eq!(validate(&with_storage(&two(role, a, b), "", MIN)), Ok(()), "{role} {a} {b}");
+            }
+        }
+        // State and cache live in different places: the same path in each does not nest.
+        let both = r#"{"DATA":{"role":"state","path":"data"},"C":{"role":"cache","path":"data"}}"#;
+        assert_eq!(validate(&with_storage(both, "", MIN)), Ok(()));
+        let under_data = r#"{"DATA":{"role":"state","path":"data"},"DB":{"role":"state","path":"data/db"}}"#;
+        assert!(validate(&with_storage(under_data, "", MIN)).unwrap_err().contains("nest"));
     }
 
     #[test]
     fn bad_mode_rejected() {
         for (mode, ok) in [("0700", true), ("0777", true), ("0750", true), ("0600", false), ("777", false), ("0778", false), ("01777", false), ("abc", false), ("", false)] {
             let storage = format!(r#"{{"DATA":{{"role":"state","path":"data"}},"F":{{"role":"content","owner":1,"mode":"{mode}"}}}}"#);
-            let r = validate(&with_storage(&storage, "", MIN));
+            let r = validate(&with_storage(&storage, r#""runs_as":[1,1],"after_state_rewind":"true","#, MIN));
             assert_eq!(r.is_ok(), ok, "{mode}: {r:?}");
             if !ok {
                 assert!(r.unwrap_err().contains("mode"), "{mode}");
@@ -1614,13 +1636,14 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert_eq!(validate(&with_storage(STATE, "", MIN)), Ok(()));
     }
 
-    /// Every catalog definition binds only its declared storage. Today's apps are translated
-    /// mechanically from `mounts` and still bind named volumes and `./` folders: Task 6 rewrites them.
+    /// Every catalog definition binds only its declared storage (so no host path such as
+    /// /etc/localtime: composes read `${KONAK_TZ}`) and declares who it runs as.
     #[test]
-    #[ignore = "Task 6"]
     fn catalog_meets_storage_contract() {
         for m in every_definition() {
             assert_eq!(check_contract(m), Ok(()), "{} {}", m.id, m.revision);
+            assert!(m.runs_as.is_some(), "{} declares runs_as", m.id);
+            assert!(m.named_volumes().is_empty() && m.bind_sources().is_empty(), "{}", m.id);
         }
     }
 

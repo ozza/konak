@@ -7,10 +7,16 @@
   "health_path": "/status.php",
   "secrets": ["POSTGRES_PASSWORD"],
   "storage": {
-    "STATE_DIR": { "role": "state", "path": "state" }
+    "NC_DB": { "role": "state", "path": "postgres" },
+    "NC_FILES": { "role": "content", "owner": 33, "mode": "0770" },
+    "NC_HTML": { "role": "state", "path": "html" },
+    "NC_REDIS": { "role": "state", "path": "redis" }
   },
+  "runs_as": [33, 33],
+  "after_state_rewind": "docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ files:scan --all </dev/null\n",
   "min_ram_mb": 1024,
   "env": {
+    "NEXTCLOUD_DATA_DIR": "/srv/nextcloud/data",
     "POSTGRES_DB": "nextcloud",
     "POSTGRES_USER": "nextcloud",
     "NEXTCLOUD_TRUSTED_DOMAINS": "${KONAK_HOST}",

@@ -620,12 +620,59 @@ fn install_writes_storage_paths_to_env() {
     assert!(missing_text.contains("storage.sh app-create"), "{missing_text}");
     assert!(!made_without, "no plain app folder is made");
     assert_eq!(code, 0, "{text}");
-    assert_eq!(dotenv, "KONAK_HOST=nc.local\nSTATE_DIR=/var/lib/konak/apps/nextcloud/state\nTHUMBS=/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES=/mnt/konak/nextcloud/nc_files\n");
+    assert_eq!(dotenv, "KONAK_HOST=nc.local\nKONAK_TZ=UTC\nSTATE_DIR=/var/lib/konak/apps/nextcloud/state\nTHUMBS=/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES=/mnt/konak/nextcloud/nc_files\n");
     assert!(made);
     assert!(!install_sh.contains("wslpath"), "no Windows path reaches the install script");
     for (line, (code, text)) in refused {
         assert_eq!(code, 2, "{line}: {text}");
     }
+}
+
+/// app-install.sh writes the distro's time zone into `.env` as KONAK_TZ (composes read
+/// `${KONAK_TZ}` instead of binding /etc/localtime): timedatectl's answer, else the zone the
+/// /etc/localtime link names, else UTC; anything that is not a zone name is never written.
+#[test]
+fn install_writes_the_time_zone_to_env() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let install_sh = include_str!("../scripts/app-install.sh");
+    let base = temp("install-tz");
+    let (apps, shim) = (base.join("apps"), base.join("shim"));
+    std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    std::fs::create_dir_all(&shim).unwrap();
+    // Git's bash.exe puts /usr/bin before the inherited PATH; BASH_ENV puts the fakes first.
+    let first = base.join("path-first.sh");
+    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&first))];
+    let args = ["forgejo", "17105", "/", &b64("services: {}"), &b64("KONAK_HOST=git.local"), "-", "-", "-", "render"];
+    let tz = |timedatectl: &str, readlink: &str| -> (i32, String) {
+        std::fs::write(shim.join("timedatectl"), format!("#!/bin/bash\n[ \"$*\" = 'show -p Timezone --value' ] || exit 9\n{timedatectl}\n")).unwrap();
+        std::fs::write(shim.join("readlink"), format!("#!/bin/bash\n[ \"$*\" = /etc/localtime ] || exit 9\n{readlink}\n")).unwrap();
+        let (code, text) = run(&bash, &base, install_sh, &args, &env, &[]);
+        let dotenv = std::fs::read_to_string(apps.join("forgejo").join(".env")).unwrap_or_default();
+        let lines: Vec<&str> = dotenv.lines().filter(|l| l.starts_with("KONAK_TZ=")).collect();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(lines.len(), 1, "{dotenv}");
+        (code, lines[0].trim_start_matches("KONAK_TZ=").to_string())
+    };
+    let cases = [
+        ("echo Europe/Istanbul", "exit 1", "Europe/Istanbul"),
+        ("exit 1", "echo /usr/share/zoneinfo/America/New_York", "America/New_York"),
+        ("echo", "echo ../usr/share/zoneinfo/Etc/GMT+3", "Etc/GMT+3"),
+        ("echo 'Europe/X; rm -rf /'", "echo /usr/share/zoneinfo/Asia/Tokyo", "Asia/Tokyo"),
+        ("echo 'not set'", "echo /etc/other", "UTC"),
+        ("exit 1", "exit 1", "UTC"),
+        ("echo ../x", "echo /usr/share/zoneinfo/../../etc/passwd", "UTC"),
+    ];
+    let got: Vec<(String, &str)> = cases.iter().map(|(t, r, want)| (tz(t, r).1, *want)).collect();
+    let dotenv = std::fs::read_to_string(apps.join("forgejo").join(".env")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    for (got, want) in got {
+        assert_eq!(got, want);
+    }
+    assert!(dotenv.starts_with("KONAK_HOST=git.local\nKONAK_TZ="), "{dotenv}");
 }
 
 /// A unit whose owner or mode changed is mounted again only while the app has no running container
