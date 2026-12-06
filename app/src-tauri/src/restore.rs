@@ -241,8 +241,10 @@ pub struct AppFailure {
 
 fn app_failure(id: &str, error: &str, log: Option<String>) -> AppFailure {
     if error.starts_with(apps::FOLDER_MISSING) {
-        // What a rollback added after it (`; rolling back failed: ...`) goes to the details.
-        let (missing, rest) = error.split_once("; ").unwrap_or((error, ""));
+        // What the failure handling added after it goes to the details. Split on those suffixes
+        // only: a Windows folder may hold "; " itself.
+        let cut = ["; rolling back failed: ", "; the previous "].iter().filter_map(|m| error.find(m)).min().unwrap_or(error.len());
+        let (missing, rest) = (&error[..cut], error[cut..].trim_start_matches("; "));
         let detail = Some(rest).filter(|r| !r.is_empty()).map(|r| crate::redact::Redactor::new(vec![]).apply(r));
         return AppFailure { id: id.to_string(), error: missing.to_string(), detail, log };
     }
@@ -3208,6 +3210,11 @@ mod tests {
         assert_eq!((f.error.as_str(), f.detail), (r"storage_folder_missing: D:\Films", None));
         let f = app_failure("jellyfin", r"storage_folder_missing: D:\Films; rolling back failed: x", None);
         assert_eq!((f.error.as_str(), f.detail.as_deref()), (r"storage_folder_missing: D:\Films", Some("rolling back failed: x")));
+        // A folder whose name holds "; " is kept whole.
+        let f = app_failure("jellyfin", r"storage_folder_missing: D:\Films; 2024", None);
+        assert_eq!((f.error.as_str(), f.detail), (r"storage_folder_missing: D:\Films; 2024", None));
+        let f = app_failure("jellyfin", r"storage_folder_missing: D:\Films; 2024; the previous jellyfin did not start again: y", None);
+        assert_eq!((f.error.as_str(), f.detail.as_deref()), (r"storage_folder_missing: D:\Films; 2024", Some("the previous jellyfin did not start again: y")));
         let f = app_failure("jellyfin", "restore_app_failed: install of jellyfin failed: x", None);
         assert_eq!(f.error, "restore_app_failed");
         // Through a whole restore whose render meets the missing folder.
