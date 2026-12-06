@@ -1302,3 +1302,36 @@ fn ensure_removes_stale_backup_snapshots_only() {
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@update-1")), 0, "{log}");
     assert_eq!(rest, "update-1\n");
 }
+
+/// A restore's staging folder (`apps/.staging-<id>`, the staging subvolume inside) is only there
+/// while its extract runs: one left at start is deleted, with a line for Konak's log. app-delete
+/// removes the app's own leftover too.
+#[test]
+fn ensure_removes_a_leftover_staging_subvolume() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "staging-stale");
+    let root = base.join("root").join("apps");
+    let subvols = base.join("fake").join("subvols");
+    for id in ["a", "b"] {
+        std::fs::create_dir_all(root.join(format!(".staging-{id}")).join(id).join("data")).unwrap();
+        let mut list = std::fs::read_to_string(&subvols).unwrap();
+        list.push_str(&format!("{apps}/.staging-{id}/{id}\n"));
+        std::fs::write(&subvols, list).unwrap();
+    }
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let after_ensure = (root.join(".staging-a").exists(), root.join(".staging-b").exists(), root.join("a").is_dir());
+    std::fs::create_dir_all(root.join(".staging-a").join("a")).unwrap();
+    let (dcode, dtext) = store(&bash, &base, &env, &["app-delete", "a"]);
+    let after_delete = root.join(".staging-a").exists();
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("removed stale restore staging: .staging-a") && text.contains("removed stale restore staging: .staging-b"), "{text}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/.staging-a/a\n")) && log.contains(&format!("btrfs subvolume delete {apps}/.staging-b/b\n")), "{log}");
+    assert_eq!(after_ensure, (false, false, true), "the app's own subvolume stays");
+    assert_eq!(dcode, 0, "{dtext}");
+    assert!(!after_delete);
+}

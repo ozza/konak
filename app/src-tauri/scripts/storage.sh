@@ -11,7 +11,8 @@
 #   app-create <id> the app's subvolume (a no-op when it is one) and its cache folder; prints
 #                   `created` when it made the subvolume now, `existed` when it was there
 #   app-delete <id> the app's subvolume, its snapshots (<id>@*), the copies a restore set aside
-#                   (<id>.before-restore, <id>.before-restore-volumes), a leftover <id>.revert-new and its cache folder
+#                   (<id>.before-restore, <id>.before-restore-volumes), a leftover <id>.revert-new, a
+#                   restore's leftover staging folder (.staging-<id>) and its cache folder
 #   snapshot <id> <name>   a read-only snapshot of the app's subvolume at <id>@<name>; <name> is
 #                   update-<unix> or backup-<unix>. Exit 2 on a bad id or name, 5 when the store is
 #                   not mounted, 6 when the app has no subvolume or the snapshot exists.
@@ -99,6 +100,11 @@ delete_subvol() {
   if [ -L "$1" ]; then rm -f -- "$1"; return; fi
   [ -e "$1" ] || return 0
   if btrfs subvolume show "$1" >/dev/null 2>&1; then btrfs subvolume delete "$1" >/dev/null; else rm -rf --one-file-system -- "$1"; fi
+}
+# Deletes a restore's staging folder $1 (app-restore.sh extract) and the subvolume $2 in it.
+drop_staging() {
+  if [ ! -L "$1" ] && [ -d "$1" ]; then delete_subvol "$1/$2"; fi
+  delete_subvol "$1"
 }
 # A unit rewritten (new owner or mode) while its app ran: mounted again once the app is stopped.
 pending=$root/mounts-pending
@@ -217,6 +223,12 @@ EOF
       echo "removed stale backup snapshot: ${s##*/}"
       delete_subvol "$s"
     done
+    # A restore's staging folder only lives while its extract runs.
+    for s in "$apps"/.staging-*; do
+      [ -e "$s" ] || [ -L "$s" ] || continue
+      echo "removed stale restore staging: ${s##*/}"
+      drop_staging "$s" "${s##*/.staging-}"
+    done
     ;;
   app-create)
     id=$(app_id "${2:-}")
@@ -243,6 +255,7 @@ EOF
       [ -e "$s" ] || continue
       if btrfs subvolume show "$s" >/dev/null 2>&1; then btrfs subvolume delete "$s" >/dev/null; else rm -rf --one-file-system -- "$s"; fi
     done
+    drop_staging "$apps/.staging-$id" "$id"
     rm -rf -- "${root:?}/cache/$id"
     ;;
   snapshot)

@@ -375,6 +375,10 @@ pub trait Target {
     /// Trusts the current root on this PC again (after `untrust_old_root`, when the backup's could
     /// not be installed).
     fn trust_old_root(&self) -> Result<(), String>;
+    /// The names of the app's snapshots (`apps::snapshots`).
+    fn snapshots(&self, id: &str) -> Result<Vec<String>, String>;
+    /// Deletes the app's snapshot `name` (`apps::snapshot_delete`).
+    fn snapshot_delete(&self, id: &str, name: &str) -> Result<(), String>;
     /// Bytes free for this user on the Windows volume that holds `dir` (or would: the nearest
     /// folder that exists on the way).
     fn windows_free(&self, dir: &Path) -> Result<u64, String> {
@@ -515,6 +519,12 @@ impl Target for DistroTarget<'_> {
     }
     fn trust_old_root(&self) -> Result<(), String> {
         crate::ca::trust_on_this_pc(self.0)
+    }
+    fn snapshots(&self, id: &str) -> Result<Vec<String>, String> {
+        apps::snapshots(self.0, id)
+    }
+    fn snapshot_delete(&self, id: &str, name: &str) -> Result<(), String> {
+        apps::snapshot_delete(self.0, id, name)
     }
 }
 
@@ -1296,8 +1306,8 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     walked.map_err(|e| fail(VERIFY, if e.code == "backup_restore_failed" { "backup_damaged" } else { e.code }))
 }
 
-/// What a restore writes, per destination: the distro (the chosen apps' folders and volumes, plus
-/// the largest app's once more: `restore_bytes` for one app) and the Windows folders of the chosen user files. The sizes are the archive's,
+/// What a restore writes, per destination: the distro (the chosen apps' folders and volumes, once:
+/// `restore_bytes`) and the Windows folders of the chosen user files. The sizes are the archive's,
 /// so a merge that finds identical files needs less. `restore_no_space` when a destination lacks room for its part plus
 /// a margin; nothing has been changed then (`short_of_space`).
 fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeMap<String, Result<BTreeMap<String, String>, String>>, sizes: &[(String, u64)]) -> Result<(), String> {
@@ -1326,9 +1336,9 @@ fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeM
         }
     }
     let others: Vec<(&Path, u64)> = folders.iter().map(|(d, n)| (d.as_path(), *n)).collect();
-    // Apps are restored one after another, each staging copy gone before the next: the peak is
-    // every app's data once plus the largest app's once more.
-    let apps = per_app.values().sum::<u64>().saturating_add(per_app.values().max().copied().unwrap_or(0));
+    // Apps are restored one after another, each staged inside the state store and renamed into
+    // place: every app's data is written once.
+    let apps = per_app.values().sum::<u64>();
     match short_of_space(paths, apps, &others, &|| target.distro_free(), &|d| target.windows_free(d))? {
         None => Ok(()),
         Some(why) => {
@@ -1338,19 +1348,18 @@ fn check_space(paths: &Paths, target: &dyn Target, req: &Request, roots: &BTreeM
     }
 }
 
-/// The distro room a restore of `apps` bytes of app data takes at its peak: the archive is unpacked
-/// in a staging folder on the distro's ext4, then moved into the state store (a file on that same
-/// ext4), so both copies exist at once. Too little room there fills the outer disk under the store,
-/// and btrfs then turns every app's state read-only.
-#[allow(dead_code)] // the restore's own check takes it up again with the in-store staging
+/// The distro room a restore of `apps` bytes of app data needs: the archive is unpacked in a staging
+/// subvolume inside the state store and renamed into place, so the data is written once, plus
+/// `DISTRO_MARGIN` for the running apps' databases. Too little room fills the outer disk under the
+/// store, and btrfs then turns every app's state read-only.
 pub(crate) fn restore_bytes(apps: u64) -> u64 {
-    apps.saturating_mul(2)
+    apps.saturating_add(DISTRO_MARGIN)
 }
 
 /// The room a restore needs: `apps` bytes of app data into the distro, and `others` bytes into
 /// Windows folders (Photos, Media).
 ///
-/// The apps' part needs room inside the distro (its ext4) plus `DISTRO_MARGIN`, and also on the
+/// The apps' part needs room inside the distro (its ext4): `restore_bytes`, and also on the
 /// Windows volume of the distro's VHDX, which grows (and never shrinks), with the distro's margin on
 /// top, since a full volume stops every app's database. Parts on one Windows volume count together,
 /// with `backup::SPACE_MARGIN` once per volume. `Ok(Some(why))` names the destination that lacks room.
@@ -1363,7 +1372,7 @@ pub(crate) fn short_of_space(
 ) -> Result<Option<String>, String> {
     if apps > 0 {
         let free = distro_free()?;
-        if free < apps.saturating_add(DISTRO_MARGIN) {
+        if free < restore_bytes(apps) {
             return Ok(Some(format!("{free} bytes free in the distro, {apps} needed plus a margin")));
         }
     }
@@ -1780,6 +1789,7 @@ impl Walk<'_> {
                         // The marker stays: the next start deletes the set-aside copy.
                         Err(e) => log(paths, &format!("restore {id}: the set-aside copy was not deleted: {e}")),
                     }
+                    drop_update_snapshots(paths, self.target, &id);
                 } else {
                     // The mark stayed until the record was saved.
                     unmark(paths);
@@ -2078,11 +2088,29 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
                 a.name = name;
                 a.claimed = claimed;
                 a.stopped = stopped;
+                // Undo would rewind the restored data to before the old update; its snapshots go
+                // once the turn is committed (`drop_update_snapshots`).
+                a.last_update = None;
             }
             None => s.apps.push(InstalledApp { id: id.clone(), name, installed_unix: now(), claimed, stopped, last_update: None, skipped_revision: None }),
         }
     })?;
     Ok(note)
+}
+
+/// Deletes the `update-*` snapshots of an app a restore replaced: they hold its state from before
+/// an update of the data now gone. A failure is logged; `update::prune_snapshots` deletes an update
+/// snapshot no `last_update` names once it is older than `UNDO_DAYS`.
+fn drop_update_snapshots(paths: &Paths, target: &dyn Target, id: &str) {
+    let names = match target.snapshots(id) {
+        Ok(n) => n,
+        Err(e) => return log(paths, &format!("restore {id}: its update snapshots were not listed: {e}")),
+    };
+    for name in names.iter().filter(|n| n.starts_with("update-")) {
+        if let Err(e) = target.snapshot_delete(id, name) {
+            log(paths, &format!("restore {id}: update snapshot {name} was not deleted: {e}"));
+        }
+    }
 }
 
 /// The app's backed-up name, or with `-2`, `-3`, ... when that one is taken by another installed
@@ -2148,6 +2176,10 @@ mod tests {
         rewind_error: Option<String>,
         /// `(id, dirs)` of each `folder` call: what the extract is told the state folders are.
         folder_dirs: RefCell<Vec<(String, Vec<String>)>>,
+        /// Each app's snapshots, as `snapshots` lists them.
+        snapshots: HashMap<String, Vec<String>>,
+        /// `snapshots <id>` and `snapshot-delete <id> <name>`, in order.
+        snapshot_calls: RefCell<Vec<String>>,
     }
 
     struct FakeSink {
@@ -2281,6 +2313,14 @@ mod tests {
         }
         fn trust_old_root(&self) -> Result<(), String> {
             self.call("trust old root".into());
+            Ok(())
+        }
+        fn snapshots(&self, id: &str) -> Result<Vec<String>, String> {
+            self.snapshot_calls.borrow_mut().push(format!("snapshots {id}"));
+            Ok(self.snapshots.get(id).cloned().unwrap_or_default())
+        }
+        fn snapshot_delete(&self, id: &str, name: &str) -> Result<(), String> {
+            self.snapshot_calls.borrow_mut().push(format!("snapshot-delete {id} {name}"));
             Ok(())
         }
     }
@@ -3150,6 +3190,31 @@ mod tests {
         assert_eq!(failed2, ["jellyfin restore_app_data_left"], "consent for one app covers only that app");
     }
 
+    /// A restore over an installed app ends its Undo: Undo would rewind the restored data to before
+    /// the old update. Its `last_update` is cleared and its update snapshots deleted (its backup
+    /// snapshots are not this rule's); a restore of an app new to this PC touches no snapshot.
+    #[test]
+    fn a_replace_restore_ends_the_apps_undo() {
+        let (paths, file) = setup("undo-ends", &[("vaultwarden", "vault-u", false)]);
+        let mut st = State::load(&paths);
+        st.apps[0].last_update = Some(crate::installer::LastUpdate { from: Some(1), to: 2, unix: 5, snapshot: "update-5".into(), old_record: serde_json::json!({"id": "vaultwarden"}) });
+        st.save(&paths);
+        assert!(State::load(&paths).apps[0].last_update.is_some());
+        write_backup(&file, &[app("vaultwarden", "vault-u", false, &[]), app("nextcloud", "cloud-u", false, &["db", "nextcloud"])], None, &[]);
+        let snapshots = HashMap::from([("vaultwarden".to_string(), vec!["backup-9".to_string(), "update-5".to_string()]), ("nextcloud".to_string(), vec!["update-3".to_string()])]);
+        let target = FakeTarget { snapshots, ..Default::default() };
+        let replaced = restore(&paths, &FakeHost::default(), &target, &Request { replace: vec!["vaultwarden".into()], ..request(&file, &["vaultwarden"], false, false) }).unwrap();
+        let after = State::load(&paths);
+        let replace_calls = target.snapshot_calls.take();
+        let fresh = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false)).unwrap();
+        let fresh_calls = target.snapshot_calls.take();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(replaced.failed.is_empty() && fresh.failed.is_empty(), "{replaced:?} {fresh:?}");
+        assert_eq!(after.apps[0].last_update, None);
+        assert_eq!(replace_calls, ["snapshots vaultwarden", "snapshot-delete vaultwarden update-5"]);
+        assert!(fresh_calls.is_empty(), "{fresh_calls:?}");
+    }
+
     #[test]
     fn a_replaced_app_is_moved_aside_and_put_back_when_the_restore_fails() {
         let (paths, file) = setup("aside", &[("vaultwarden", "vault-a", false), ("nextcloud", "cloud-a", false)]);
@@ -3253,18 +3318,36 @@ mod tests {
         assert_eq!(summary.failed[0].error, r"storage_folder_missing: D:\Vault");
     }
 
-    /// Several apps need every app's data once plus the largest app's again (one staging copy at a
-    /// time), not twice their sum.
+    /// Several apps need their sum once: each app's staging subvolume is renamed into place before
+    /// the next starts.
     #[test]
-    fn several_apps_need_their_sum_plus_the_largest() {
+    fn several_apps_need_their_sum() {
         let (paths, file) = setup("space-two", &[]);
-        // nextcloud: 3000 + 2 * 5000; vaultwarden: 3000. Peak: 16_000 + 13_000.
+        // nextcloud: 3000 + 2 * 5000; vaultwarden: 3000.
         write_backup(&file, &[app("nextcloud", "cloud-2", false, &["db", "nextcloud"]), app("vaultwarden", "vault-2", false, &[])], None, &[]);
         let host = FakeHost::default();
-        let tight = FakeTarget { distro_free: Some(DISTRO_MARGIN + 28_999), ..Default::default() };
+        let tight = FakeTarget { distro_free: Some(DISTRO_MARGIN + 15_999), ..Default::default() };
         let refused = restore(&paths, &host, &tight, &request(&file, &["nextcloud", "vaultwarden"], false, false));
-        let enough = FakeTarget { distro_free: Some(DISTRO_MARGIN + 29_000), ..Default::default() };
+        let enough = FakeTarget { distro_free: Some(DISTRO_MARGIN + 16_000), ..Default::default() };
         let ok = restore(&paths, &host, &enough, &request(&file, &["nextcloud", "vaultwarden"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused.unwrap_err(), fail(CHECK, "restore_no_space"));
+        assert!(ok.unwrap().failed.is_empty());
+    }
+
+    /// The restore stages inside the state store, so an app's data is written once: its size plus
+    /// the margin is enough, one byte less is not.
+    #[test]
+    fn restore_needs_the_apps_size_once() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(restore_bytes(5000), 5000 + GIB);
+        let (paths, file) = setup("space-once", &[]);
+        write_backup(&file, &[app("nextcloud", "cloud-o", false, &["db", "nextcloud"])], None, &[]);
+        let host = FakeHost::default();
+        let short = FakeTarget { distro_free: Some(13_000 + GIB - 1), ..Default::default() };
+        let refused = restore(&paths, &host, &short, &request(&file, &["nextcloud"], false, false));
+        let boundary = FakeTarget { distro_free: Some(13_000 + GIB), ..Default::default() };
+        let ok = restore(&paths, &host, &boundary, &request(&file, &["nextcloud"], false, false));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(refused.unwrap_err(), fail(CHECK, "restore_no_space"));
         assert!(ok.unwrap().failed.is_empty());
@@ -3276,11 +3359,10 @@ mod tests {
         let photo = vec![7u8; 100_000];
         write_backup(&file, &[app("nextcloud", "cloud-f", false, &["db", "nextcloud"])], None, &[("big.jpg", &photo)]);
         let host = FakeHost::default();
-        // The app's streams are 3000 + 2 * 5000 bytes, twice (staged, then moved into the store):
-        // just below that plus the margin is too little.
-        let tight_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 25_999), ..Default::default() };
+        // The app's streams are 3000 + 2 * 5000 bytes: just below that plus the margin is too little.
+        let tight_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 12_999), ..Default::default() };
         let no_distro = restore(&paths, &host, &tight_distro, &request(&file, &["nextcloud"], false, false));
-        let enough_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 26_000), ..Default::default() };
+        let enough_distro = FakeTarget { distro_free: Some(DISTRO_MARGIN + 13_000), ..Default::default() };
         let ok = restore(&paths, &host, &enough_distro, &request(&file, &["nextcloud"], false, false));
         let tight_photos = FakeTarget { windows_free: Some(crate::backup::SPACE_MARGIN + 99_999), ..Default::default() };
         let no_photos = restore(&paths, &host, &tight_photos, &request(&file, &[], false, true));
@@ -3447,12 +3529,12 @@ mod tests {
         write_backup(&file, &[app("nextcloud", "cloud-h", false, &["db", "nextcloud"])], None, &[("big.jpg", &[7u8; 100_000])]);
         // The ext4 inside the VHDX has plenty (`df` sees its virtual size); the Windows volume under it does not.
         let margins = DISTRO_MARGIN + crate::backup::SPACE_MARGIN;
-        let tight = FakeTarget { windows_free: Some(margins + 25_999), ..Default::default() };
+        let tight = FakeTarget { windows_free: Some(margins + 12_999), ..Default::default() };
         let apps_only = restore(&paths, &FakeHost::default(), &tight, &request(&file, &["nextcloud"], false, false));
-        let enough = FakeTarget { windows_free: Some(margins + 26_000), ..Default::default() };
+        let enough = FakeTarget { windows_free: Some(margins + 13_000), ..Default::default() };
         let ok = restore(&paths, &FakeHost::default(), &enough, &request(&file, &["nextcloud"], false, false));
         // Photos on the same volume count together with the apps.
-        let shared = FakeTarget { windows_free: Some(margins + 26_000 + 99_999), ..Default::default() };
+        let shared = FakeTarget { windows_free: Some(margins + 13_000 + 99_999), ..Default::default() };
         let both = restore(&paths, &FakeHost::default(), &shared, &request(&file, &["nextcloud"], true, true));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(apps_only.unwrap_err(), fail(CHECK, "restore_no_space"));
