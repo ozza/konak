@@ -42,7 +42,7 @@ exit 0
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
     (
         "btrfs",
-        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume delete') rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
+        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
     ),
     // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
@@ -280,9 +280,11 @@ fn app_create_and_delete() {
     let created = root.join("apps").join("forgejo").is_dir() && root.join("cache").join("forgejo").is_dir();
     // A snapshot of forgejo, as a later update would take it.
     std::fs::create_dir_all(root.join("apps").join("forgejo@pre")).unwrap();
+    std::fs::create_dir_all(root.join("apps").join("forgejo@update-5")).unwrap();
+    std::fs::create_dir_all(root.join("apps").join("forgejo@backup-6")).unwrap();
     let subvols = base.join("fake").join("subvols");
     let mut list = std::fs::read_to_string(&subvols).unwrap();
-    list.push_str(&format!("{apps}/forgejo@pre\n"));
+    list.push_str(&format!("{apps}/forgejo@pre\n{apps}/forgejo@update-5\n{apps}/forgejo@backup-6\n"));
     // The copies a restore set aside and never committed: the old subvolume and its volumes folder.
     std::fs::create_dir_all(root.join("apps").join("forgejo.before-restore")).unwrap();
     list.push_str(&format!("{apps}/forgejo.before-restore\n"));
@@ -309,6 +311,7 @@ fn app_create_and_delete() {
     assert_eq!(d, 0, "{dt}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@pre\n")), "{log}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo.before-restore\n")), "{log}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo@update-5\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@backup-6\n")), "{log}");
     assert_eq!(left, ["immich"], "the other app is untouched");
     assert!(cache_gone);
     assert_eq!((bad, bad_del), (2, 2), "{bad_text}");
@@ -1141,4 +1144,154 @@ fn a_missing_drive_root_is_named_with_its_backslash() {
     assert_eq!(start, 5, "{start_text}");
     assert!(start_text.lines().any(|l| l == r"storage_folder_missing: E:\"), "{start_text}");
     assert_eq!(reason, "storage_folder_missing: E:\\\n");
+}
+
+/// Runs `storage.sh <args>` and returns its exit code and text.
+fn store(bash: &Path, base: &Path, env: &[(&'static str, String)], args: &[&str]) -> (i32, String) {
+    run(bash, base, STORAGE_SH, args, env, &[])
+}
+
+/// A mounted store holding app `a`'s subvolume, with the fake btrfs log cleared.
+fn store_with_app(bash: &Path, tag: &str) -> (PathBuf, Vec<(&'static str, String)>, String) {
+    let (base, env) = setup(bash, tag);
+    assert_eq!(store(bash, &base, &env, &["ensure"]).0, 0);
+    assert_eq!(store(bash, &base, &env, &["app-create", "a"]).0, 0);
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let apps = slash(&base.join("root").join("apps"));
+    (base, env, apps)
+}
+
+#[test]
+fn snapshot_is_read_only_and_named() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "snap-ro");
+    let (code, text) = store(&bash, &base, &env, &["snapshot", "a", "update-100"]);
+    let (again, _) = store(&bash, &base, &env, &["snapshot", "a", "update-100"]);
+    let (missing, _) = store(&bash, &base, &env, &["snapshot", "b", "update-100"]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(log.contains(&format!("btrfs subvolume snapshot -r {apps}/a {apps}/a@update-100\n")), "{log}");
+    assert_eq!((again, missing), (6, 6), "an existing snapshot or a missing app is exit 6");
+    assert_eq!(count(&log, "btrfs subvolume snapshot"), 1, "{log}");
+}
+
+#[test]
+fn snapshot_refuses_bad_names() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-bad");
+    let mut codes = vec![];
+    for sub in ["snapshot", "revert", "snapshot-delete"] {
+        for name in ["../x", "update-", "foo-1", "update-1/x", "update-1x", ""] {
+            codes.push(store(&bash, &base, &env, &[sub, "a", name]).0);
+        }
+    }
+    let bad_id = store(&bash, &base, &env, &["snapshot", "../a", "update-1"]).0;
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(codes.iter().all(|c| *c == 2), "{codes:?}");
+    assert_eq!(bad_id, 2);
+    assert!(!log.contains("btrfs"), "no btrfs call for a bad name: {log}");
+}
+
+#[test]
+fn revert_swaps_and_keeps_the_snapshot() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "snap-revert");
+    let dir = base.join("root").join("apps").join("a");
+    std::fs::write(dir.join("f"), "old").unwrap();
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-100"]).0, 0);
+    std::fs::write(dir.join("f"), "new").unwrap();
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (code, text) = store(&bash, &base, &env, &["revert", "a", "update-100"]);
+    let content = std::fs::read_to_string(dir.join("f")).unwrap_or_default();
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(content, "old");
+    let del = log.find(&format!("btrfs subvolume delete {apps}/a\n")).expect(&log);
+    let snap = log.find(&format!("btrfs subvolume snapshot {apps}/a@update-100 {apps}/a\n")).expect(&log);
+    assert!(del < snap, "{log}");
+    assert!(!log.contains("a@update-100\n") || !log.contains("delete {apps}/a@update-100"), "{log}");
+    assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@")), 0, "{log}");
+}
+
+#[test]
+fn revert_without_the_snapshot_touches_nothing() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-revert-missing");
+    let (code, text) = store(&bash, &base, &env, &["revert", "a", "update-100"]);
+    let log = log(&base);
+    let kept = base.join("root").join("apps").join("a").is_dir();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 6, "{text}");
+    assert!(kept);
+    assert_eq!(count(&log, "btrfs subvolume delete"), 0, "{log}");
+    assert_eq!(count(&log, "btrfs subvolume snapshot"), 0, "{log}");
+}
+
+#[test]
+fn two_kinds_of_snapshots_coexist() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-kinds");
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    let (_, both) = store(&bash, &base, &env, &["snapshots", "a"]);
+    let (d, dt) = store(&bash, &base, &env, &["snapshot-delete", "a", "backup-2"]);
+    let (d2, _) = store(&bash, &base, &env, &["snapshot-delete", "a", "backup-2"]);
+    let (_, rest) = store(&bash, &base, &env, &["snapshots", "a"]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(both, "backup-2\nupdate-1\n");
+    assert_eq!((d, d2), (0, 0), "{dt}");
+    assert_eq!(rest, "update-1\n");
+}
+
+#[test]
+fn snapshot_commands_need_the_mounted_store() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-unmounted");
+    unmount(&base);
+    let codes: Vec<i32> = [["snapshot", "a", "update-1"], ["revert", "a", "update-1"], ["snapshot-delete", "a", "update-1"]].iter().map(|a| store(&bash, &base, &env, a).0).collect();
+    let list = store(&bash, &base, &env, &["snapshots", "a"]).0;
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(codes, [5, 5, 5]);
+    assert_eq!(list, 5);
+}
+
+#[test]
+fn ensure_removes_stale_backup_snapshots_only() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "snap-stale");
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let (_, rest) = store(&bash, &base, &env, &["snapshots", "a"]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("removed stale backup snapshot: a@backup-2"), "{text}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/a@backup-2\n")), "{log}");
+    assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@update-1")), 0, "{log}");
+    assert_eq!(rest, "update-1\n");
 }

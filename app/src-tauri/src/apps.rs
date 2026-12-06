@@ -1181,6 +1181,57 @@ pub(crate) fn mounts_start(paths: &Paths, id: &str) -> Result<(), String> {
     mounts_result(&shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]))
 }
 
+/// The name of a snapshot of an app's state: `<kind>-<unix>` (`update` or `backup`).
+#[allow(dead_code)] // callers arrive with the update and backup flows
+pub(crate) fn snapshot_name(kind: &str, unix: u64) -> String {
+    format!("{kind}-{unix}")
+}
+
+/// storage.sh's answer to a snapshot command: exit 5 is the store not mounted, any other failure
+/// is the script's own message.
+#[allow(dead_code)] // callers arrive with the update and backup flows
+fn snapshot_result(what: &str, out: &shell::Out) -> Result<(), String> {
+    match out.code {
+        _ if out.ok => Ok(()),
+        Some(5) => Err("storage_not_ready".into()),
+        _ => Err(format!("{what} failed: {}", tail(&out.text, 3))),
+    }
+}
+
+#[allow(dead_code)] // callers arrive with the update and backup flows
+fn snapshot_call(paths: &Paths, what: &str, sub: &str, id: &str, name: &str) -> Result<(), String> {
+    snapshot_result(&format!("{what} of {id}"), &shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &[sub, id, name]))
+}
+
+/// A read-only snapshot of app `id`'s state, named `name` (`snapshot_name`): `storage.sh snapshot`.
+#[allow(dead_code)] // callers arrive with the update and backup flows
+pub(crate) fn snapshot(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
+    snapshot_call(paths, "snapshot", "snapshot", id, name)
+}
+
+/// App `id`'s state replaced by a writable copy of its snapshot `name`, which stays.
+#[allow(dead_code)] // callers arrive with the update and backup flows
+pub(crate) fn revert(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
+    snapshot_call(paths, "revert", "revert", id, name)
+}
+
+/// Deletes snapshot `name` of app `id`; none there is fine.
+#[allow(dead_code)] // callers arrive with the update and backup flows
+pub(crate) fn snapshot_delete(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
+    snapshot_call(paths, "snapshot delete", "snapshot-delete", id, name)
+}
+
+/// The names of app `id`'s snapshots, sorted.
+#[allow(dead_code)] // callers arrive with the update and backup flows
+pub(crate) fn snapshots(paths: &Paths, id: &str) -> Result<Vec<String>, String> {
+    shell::distro_read(&paths.distro, crate::installer::STORAGE_SH, &["snapshots", id], |out| {
+        let mut text = String::new();
+        out.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+    })
+    .map_err(|e| if e.starts_with("exit Some(5)") { "storage_not_ready".to_string() } else { format!("snapshots of {id} failed: {e}") })
+}
+
 /// Runs the docker-compose command `args` that starts app `id`'s containers (`up`, `start`,
 /// `restart`) once its mount units are started (`mounts_start`). Every path that starts an app's
 /// containers outside an install render (which starts the units itself) goes through here. The
@@ -1753,6 +1804,21 @@ mod tests {
             ran_ok()
         });
         (calls, guard)
+    }
+
+    /// The snapshot wrappers call storage.sh with the id and name, and map exit 5 to the not-ready code.
+    #[test]
+    fn snapshot_wrappers_call_storage_and_map_exit_codes() {
+        let home = std::env::temp_dir().join("konak-snap-wrappers");
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
+        let (calls, _g) = fake_distro(false);
+        snapshot(&paths, "a", &snapshot_name("update", 100)).unwrap();
+        revert(&paths, "a", "update-100").unwrap();
+        snapshot_delete(&paths, "a", "update-100").unwrap();
+        assert_eq!(*calls.borrow(), ["storage snapshot a update-100", "storage revert a update-100", "storage snapshot-delete a update-100"]);
+        let down = |code, text: &str| shell::Out { ok: false, code: Some(code), text: text.into() };
+        assert_eq!(snapshot_result("x", &down(5, "not mounted")), Err("storage_not_ready".into()));
+        assert!(snapshot_result("x", &down(6, "exists")).unwrap_err().contains("exists"));
     }
 
     /// Every path that starts an app's containers starts its mount units first (an app konak-boot
