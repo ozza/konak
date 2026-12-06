@@ -6,7 +6,10 @@
   "https": false,
   "health_path": "/api/healthz",
   "secrets": ["FORGEJO_SECRET_KEY"],
-  "mounts": {},
+  "storage": {
+    "FORGEJO_DATA": { "role": "state", "path": "data" }
+  },
+  "runs_as": [1000, 1000],
   "min_ram_mb": 512,
   "env": {},
   "claimed_env": { "FORGEJO_DISABLE_REGISTRATION": "true" },

@@ -29,6 +29,7 @@
     firewallMissing,
     repairing,
     repairError,
+    storageError,
     summary,
     homeUrl,
     webPorts,
@@ -37,6 +38,7 @@
     firewallMissing: boolean;
     repairing: boolean;
     repairError: string | null;
+    storageError: string | null;
     summary: Summary | null;
     homeUrl: string;
     webPorts: WebPorts | null;
@@ -258,7 +260,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {webPorts} backupFailure={lastScheduled?.status === "failed" && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={lastScheduled?.status === "failed" && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp

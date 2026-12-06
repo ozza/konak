@@ -18,6 +18,8 @@ const PREFLIGHT_PS1: &str = include_str!("../scripts/preflight.ps1");
 const ELEVATED_PS1: &str = include_str!("../scripts/elevated.ps1");
 const BASE_SH: &str = include_str!("../scripts/base.sh");
 const ENGINE_SH: &str = include_str!("../scripts/engine.sh");
+pub(crate) const STORAGE_SH: &str = include_str!("../scripts/storage.sh");
+const BOOT_SH: &str = include_str!("../scripts/konak-boot.sh");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InstalledApp {
@@ -80,6 +82,9 @@ pub struct State {
     /// Apps whose containers must be re-rendered by the install script at the next start (the
     /// migrated Jellyfin still listens on its old port 8096).
     pub rerender: Vec<String>,
+    /// Apps whose state went back in time while they were stopped (a restore or an update's
+    /// rollback): their `after_state_rewind` hook runs at their next start (`apps::start`).
+    pub rewind: Vec<String>,
     /// The web ports the claimed apps' settings were last rendered for (`apps::rerender_for_ports`).
     /// State files from before the port fallback were rendered for 80/443.
     pub rendered_ports: WebPorts,
@@ -570,6 +575,96 @@ fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
     String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1)?.parse().ok()
 }
 
+/// The last `storage.sh ensure` result in this process; `None` until one ran.
+static STORAGE: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
+
+/// Set while Konak's startup sequence has an `ensure` still to finish.
+static STARTUP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Konak's startup sequence will run `storage_ensure`: until it has, `storage_ready` answers
+/// `storage_not_ready` instead of running one itself (on the caller's thread, which may be the
+/// window's, and twice). Called before the window or the MCP pipe can ask. The startup thread
+/// owns the guard: when it ends without an ensure (a panic on the way), dropping it clears the
+/// flag, so the gate falls back to its own ensure instead of staying closed.
+pub fn storage_ensure_pending() -> PendingEnsure {
+    STARTUP_ENSURE.store(true, std::sync::atomic::Ordering::SeqCst);
+    PendingEnsure(())
+}
+
+/// Clears the startup-ensure flag when dropped (`storage_ensure_pending`).
+pub struct PendingEnsure(());
+
+impl Drop for PendingEnsure {
+    fn drop(&mut self) {
+        STARTUP_ENSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
+/// later start. Idempotent. The result opens or closes `storage_ready`. `retry` is the panel's
+/// Retry: the store is then mounted over stray files (hidden, not deleted), whose names are logged.
+pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
+    let r = ensure_run(paths, retry);
+    *lock_storage(&STORAGE) = Some(r.clone());
+    // After the result is in place: the gate reads this flag first, then the result.
+    STARTUP_ENSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    r
+}
+
+fn ensure_run(paths: &Paths, retry: bool) -> Result<(), String> {
+    let args: &[&str] = if retry { &["ensure", "--retry"] } else { &["ensure"] };
+    let out = shell::distro_script(&paths.distro, STORAGE_SH, args);
+    if let Some(line) = out.text.lines().find(|l| l.starts_with("stray files hidden under the state store:")) {
+        crate::log(paths, line);
+    }
+    storage_result(&out)
+}
+
+fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::sync::MutexGuard<'_, Option<Result<(), String>>> {
+    cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether app, backup, restore and update operations may run: only after `ensure` succeeded in
+/// this process. While the startup sequence's ensure is pending, not yet. When none ran yet in this
+/// process, none is pending and setup is done (it finished in another process, whose ensure this
+/// one never saw), one runs now.
+pub fn storage_ready(paths: &Paths) -> Result<(), String> {
+    let pending = STARTUP_ENSURE.load(std::sync::atomic::Ordering::SeqCst);
+    ready_in(&STORAGE, pending, || State::load(paths).done, || ensure_run(paths, false))
+}
+
+/// `storage_ready` over `cell` (the last result), with the pending flag, the setup check and the
+/// ensure passed in.
+fn ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>, pending: bool, done: impl FnOnce() -> bool, ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if lock_storage(cell).is_none() && !pending && done() {
+        let r = ensure();
+        // An ensure that finished meanwhile (Konak's start, a Retry) is the newer result.
+        lock_storage(cell).get_or_insert(r);
+    }
+    storage_gate(&lock_storage(cell))
+}
+
+fn storage_gate(last: &Option<Result<(), String>>) -> Result<(), String> {
+    match last {
+        Some(Ok(())) => Ok(()),
+        Some(Err(code)) if code.starts_with("storage_") => Err(code.clone()),
+        _ => Err("storage_not_ready".into()),
+    }
+}
+
+/// storage.sh's exit 3 is a distro an older Konak set up (app folders, no store image), which this
+/// Konak refuses to run on; exit 4 is files written under the store's mountpoint while it was not
+/// mounted. Each needs its marker line too: bash itself exits 2 on a syntax error, and a command
+/// could exit 3 or 4 on its own.
+pub fn storage_result(out: &shell::Out) -> Result<(), String> {
+    match out.code {
+        _ if out.ok => Ok(()),
+        Some(3) if out.text.contains("legacy layout") => Err("storage_legacy_layout".into()),
+        Some(4) if out.text.contains("stray files") => Err("storage_stray_files".into()),
+        _ => Err(format!("app storage setup failed: {}", tail(&out.text, 5))),
+    }
+}
+
 /// Runs one step. `set_private` is the user's choice on the Public-network notice.
 pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, set_private: bool, sup: &Arc<Supervisor>) -> Result<Flow, String> {
     let distro = paths.distro.as_str();
@@ -635,11 +730,16 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             }
         }
         "engine" => {
-            let out = shell::distro_script(distro, ENGINE_SH, &[]);
+            let boot = {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(BOOT_SH)
+            };
+            let out = shell::distro_script(distro, ENGINE_SH, &[&boot]);
             crate::log(paths, &format!("engine: {}", tail(&out.text, 3)));
             if !out.ok {
                 return Err(format!("container engine install failed: {}", tail(&out.text, 6)));
             }
+            storage_ensure(paths, false)?;
         }
         "network" => {
             let ip = lan_ip().ok_or("no LAN IP address")?;
@@ -683,7 +783,76 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    /// The gate runs `ensure` itself once when none ran in this process and setup is done; never
+    /// before setup is done, never while the startup sequence's ensure is pending (it answers
+    /// `storage_not_ready` then), and never again after a result (a failure waits for Retry).
+    #[test]
+    fn the_storage_gate_runs_ensure_once_when_none_ran() {
+        use std::cell::Cell;
+        let runs = Cell::new(0);
+        let ok = || {
+            runs.set(runs.get() + 1);
+            Ok(())
+        };
+        let cell = std::sync::Mutex::new(None);
+        assert_eq!(ready_in(&cell, false, || false, ok), Err("storage_not_ready".into()), "setup not done");
+        assert_eq!(ready_in(&cell, true, || true, ok), Err("storage_not_ready".into()), "the startup ensure is pending");
+        assert_eq!(runs.get(), 0);
+        assert_eq!(ready_in(&cell, false, || true, ok), Ok(()));
+        assert_eq!(ready_in(&cell, false, || true, ok), Ok(()));
+        assert_eq!(runs.get(), 1, "once");
+        let failed = std::sync::Mutex::new(Some(Err("storage_stray_files".to_string())));
+        assert_eq!(ready_in(&failed, false, || true, ok), Err("storage_stray_files".into()));
+        assert_eq!(runs.get(), 1, "a failure is not run again by the gate");
+        let fails = std::sync::Mutex::new(None);
+        assert_eq!(ready_in(&fails, false, || true, || Err("app storage setup failed: x".into())), Err("storage_not_ready".into()));
+        assert_eq!(ready_in(&fails, false, || true, ok), Err("storage_not_ready".into()));
+        assert_eq!(runs.get(), 1);
+    }
+
     use super::*;
+
+    /// The startup thread's guard clears the pending flag also when the thread dies before its
+    /// ensure (a panic), so the gate never stays closed without a Retry.
+    #[test]
+    fn a_startup_thread_that_dies_releases_the_gate() {
+        let pending = storage_ensure_pending();
+        let set = STARTUP_ENSURE.load(std::sync::atomic::Ordering::SeqCst);
+        let died = std::thread::spawn(move || {
+            let _owned = pending;
+            panic!("stop_leftovers failed");
+        })
+        .join();
+        assert!(set && died.is_err());
+        assert!(!STARTUP_ENSURE.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// storage.sh's exits 3 (an older Konak's layout) and 4 (files under the unmounted store) are
+    /// codes with a text in the panel, each only with its marker line; anything else is technical
+    /// detail (bash itself exits 2 on a syntax error).
+    #[test]
+    fn storage_exits_map_to_codes() {
+        let out = |ok, code, text: &str| shell::Out { ok, code: Some(code), text: text.into() };
+        assert_eq!(storage_result(&out(true, 0, "")), Ok(()));
+        assert_eq!(storage_result(&out(false, 3, "legacy layout: /var/lib/konak/apps")), Err("storage_legacy_layout".to_string()));
+        assert_eq!(storage_result(&out(false, 4, "stray files: /var/lib/konak/apps")), Err("storage_stray_files".to_string()));
+        for (code, text) in [(3, "something else"), (4, "legacy layout"), (2, "legacy layout: syntax error"), (1, "mkfs.btrfs: no space")] {
+            let e = storage_result(&out(false, code, text)).unwrap_err();
+            assert!(e.starts_with("app storage setup failed") && e.contains(text), "{code}: {e}");
+        }
+    }
+
+    /// Until `ensure` succeeded in this process, app, backup, restore and update operations are
+    /// refused: with the failure's code when it has one, else `storage_not_ready`.
+    #[test]
+    fn operations_wait_for_the_storage() {
+        assert_eq!(storage_gate(&None), Err("storage_not_ready".to_string()));
+        assert_eq!(storage_gate(&Some(Ok(()))), Ok(()));
+        for code in ["storage_legacy_layout", "storage_stray_files"] {
+            assert_eq!(storage_gate(&Some(Err(code.to_string()))), Err(code.to_string()));
+        }
+        assert_eq!(storage_gate(&Some(Err("app storage setup failed: x".into()))), Err("storage_not_ready".to_string()));
+    }
 
     #[test]
     fn restart_only_while_a_reboot_is_pending() {
@@ -739,7 +908,7 @@ mod tests {
     fn temp_paths(tag: &str) -> Paths {
         let home = std::env::temp_dir().join(format!("konak-state-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") }
+        Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") }
     }
 
     #[test]
@@ -906,3 +1075,7 @@ mod tests {
         assert!(!rules_missing(&[prog(vec![rule("Allow", "Private"), rule("Block", "Public")]), prog(vec![rule("Allow", "Private")])]));
     }
 }
+
+#[cfg(test)]
+#[path = "storage_script_tests.rs"]
+mod storage_script_tests;

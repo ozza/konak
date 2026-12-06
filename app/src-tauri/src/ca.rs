@@ -402,7 +402,7 @@ mod tests {
     fn concurrent_ensure_leaves_one_matching_root() {
         let home = std::env::temp_dir().join(format!("konak-ca-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone() };
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| ensure(&paths).unwrap());
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn caddy_storage_is_user_only() {
         let home = std::env::temp_dir().join(format!("konak-caddy-acl-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone() };
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
         prepare_caddy_storage(&paths).unwrap();
         let acl = shell::run("icacls.exe", &[&paths.caddy_storage().to_string_lossy()]).text;
         let sid = user_sid().unwrap();
@@ -438,7 +438,7 @@ mod tests {
     fn write_root_and_caddyfile_for_manual_check() {
         use crate::services::{caddyfile, CaddyFiles, Route, WebPorts};
         let home = std::path::PathBuf::from(std::env::var("KONAK_CA_CHECK_DIR").expect("set KONAK_CA_CHECK_DIR"));
-        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone() };
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
         ensure(&paths).unwrap();
         println!("fingerprint {}", fingerprint(&paths).unwrap());
         println!("serial {}", serial_hex(&paths).unwrap());

@@ -54,9 +54,9 @@
     StrCpy $R9 ""
     ${If} $PassiveMode <> 1
       ${If} $LANGUAGE = 1055 ; Turkish
-        StrCpy $R8 "Konak'ın tüm verileri de silinsin mi?$\n$\nKurulu uygulamalar ve içindeki her şey (dosyalar, parolalar, veritabanları) kalıcı olarak silinir. Hayır derseniz veriler kalır ve Konak yeniden kurulunca kaldığı yerden devam eder.$\n$\nKullanıcı klasörünüzdeki Konak klasöründe duran fotoğraflarınız ve medya dosyalarınız her iki durumda da silinmez."
+        StrCpy $R8 "Konak'ın tüm verileri de silinsin mi?$\n$\nKurulu uygulamalar ve Konak içinde tuttukları her şey (ayarlar, parolalar, veritabanları) kalıcı olarak silinir. Hayır derseniz veriler kalır ve Konak yeniden kurulunca kaldığı yerden devam eder.$\n$\nKullanıcı klasörünüzdeki Konak klasöründe duran fotoğraflarınız, medya dosyalarınız ve uygulama klasörleri (Konak\Data) her iki durumda da silinmez."
       ${Else}
-        StrCpy $R8 "Also delete all Konak data?$\n$\nInstalled apps and everything in them (files, passwords, databases) are deleted for good. If you choose No, the data stays and Konak picks up where it left off when you install it again.$\n$\nYour photos and media in the Konak folder under your user profile are kept either way."
+        StrCpy $R8 "Also delete all Konak data?$\n$\nInstalled apps and everything they keep inside Konak (settings, passwords, databases) are deleted for good. If you choose No, the data stays and Konak picks up where it left off when you install it again.$\n$\nYour photos, media and the apps' folders (Konak\Data), all in the Konak folder under your user profile, are kept either way."
       ${EndIf}
       ${If} ${Cmd} `MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$R8" /SD IDNO IDYES`
         StrCpy $R9 " --purge"

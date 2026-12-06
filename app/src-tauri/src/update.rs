@@ -260,6 +260,7 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     let rec = match records::load(paths, &req.id) {
         Ok(Loaded::Known(r)) => r,
         Ok(Loaded::Newer { .. }) => return Err(refuse("record_newer")),
+        Ok(Loaded::Legacy { .. }) => return Err(refuse("record_legacy")),
         Ok(Loaded::Missing) => return Err(refuse("update_no_record")),
         Err(e) => return Err(refuse(&e)),
     };
@@ -279,7 +280,7 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
 fn preflight(paths: &Paths, t: &dyn UpdateTarget, id: &str, images: u64) -> Result<(), Failed> {
     let pre = |e: String| fail("preflight", e);
     let bytes = t.app_bytes(id).map_err(pre)?;
-    let short = crate::restore::short_of_space(paths, bytes.saturating_add(images), &[(&paths.home, bytes)], &|| t.free_distro(), &|d| t.free_windows(d)).map_err(pre)?;
+    let short = crate::restore::short_of_space(paths, crate::restore::restore_bytes(bytes).saturating_add(images), &[(&paths.home, bytes)], &|| t.free_distro(), &|d| t.free_windows(d)).map_err(pre)?;
     if let Some(why) = short {
         crate::log(paths, &format!("update {id}: not enough room for the copy and its rollback ({bytes} bytes of app data, {images} kept for images): {why}"));
         return Err(fail("preflight", "update_no_space"));
@@ -383,7 +384,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     m.phase = "commit".into();
     let last = plan.last().expect("a chain has a step");
     // The record is what every later render reads: an update whose record cannot be saved is undone.
-    if let Err(e) = mark(paths, &m).and_then(|()| records::save(paths, &records::from_catalog(last))) {
+    if let Err(e) = mark(paths, &m).and_then(|()| records::save(paths, &records::from_catalog(last).keeping(paths, &old))) {
         // Back to a phase the next start rolls back, should this rollback fail too: a commit
         // mark would be finished as a success.
         m.phase = "rendered".into();
@@ -412,6 +413,16 @@ fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) ->
         }
         // A step of its own, so the panel can say the app is offline without a copy to come back from.
         Err(e) => Failed { step: "restart_old", reason: format!("{} failed: {}; starting the old app failed: {e}", failed.step, failed.reason) },
+    }
+}
+
+/// Why the copy before an update failed. An app whose state holds a link, socket or fifo cannot be
+/// copied whole (a backup leaves those out, and its restore, the update's rollback, would bring the
+/// app back without them): `update_copy_not_files: <first such entry>`, so the panel says why.
+fn copy_error(f: &crate::backup::Failed) -> String {
+    match f.error.split("; ").find_map(|n| n.strip_suffix(crate::backup::NOT_FILE_NOTE)) {
+        Some(entry) => format!("update_copy_not_files: {entry}"),
+        None => format!("copy failed at {}: {}", f.step, f.error),
     }
 }
 
@@ -652,7 +663,7 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
         }
     }
     // The restore of the copy checks this too, but only after the route is closed.
-    match crate::restore::short_of_space(paths, bytes, &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
+    match crate::restore::short_of_space(paths, crate::restore::restore_bytes(bytes), &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
         Ok(None) => {}
         Ok(Some(why)) => {
             crate::log(paths, &format!("undo {id}: not enough room to restore the copy ({bytes} bytes): {why}"));
@@ -769,7 +780,18 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
     match (m.phase.as_str(), &m.copy) {
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
-            let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| records::save(paths, &records::from_catalog(&d)));
+            let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| {
+                // The content folders of the record from before the update stay the app's.
+                let rec = records::from_catalog(&d);
+                let rec = match records::decode(m.old_record.clone()) {
+                    Ok(old) => rec.keeping(paths, &old),
+                    Err(e) => {
+                        crate::log(paths, &format!("update {id}: the old install record in the operation record is unreadable ({e}); the content folders start from the defaults"));
+                        rec
+                    }
+                };
+                records::save(paths, &rec)
+            });
             match &saved {
                 Ok(()) => {
                     if let Some(copy) = &m.copy {
@@ -939,8 +961,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         crate::backup::Apps::stop(&crate::backup::DistroApps(self.0), id)
     }
     fn start_old(&self, id: &str) -> Result<(), String> {
-        let out = crate::apps::compose(self.0, id, "up -d --remove-orphans");
-        out.ok.then_some(()).ok_or_else(|| format!("start of {id} failed: {}", shell::tail(&out.text, 4)))
+        crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
     }
     fn copy(&self, id: &str, dest: &Path) -> Result<(), String> {
         let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else { return Err(format!("bad copy path {}", dest.display())) };
@@ -949,11 +970,12 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
             file_name: name.to_string_lossy().to_string(),
             passphrase: copy_passphrase(self.0)?,
             apps: vec![id.to_string()],
-            photos: false,
-            media: false,
+            // The app's state only: its user files stay where they are through an update.
+            libraries: vec![],
+            content: vec![],
             log_n: crate::backup_format::SCRYPT_LOG_N,
         };
-        crate::backup::write(self.0, &CopyHost, &crate::backup::DistroApps(self.0), &spec).map(|_| ()).map_err(|f| format!("copy failed at {}: {}", f.step, f.error))
+        crate::backup::write(self.0, &CopyHost, &crate::backup::DistroApps(self.0), &spec).map(|_| ()).map_err(|f| copy_error(&f))
     }
     fn render(&self, def: &Manifest, name: &str, claimed: bool) -> Result<(), String> {
         crate::apps::run_install(self.0, def, name, claimed, None, crate::services::render_ports(self.0)?, true)
@@ -968,10 +990,8 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
             password,
             apps: vec![id.to_string()],
             replace: vec![id.to_string()],
-            photos: false,
-            media: false,
-            ca: false,
             for_update: true,
+            ..crate::restore::Request::default()
         };
         copy_restored(id, crate::restore::run(self.0, &RollbackHost(&self.1), &crate::restore::DistroTarget(self.0), self.2, &req))
     }
@@ -1124,6 +1144,8 @@ mod tests {
         m.revision = revision;
         m.from = from;
         m.breaking = breaking;
+        // A content entry, whose folder an update must keep.
+        m.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 1000, mode: "0770".into() });
         m
     }
 
@@ -1168,6 +1190,37 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The record an update commits, at once or at the next start, keeps the app's content folders.
+    #[test]
+    fn an_update_keeps_the_content_folders() {
+        let folders: std::collections::BTreeMap<String, String> = [("FILES".to_string(), r"D:\Films".to_string())].into_iter().collect();
+        let with_folders = || {
+            let mut rec = records::from_catalog(&chain()[0]);
+            rec.storage_paths = folders.clone();
+            rec
+        };
+        let paths = konak("keeps-folders");
+        records::save(&paths, &with_folders()).unwrap();
+        let r = go(&paths, &Fake::new(), &req(3, &[3]));
+        let after = records::load(&paths, ID);
+        // At the next start, from the operation record's old record (the file may hold either).
+        let paths2 = konak("keeps-folders-recover");
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let old = serde_json::to_value(with_folders()).unwrap();
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "commit".into(), copy: None, old_record: old };
+        settings::write_atomic(&inflight_file(&paths2), &serde_json::to_vec(&m).unwrap()).unwrap();
+        recover_with(&paths2, &Quiet, &Fake::new(), &def_of);
+        let recovered = records::load(&paths2, ID);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&paths2.home);
+        assert!(r.is_ok(), "{r:?}");
+        let Ok(Loaded::Known(after)) = after else { panic!("{after:?}") };
+        assert_eq!((after.revision, &after.storage_paths), (Some(3), &folders));
+        let Ok(Loaded::Known(recovered)) = recovered else { panic!("{recovered:?}") };
+        assert_eq!((recovered.revision, &recovered.storage_paths), (Some(3), &folders));
+    }
+
     #[test]
     fn happy_path_order() {
         let paths = konak("happy");
@@ -1208,6 +1261,16 @@ mod tests {
         assert_eq!(r.unwrap_err().step, "pull");
         assert_eq!(t.calls(), s(&["pull 2", "pull 3"]), "nothing else touched");
         assert_eq!((rev, inflight), (Some(1), false));
+    }
+
+    /// A copy that left out an entry of the app's state that is not a file or folder fails with a
+    /// code and that entry; any other copy failure keeps its text.
+    #[test]
+    fn a_copy_without_every_entry_fails_with_a_code() {
+        let f = |error: &str| crate::backup::Failed { step: "app", app: Some("forgejo".into()), error: error.into() };
+        let notes = format!("apps/forgejo/data/current{n}; apps/forgejo/run/x.sock{n}", n = crate::backup::NOT_FILE_NOTE);
+        assert_eq!(copy_error(&f(&notes)), "update_copy_not_files: apps/forgejo/data/current");
+        assert_eq!(copy_error(&f("apps/forgejo (left out: busy)")), "copy failed at app: apps/forgejo (left out: busy)");
     }
 
     #[test]
@@ -1401,15 +1464,16 @@ mod tests {
     /// What the rollback's restore keeps free beyond the data (`restore::short_of_space`).
     const RESTORE_MARGIN: u64 = GIB + crate::backup::SPACE_MARGIN;
 
-    /// Before the pull, room for the rollback's restore of the copy (app + 1 GiB in the distro; on
-    /// the VHDX's Windows volume app + 1 GiB + 64 MiB), the copy itself (about the app's size, on
+    /// Before the pull, room for the rollback's restore of the copy (twice the app + 1 GiB in the
+    /// distro: `restore::restore_bytes`; on the VHDX's Windows volume twice the app + 1 GiB + 64 MiB),
+    /// the copy itself (about the app's size, on
     /// the Konak home's volume, here the same one) and an allowance for the images not pulled yet.
     #[test]
     fn no_space_refused_before_anything() {
         let paths = konak("space");
         let app = GIB;
-        let need_distro = app + IMAGE_ALLOWANCE + GIB;
-        let need_windows = app + IMAGE_ALLOWANCE + RESTORE_MARGIN + app;
+        let need_distro = 2 * app + IMAGE_ALLOWANCE + GIB;
+        let need_windows = 2 * app + IMAGE_ALLOWANCE + RESTORE_MARGIN + app;
         let t = Fake { free_windows: need_windows - 1, ..Fake::new() };
         let win = go(&paths, &t, &req(2, &[]));
         let win_calls = t.calls();
@@ -1429,10 +1493,10 @@ mod tests {
     #[test]
     fn no_space_after_the_pull_is_refused_before_the_stop() {
         let paths = konak("space-after-pull");
-        let t = Fake { after_pull_distro: Some(GIB + GIB - 1), ..Fake::new() };
+        let t = Fake { after_pull_distro: Some(2 * GIB + GIB - 1), ..Fake::new() };
         let r = go(&paths, &t, &req(2, &[]));
         let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
-        let t2 = Fake { after_pull_distro: Some(GIB + GIB), ..Fake::new() };
+        let t2 = Fake { after_pull_distro: Some(2 * GIB + GIB), ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("preflight", "update_no_space"));
@@ -1833,10 +1897,10 @@ mod tests {
     #[test]
     fn undo_without_room_is_refused_before_anything() {
         let (paths, unix) = updated("undo-space");
-        let t = Fake { free_distro: GIB + GIB - 1, ..Fake::new() };
+        let t = Fake { free_distro: 2 * GIB + GIB - 1, ..Fake::new() };
         let r = undo_go(&paths, &t, unix + 1, &|_| Ok((old_record(), GIB)));
         let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
-        let t2 = Fake { free_distro: GIB + GIB, free_windows: GIB + RESTORE_MARGIN, ..Fake::new() };
+        let t2 = Fake { free_distro: 2 * GIB + GIB, free_windows: 2 * GIB + RESTORE_MARGIN, ..Fake::new() };
         let enough = undo_go(&paths, &t2, unix + 1, &|_| Ok((old_record(), GIB)));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("check", "undo_no_space"));

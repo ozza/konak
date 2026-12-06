@@ -106,9 +106,25 @@ fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
         Outcome::Done => Ok(json!({"outcome": "done", "request": what})),
         Outcome::Running => Ok(json!({"outcome": "running", "request": what, "note": "approved and still running after 15 minutes; konak_status shows the result"})),
         // Konak says why: not approved, or declined moments ago (the cooldown).
-        Outcome::Denied => Err(format!("denied: {}", reply.error.as_deref().unwrap_or("the person did not approve this in the Konak window; nothing was changed"))),
-        o => Err(format!("{}: {}", format!("{o:?}").to_lowercase(), reply.error.unwrap_or_default())),
+        Outcome::Denied => Err(format!("denied: {}", reply.error.as_deref().map_or("the person did not approve this in the Konak window; nothing was changed".into(), without_windows_paths))),
+        o => Err(format!("{}: {}", format!("{o:?}").to_lowercase(), without_windows_paths(&reply.error.unwrap_or_default()))),
     }
+}
+
+/// An operation's error as an MCP client gets it: no Windows folder (its path holds the user name,
+/// and MCP output may reach a cloud model). `storage_folder_missing: <folder>` is the code alone; a
+/// folder Konak cannot mount names only its storage variable; any other `X:\...` is cut from the
+/// drive letter to the end of its line (a path may hold spaces, so nothing after it is kept).
+fn without_windows_paths(error: &str) -> String {
+    static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static UNUSABLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if error.starts_with(apps::FOLDER_MISSING.trim_end_matches(' ')) {
+        return "storage_folder_missing".into();
+    }
+    let unusable = UNUSABLE.get_or_init(|| regex::Regex::new(r"storage ([A-Z][A-Z0-9_]*): .* is not a folder Konak can mount").unwrap());
+    let s = unusable.replace_all(error, "storage $1: the folder is not a folder Konak can mount");
+    let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*"#).unwrap());
+    path.replace_all(&s, "[folder]").into_owned()
 }
 
 pub fn log_lines(lines: Option<u32>) -> u32 {
@@ -143,6 +159,24 @@ fn heartbeat_json(paths: &Paths) -> Value {
     }
 }
 
+/// The app list for MCP clients, without the Windows folders: their paths hold the user name, and
+/// MCP output may reach a cloud model. The panel gets them (`list_apps`).
+fn apps_json(list: Vec<apps::AppInfo>) -> Value {
+    let mut v = serde_json::to_value(list).unwrap_or_default();
+    if let Some(items) = v.as_array_mut() {
+        for item in items {
+            if let Some(o) = item.as_object_mut() {
+                o.remove("folders");
+                // konak-boot's reason names the folder: only its code.
+                if let Some(Value::String(why)) = o.get_mut("blocked") {
+                    *why = without_windows_paths(why);
+                }
+            }
+        }
+    }
+    v
+}
+
 fn status(paths: &Paths, d: &Distro) -> Value {
     let s = State::load(paths);
     let steps: Vec<Value> = STEPS
@@ -154,7 +188,7 @@ fn status(paths: &Paths, d: &Distro) -> Value {
         .collect();
     let ports = active_ports(paths);
     let apps = if d.running {
-        serde_json::to_value(apps::list(paths)).unwrap_or_default()
+        apps_json(apps::list(paths))
     } else {
         s.apps
             .iter()
@@ -217,14 +251,22 @@ fn mdns(paths: &Paths, name: &str) -> Result<Value, String> {
     Ok(json!({"name": name, "valid": true, "konak_use": konak_use, "announced_by_konak": announced, "lan": lan, "evidence": tail(&out.text, 2)}))
 }
 
+/// The drive letter of `p` (`C:`), the only part of a Windows path MCP output names: the rest
+/// holds the user name.
+fn drive_of(p: &std::path::Path) -> Option<String> {
+    let root = p.ancestors().last()?.to_string_lossy().into_owned();
+    let b = root.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| root[..2].to_ascii_uppercase())
+}
+
 fn resources(paths: &Paths, d: &Distro) -> Value {
     let mb = |v: Option<(u64, u64)>| v.map(|(free, total)| json!({"free_mb": free, "total_mb": total}));
     let vhdx = paths.distro_dir().join("ext4.vhdx");
     let vhdx_mb = std::fs::metadata(&vhdx).ok().map(|m| m.len() / 1_048_576);
     let (mem, disk) = diag::distro_usage(paths, d);
     json!({
-        "home": {"path": paths.home, "drive": mb(diag::disk_space(&paths.home))},
-        "vhdx": {"path": vhdx, "size_mb": vhdx_mb},
+        "home": {"drive_letter": drive_of(&paths.home), "drive": mb(diag::disk_space(&paths.home))},
+        "vhdx": {"drive_letter": drive_of(&vhdx), "size_mb": vhdx_mb},
         "host_ram": diag::host_ram().map(|(avail, total)| json!({"available_mb": avail, "total_mb": total})),
         "distro": {"name": d.name, "running": d.running, "memory": mem, "root_disk": disk, "note": (!d.running).then(|| diag::not_running(d))},
     })
@@ -381,6 +423,60 @@ mod tests {
     use super::*;
     use crate::installer::InstalledApp;
 
+    /// An operation's error never carries a Windows folder to the MCP client.
+    #[test]
+    fn operation_errors_carry_no_windows_folders() {
+        assert_eq!(without_windows_paths(r"storage_folder_missing: C:\Users\Jane Doe\Konak\Data\nextcloud"), "storage_folder_missing");
+        assert_eq!(
+            without_windows_paths(r"storage NC_FILES: C:\Users\Jane Doe\x'y is not a folder Konak can mount (a drive path without quotes or . and .. steps)"),
+            "storage NC_FILES: the folder is not a folder Konak can mount (a drive path without quotes or . and .. steps)"
+        );
+        let other = without_windows_paths("install of jellyfin failed: cannot open D:\\Media Files\\x\nnext line stays");
+        assert_eq!(other, "install of jellyfin failed: cannot open [folder]\nnext line stays");
+        assert_eq!(without_windows_paths("start of jellyfin failed: exit 1 at 10:30"), "start of jellyfin failed: exit 1 at 10:30");
+        for e in [r"x C:\a", r"x d:/b c", r"storage_folder_missing: E:\"] {
+            assert!(!without_windows_paths(e).contains(":\\") && !without_windows_paths(e).contains(":/"), "{e}");
+        }
+    }
+
+    /// The resources tool names the drives of the Konak home and the distro disk, never their paths.
+    #[test]
+    fn resources_carry_no_windows_folders() {
+        let paths = crate::settings::tests::temp_paths("mcp-resources");
+        let d = Distro { name: "konak-nonexistent".into(), exists: false, running: false, state: None, version: None };
+        let text = resources(&paths, &d).to_string();
+        let home = paths.home.to_string_lossy().replace('\\', "\\\\");
+        assert!(!text.contains(&home) && !text.contains(":\\\\") && !text.contains(":/"), "{text}");
+        assert_eq!(resources(&paths, &d)["home"]["drive_letter"], json!(drive_of(&paths.home)));
+        assert_eq!(drive_of(std::path::Path::new(r"d:\Users\Jane Doe\AppData")), Some("D:".to_string()));
+        assert_eq!(drive_of(std::path::Path::new("relative")), None);
+    }
+
+    /// Windows folder paths hold the user name and may reach a cloud model: never in MCP output.
+    #[test]
+    fn app_list_carries_no_windows_folders() {
+        let app = apps::AppInfo {
+            id: "nextcloud".into(),
+            name: "cloud".into(),
+            url: "http://cloud.local".into(),
+            local_url: "http://127.0.0.1:17103".into(),
+            https: false,
+            port: 17103,
+            installed_unix: 0,
+            claimed: true,
+            stopped: false,
+            status: "running",
+            containers: vec![],
+            folders: vec![r"C:\Users\someone\Konak\Data\cloud".into()],
+            blocked: Some(r"storage_folder_missing: C:\Users\someone\Konak\Data\cloud".into()),
+        };
+        let v = apps_json(vec![app]);
+        assert_eq!(v[0]["id"], "nextcloud");
+        assert!(v[0].get("folders").is_none(), "{v}");
+        assert_eq!(v[0]["blocked"], "storage_folder_missing");
+        assert!(!v.to_string().contains("someone"), "{v}");
+    }
+
     #[test]
     fn argument_validation() {
         assert_eq!(log_lines(None), 200);
@@ -430,7 +526,7 @@ mod tests {
     #[test]
     fn write_without_konak_running_says_so() {
         let home = std::env::temp_dir().join("konak-mcp-nopipe");
-        let paths = Paths { home: home.clone(), distro: format!("konak-nopipe-{}", std::process::id()), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: format!("konak-nopipe-{}", std::process::id()), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let err = forward(&paths, Request { op: Op::Start, app: "jellyfin".into(), name: None, delete_data: None, to: None, accept_breaking: None }).unwrap_err();
         assert_eq!(err, pipe::NOT_RUNNING);
     }
@@ -447,7 +543,7 @@ mod tests {
     #[test]
     fn status_without_distro_does_not_list_containers() {
         let home = std::env::temp_dir().join(format!("konak-mcp-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.done = true;
         s.completed = vec!["preflight".into(), "network".into()];
@@ -470,7 +566,7 @@ mod tests {
     #[test]
     fn status_urls_follow_the_fallback_ports() {
         let home = std::env::temp_dir().join(format!("konak-mcp-ports-test-{}", std::process::id()));
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "vaultwarden".into(), name: "vault".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
@@ -508,7 +604,7 @@ mod tests {
         use crate::backup::{AppSize, VolumeSize};
         let home = std::env::temp_dir().join(format!("konak-mcp-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p") };
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
         s.done = true;
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: Some(7) });

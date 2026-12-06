@@ -17,10 +17,10 @@ const port = q.has("port80") ? ":18080" : "";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const catalog: Manifest[] = [
-  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, mounts: {"MEDIA_DIR": "media"} },
-  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, mounts: {"UPLOAD_LOCATION": "photos"} },
+  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, storage: { MEDIA_DIR: { role: "library", library: "media" } } },
+  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, storage: { UPLOAD_LOCATION: { role: "library", library: "photos", access: "rw" } } },
   { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256 },
-  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536 },
+  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, storage: { NC_FILES: { role: "content" } } },
   { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024 },
 ];
 
@@ -63,7 +63,7 @@ function info(id: string, name: string, status: AppInfo["status"], claimed = tru
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
   const local_url = `http://127.0.0.1:${m.port}`;
-  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []) };
+  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: [`C:\\Users\\you\\Konak\\Data\\${name}`, "C:\\Users\\you\\Konak\\Media"], blocked: null };
 }
 
 let apps: AppInfo[] = q.has("empty")
@@ -145,6 +145,7 @@ const status = () => ({
   firewall_missing: firewallMissing,
   repairing,
   repair_error: null,
+  storage_error: null,
   summary: q.has("setup") ? null : { minutes: 11.4, uac_prompts: 1, reboots: 1, download_mb: 612 },
 });
 
@@ -155,7 +156,7 @@ let settings = {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",
     schedule: { kind: "daily", time: "03:00", weekday: 1 },
     keep: 7,
-    include: { apps: [] as string[], photos: false, media: false },
+    include: { apps: [] as string[], libraries: [] as string[], content: [] as string[] },
     password_set: !q.has("nobackup"),
   },
 };
@@ -291,6 +292,9 @@ export function installMock() {
         case "mcp_answer":
           console.info("[mock] mcp answer", a.id, a.approve);
           return null;
+        case "user_file_sizes":
+          await wait(300);
+          return { libraries: { photos: 2.4 * GB, media: null }, content: { nextcloud: 830 * 1_048_576 } };
         case "get_settings":
           return settings;
         case "save_settings":
@@ -322,15 +326,15 @@ export function installMock() {
           await wait(400);
           if (a.password && a.password !== "correct horse battery") throw "backup_wrong_password";
           return {
-            format: 1,
+            format: 2,
             konak_version: "0.1.0",
             created_unix: 1795575600,
             apps: [
               { id: "jellyfin", name: "movies", claimed: true, stopped: false, size_bytes: 120 * 1_048_576 },
               { id: "vaultwarden", name: "vault", claimed: true, stopped: false, size_bytes: 3 * 1_048_576, older_than_installed: true },
             ],
-            photos_bytes: 2.4 * GB,
-            media_bytes: null,
+            libraries: { photos: 2.4 * GB },
+            content: { nextcloud: 830 * 1_048_576 },
             konak_files: ["ca/root.crt", "ca/root.key", "state.json", "settings.json"],
             ca_fingerprint: "3F:9A:12:C4:7B:E0:55:A1:9D:2C:44:6E:B8:01:7F:93:AA:5D:0C:E2:71:48:B6:3E:9F:22:D0:6A:85:1B:C7:E4",
             ca_valid: true,
@@ -340,7 +344,7 @@ export function installMock() {
           // ?restorerefuse: Vaultwarden has data a removal kept; refused unless Replace names it.
           if (new URLSearchParams(location.search).has("restorerefuse") && (a.apps as string[]).includes("vaultwarden") && !(a.replace as string[]).includes("vaultwarden")) {
             const failed = [{ id: "vaultwarden", error: "restore_app_data_left", detail: null, log: null }];
-            setTimeout(() => emit("restore-progress", { state: "failed", step: "check", app: null, done_bytes: null, total_bytes: null, error: "restore_app_data_left", summary: { restored: [], failed, photos: null, media: null, notes: [] } }), 300);
+            setTimeout(() => emit("restore-progress", { state: "failed", step: "check", app: null, done_bytes: null, total_bytes: null, error: "restore_app_data_left", summary: { restored: [], failed, libraries: {}, content: {}, notes: [], files_missing: [] } }), 300);
             return null;
           }
           progress("restore-progress", (a.apps as string[]).map((id) => ["restore_app", id] as [string, string | null]), 3000);

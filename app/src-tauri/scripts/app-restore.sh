@@ -1,14 +1,19 @@
 # Restore helpers for one app (see restore.rs). Args: command id [more]
-#   probe id [podman volume names]   what exists: the folder, set-aside copies, the app's volumes
+#   probe id [podman volume names]   what exists: the folder (an empty one is no data: the
+#                                    subvolume storage.sh app-create makes, or one a failed removal
+#                                    left), set-aside copies, the app's volumes
 #   aside id [kept podman names]     removes the containers, records the app's volumes in
 #                                    <id>.before-restore-volumes/.volumes, then moves the folder to
 #                                    <id>.before-restore and every volume's content, but the kept
 #                                    ones' (the backup has no data for them), to
 #                                    <id>.before-restore-volumes/<vol>
-#   extract id [bind sources]        stdin: GNU tar of the app folder (members <id>/...), unpacked in
-#                                    a staging folder, checked (files and folders only; at the top
-#                                    only .env and the catalog's bind sources, which must be folders)
-#                                    and moved into place. The archive's compose.yml is dropped:
+#   extract id [state folders]       stdin: GNU tar of the app folder (members <id>/...), unpacked in
+#                                    a staging folder, checked (entry-rule.sh: files, folders and
+#                                    links that stay inside the folder; at the top
+#                                    only .env and the folders the definition's state entries use,
+#                                    which must be folders)
+#                                    and its content moved into the app's empty subvolume, which
+#                                    storage.sh app-create made before. The archive's compose.yml is dropped:
 #                                    app-install.sh renders it from the restore definition (the
 #                                    backup's record when trusted, else the catalog's entry).
 #   import id compose_name podman_name   stdin: `podman volume export` output for that volume
@@ -18,6 +23,9 @@
 #   commit id                        deletes the set-aside copies
 #   stop id                          ends a still running extract or import of the app (Konak cut
 #                                    its stream) and waits until it has ended
+# aside, extract, rollback and commit refuse (exit 8) while Konak's state store is not mounted at
+# the apps folder: they would move, write or delete app data on the bare mountpoint, where the
+# store hides it.
 # Every command but extract and import keeps stdin closed; those two read the data from it, holding
 # the app's lock meanwhile. rollback and stop end such a step and wait for the lock first, so a
 # step whose wsl.exe was killed can never move a folder into place after a rollback.
@@ -75,6 +83,11 @@ stop_running() {
   flock -w 120 8 || { echo "the running restore step of $id did not end" >&2; exit 6; }
 }
 
+# Konak's state store (storage.sh) is the btrfs filesystem mounted at the apps folder.
+store_mounted() {
+  [ "$(findmnt -n -o FSTYPE --mountpoint "$apps" 2>/dev/null </dev/null)" = btrfs ] || { echo "the state store is not mounted at $apps" >&2; exit 8; }
+}
+
 remove_containers() {
   if [ -f "$dir/compose.yml" ]; then
     # Up to a minute per container for a clean database shutdown, as a backup stops them.
@@ -89,7 +102,15 @@ remove_containers() {
 case "$cmd" in
   probe)
     shift 2
-    echo "folder $([ -e "$dir" ] && echo 1 || echo 0)"
+    # A folder that cannot be listed fails the probe: it is never taken for an empty one.
+    held=0
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+      held=1
+    elif [ -d "$dir" ]; then
+      entries=$(ls -A -- "$dir") || { echo "cannot read $dir" >&2; exit 1; }
+      [ -z "$entries" ] || held=1
+    fi
+    echo "folder $held"
     echo "aside $([ -e "$aside" ] || [ -e "$vaside" ] && echo 1 || echo 0)"
     echo "volumes $(project_volumes | grep -c . || true)"
     for v in "$@"; do
@@ -102,6 +123,7 @@ case "$cmd" in
     # The volumes named after the id are kept in place: the backup has no data for them.
     shift 2
     for k in "$@"; do [[ "$k" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad volume name: $k" >&2; exit 2; }; done
+    store_mounted
     [ ! -e "$aside" ] && [ ! -e "$vaside" ] || { echo "an earlier restore left $aside" >&2; exit 3; }
     remove_containers
     # The app's volumes are recorded before anything moves, in a folder renamed into place whole:
@@ -124,16 +146,20 @@ case "$cmd" in
     ;;
   extract)
     shift 2
-    for b in "$@"; do [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad bind source: $b" >&2; exit 2; }; done
+    for b in "$@"; do [[ "$b" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad state folder: $b" >&2; exit 2; }; done
+    store_mounted
     hold_lock
-    [ ! -e "$dir" ] || { echo "$dir exists" >&2; exit 3; }
+    # The app's subvolume (storage.sh app-create), empty: never a plain folder made here, and never
+    # a folder that holds anything.
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -z "$(ls -A -- "$dir")" ] || { echo "$dir is not the empty app folder storage.sh app-create makes" >&2; exit 3; }
     rm -rf --one-file-system "$staging"
-    # A fresh install has no app folder yet.
-    mkdir -p "$staging" "$apps"
+    mkdir -p "$staging"
     # A refused or failed extract leaves no staging folder behind.
     trap 'rm -rf --one-file-system "$staging"' EXIT
-    # GNU tar refuses members with "..", strips leading "/", and creates symlinks only at the end, so
-    # nothing is written outside the staging folder. Only user.* xattrs (and POSIX ACLs) come back:
+    # GNU tar refuses members with "..", strips leading "/", and makes a link that is absolute or
+    # holds ".." only at the end (a placeholder file until then, so nothing is written through
+    # one): nothing is written outside the staging folder. A relative link without ".." is made at
+    # once, and a later member through it lands in the folder it names, inside as well. Only user.* xattrs (and POSIX ACLs) come back:
     # trusted.* and security.* (file capabilities) are not taken from a backup file.
     tar -C "$staging" --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -
     top=("$staging"/* "$staging"/.[!.]* "$staging"/..?*)
@@ -141,11 +167,13 @@ case "$cmd" in
       echo "the archive does not hold just the folder $id/" >&2
       exit 4
     fi
-    # Files and folders only. A symlink would turn a catalog bind mount (./forgejo:/data) into a
-    # mount of anything in the distro, /mnt/c included, or send app-install.sh's root writes to its
-    # target; device nodes, fifos and sockets have no place in an app folder either.
-    bad=$(find "$staging/$id" \( -type l -o ! \( -type f -o -type d \) \) -print -quit </dev/null)
-    [ -z "$bad" ] || { echo "the archive holds something other than files and folders: ${bad#"$staging/"}" >&2; exit 4; }
+    # The rule of entry-rule.sh, the backup's own: files, folders, and links below the top whose
+    # target stays inside the folder. Any other link could turn a state bind mount
+    # (${FORGEJO_DATA}:/data) into a mount of anything in the distro, /mnt/c included, or send
+    # app-install.sh's root writes to its target; device nodes, fifos and sockets have no place in an
+    # app folder either. (A member written through an inside link, see above, is inside too.)
+    bad=$(not_app_entries "$staging/$id" | tr '\0' '\n')
+    [ -z "$bad" ] || { echo "the archive holds a link that leaves the folder, or something other than files, folders and links: $id/${bad%%$'\n'*}" >&2; exit 4; }
     # Hard links only between files of the folder itself: every link of a multiply linked file is in it.
     bad=$(find "$staging/$id" -type f -links +1 -printf '%i %n\n' </dev/null | sort | uniq -c | awk '$1 != $3 { print $2; exit }')
     [ -z "$bad" ] || { echo "the archive holds a hard link to a file outside the folder" >&2; exit 4; }
@@ -172,8 +200,8 @@ case "$cmd" in
       echo "the archive holds $n, which is not part of a Konak app folder" >&2
       exit 4
     done
-    mv "$staging/$id" "$dir"
-    rmdir "$staging"
+    move_content "$staging/$id" "$dir"
+    rmdir "$staging/$id" "$staging"
     trap - EXIT
     echo extracted
     ;;
@@ -194,6 +222,7 @@ case "$cmd" in
     ;;
   rollback)
     had_old="$3"
+    store_mounted
     stop_running
     # Without the record, which volumes the restore made is unknown: nothing is changed.
     if [ "$had_old" = 1 ] && [ -d "$vaside" ] && [ ! -f "$vaside/.volumes" ]; then
@@ -239,6 +268,7 @@ case "$cmd" in
     echo rolled back
     ;;
   commit)
+    store_mounted
     rm -rf --one-file-system "$aside" "$vaside" "$vaside.new"
     echo committed
     ;;

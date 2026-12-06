@@ -48,10 +48,15 @@ These environment variables keep a dev run away from a real install:
 | `KONAK_DISTRO` | Distro name instead of `konak` |
 | `KONAK_MEDIA` | Media folder |
 | `KONAK_PHOTOS` | Photos folder |
+| `KONAK_DATA` | Content root (each app's content folder defaults to `<root>\<app name>`) instead of `%USERPROFILE%\Konak\Data` |
 | `KONAK_SKIP_ELEVATION=1` | Skips the UAC step and autostart registration. WSL must already be installed, and no firewall rules are added, so other LAN devices cannot reach the app. |
 | `KONAK_DEV_AUTO_INSTALL=1` | Starts the install at launch, without a click |
 
 Port 80 and 443 on the LAN IP must be free. Stop any other web server that holds them first.
+
+### Script tests
+The tests of the distro scripts run under Git for Windows' bash (`KONAK_TEST_BASH` names another one)
+and skip when it is missing. Set `KONAK_REQUIRE_SCRIPT_TESTS=1` to make a missing bash fail them instead.
 
 ### Checking the local CA against Caddy
 `cargo test write_root_and_caddyfile -- --ignored` with `KONAK_CA_CHECK_DIR` set writes a root and a
@@ -151,7 +156,7 @@ silent update that stopped Konak, the installer starts it again (`--autostart`, 
 Firewall rules created by earlier builds (with `\\?\` program paths) may read as missing after an
 upgrade; "Repair network access" in the panel recreates them with one UAC prompt.
 
-Dev runs use the same overrides as above (`KONAK_HOME`, `KONAK_DISTRO`, `KONAK_MEDIA`, `KONAK_PHOTOS`),
+Dev runs use the same overrides as above (`KONAK_HOME`, `KONAK_DISTRO`, `KONAK_MEDIA`, `KONAK_PHOTOS`, `KONAK_DATA`),
 but only together with `KONAK_SKIP_ELEVATION=1`; otherwise `--uninstall` ignores them and works on
 the default home and the `konak` distro.
 With `KONAK_SKIP_ELEVATION=1`, the Run value, the certificate store and the firewall steps are

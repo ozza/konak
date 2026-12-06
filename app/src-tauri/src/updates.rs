@@ -177,7 +177,8 @@ pub fn pending(paths: &Paths) -> Vec<(String, Pending)> {
         let verdict = match records::load(paths, &app.id) {
             Ok(Loaded::Known(rec)) => path(rec.revision, &defs),
             Ok(Loaded::Newer { .. }) => Pending::RecordNewer,
-            Ok(Loaded::Missing) | Err(_) => continue,
+            // The legacy layout is refused at start; there is nothing to update.
+            Ok(Loaded::Legacy { .. }) | Ok(Loaded::Missing) | Err(_) => continue,
         };
         let verdict = if defs.is_empty() { Pending::NotInCatalog } else { verdict };
         out.push((app.id.clone(), verdict));

@@ -1,0 +1,9 @@
+{
+  "id": "anonvol",
+  "default_name": "anonvol",
+  "revision": 1,
+  "port": 17151,
+  "health_path": "/",
+  "storage": { "STATE_DIR": { "role": "state", "path": "state" } },
+  "min_ram_mb": 64
+}

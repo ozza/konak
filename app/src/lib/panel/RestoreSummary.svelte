@@ -7,7 +7,10 @@
 
   const message = (e: string) => errorText(e).message ?? errorText(e).details;
   const note = (code: string) => (has(`panel.restore.note.${code}`) ? t(`panel.restore.note.${code}`) : code);
-  const folder = (r: FolderResult) => t("panel.restore.folder_result", { written: r.written, identical: r.identical, kept: r.kept_both, failed: r.failed });
+  // Empty user folders: shown next to the app's failure, or on their own for a restored app.
+  const missing = $derived(summary.files_missing ?? []);
+  const failedIds = $derived(summary.failed.map((f) => f.id));
+  const folder = (r: FolderResult) => t("panel.restore.folder_result", { written: r.written, identical: r.identical, kept: r.kept_both, replaced: r.replaced, failed: r.failed });
 </script>
 
 <div class="flex flex-col gap-2 text-sm">
@@ -25,6 +28,7 @@
       {#each summary.failed as f (f.id)}
         <li>
           <span class="text-error" aria-hidden="true">✕ </span>{appName(f.id)}: <span class="text-error">{message(f.error)}</span>
+          {#each missing.filter((m) => m.id === f.id) as m (m.folder)}<span class="block pl-4 text-xs">{t("panel.restore.files_missing", { app: appName(m.id) })} <span class="font-mono break-all select-all">{m.folder}</span></span>{/each}
           {#if f.detail || f.log}
             <details class="mt-1 pl-4 text-xs">
               <summary class="cursor-pointer text-muted">{t("errors.details")}</summary>
@@ -36,7 +40,8 @@
       {/each}
     </ul>
   {/if}
-  {#if summary.photos}<p>{t("panel.restore.photos_done")}: {folder(summary.photos)}</p>{/if}
-  {#if summary.media}<p>{t("panel.restore.media_done")}: {folder(summary.media)}</p>{/if}
+  {#each Object.entries(summary.libraries) as [l, r] (l)}<p>{has(`panel.restore.${l}_done`) ? t(`panel.restore.${l}_done`) : l}: {folder(r)}</p>{/each}
+  {#each Object.entries(summary.content) as [a, r] (a)}<p>{t("panel.restore.content_done", { app: appName(a) })}: {folder(r)}</p>{/each}
+  {#each missing.filter((m) => !failedIds.includes(m.id)) as m (m.id + m.folder)}<p class="text-xs">{t("panel.restore.files_missing", { app: appName(m.id) })} <span class="font-mono break-all select-all">{m.folder}</span></p>{/each}
   {#each summary.notes as n (n)}<p class="text-xs text-muted">{note(n)}</p>{/each}
 </div>

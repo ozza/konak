@@ -28,6 +28,14 @@
   {:else}
     <p id="{id}-note" class="text-sm text-muted">{t("panel.remove.keep_note")}</p>
   {/if}
+  {#if app?.folders.length}
+    <div class="text-sm">
+      <p>{t("panel.remove.folders")}</p>
+      <ul class="mt-1 list-disc pl-5 font-mono text-[13px] break-all">
+        {#each app.folders as folder (folder)}<li>{folder}</li>{/each}
+      </ul>
+    </div>
+  {/if}
   {#snippet actions()}
     <!-- svelte-ignore a11y_autofocus -->
     <button type="button" class="btn" autofocus onclick={onclose}>{t("panel.remove.cancel")}</button>

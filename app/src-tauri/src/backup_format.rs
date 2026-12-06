@@ -17,10 +17,14 @@
 //!     output for the app's folder, `tar -C /var/lib/konak/apps -cpf - <id>` (members start with
 //!     `<id>/`, numeric owners, xattrs, ACLs); concatenated in order, they are that tar stream;
 //!   - `apps/<id>/volumes/<name>/<NNNNNN>`: the same for `podman volume export <podman_name>`;
-//!   - `photos/<relative path>`, `media/<relative path>`: the Windows folders' files, one entry each,
-//!     after the apps, so an app's database never refers to a file the archive misses (Immich keeps
-//!     taking uploads while Photos is read); a restore puts them in place before it starts an app
-//!     that mounts them;
+//!   - `content/<app id>/<VAR>/<relative path>`: the files of an app's content folder (storage
+//!     variable `VAR`), one entry each, for the apps whose content was chosen (format 2);
+//!   - `<library>/<relative path>` (`photos/...`, `media/...`, one of `catalog::LIBRARIES`): the
+//!     chosen libraries' files, one entry each;
+//!
+//!     user files come after the apps, so an app's database never refers to a file the archive
+//!     misses (an app keeps taking uploads while its files are read); a restore puts them in place
+//!     before it starts an app that mounts them. An app's cache is never in a file;
 //!   - `checksums.json`, always the last entry (`Checksums`): size and SHA-256 of every entry
 //!     before it, in archive order (manifest included).
 //!
@@ -33,12 +37,17 @@
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 
 pub const MAGIC: &[u8] = b"KONAK-BACKUP\n";
-/// The format this build writes and the newest it reads.
-pub const FORMAT: u32 = 1;
+/// The format this build writes and the newest it reads. 2: content entries, and the manifest lists
+/// user files as `libraries` and `content` (format 1 had `photos_bytes` and `media_bytes`).
+pub const FORMAT: u32 = 2;
+/// The first format of backups made with Konak's storage roles. An app in an older file was backed
+/// up from the folder layout before them, which this Konak cannot restore (`restore_legacy_app`).
+pub const STORAGE_ROLES_FORMAT: u32 = 2;
 /// Distro streams are cut into entries of at most this many bytes.
 pub const CHUNK: usize = 16 << 20;
 /// scrypt work factor for new files, `N = 2^18` (age's reference implementation uses the same).
@@ -53,6 +62,7 @@ const MAX_CHECKSUMS: u64 = 512 << 20;
 const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(from = "ManifestFile")]
 pub struct Manifest {
     pub format: u32,
     pub konak_version: String,
@@ -69,12 +79,51 @@ pub struct Manifest {
     pub own_proof: Option<String>,
     pub created_unix: u64,
     pub apps: Vec<AppManifest>,
-    /// Estimated size of the Photos folder at the start of the backup; `None` when not included.
-    pub photos_bytes: Option<u64>,
-    pub media_bytes: Option<u64>,
+    /// The libraries in the file, with their estimated size at the start of the backup.
+    #[serde(default)]
+    pub libraries: BTreeMap<String, u64>,
+    /// The apps whose content folders are in the file, with their estimated size.
+    #[serde(default)]
+    pub content: BTreeMap<String, u64>,
     /// Which `konak/...` entries the file has (`ca/root.crt`, `ca/root.key`, `state.json`, `settings.json`).
     #[serde(default)]
     pub konak_files: Vec<String>,
+}
+
+/// `Manifest` as read: a format-1 file names its Photos and Media folders `photos_bytes` and
+/// `media_bytes`, which are those libraries.
+#[derive(Deserialize)]
+struct ManifestFile {
+    format: u32,
+    konak_version: String,
+    #[serde(default)]
+    install_id: Option<String>,
+    #[serde(default)]
+    own_proof: Option<String>,
+    created_unix: u64,
+    apps: Vec<AppManifest>,
+    #[serde(default)]
+    libraries: BTreeMap<String, u64>,
+    #[serde(default)]
+    content: BTreeMap<String, u64>,
+    #[serde(default)]
+    konak_files: Vec<String>,
+    #[serde(default)]
+    photos_bytes: Option<u64>,
+    #[serde(default)]
+    media_bytes: Option<u64>,
+}
+
+impl From<ManifestFile> for Manifest {
+    fn from(f: ManifestFile) -> Self {
+        let mut libraries = f.libraries;
+        for (library, bytes) in [("photos", f.photos_bytes), ("media", f.media_bytes)] {
+            if let Some(b) = bytes {
+                libraries.entry(library.to_string()).or_insert(b);
+            }
+        }
+        Manifest { format: f.format, konak_version: f.konak_version, install_id: f.install_id, own_proof: f.own_proof, created_unix: f.created_unix, apps: f.apps, libraries, content: f.content, konak_files: f.konak_files }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -141,9 +190,10 @@ pub enum Entry {
     AppVolume { app: String, volume: String, index: u32 },
     /// A path under `konak/`, e.g. `ca/root.key`.
     Konak(String),
-    /// A relative path, `/`-separated.
-    Photos(String),
-    Media(String),
+    /// A file of an app's content folder `var`; `rel` is relative to the folder, `/`-separated.
+    Content { app: String, var: String, rel: String },
+    /// A file of a library (`catalog::LIBRARIES`); `rel` is relative to its folder, `/`-separated.
+    Library { library: String, rel: String },
     Checksums,
 }
 
@@ -186,8 +236,12 @@ pub fn parse_entry(path: &str) -> Option<Entry> {
             }
         }
         "konak" if relative_ok(rest) => Some(Entry::Konak(rest.into())),
-        "photos" if relative_ok(rest) => Some(Entry::Photos(rest.into())),
-        "media" if relative_ok(rest) => Some(Entry::Media(rest.into())),
+        "content" => {
+            let mut parts = rest.splitn(3, '/');
+            let (app, var, rel) = (parts.next()?, parts.next()?, parts.next()?);
+            (label_ok(app) && crate::catalog::valid_env_name(var) && relative_ok(rel)).then(|| Entry::Content { app: app.into(), var: var.into(), rel: rel.into() })
+        }
+        library if crate::catalog::LIBRARIES.contains(&library) && relative_ok(rest) => Some(Entry::Library { library: library.into(), rel: rest.into() }),
         _ => None,
     }
 }
@@ -265,7 +319,12 @@ impl<R: Read> Read for Exact<R> {
 impl<W: Write> Writer<W> {
     /// Writes the magic line and the age header to `out`, then `manifest` as the first entry.
     /// `log_n` is the scrypt work factor (`SCRYPT_LOG_N`; tests use less).
-    pub fn new(mut out: W, password: &SecretString, manifest: &Manifest, log_n: u8) -> io::Result<Self> {
+    pub fn new(out: W, password: &SecretString, manifest: &Manifest, log_n: u8) -> io::Result<Self> {
+        Self::with_manifest_json(out, password, &serde_json::to_vec_pretty(manifest)?, manifest.created_unix, log_n)
+    }
+
+    /// `new` with the manifest entry as given: tests write files of an earlier format with it.
+    pub(crate) fn with_manifest_json(mut out: W, password: &SecretString, body: &[u8], mtime: u64, log_n: u8) -> io::Result<Self> {
         out.write_all(MAGIC)?;
         let mut recipient = age::scrypt::Recipient::new(password.clone());
         recipient.set_work_factor(log_n);
@@ -273,8 +332,7 @@ impl<W: Write> Writer<W> {
         let age = enc.wrap_output(out)?;
         let zstd = zstd::Encoder::new(age, ZSTD_LEVEL)?;
         let mut w = Writer { tar: tar::Builder::new(Counting { inner: zstd, count: 0 }), sums: vec![], skipped: vec![] };
-        let body = serde_json::to_vec_pretty(manifest)?;
-        w.append(MANIFEST, body.len() as u64, body.as_slice(), 0o600, manifest.created_unix)?;
+        w.append(MANIFEST, body.len() as u64, body, 0o600, mtime)?;
         Ok(w)
     }
 
@@ -549,8 +607,8 @@ pub(crate) mod tests {
                 record: None,
                 older_than_installed: false,
             }],
-            photos_bytes: Some(3),
-            media_bytes: None,
+            libraries: BTreeMap::from([("photos".to_string(), 3)]),
+            content: BTreeMap::new(),
             konak_files: vec!["ca/root.crt".into()],
         }
     }
@@ -609,8 +667,8 @@ pub(crate) mod tests {
                 Entry::AppVolume { app: "nextcloud".into(), volume: "db".into(), index: 0 },
                 Entry::AppVolume { app: "nextcloud".into(), volume: "db".into(), index: 1 },
                 Entry::Konak("ca/root.crt".into()),
-                Entry::Photos("2026/a.jpg".into()),
-                Entry::Photos("2026/b.jpg".into()),
+                Entry::Library { library: "photos".into(), rel: "2026/a.jpg".into() },
+                Entry::Library { library: "photos".into(), rel: "2026/b.jpg".into() },
             ]
         );
         assert_eq!(sums.skipped, ["photos/2026/b.jpg (changed while it was read)"]);
@@ -788,12 +846,23 @@ pub(crate) mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "no scrypt run at 2^{}", MAX_LOG_N + 1);
     }
 
+    /// A format-1 manifest (Photos and Media as `photos_bytes` / `media_bytes`) reads as libraries.
+    #[test]
+    fn a_format_1_manifest_lists_its_folders_as_libraries() {
+        let v1 = r#"{"format":1,"konak_version":"0.1.0","install_id":null,"created_unix":7,"apps":[],"photos_bytes":5,"media_bytes":null,"konak_files":["state.json"]}"#;
+        let m: Manifest = serde_json::from_str(v1).unwrap();
+        assert_eq!((m.format, m.libraries, m.content), (1, BTreeMap::from([("photos".to_string(), 5)]), BTreeMap::new()));
+        let both: Manifest = serde_json::from_str(&v1.replace(r#""media_bytes":null"#, r#""media_bytes":9"#)).unwrap();
+        assert_eq!(both.libraries, BTreeMap::from([("media".to_string(), 9), ("photos".to_string(), 5)]));
+    }
+
     #[test]
     fn entry_paths_are_strict() {
         assert_eq!(parse_entry("apps/immich/folder/000012"), Some(Entry::AppFolder { app: "immich".into(), index: 12 }));
         assert_eq!(parse_entry("apps/nextcloud/volumes/nextcloud/000000"), Some(Entry::AppVolume { app: "nextcloud".into(), volume: "nextcloud".into(), index: 0 }));
-        assert_eq!(parse_entry("media/Films/a b.mkv"), Some(Entry::Media("Films/a b.mkv".into())));
-        for bad in ["", "x", "apps/Immich/folder/000000", "apps/immich/folder/12", "apps/immich/other/000000", "photos/../x", "photos//x", "photos/a\\b", "photos/C:x", "media/", "konak/./ca", "apps/a/volumes/.x/000000", "other/x"] {
+        assert_eq!(parse_entry("media/Films/a b.mkv"), Some(Entry::Library { library: "media".into(), rel: "Films/a b.mkv".into() }));
+        assert_eq!(parse_entry("content/nextcloud/NC_FILES/admin/a b.txt"), Some(Entry::Content { app: "nextcloud".into(), var: "NC_FILES".into(), rel: "admin/a b.txt".into() }));
+        for bad in ["", "x", "apps/Immich/folder/000000", "apps/immich/folder/12", "apps/immich/other/000000", "photos/../x", "photos//x", "photos/a\\b", "photos/C:x", "media/", "konak/./ca", "apps/a/volumes/.x/000000", "other/x", "content/nextcloud/NC_FILES", "content/nextcloud/NC_FILES/", "content/Next/NC_FILES/a", "content/nextcloud/nc_files/a", "content/nextcloud/NC_FILES/../a", "music/a.mp3"] {
             assert_eq!(parse_entry(bad), None, "{bad}");
         }
         let file = std::fs::File::create(std::env::temp_dir().join(format!("konak-format-paths-{}", std::process::id()))).unwrap();

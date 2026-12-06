@@ -1,11 +1,12 @@
 # Container engine: Podman with its API socket, plus the official docker-compose binary (pinned and
 # checksum-verified), plus Konak's boot unit that restarts containers and rebuilds their netavark rules.
+# Args: boot_b64, the boot unit's script (konak-boot.sh).
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 COMPOSE_VERSION=v5.7.1
 
 apt-get update -qq
-apt-get install -y -qq podman curl ca-certificates >/dev/null
+apt-get install -y -qq podman curl ca-certificates btrfs-progs >/dev/null
 systemctl enable --now podman.socket
 
 # Konak's own subnet pool for compose networks. All WSL distros share one network namespace, so
@@ -29,18 +30,20 @@ echo "$(cut -d' ' -f1 docker-compose.sha256)  docker-compose" | sha256sum -c - >
 install -m 0755 docker-compose /usr/local/bin/docker-compose
 rm -f docker-compose docker-compose.sha256
 
+mkdir -p /usr/local/lib/konak
+printf '%s' "$1" | base64 -d > /usr/local/lib/konak/boot.sh.tmp
+chmod 755 /usr/local/lib/konak/boot.sh.tmp
+mv -fT /usr/local/lib/konak/boot.sh.tmp /usr/local/lib/konak/boot.sh
 cat > /etc/systemd/system/konak-boot.service <<'EOF'
 [Unit]
-Description=Konak: start restartable containers, then rebuild their netavark rules
+Description=Konak: start restartable containers of apps whose folders are mounted, then rebuild their netavark rules
 After=network-online.target podman.socket
+# App folders live on the btrfs state store (storage.sh); never start containers on the bare mountpoint.
+RequiresMountsFor=/var/lib/konak/apps
 [Service]
 Type=oneshot
 RemainAfterExit=true
-ExecStart=/usr/bin/podman start --all --filter restart-policy=always
-ExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped
-# Rebuild rules for Konak's own networks only. Dropping the whole `inet netavark` table would also
-# wipe the port forwards of any other Podman distro, since all WSL distros share one network namespace.
-ExecStartPost=-/usr/bin/podman network reload --all
+ExecStart=/usr/local/lib/konak/boot.sh
 [Install]
 WantedBy=default.target
 EOF

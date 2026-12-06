@@ -2,14 +2,22 @@
 Developer tool, not part of the app: checks every image of every catalog definition against its registry.
  - the pinned digest still exists (HEAD /v2/<repo>/manifests/<digest>), and
  - when the definition authors a version for the image, the image config label
-   org.opencontainers.image.version starts with it (an image without that label is reported, not failed).
-Exit code 1 on a missing digest or a version mismatch. Makes network calls to public registries
+   org.opencontainers.image.version starts with it (an image without that label is reported, not failed), and
+ - every VOLUME the image config declares is a bind target of a declared storage variable of that service
+   (equal to one, or inside one). An uncovered VOLUME would become an anonymous volume and be lost.
+   The image's User is printed for information.
+Exit code 1 on a missing digest, a version mismatch or an anonymous volume. Makes network calls to public registries
 (Docker Hub, GHCR, Codeberg) with anonymous tokens; touches no distro.
 The definitions come from the Rust side (the ignored test `print_catalog_images`), so the catalog and this
 script cannot drift.
 It checks ALL embedded definitions, old ones included: published definitions stay in the catalog (an
 install on an old revision still needs its update path, and revisions.lock never drops a line).
 #>
+param(
+    # Check the test catalog under src/testdata/catalog instead of the real one (it holds a definition
+    # with an uncovered VOLUME and placeholder digests, so the run is expected to fail).
+    [switch]$TestCatalog
+)
 $ErrorActionPreference = 'Stop'
 $crate = Join-Path $PSScriptRoot '..\src-tauri'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -18,18 +26,22 @@ $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.ma
 
 Push-Location $crate
 try {
+    if ($TestCatalog) { $env:KONAK_TEST_CATALOG = '1' } else { Remove-Item Env:KONAK_TEST_CATALOG -ErrorAction SilentlyContinue }
     $out = & cargo test --lib print_catalog_images -- --ignored --nocapture
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed ($LASTEXITCODE)" }
 } finally { Pop-Location }
 
-# KONAK-IMAGE <id> <rev> <image[:tag]@sha256:...> <authored version or ->
+# KONAK-IMAGE <id> <rev> <service> <image[:tag]@sha256:...> <authored version or -> <bind targets, comma-separated, or ->
 $rows = foreach ($line in $out) {
-    if ($line -match '^KONAK-IMAGE (\S+) (\d+) (\S+)@(sha256:[0-9a-f]{64}) (\S+)$') {
-        $id = $Matches[1]; $rev = $Matches[2]; $ref = $Matches[3]; $digest = $Matches[4]; $version = $Matches[5]
+    if ($line -match '^KONAK-IMAGE (\S+) (\d+) (\S+) (\S+)@(sha256:[0-9a-f]{64}) (\S+) (\S+)$') {
+        $id = $Matches[1]; $rev = $Matches[2]; $service = $Matches[3]; $ref = $Matches[4]; $digest = $Matches[5]; $version = $Matches[6]
+        $targets = if ($Matches[7] -eq '-') { @() } else { $Matches[7].Split(',') }
         $repoRef = if ($ref -match '^(.*):[^/:]+$') { $Matches[1] } else { $ref }
-        [pscustomobject]@{ Id = $id; Rev = $rev; Ref = $ref; RepoRef = $repoRef; Digest = $digest; Version = $version }
+        [pscustomobject]@{ Id = $id; Rev = $rev; Service = $service; Targets = $targets; Ref = $ref; RepoRef = $repoRef; Digest = $digest; Version = $version }
     }
 }
+$unparsed = @($out | Where-Object { $_ -like 'KONAK-IMAGE *' -and $_ -notmatch '^KONAK-IMAGE (\S+) (\d+) (\S+) (\S+)@(sha256:[0-9a-f]{64}) (\S+) (\S+)$' })
+if ($unparsed) { throw "KONAK-IMAGE lines the script cannot parse (format drift):`n$($unparsed -join "`n")" }
 if (-not $rows) { throw 'no images found in the catalog output' }
 
 $tokens = @{}
@@ -84,8 +96,8 @@ function Get-ManifestJson($img, [string]$reference) {
     return @{ Json = ($text | ConvertFrom-Json); Challenge = $r.Challenge }
 }
 
-# The image config label org.opencontainers.image.version; $null when the image has none.
-function Get-VersionLabel($img, [string]$digest) {
+# The image config (the `config` object of the config blob) of the linux/amd64 image at a digest.
+function Get-ImageConfig($img, [string]$digest) {
     $m = Get-ManifestJson $img $digest
     $doc = $m.Json
     if ($doc.manifests) {
@@ -101,19 +113,46 @@ function Get-VersionLabel($img, [string]$digest) {
     }
     if ($r.Status -ne 200) { throw "config blob returned $($r.Status)" }
     $body = if ($r.Body -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Body) } else { $r.Body }
-    $cfg = $body | ConvertFrom-Json
-    $labels = $cfg.config.Labels
-    if ($null -eq $labels) { return $null }
-    return $labels.'org.opencontainers.image.version'
+    return ($body | ConvertFrom-Json).config
+}
+
+# The image config label org.opencontainers.image.version; $null when the image has none.
+function Get-VersionLabel($config) {
+    if ($null -eq $config.Labels) { return $null }
+    return $config.Labels.'org.opencontainers.image.version'
+}
+
+# The VOLUME paths of an image config, normalised (no trailing slash).
+function Get-ImageVolumes($config) {
+    if ($null -eq $config.Volumes) { return @() }
+    return @($config.Volumes.PSObject.Properties.Name | ForEach-Object { if ($_.Length -gt 1) { $_.TrimEnd('/') } else { $_ } })
+}
+
+# A VOLUME path is covered when a bind target equals it or is a parent of it.
+function Test-VolumeCovered([string]$volume, [string[]]$targets) {
+    foreach ($t in $targets) {
+        $t = if ($t.Length -gt 1) { $t.TrimEnd('/') } else { $t }
+        if ($volume -eq $t -or $t -eq '/' -or $volume.StartsWith($t + '/')) { return $true }
+    }
+    return $false
+}
+
+# Self-test of the coverage rule, so a change to it cannot pass silently.
+foreach ($case in @(
+    @('/data', @('/data'), $true), @('/data', @('/database'), $false), @('/database', @('/data'), $false),
+    @('/data/x', @('/data'), $true), @('/data', @('/data/'), $true), @('/data', @('/'), $true), @('/data', @(), $false)
+)) {
+    if ((Test-VolumeCovered $case[0] $case[1]) -ne $case[2]) { throw "Test-VolumeCovered self-test failed for $($case[0]) vs $($case[1] -join ',')" }
 }
 
 $failed = 0
+$anonymous = @()
 $seen = @{}
 foreach ($row in $rows) {
-    $key = "$($row.Id)|$($row.Rev)|$($row.Ref)|$($row.Digest)"
+    $key = "$($row.Id)|$($row.Rev)|$($row.Service)|$($row.Ref)|$($row.Digest)"
     if ($seen.ContainsKey($key)) { continue }
     $seen[$key] = $true
-    $name = "$($row.Id) r$($row.Rev) $($row.Ref)"
+    $name = "$($row.Id) r$($row.Rev) $($row.Service) $($row.Ref)"
     try {
         $img = Split-Image $row.RepoRef
         $uri = "https://$($img.Registry)/v2/$($img.Repo)/manifests/$($row.Digest)"
@@ -132,23 +171,43 @@ foreach ($row in $rows) {
             $failed++
             continue
         }
+        $config = Get-ImageConfig $img $row.Digest
+        $problems = @()
+        $note = 'digest exists'
         if ($row.Version -eq '-') {
-            Write-Host "OK    $name : digest exists (no authored version)"
-            continue
-        }
-        $label = Get-VersionLabel $img $row.Digest
-        if (-not $label) {
-            Write-Host "OK    $name : digest exists, no version label (authored $($row.Version))"
-        } elseif ($label.TrimStart('v').StartsWith($row.Version.TrimStart('v'))) {
-            Write-Host "OK    $name : digest exists, version $label matches $($row.Version)"
+            $note += ' (no authored version)'
         } else {
-            Write-Host "FAIL  $name : version label $label does not start with $($row.Version)"
+            $label = Get-VersionLabel $config
+            if (-not $label) {
+                $note += ", no version label (authored $($row.Version))"
+            } elseif ($label.TrimStart('v').StartsWith($row.Version.TrimStart('v'))) {
+                $note += ", version $label matches $($row.Version)"
+            } else {
+                $problems += "version label $label does not start with $($row.Version)"
+            }
+        }
+        $volumes = Get-ImageVolumes $config
+        foreach ($v in $volumes) {
+            if (-not (Test-VolumeCovered $v $row.Targets)) { $problems += "anonymous volume $v (service $($row.Service) binds no declared storage there)" }
+        }
+        $user = if ($config.User) { $config.User } else { 'image default' }
+        $note += "; user $user; volumes " + $(if ($volumes) { $volumes -join ',' } else { 'none' })
+        if ($problems) {
+            Write-Host "FAIL  $name : $($problems -join '; ') [$note]"
+            if ($problems -match '^anonymous volume') { $anonymous += $name }
             $failed++
+        } else {
+            Write-Host "OK    $name : $note"
         }
     } catch {
         Write-Host "FAIL  $name : $($_.Exception.Message)"
         $failed++
     }
+}
+if ($TestCatalog) {
+    Write-Host 'Test catalog: the demo rows are expected to fail (placeholder digests, example.test).'
+    Write-Host "Anonymous-volume failures: $(if ($anonymous) { $anonymous -join '; ' } else { 'NONE (the check is broken)' })"
+    if (-not $anonymous) { $failed++ }
 }
 if ($failed -gt 0) { Write-Host "$failed image(s) failed"; exit 1 }
 Write-Host 'all images ok'

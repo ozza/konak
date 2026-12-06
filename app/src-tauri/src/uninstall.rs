@@ -7,8 +7,9 @@
 //! - `wsl --terminate` of Konak's distro, the autostart Run value, the root certificate in the
 //!   current user's store and the `Konak` firewall rule group (one UAC prompt).
 //!
-//! `--purge` also unregisters the distro and deletes the Konak home. The visible Media and Photos
-//! folders are never deleted. Every action goes to a log file in %TEMP%.
+//! `--purge` also removes the apps' mount units and the state store in the distro, unregisters the
+//! distro and deletes the Konak home. Windows folders (the libraries, the content root and every
+//! app's content folders) are never deleted. Every action goes to a log file in %TEMP%.
 
 use crate::paths::{skip_elevation, Paths};
 use crate::shell::{self, tail};
@@ -269,6 +270,41 @@ fn stop_containers(paths: &Paths) -> Result<String, String> {
     }
 }
 
+/// With `--purge`, before the distro goes: every app's mount units are stopped and removed and the
+/// state store is unmounted and deleted (`storage.sh uninstall`), so no Windows folder is still
+/// mounted in the distro when it is unregistered. Windows folders are only unmounted.
+fn remove_app_storage(paths: &Paths) -> Result<String, String> {
+    let d = &paths.distro;
+    if !own_distro(d) {
+        return Err(format!("refusing to touch distro '{d}', it is not a Konak distro"));
+    }
+    if !crate::installer::distro_exists(d)? {
+        return Ok(format!("distro '{d}' not found, nothing to do"));
+    }
+    let out = shell::distro_script(d, crate::installer::STORAGE_SH, &["uninstall"]);
+    let text = tail(&out.text, 3);
+    if out.ok {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+/// The Windows folders a purge must never delete: the libraries, the content root and every app's
+/// content folders named in its install record (read before the home, which holds the records,
+/// is deleted).
+fn kept_folders(paths: &Paths) -> Vec<PathBuf> {
+    let mut kept = vec![paths.media.clone(), paths.photos.clone(), paths.data.clone()];
+    for entry in std::fs::read_dir(paths.records_dir()).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".json") else { continue };
+        if let Ok(crate::records::Loaded::Known(r)) = crate::records::load(paths, id) {
+            kept.extend(r.storage_paths.into_values().map(PathBuf::from));
+        }
+    }
+    kept
+}
+
 /// The Run value is Konak's when it is `"<this exe>" --autostart`, as `register_autostart` writes it.
 pub fn run_value_owned(reg_query: &str, exe: &Path) -> bool {
     reg_query
@@ -389,7 +425,8 @@ fn purge_home(paths: &Paths, exe: &Path) -> Result<String, String> {
     let env = |k: &str| std::env::var(k).map(PathBuf::from).unwrap_or_default();
     let install_dir = exe.parent().unwrap_or(Path::new("")).to_path_buf();
     let default_home = env("LOCALAPPDATA").join("Konak");
-    let keep = [paths.media.clone(), paths.photos.clone(), env("USERPROFILE"), env("LOCALAPPDATA"), env("APPDATA"), env("TEMP"), env("SystemRoot")];
+    let mut keep = kept_folders(paths);
+    keep.extend([env("USERPROFILE"), env("LOCALAPPDATA"), env("APPDATA"), env("TEMP"), env("SystemRoot")]);
     purge_guard(home, &default_home, paths.state_file().exists(), &install_dir, &keep)?;
     let installed: Vec<PathBuf> = if same_path(home, &install_dir) {
         [exe.to_path_buf(), install_dir.join("uninstall.exe"), paths.bin.clone()].into()
@@ -470,10 +507,16 @@ pub fn run(opts: Opts) -> i32 {
     if let Some(code) = refuse_while_busy(&paths, &exe, BACKUP_WAIT, &mut r) {
         return code;
     }
+    // Read before a purge deletes the home, which holds the install records.
+    let kept = kept_folders(&paths);
     let o = stop_processes(&paths, &exe);
     r.step("processes", o);
     let o = stop_containers(&paths);
     r.step("containers", o);
+    if opts.purge {
+        let o = remove_app_storage(&paths);
+        r.step("app storage", o);
+    }
     let o = distro_cmd(&paths, "--terminate");
     r.step("distro terminate", o);
     if skip_elevation() {
@@ -504,11 +547,14 @@ pub fn run(opts: Opts) -> i32 {
     } else {
         r.step("konak home", Ok(format!("kept {}", paths.home.display())));
     }
-    let folders: Vec<String> = [&paths.media, &paths.photos]
-        .iter()
-        .map(|p| format!("{} {}", if p.exists() { "kept" } else { "not present:" }, p.display()))
-        .collect();
-    r.step("media and photos", Ok(folders.join("; ")));
+    let mut folders: Vec<String> = vec![];
+    for p in &kept {
+        let line = format!("{} {}", if p.exists() { "kept" } else { "not present:" }, p.display());
+        if !folders.contains(&line) {
+            folders.push(line);
+        }
+    }
+    r.step("user folders (libraries, app folders)", Ok(folders.join("; ")));
 
     let summary = format!("Konak uninstall {}\n{}\nlog: {}", if r.failed { "finished with errors" } else { "done" }, r.summary.join("\n"), r.log_path.display());
     r.log("done");
@@ -630,10 +676,43 @@ mod tests {
         assert!(purge_guard(Path::new(r"D:\Apps\Konak"), &default, true, &other_install, &keep).is_err());
     }
 
+    /// A purge never deletes a Windows folder an app uses: the libraries, the content root and every
+    /// app's content folders (from the install records, which are in the home being purged) are
+    /// kept, so a home that holds one of them is refused as a whole.
+    #[test]
+    fn uninstall_keeps_every_windows_folder_of_the_apps() {
+        let mut paths = crate::settings::tests::temp_paths("uninstall-kept");
+        let outside = std::env::temp_dir().join("konak-uninstall-kept-folders");
+        (paths.media, paths.photos, paths.data) = (outside.join("Media"), outside.join("Photos"), outside.join("Data"));
+        let install = Path::new(r"C:\Program Files\Konak");
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        let elsewhere = outside.join("cloud").to_string_lossy().into_owned();
+        rec.storage_paths = [("NC_FILES".to_string(), elsewhere.clone())].into_iter().collect();
+        crate::records::save(&paths, &rec).unwrap();
+        let kept_outside = kept_folders(&paths);
+        let guard_outside = purge_guard(&paths.home, &paths.home, true, install, &kept_outside);
+        let inside = paths.home.join("cloud-files").to_string_lossy().into_owned();
+        rec.storage_paths = [("NC_FILES".to_string(), inside.clone())].into_iter().collect();
+        crate::records::save(&paths, &rec).unwrap();
+        let kept = kept_folders(&paths);
+        let guard = purge_guard(&paths.home, &paths.home, true, install, &kept);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for f in [&paths.media, &paths.photos, &paths.data, &PathBuf::from(&elsewhere)] {
+            assert!(kept_outside.contains(f), "{} in {kept_outside:?}", f.display());
+        }
+        assert!(guard_outside.is_ok(), "{guard_outside:?}");
+        assert!(kept.contains(&PathBuf::from(&inside)), "{kept:?}");
+        assert!(guard.is_err(), "a content folder inside the home refuses the purge");
+        // The app storage step runs only for Konak's own distro.
+        let mut other = paths.clone();
+        other.distro = "Ubuntu".into();
+        assert!(remove_app_storage(&other).is_err());
+    }
+
     #[test]
     fn owned_processes_match_path_and_command_line() {
         let base = PathBuf::from(r"C:\Users\u\AppData\Local\Konak");
-        let paths = Paths { home: base.clone(), distro: "konak".into(), bin: base.join("bin"), media: base.join("m"), photos: base.join("p") };
+        let paths = Paths { home: base.clone(), distro: "konak".into(), bin: base.join("bin"), media: base.join("m"), photos: base.join("p"), data: base.join("d") };
         let exe = base.join("konak.exe");
         let wsl = Path::new(r"C:\Windows\System32\wsl.exe");
         let proc_ = |pid, path: &str, cmd: &str| Proc { process_id: pid, executable_path: Some(path.into()), command_line: Some(cmd.into()) };
@@ -689,7 +768,7 @@ mod tests {
         assert!(own_distro("konak") && own_distro("konak-nonexistent"));
         assert!(!own_distro("Ubuntu-24.04") && !own_distro("docker-desktop") && !own_distro("konakx") && !own_distro(""));
         // Refused before any wsl.exe call.
-        let p = |d: &str| Paths { home: PathBuf::from(r"C:\k"), distro: d.into(), bin: PathBuf::from(r"C:\k\bin"), media: PathBuf::new(), photos: PathBuf::new() };
+        let p = |d: &str| Paths { home: PathBuf::from(r"C:\k"), distro: d.into(), bin: PathBuf::from(r"C:\k\bin"), media: PathBuf::new(), photos: PathBuf::new(), data: PathBuf::new() };
         assert!(stop_containers(&p("Ubuntu-24.04")).unwrap_err().contains("not a Konak distro"));
     }
 }

@@ -23,8 +23,35 @@ pub type Entry<'a> = (&'a str, Option<u32>, &'a str, &'a str);
 /// and from ports other software commonly holds (3000, 8080, 8096, ...).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 
-/// Windows folders an app may mount. Keys are what manifests write in `mounts`.
-pub const MOUNT_KINDS: [&str; 2] = ["media", "photos"];
+/// Collections the user owns and several apps may use: what a `library` storage entry names.
+pub const LIBRARIES: [&str; 2] = ["media", "photos"];
+
+/// What an app keeps at one declared path; see `.audit/app-updates/storage-design.md`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Storage {
+    /// Settings and databases the app cannot rebuild; `path` is relative to the app's state store.
+    State { path: String },
+    /// What the app rebuilds (thumbnails, transcodes, models); `path` is relative to its cache dir.
+    /// `seed`: empty files app-install.sh makes in that folder when missing, before the app starts
+    /// (marker files an app checks for at start, which an emptied cache would lack).
+    Cache {
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seed: Vec<String>,
+    },
+    /// Files the user puts into this one app: a Windows folder, mounted with this owner and mode.
+    Content { owner: u32, mode: String },
+    /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode.
+    Library { library: String, access: Access, owner: u32, mode: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Ro,
+    Rw,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -44,9 +71,18 @@ pub struct Manifest {
     pub health_path: String,
     #[serde(default)]
     pub secrets: Vec<String>,
-    /// Env var name -> Windows folder kind (one of `MOUNT_KINDS`).
+    /// Env var name -> what the app keeps at that path. The compose file binds only these
+    /// (`check_contract`).
     #[serde(default)]
-    pub mounts: BTreeMap<String, String>,
+    pub storage: BTreeMap<String, Storage>,
+    /// The uid/gid the app's processes run as; required with content or a writable library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_as: Option<(u32, u32)>,
+    /// Bash run in the app directory (like `post_rename`) after its state went back in time while
+    /// its content did not (rollback, Undo, restore of state only); required with content or a
+    /// writable library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_state_rewind: Option<String>,
     pub min_ram_mb: u32,
     /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
     /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
@@ -95,9 +131,20 @@ pub fn valid_label(s: &str) -> bool {
     !b.is_empty() && b.len() <= 63 && edge(b[0]) && edge(b[b.len() - 1]) && b.iter().all(|&c| edge(c) || c == b'-')
 }
 
-fn valid_env_name(s: &str) -> bool {
+pub(crate) fn valid_env_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && b[0].is_ascii_uppercase() && b.iter().all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Names special to bash, glibc and the dynamic linker, temp files, the docker and podman CLIs or
+/// docker-compose. `.env` is exported
+/// into the root shells that run an app's hooks (after `DOCKER_HOST` is set), and docker-compose
+/// reads `COMPOSE_*` from it: a storage variable named `PATH` would make every hook command run
+/// from a folder the app's container writes.
+fn reserved_env_name(s: &str) -> bool {
+    const NAMES: [&str; 13] = ["PATH", "HOME", "IFS", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "TMPDIR", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH"];
+    const PREFIXES: [&str; 7] = ["LD_", "BASH_", "DOCKER_", "COMPOSE_", "MALLOC_", "PODMAN_", "CONTAINERS_"];
+    NAMES.contains(&s) || PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
 pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
@@ -115,8 +162,8 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
 }
 
 /// Everything a definition must satisfy, whether it comes from the embedded catalog or from a
-/// backup's record: ids and names that are safe in paths and scripts, ports, env names, images
-/// pinned by digest, the app port on 127.0.0.1.
+/// backup's record: ids and names that are safe in paths and scripts, ports, env names, storage
+/// (`validate_storage`, `check_contract`), images pinned by digest, the app port on 127.0.0.1.
 pub fn validate(m: &Manifest) -> Result<(), String> {
     let err = |msg: &str| Err(msg.to_string());
     if !valid_label(&m.id) {
@@ -137,21 +184,19 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if !(1..=86400).contains(&m.health_timeout_s) {
         return err("health_timeout_s must be 1-86400");
     }
-    // KONAK_* names are set by Konak itself.
-    let mut names: Vec<&String> = m.secrets.iter().chain(m.mounts.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
-    if let Some(bad) = names.iter().find(|n| !valid_env_name(n) || n.starts_with("KONAK_")) {
+    // KONAK_* names are set by Konak itself; reserved ones would change the shells and tools.
+    let mut names: Vec<&String> = m.secrets.iter().chain(m.storage.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
+    if let Some(bad) = names.iter().find(|n| !valid_env_name(n) || n.starts_with("KONAK_") || reserved_env_name(n)) {
         return err(&format!("bad env var name {bad}"));
     }
     let total = names.len();
     names.sort();
     names.dedup();
     if names.len() != total {
-        // Duplicates across secrets/mounts/env/claimed_env would silently override each other in .env.
+        // Duplicates across secrets/storage/env/claimed_env would silently override each other in .env.
         return err("an env var name is used twice");
     }
-    if let Some((_, kind)) = m.mounts.iter().find(|(_, k)| !MOUNT_KINDS.contains(&k.as_str())) {
-        return err(&format!("unknown mount kind {kind}"));
-    }
+    validate_storage(m)?;
     if m.env.values().chain(m.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
@@ -172,9 +217,6 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     }
     for line in m.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
-            if !image.contains("@sha256:") {
-                return err(&format!("image not pinned by digest: {}", image.trim()));
-            }
             if m.revision > 1 && m.migration_probe.is_none() && DB_IMAGES.iter().any(|db| image.contains(db)) {
                 return err(&format!("a database image above revision 1 needs a migration_probe: {}", image.trim()));
             }
@@ -182,6 +224,436 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         if line.contains("${KONAK_PORT}") && !line.contains("127.0.0.1:${KONAK_PORT}") {
             return err("the app port must bind 127.0.0.1");
         }
+    }
+    check_images_and_ports(&m.compose)?;
+    check_contract(m)
+}
+
+/// The shape of each storage entry: relative paths without `.`/`..` steps, a known library, a mode
+/// of 0700-0777; at least one state entry (an app without one would have nothing to snapshot); no
+/// state or cache path inside another of the same role; cache seeds that are plain file names.
+fn validate_storage(m: &Manifest) -> Result<(), String> {
+    let mode_ok = |mode: &str| mode.len() == 4 && mode.starts_with("07") && mode.bytes().skip(2).all(|b| (b'0'..=b'7').contains(&b));
+    let path_ok = |p: &str| !p.is_empty() && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
+    for (var, s) in &m.storage {
+        match s {
+            Storage::State { path } | Storage::Cache { path, .. } if !path_ok(path) => {
+                return Err(format!("storage {var}: path must be relative, of A-Z a-z 0-9 . _ - and /, without . or .. steps"));
+            }
+            // One folder at the top of the app folder: a restore checks only the top of what it
+            // extracts, and a backup may hold a link below the top (entry-rule.sh), so a nested
+            // state path `a/b` could arrive as a link `a/b -> ..` and bind the whole app folder,
+            // with its .env and compose.yml, into a container.
+            Storage::State { path } if path.contains('/') => return Err(format!("storage {var}: a state path is one folder name, without /")),
+            Storage::Library { library, .. } if !LIBRARIES.contains(&library.as_str()) => return Err(format!("storage {var}: unknown library {library}")),
+            Storage::Content { mode, .. } | Storage::Library { mode, .. } if !mode_ok(mode) => {
+                return Err(format!("storage {var}: mode {mode} must be octal 0700-0777"));
+            }
+            // Plain file names: app-install.sh makes them inside the cache folder, nowhere else.
+            Storage::Cache { seed, .. } if seed.iter().enumerate().any(|(i, f)| !path_ok(f) || f.contains('/') || seed[..i].contains(f)) => {
+                return Err(format!("storage {var}: seed names must be distinct file names of A-Z a-z 0-9 . _ - (not . or ..)"));
+            }
+            _ => {}
+        }
+    }
+    if !m.storage.values().any(|s| matches!(s, Storage::State { .. })) {
+        return Err("storage needs at least one state entry".into());
+    }
+    // A path inside another of the same role would be bound twice and belong to two variables.
+    let places: Vec<(&str, &str, &str)> = m
+        .storage
+        .iter()
+        .filter_map(|(var, s)| match s {
+            Storage::State { path } => Some((var.as_str(), "state", path.as_str())),
+            Storage::Cache { path, .. } => Some((var.as_str(), "cache", path.as_str())),
+            _ => None,
+        })
+        .collect();
+    let within = |x: &str, y: &str| x == y || y.strip_prefix(x).is_some_and(|r| r.starts_with('/'));
+    for (i, (a, role_a, pa)) in places.iter().enumerate() {
+        for (b, role_b, pb) in &places[i + 1..] {
+            if role_a == role_b && (within(pa, pb) || within(pb, pa)) {
+                return Err(format!("storage {a} and {b}: {role_a} paths {pa} and {pb} nest"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The declared storage variables, sorted.
+pub fn storage_vars(m: &Manifest) -> Vec<&str> {
+    m.storage.keys().map(String::as_str).collect()
+}
+
+/// The largest compose file Konak reads; today's are a few KiB.
+const COMPOSE_MAX_BYTES: usize = 256 * 1024;
+
+/// A compose file as one YAML document, read the way compose reads it. Refused before loading: a
+/// file over `COMPOSE_MAX_BYTES`, and any anchor or alias (an alias expands without bound when the
+/// document is loaded). Then a parse error, more than one document, a document that is not a
+/// mapping and a merge key (`<<`, which this parser does not merge) are errors. A leading byte
+/// order mark is skipped.
+fn parse_compose(compose: &str) -> Result<yaml_rust2::yaml::Hash, String> {
+    use yaml_rust2::parser::{Event, EventReceiver, Parser};
+    use yaml_rust2::{Yaml, YamlLoader};
+    struct Anchors(bool);
+    impl EventReceiver for Anchors {
+        fn on_event(&mut self, ev: Event) {
+            if let Event::Alias(_) | Event::Scalar(_, _, 1.., _) | Event::SequenceStart(1.., _) | Event::MappingStart(1.., _) = ev {
+                self.0 = true;
+            }
+        }
+    }
+    if compose.len() > COMPOSE_MAX_BYTES {
+        return Err(format!("compose is too large (over {} KiB)", COMPOSE_MAX_BYTES / 1024));
+    }
+    let text = compose.strip_prefix('\u{feff}').unwrap_or(compose);
+    let parse_error = |e: yaml_rust2::ScanError| format!("compose does not parse: {e}");
+    let mut anchors = Anchors(false);
+    Parser::new_from_str(text).load(&mut anchors, true).map_err(parse_error)?;
+    if anchors.0 {
+        return Err("compose anchors and aliases (& and *) are not allowed".into());
+    }
+    let docs = YamlLoader::load_from_str(text).map_err(parse_error)?;
+    let [doc] = docs.as_slice() else { return Err("compose must be one YAML document".into()) };
+    reject_merge_keys(doc)?;
+    match doc {
+        Yaml::Hash(top) => Ok(top.clone()),
+        _ => Err("compose must be a mapping".into()),
+    }
+}
+
+/// A mapping key as text; a key that is not a string is an error.
+fn yaml_key(k: &yaml_rust2::Yaml) -> Result<&str, String> {
+    k.as_str().ok_or_else(|| format!("compose key {k:?} is not a string"))
+}
+
+/// The services of a parsed compose file, each a mapping, as (name, service).
+fn compose_services(top: &yaml_rust2::yaml::Hash) -> Result<Vec<(&str, &yaml_rust2::yaml::Hash)>, String> {
+    use yaml_rust2::Yaml;
+    let Some(Yaml::Hash(services)) = top.get(&Yaml::String("services".into())) else { return Err("compose services must be a mapping".into()) };
+    services
+        .iter()
+        .map(|(name, service)| {
+            let name = yaml_key(name)?;
+            match service {
+                Yaml::Hash(s) => Ok((name, s)),
+                _ => Err(format!("service {name} must be a mapping")),
+            }
+        })
+        .collect()
+}
+
+/// Every service runs an image pinned by digest (`<repo>[:tag]@sha256:<64 hex>`, no `$`, space or
+/// `#`) and publishes ports on 127.0.0.1 only (the LAN reaches apps through Caddy); read from the
+/// parsed compose file.
+fn check_images_and_ports(compose: &str) -> Result<(), String> {
+    use yaml_rust2::Yaml;
+    static PINNED: OnceLock<regex::Regex> = OnceLock::new();
+    let pinned = PINNED.get_or_init(|| regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$").expect("a valid pattern"));
+    let top = parse_compose(compose)?;
+    for (name, service) in compose_services(&top)? {
+        match service.get(&Yaml::String("image".into())) {
+            Some(Yaml::String(image)) if pinned.is_match(image) => {}
+            Some(Yaml::String(image)) => return Err(format!("image not pinned by digest: {image}")),
+            _ => return Err(format!("service {name} needs an image pinned by digest")),
+        }
+        match service.get(&Yaml::String("ports".into())) {
+            None => {}
+            Some(Yaml::Array(ports)) => {
+                for port in ports {
+                    if !loopback_port(port) {
+                        return Err(format!("service {name}: port {port:?} must bind 127.0.0.1"));
+                    }
+                }
+            }
+            Some(_) => return Err(format!("service {name}: ports must be a list")),
+        }
+    }
+    Ok(())
+}
+
+/// Whether a `ports` entry publishes on 127.0.0.1 only: `127.0.0.1:host:container[/proto]`, or a
+/// long-syntax mapping with `host_ip: 127.0.0.1` and only the keys compose defines for it.
+fn loopback_port(port: &yaml_rust2::Yaml) -> bool {
+    use yaml_rust2::Yaml;
+    match port {
+        Yaml::String(p) => p.strip_prefix("127.0.0.1:").is_some_and(|rest| rest.contains(':')),
+        Yaml::Hash(h) => {
+            h.get(&Yaml::String("host_ip".into())).and_then(Yaml::as_str) == Some("127.0.0.1")
+                && h.keys().all(|k| matches!(k.as_str(), Some("target" | "published" | "host_ip" | "protocol" | "mode" | "name" | "app_protocol")))
+        }
+        _ => false,
+    }
+}
+
+/// The service keys a catalog compose file may use (and any `x-*`); everything else is refused,
+/// so nothing reaches the host except through a declared bind (no build context, label file,
+/// device, host namespace or extra privilege).
+const SERVICE_KEYS: [&str; 28] = [
+    "image",
+    "container_name",
+    "hostname",
+    "command",
+    "entrypoint",
+    "environment",
+    "env_file",
+    "ports",
+    "depends_on",
+    "restart",
+    "healthcheck",
+    "volumes",
+    "tmpfs",
+    "shm_size",
+    "stop_signal",
+    "stop_grace_period",
+    "user",
+    "working_dir",
+    "networks",
+    "labels",
+    "ulimits",
+    "mem_limit",
+    "cpus",
+    "init",
+    "read_only",
+    "sysctls",
+    "extra_hosts",
+    "expose",
+];
+
+/// The bind sources of a compose file, read the way compose reads it (`parse_compose`): the source
+/// of every service `volumes` entry, short (`src:dst[:mode]`) or long (`type: bind`, `source:`).
+/// Fails closed: a top-level key other than `services`, `networks`, `name`, `version` and `x-*`; a
+/// network other than a plain bridge (`driver: bridge`, `external: false`; no `name`, which could
+/// join another app's network); a `sysctls` key outside `net.*`; a service key
+/// outside `SERVICE_KEYS`; the `host` network; an `env_file` other than `.env`; a named, anonymous
+/// or image volume; and any item or key the walk does not know are errors.
+pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
+    use yaml_rust2::Yaml;
+    let top = parse_compose(compose)?;
+    for (k, v) in &top {
+        match yaml_key(k)? {
+            "services" | "name" | "version" => {}
+            "networks" => check_networks(v)?,
+            "volumes" => return Err("no top-level volumes: key (named volumes are not allowed)".into()),
+            k if k.starts_with("x-") => {}
+            k => return Err(format!("top-level key {k} is not allowed")),
+        }
+    }
+    let mut out = vec![];
+    for (name, service) in compose_services(&top)? {
+        for (k, v) in service {
+            match yaml_key(k)? {
+                "volumes" => {
+                    let Yaml::Array(items) = v else { return Err(format!("service {name}: volumes must be a list")) };
+                    for item in items {
+                        if let Some(source) = volume_source(item).map_err(|e| format!("service {name}: {e}"))? {
+                            out.push(source);
+                        }
+                    }
+                }
+                "env_file" => {
+                    let ok = match v {
+                        Yaml::String(f) => f == ".env",
+                        Yaml::Array(files) => files.iter().all(|f| f.as_str() == Some(".env")),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(format!("service {name}: env_file may only be .env (others are not allowed)"));
+                    }
+                }
+                "sysctls" => {
+                    let names: Vec<Option<&str>> = match v {
+                        Yaml::Hash(h) => h.keys().map(Yaml::as_str).collect(),
+                        Yaml::Array(a) => a.iter().map(|e| e.as_str().map(|e| e.split('=').next().unwrap_or_default())).collect(),
+                        _ => vec![None],
+                    };
+                    if let Some(bad) = names.iter().find(|n| !n.is_some_and(|n| n.starts_with("net."))) {
+                        return Err(format!("service {name}: sysctl {bad:?} is not allowed (net.* only)"));
+                    }
+                }
+                "networks" => {
+                    let host = match v {
+                        Yaml::Array(names) => names.iter().any(|n| n.as_str() == Some("host")),
+                        Yaml::Hash(names) => names.keys().any(|n| n.as_str() == Some("host")),
+                        _ => return Err(format!("service {name}: networks must be a list or a mapping")),
+                    };
+                    if host {
+                        return Err(format!("service {name}: the host network is not allowed"));
+                    }
+                }
+                k if k.starts_with("x-") || SERVICE_KEYS.contains(&k) => {}
+                k => return Err(format!("service {name}: {k} is not allowed")),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Top-level networks: plain bridges only (`driver: bridge`, `external: false`). No `name`:
+/// compose derives it from the project, and a chosen one could join another app's network.
+fn check_networks(v: &yaml_rust2::Yaml) -> Result<(), String> {
+    use yaml_rust2::Yaml;
+    let Yaml::Hash(networks) = v else { return Err("compose networks must be a mapping".into()) };
+    for (name, net) in networks {
+        let name = yaml_key(name)?;
+        let Yaml::Hash(net) = net else {
+            if net.is_null() {
+                continue;
+            }
+            return Err(format!("network {name} must be a mapping"));
+        };
+        for (k, v) in net {
+            let ok = match yaml_key(k)? {
+                "driver" => v.as_str() == Some("bridge"),
+                "external" => v.as_bool() == Some(false),
+                _ => false,
+            };
+            if !ok {
+                return Err(format!("network {name}: {} {v:?} is not allowed (a plain bridge only)", yaml_key(k)?));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Any `<<` key anywhere: compose merges it, this parser does not, so what it merges is unseen.
+fn reject_merge_keys(y: &yaml_rust2::Yaml) -> Result<(), String> {
+    use yaml_rust2::Yaml;
+    match y {
+        Yaml::Hash(h) => h.iter().try_for_each(|(k, v)| if k.as_str() == Some("<<") { Err("compose merge keys (<<) are not allowed".to_string()) } else { reject_merge_keys(v) }),
+        Yaml::Array(a) => a.iter().try_for_each(reject_merge_keys),
+        _ => Ok(()),
+    }
+}
+
+/// The source of one service `volumes` entry; `None` for a tmpfs. A named or image volume, an
+/// anonymous one (no source), a key the walk does not know and an item that is neither a string
+/// nor a mapping are errors.
+fn volume_source(item: &yaml_rust2::Yaml) -> Result<Option<String>, String> {
+    use yaml_rust2::Yaml;
+    match item {
+        Yaml::String(entry) => {
+            let source = short_source(entry);
+            if source.len() == entry.len() {
+                return Err(format!("volume {entry}: anonymous volumes are not allowed"));
+            }
+            Ok(Some(source))
+        }
+        Yaml::Hash(h) => {
+            let field = |k: &str| h.get(&Yaml::String(k.into()));
+            for k in h.keys() {
+                if !matches!(k.as_str(), Some("type" | "source" | "target" | "read_only" | "consistency" | "bind" | "tmpfs")) {
+                    return Err(format!("volume key {k:?} is not allowed"));
+                }
+            }
+            match field("type").and_then(Yaml::as_str) {
+                Some("bind") => match field("source") {
+                    Some(Yaml::String(s)) => Ok(Some(s.clone())),
+                    _ => Err("a bind volume needs a string source".into()),
+                },
+                Some("tmpfs") if field("source").is_none() => Ok(None),
+                Some("tmpfs") => Err("a tmpfs volume takes no source".into()),
+                Some("volume") => Err("named volumes are not allowed".into()),
+                Some(t) => Err(format!("volume type {t} is not allowed")),
+                None => Err("a long-syntax volume needs a type".into()),
+            }
+        }
+        other => Err(format!("volume entry {other:?} is not a string or a mapping")),
+    }
+}
+
+/// The source of a short-syntax volume (`src:dst[:mode]`): up to the first `:` outside `${...}`,
+/// a Windows drive letter (`C:\x`) kept whole. An entry without `:` (an anonymous volume) is all source.
+fn short_source(entry: &str) -> String {
+    let b = entry.as_bytes();
+    let start = if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') { 2 } else { 0 };
+    let mut depth = 0;
+    for (i, c) in entry.char_indices().skip(start) {
+        match c {
+            '{' if i > 0 && b[i - 1] == b'$' => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => return entry[..i].to_string(),
+            _ => {}
+        }
+    }
+    entry.to_string()
+}
+
+/// The container path of one service `volumes` entry: the part after the source in the short syntax
+/// (`src:dst[:mode]`), `target` in the long one; `None` for a tmpfs or an entry the walk cannot place.
+#[cfg(test)]
+fn volume_target(item: &yaml_rust2::Yaml) -> Option<String> {
+    use yaml_rust2::Yaml;
+    match item {
+        Yaml::String(entry) => {
+            let rest = entry.get(short_source(entry).len() + 1..)?;
+            Some(rest.split(':').next().unwrap_or_default().to_string())
+        }
+        Yaml::Hash(h) => match h.get(&Yaml::String("type".into())).and_then(Yaml::as_str) {
+            Some("bind") => h.get(&Yaml::String("target".into())).and_then(Yaml::as_str).map(String::from),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Per service of a definition: (service, image reference with digest, container paths of the binds of
+/// its declared storage variables), read from the parsed compose file. What the release check compares
+/// an image's `VOLUME` paths against.
+#[cfg(test)]
+pub(crate) fn service_storage_targets(m: &Manifest) -> Result<Vec<(String, String, Vec<String>)>, String> {
+    use yaml_rust2::Yaml;
+    let top = parse_compose(&m.compose)?;
+    let mut out = vec![];
+    for (name, service) in compose_services(&top)? {
+        let image = service.get(&Yaml::String("image".into())).and_then(Yaml::as_str).ok_or_else(|| format!("service {name} has no image"))?;
+        let mut targets = vec![];
+        if let Some(Yaml::Array(items)) = service.get(&Yaml::String("volumes".into())) {
+            for item in items {
+                let Some(source) = volume_source(item)? else { continue };
+                let declared = source.strip_prefix("${").and_then(|r| r.split_once('}')).is_some_and(|(var, _)| m.storage.contains_key(var));
+                if let (true, Some(target)) = (declared, volume_target(item)) {
+                    targets.push(target);
+                }
+            }
+        }
+        out.push((name.to_string(), image.to_string(), targets));
+    }
+    Ok(out)
+}
+
+/// The storage contract a definition's compose file must meet: it binds only exactly `${VAR}` of a
+/// declared storage variable (no named volume, no `./` folder, no host path, nothing
+/// `compose_bind_sources` refuses), and content or a writable library comes with `runs_as` and
+/// `after_state_rewind`. Part of `validate`. A sub-folder (`${VAR}/sub`) is refused: a container
+/// that writes `${VAR}` could swap `sub` for a symlink, which the host resolves at the next start
+/// and so binds any distro path; an entry that needs a sub-folder declares it as its own variable.
+pub fn check_contract(m: &Manifest) -> Result<(), String> {
+    for source in compose_bind_sources(&m.compose)? {
+        let s = source.as_str();
+        if s.starts_with("./") || s.starts_with("../") || s == "." || s == ".." {
+            return Err(format!("bind source {s}: ./ paths are not allowed"));
+        }
+        let b = s.as_bytes();
+        if s.starts_with('/') || s.starts_with('~') || s.contains('\\') || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+            return Err(format!("bind source {s}: host paths are not allowed"));
+        }
+        let form = || format!("bind source {s} must be exactly ${{VAR}} of a declared storage variable");
+        let var = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')).ok_or_else(form)?;
+        if !valid_env_name(var) {
+            return Err(form());
+        }
+        if !m.storage.contains_key(var) {
+            return Err(format!("bind source {s}: {var} is not a declared storage variable"));
+        }
+    }
+    let user_files = m.storage.values().any(|s| matches!(s, Storage::Content { .. } | Storage::Library { access: Access::Rw, .. }));
+    if user_files && m.runs_as.is_none() {
+        return Err("content or a writable library needs runs_as".into());
+    }
+    if user_files && m.after_state_rewind.is_none() {
+        return Err("content or a writable library needs after_state_rewind".into());
     }
     Ok(())
 }
@@ -287,6 +759,11 @@ pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
 }
 
 impl Manifest {
+    /// Whether a storage entry mounts the `library` folder.
+    pub fn uses_library(&self, library: &str) -> bool {
+        self.storage.values().any(|s| matches!(s, Storage::Library { library: l, .. } if l == library))
+    }
+
     /// The named volumes compose.yml declares at its top level (`volumes:` / `  db:`).
     pub fn named_volumes(&self) -> Vec<String> {
         let mut out = vec![];
@@ -307,16 +784,18 @@ impl Manifest {
         out
     }
 
-    /// The app-folder entries its containers bind-mount (`./forgejo:/data`, `DB_DATA_LOCATION:
-    /// ./postgres`): the first path component of every `./...` bind source in compose.yml and of
-    /// every `./...` env value.
-    pub fn bind_sources(&self) -> Vec<String> {
-        let from_compose = self.compose.lines().filter_map(|l| {
-            let l = l.trim();
-            l.strip_prefix("- ./").or_else(|| l.strip_prefix("source: ./")).map(|r| r.split([':', '/']).next().unwrap_or_default())
-        });
-        let from_env = self.env.values().filter_map(|v| v.strip_prefix("./").map(|r| r.split('/').next().unwrap_or_default()));
-        let mut out: Vec<String> = from_compose.chain(from_env).filter(|s| !s.is_empty()).map(String::from).collect();
+    /// The folders at the top of the app's state folder (its subvolume) that its storage uses: the
+    /// first path segment of every `state` entry. With `.env` and `compose.yml` they are all a
+    /// backup of the app's state holds at the top, so they are what a restore's extract accepts.
+    pub fn state_dirs(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .storage
+            .values()
+            .filter_map(|s| match s {
+                Storage::State { path } => path.split('/').next().filter(|p| !p.is_empty()).map(String::from),
+                _ => None,
+            })
+            .collect();
         out.sort();
         out.dedup();
         out
@@ -447,8 +926,8 @@ mod tests {
     use super::*;
 
     const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,
-        "secrets":["DB_PASSWORD"],"mounts":{"MEDIA_DIR":"media"},"env":{"URL":"${KONAK_URL}"}}"#;
-    const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:abc\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
+        "secrets":["DB_PASSWORD"],"storage":{"DATA":{"role":"state","path":"data"},"MEDIA_DIR":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}},"env":{"URL":"${KONAK_URL}"}}"#;
+    const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
 
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
@@ -505,7 +984,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let m = parse("demo", GOOD, COMPOSE).unwrap();
         assert_eq!(m.port, 17150);
         assert!(!m.https);
-        assert_eq!(m.mounts["MEDIA_DIR"], "media");
+        assert_eq!(m.storage["MEDIA_DIR"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
         assert!(m.claimed_env.is_empty());
         let closed = parse("demo", &GOOD.replace(r#""min_ram_mb""#, r#""claimed_env":{"CLOSED":"true"},"min_ram_mb""#), COMPOSE).unwrap();
         assert_eq!(closed.claimed_env["CLOSED"], "true");
@@ -536,7 +1015,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             assert!(bad(r#""health_path":"/""#, &format!(r#""health_path":"{path}""#)), "{path}");
         }
         assert!(!bad(r#""health_path":"/""#, r#""health_path":"/api/v1.0/health_check-x""#));
-        assert!(bad("\"media\"", "\"desktop\""), "unknown mount kind");
+        assert!(bad("\"media\"", "\"desktop\""), "unknown library");
         assert!(bad("DB_PASSWORD", "KONAK_HOST"), "reserved env name");
         assert!(bad("DB_PASSWORD", "MEDIA_DIR"), "duplicate env name");
         assert!(bad("\"min_ram_mb\"", "\"typo\":1,\"min_ram_mb\""), "unknown field");
@@ -546,7 +1025,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(claimed(r#""KONAK_X":"x""#), "claimed_env name reserved");
         assert!(claimed(r#""CLOSED":"a\nb""#), "claimed_env value multi-line");
         assert!(parse("demo", GOOD, "image: x/y:latest\n").is_err(), "unpinned image");
-        assert!(parse("demo", GOOD, "image: x@sha256:a\nports:\n  - ${KONAK_PORT}:80\n").is_err(), "port on all interfaces");
+        assert!(parse("demo", GOOD, "image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nports:\n  - ${KONAK_PORT}:80\n").is_err(), "port on all interfaces");
     }
 
     #[test]
@@ -561,26 +1040,6 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             assert!(m.compose.contains("@sha256:"), "{} has no pinned image", m.id);
             assert!(PORT_RANGE.contains(&m.port));
         }
-    }
-
-    #[test]
-    fn named_volumes_of_the_catalog() {
-        let vols = |id: &str| get(id).unwrap().named_volumes();
-        assert_eq!(vols("nextcloud"), ["db", "nextcloud"]);
-        assert_eq!(vols("immich"), ["model-cache"]);
-        for id in ["forgejo", "jellyfin", "vaultwarden"] {
-            assert!(vols(id).is_empty(), "{id}");
-        }
-    }
-
-    #[test]
-    fn bind_sources_of_the_catalog() {
-        let binds = |id: &str| get(id).unwrap().bind_sources();
-        assert_eq!(binds("forgejo"), ["forgejo"]);
-        assert_eq!(binds("jellyfin"), ["cache", "config"]);
-        assert_eq!(binds("vaultwarden"), ["vw-data"]);
-        assert_eq!(binds("immich"), ["postgres"]);
-        assert!(binds("nextcloud").is_empty());
     }
 
     fn testdata_catalog() -> Catalog {
@@ -624,7 +1083,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let defs = cat.definitions("demo");
         assert_eq!(defs.iter().map(|m| m.revision).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(cat.get("demo"), Some(defs[1]));
-        assert_eq!(cat.all().len(), 1, "an old definition is not a separate app");
+        assert_eq!(cat.all().iter().filter(|m| m.id == "demo").count(), 1, "an old definition is not a separate app");
         let (old, new) = (defs[0], defs[1]);
         assert!(old.compose.contains("demo:1.0") && new.compose.contains("demo:2.0"));
         assert_eq!((old.from, old.breaking, old.security, old.health_timeout_s), (None, false, false, 300));
@@ -700,13 +1159,13 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for db in ["postgres", "mariadb", "mysql", "mongo"] {
             let mut m = demo.clone();
             m.migration_probe = None;
-            m.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:abc\n");
+            m.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
             m.images = [(format!("example.test/{db}"), "1".to_string())].into();
             assert!(validate(&m).unwrap_err().contains("migration_probe"), "{db}");
         }
         let mut m = demo.clone();
         m.migration_probe = None;
-        m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:abc\n".into();
+        m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".into();
         assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
     }
@@ -749,18 +1208,52 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         println!("{}", lines.join("\n"));
     }
 
-    /// Prints `id rev image@digest version` for every image of every definition; `scripts/release-check.ps1`
-    /// reads this so the script and the catalog never drift. `version` is `-` when the definition does
-    /// not author one for that image.
+    /// Prints `KONAK-IMAGE id rev service image@digest version targets` for every service of every
+    /// definition; `scripts/release-check.ps1` reads this so the script and the catalog never drift.
+    /// `version` is `-` when the definition does not author one for that image; `targets` are the
+    /// container paths of the service's declared storage binds, comma-separated, `-` when none. With
+    /// `KONAK_TEST_CATALOG` set it prints the test catalog under `src/testdata/catalog` instead.
     #[test]
     #[ignore]
     fn print_catalog_images() {
-        for m in every_definition() {
-            for image in compose_image_refs(&m.compose) {
+        let test_cat;
+        let definitions_of: Vec<&Manifest> = if std::env::var_os("KONAK_TEST_CATALOG").is_some() {
+            test_cat = testdata_catalog();
+            test_cat.all().iter().flat_map(|m| test_cat.definitions(&m.id)).collect()
+        } else {
+            every_definition()
+        };
+        for m in definitions_of {
+            for (service, image, targets) in service_storage_targets(m).unwrap() {
                 let version = m.images.get(image_repository(&image)).map_or("-", String::as_str);
-                println!("KONAK-IMAGE {} {} {} {}", m.id, m.revision, image, version);
+                let targets = if targets.is_empty() { "-".to_string() } else { targets.join(",") };
+                println!("KONAK-IMAGE {} {} {} {} {} {}", m.id, m.revision, service, image, version, targets);
             }
         }
+    }
+
+    #[test]
+    fn service_storage_targets_read_short_and_long_binds() {
+        let compose = "services:
+  web:
+    image: x/y:1@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    volumes:
+      - ${STATE_DIR}:/var/lib/db:ro
+      - type: bind
+        source: ${CACHE_DIR}
+        target: /cache
+      - type: tmpfs
+        target: /run
+  worker:
+    image: x/z:1@sha256:2222222222222222222222222222222222222222222222222222222222222222
+";
+        let json = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,
+            "storage":{"STATE_DIR":{"role":"state","path":"state"},"CACHE_DIR":{"role":"cache","path":"cache"}}}"#;
+        let m = parse("demo", json, compose).unwrap();
+        let got = service_storage_targets(&m).unwrap();
+        assert_eq!(got[0].0, "web");
+        assert_eq!(got[0].2, vec!["/var/lib/db".to_string(), "/cache".to_string()]);
+        assert_eq!(got[1], ("worker".to_string(), got[1].1.clone(), vec![]));
     }
 
     #[test]
@@ -845,7 +1338,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let removed = swap(&new, "docker.io/library/postgres:", "docker.io/library/nginx:");
         assert_eq!(diff_requires_breaking(&old, &removed).len(), 1);
         let mut added = old.clone();
-        added.compose.push_str("  cache:\n    image: docker.io/library/mariadb:11@sha256:aa\n");
+        added.compose.push_str("  cache:\n    image: docker.io/library/mariadb:11@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
         let r = diff_requires_breaking(&old, &added);
         assert_eq!(r.len(), 1, "{r:?}");
         // A non-database image changing repository is not knowable and not flagged.
@@ -874,7 +1367,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let mut flat = new.clone();
         flat.compose = "services:
   web:
-    image: x/y:1@sha256:aa
+    image: x/y:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     ports:
     - 127.0.0.1:${KONAK_PORT}:80
 ".into();
@@ -922,6 +1415,406 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
                     );
                 }
             }
+        }
+    }
+
+    /// A manifest with `storage` (JSON object text) and the given compose, plus extra top-level
+    /// fields (`"runs_as":[1,1],` ...), built without `parse` so contract checks see it unvalidated.
+    fn with_storage(storage: &str, extra: &str, compose: &str) -> Manifest {
+        let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,{extra}"storage":{storage}}}"#);
+        let mut m: Manifest = serde_json::from_str(&json).unwrap();
+        m.compose = compose.to_string();
+        m
+    }
+
+    const STATE: &str = r#"{"DATA":{"role":"state","path":"data"}}"#;
+    /// The smallest compose `validate` accepts.
+    const MIN: &str = "services:
+  a:
+    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+";
+
+    fn svc(volumes: &str) -> String {
+        format!("services:\n  a:\n    image: x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    volumes:\n{volumes}")
+    }
+
+    #[test]
+    fn storage_roles_round_trip() {
+        let storage = r#"{"CACHE":{"role":"cache","path":"cache/x"},"DATA":{"role":"state","path":"data"},"FILES":{"role":"content","owner":33,"mode":"0770"},"MEDIA":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}}"#;
+        let m = with_storage(storage, "", "");
+        assert_eq!(m.storage["DATA"], Storage::State { path: "data".into() });
+        assert_eq!(m.storage["CACHE"], Storage::Cache { path: "cache/x".into(), seed: vec![] });
+        assert_eq!(m.storage["FILES"], Storage::Content { owner: 33, mode: "0770".into() });
+        assert_eq!(m.storage["MEDIA"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
+        let back = serde_json::to_value(&m.storage).unwrap();
+        assert_eq!(back, serde_json::from_str::<serde_json::Value>(storage).unwrap());
+        assert_eq!(storage_vars(&m), ["CACHE", "DATA", "FILES", "MEDIA"]);
+        assert!(serde_json::from_str::<Storage>(r#"{"role":"state","path":"a","owner":1}"#).is_err(), "unknown field");
+        assert!(serde_json::from_str::<Storage>(r#"{"role":"other","path":"a"}"#).is_err(), "unknown role");
+    }
+
+    /// Names special to bash, ld.so, docker or compose are refused for every kind of variable.
+    #[test]
+    fn reserved_env_names_refused() {
+        for name in ["PATH", "HOME", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "LD_PRELOAD", "DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES", "TMPDIR", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "MALLOC_ARENA_MAX", "PODMAN_IGNORE_CGROUPSV1_WARNING", "CONTAINERS_CONF"] {
+            let storage = format!(r#"{{"{name}":{{"role":"state","path":"data"}}}}"#);
+            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+            let e = parse("demo", &json, MIN).unwrap_err();
+            assert!(e.contains(&format!("bad env var name {name}")), "{name}: {e}");
+            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"env":{{"{name}":"x"}}}}"#);
+            assert!(parse("demo", &json, MIN).unwrap_err().contains("bad env var name"), "{name} in env");
+        }
+        for ok in ["PATHS", "HOME_DIR", "DATA_PATH", "MY_LD_X", "TMPDIR_X", "APP_TMPDIR"] {
+            assert!(!reserved_env_name(ok), "{ok}");
+        }
+    }
+
+    /// A state path is one folder at the top of the app folder; a cache path may be nested.
+    #[test]
+    fn state_paths_are_one_folder() {
+        let json = |storage: &str| format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+        let nested = parse("demo", &json(r#"{"DATA":{"role":"state","path":"a/b"}}"#), MIN).unwrap_err();
+        assert!(nested.contains("a state path is one folder name"), "{nested}");
+        assert!(parse("demo", &json(r#"{"DATA":{"role":"state","path":"data"},"THUMBS":{"role":"cache","path":"thumbs/x"}}"#), MIN).is_ok());
+        for m in all() {
+            for s in m.storage.values() {
+                if let Storage::State { path } = s {
+                    assert!(!path.contains('/'), "{}: {path}", m.id);
+                }
+            }
+        }
+    }
+
+    /// Only exactly `${VAR}`: a sub-folder of a container-writable folder could be swapped for a
+    /// symlink the host follows at the next start.
+    #[test]
+    fn only_exact_var_binds() {
+        let m = with_storage(STATE, "", &svc("      - ${DATA}:/data\n      - \"${DATA}:/y:ro\"\n"));
+        assert_eq!(check_contract(&m), Ok(()));
+        let m = with_storage(STATE, "", &svc("      - ${DATA}/db:/var/lib/db:rw\n"));
+        assert_eq!(compose_bind_sources(&m.compose), Ok(vec!["${DATA}/db".to_string()]));
+        for sub in ["/db", "/x/y", "/../x", "/a/../x", "/$X", "/${X}", "/a b", "//a", "/./a", "/a:b", "x"] {
+            let m = with_storage(STATE, "", &svc(&format!("      - type: bind\n        source: ${{DATA}}{sub}\n        target: /x\n")));
+            assert!(check_contract(&m).unwrap_err().contains("must be exactly ${VAR}"), "{sub}");
+        }
+    }
+
+    #[test]
+    fn long_syntax_bind_parsed() {
+        let compose = svc("      - type: bind\n        source: ${DATA}/db\n        target: /db\n      - type: bind\n        source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
+        assert_eq!(compose_bind_sources(&compose), Ok(vec!["${DATA}/db".to_string(), "${DATA}".into()]));
+        assert!(check_contract(&with_storage(STATE, "", &compose)).is_err(), "a sub-folder bind");
+        let exact = svc("      - type: bind\n        source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
+        assert_eq!(check_contract(&with_storage(STATE, "", &exact)), Ok(()));
+        let inline = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    volumes: [\"${DATA}:/a\", ./b:/b]\n";
+        assert_eq!(compose_bind_sources(inline), Ok(vec!["${DATA}".to_string(), "./b".into()]));
+        let tmpfs = svc("      - type: tmpfs\n        target: /tmp\n        tmpfs:\n          size: 1000\n");
+        assert_eq!(compose_bind_sources(&tmpfs), Ok(vec![]));
+        assert_eq!(check_contract(&with_storage(STATE, "", &tmpfs)), Ok(()));
+        let env = format!("{}    env_file:\n      - .env\n", svc("      - ${DATA}:/a\n"));
+        assert_eq!(check_contract(&with_storage(STATE, "", &env)), Ok(()), "env_file .env is allowed");
+    }
+
+    /// Forms a line reader misses, each hiding a host bind: the YAML parse sees what compose sees,
+    /// and anything the walk does not understand is refused.
+    #[test]
+    fn hidden_host_binds_rejected() {
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        let cases = [
+            ("comment after volumes:", format!("{head}    volumes: # c\n      - /etc:/x\n")),
+            ("tag", format!("{head}    volumes:\n      - !!str /etc:/x\n")),
+            ("multi-line flow list", format!("{head}    volumes: [\n      \"${{DATA}}:/a\",\n      /etc:/x\n    ]\n")),
+            ("quoted key", format!("{head}    \"volumes\":\n      - /etc:/x\n")),
+            ("flow-mapping service", "services:\n  a: {image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, volumes: [/etc:/x]}\n".to_string()),
+            ("flow-mapping long volume", format!("{head}    volumes:\n      - {{type: bind, source: /etc, target: /x}}\n")),
+            ("source with a space before the colon", format!("{head}    volumes:\n      - type: bind\n        source : /etc\n        target: /x\n")),
+            ("single-quoted key", format!("{head}    volumes:\n      - type: bind\n        'source': /etc\n        target: /x\n")),
+            ("services at indent 0 after a document marker", format!("---\n{head}    volumes:\n      - /etc:/x\n")),
+        ];
+        for (what, compose) in cases {
+            let e = check_contract(&with_storage(STATE, "", &compose)).unwrap_err();
+            assert!(e.contains("host path"), "{what}: {e}");
+        }
+    }
+
+    #[test]
+    fn what_the_walk_does_not_understand_is_rejected() {
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        let cases = [
+            ("parse error", format!("{head}    volumes: [\n")),
+            ("two documents", format!("{head}---\n{head}")),
+            ("merge key", format!("{head}    <<: {{volumes: [/etc:/x]}}\n")),
+            ("tmpfs with a null source", format!("{head}    volumes:\n      - type: tmpfs\n        source: ~\n        target: /x\n")),
+            ("non-string item", format!("{head}    volumes:\n      - 5\n")),
+            ("nested list item", format!("{head}    volumes:\n      - [/etc, /x]\n")),
+            ("unknown long key", format!("{head}    volumes:\n      - type: bind\n        source: ${{DATA}}\n        target: /x\n        path: /etc\n")),
+            ("long without type", format!("{head}    volumes:\n      - source: ${{DATA}}\n        target: /x\n")),
+            ("long named volume", format!("{head}    volumes:\n      - type: volume\n        source: ${{DATA}}\n        target: /x\n")),
+            ("long bind without source", format!("{head}    volumes:\n      - type: bind\n        target: /x\n")),
+            ("image mount", format!("{head}    volumes:\n      - type: image\n        source: x\n        target: /x\n")),
+            ("anonymous volume", format!("{head}    volumes:\n      - /data\n")),
+            ("volumes not a list", format!("{head}    volumes: /etc:/x\n")),
+            ("top-level secrets", format!("{head}secrets:\n  s:\n    file: /etc/shadow\n")),
+            ("top-level configs", format!("{head}configs:\n  c:\n    file: /etc/passwd\n")),
+            ("include", format!("include:\n  - /etc/other.yml\n{head}")),
+            ("unknown top-level key", format!("{head}models:\n  m: {{}}\n")),
+            ("devices", format!("{head}    devices:\n      - /dev/sda:/dev/sda\n")),
+            ("volumes_from", format!("{head}    volumes_from:\n      - other\n")),
+            ("extends", format!("{head}    extends:\n      file: /etc/x.yml\n      service: b\n")),
+            ("env_file elsewhere", format!("{head}    env_file:\n      - /etc/environment\n")),
+            ("env_file long form", format!("{head}    env_file:\n      - path: /etc/environment\n")),
+            ("services not a mapping", "services: [a]\n".to_string()),
+            ("service not a mapping", "services:\n  a: x\n".to_string()),
+        ];
+        for (what, compose) in cases {
+            assert!(check_contract(&with_storage(STATE, "", &compose)).is_err(), "{what}");
+        }
+        assert!(check_contract(&with_storage(STATE, "", &format!("{head}    env_file: .env\n"))).is_ok(), "env_file as one string");
+        assert!(check_contract(&with_storage(STATE, "", &format!("name: x\nnetworks:\n  n: {{}}\nx-note: 1\n{head}"))).is_ok(), "name, networks and x- keys");
+        let tmpfs = format!("{head}    volumes:\n      - type: tmpfs\n        source: ~\n        target: /x\n");
+        assert!(check_contract(&with_storage(STATE, "", &tmpfs)).unwrap_err().contains("takes no source"));
+    }
+
+    /// Service keys are an allowlist: anything that reaches the host other than through a declared
+    /// bind (a build context, a label file, host namespaces, privileges) is refused.
+    #[test]
+    fn service_keys_outside_the_allowlist_are_rejected() {
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        let cases = [
+            ("build", format!("{head}    build:\n      context: /\n      dockerfile_inline: FROM x\n")),
+            ("label_file", format!("{head}    label_file: /etc/shadow\n")),
+            ("privileged", format!("{head}    privileged: true\n")),
+            ("network_mode host", format!("{head}    network_mode: host\n")),
+            ("pid host", format!("{head}    pid: host\n")),
+            ("cap_add", format!("{head}    cap_add: [SYS_ADMIN]\n")),
+            ("security_opt", format!("{head}    security_opt: [seccomp:unconfined]\n")),
+            ("device_cgroup_rules", format!("{head}    device_cgroup_rules: ['a *:* rwm']\n")),
+            ("host network in the list", format!("{head}    networks: [host]\n")),
+            ("host network in the mapping", format!("{head}    networks:\n      host: {{}}\n")),
+            ("network driver_opts", format!("{head}networks:\n  n:\n    driver_opts:\n      com.docker.network.bridge.name: eth0\n")),
+            ("external network", format!("{head}networks:\n  n:\n    external: true\n")),
+            ("other network driver", format!("{head}networks:\n  n:\n    driver: host\n")),
+            ("network name", format!("{head}networks:\n  n:\n    name: other_default\n")),
+            ("k8s-file logging", format!("{head}    logging:\n      driver: k8s-file\n      options:\n        path: /etc/x\n")),
+            ("kernel sysctl", format!("{head}    sysctls:\n      kernel.core_pattern: \"|/tmp/x\"\n")),
+            ("kernel sysctl in a list", format!("{head}    sysctls:\n      - kernel.core_pattern=|/tmp/x\n")),
+        ];
+        for (what, compose) in cases {
+            let e = check_contract(&with_storage(STATE, "", &compose)).unwrap_err();
+            assert!(e.contains("not allowed"), "{what}: {e}");
+        }
+        let fine = format!(
+            "networks:\n  n:\n    driver: bridge\n    external: false\n{head}    sysctls:\n      net.core.somaxconn: 1024\n    container_name: a\n    hostname: a\n    networks: [n]\n    restart: always\n    x-note: 1\n    shm_size: 128mb\n    stop_signal: SIGKILL\n    entrypoint: /x.sh\n"
+        );
+        assert_eq!(check_contract(&with_storage(STATE, "", &fine)), Ok(()));
+    }
+
+    /// Anchors and aliases are refused before loading (an alias bomb expands without bound), and so
+    /// is a file over the size cap; a leading byte order mark is not an error.
+    #[test]
+    fn anchors_aliases_and_oversize_are_rejected() {
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        let cases = [
+            ("alias", format!("x-v: &v /etc:/x\n{head}    volumes:\n      - *v\n")),
+            ("anchor alone", format!("x-v: &v /etc:/x\n{head}")),
+            ("anchored list", format!("x-v: &v\n  - a\n{head}")),
+            ("anchored mapping", format!("x-v: &v {{a: 1}}\n{head}")),
+            ("bomb", format!("x-a: &a [x, x]\nx-b: &b [*a, *a]\nx-c: [*b, *b]\n{head}")),
+        ];
+        for (what, compose) in cases {
+            let e = check_contract(&with_storage(STATE, "", &compose)).unwrap_err();
+            assert!(e.contains("anchors"), "{what}: {e}");
+            assert!(validate(&with_storage(STATE, "", &compose)).unwrap_err().contains("anchors"), "{what}: validate");
+        }
+        let big = format!("{head}x-pad: \"{}\"\n", "a".repeat(256 * 1024));
+        assert!(check_contract(&with_storage(STATE, "", &big)).unwrap_err().contains("too large"));
+        assert!(validate(&with_storage(STATE, "", &big)).unwrap_err().contains("too large"));
+        let bom = format!("\u{feff}{head}");
+        assert_eq!(check_contract(&with_storage(STATE, "", &bom)), Ok(()));
+        assert_eq!(validate(&with_storage(STATE, "", &bom)), Ok(()));
+    }
+
+    /// The pinning check reads the parsed compose: an image a line reader misses is still checked.
+    #[test]
+    fn every_service_image_is_pinned() {
+        for (what, compose) in [
+            ("flow-mapping service", "services:\n  a: {image: x/y:latest}\n"),
+            ("quoted key", "services:\n  a:\n    \"image\": x/y:latest\n"),
+            ("digest in a comment", "services:\n  a:\n    image: x/y:latest # @sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+            ("short digest", "services:\n  a:\n    image: x/y:1@sha256:abc\n"),
+            ("interpolated repository", "services:\n  a:\n    image: ${IMG}@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+            ("hash in the reference", "services:\n  a:\n    image: \"x#@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"),
+            ("space in the reference", "services:\n  a:\n    image: \"x y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"),
+        ] {
+            assert!(validate(&with_storage(STATE, "", compose)).unwrap_err().contains("not pinned"), "{what}");
+        }
+        let e = validate(&with_storage(STATE, "", "services:\n  a:\n    build: .\n")).unwrap_err();
+        assert!(e.contains("image"), "{e}");
+        assert_eq!(validate(&with_storage(STATE, "", "services:\n  a: {image: \"x/y:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n")), Ok(()));
+    }
+
+    /// Published ports bind 127.0.0.1 only: the LAN reaches apps through Caddy.
+    #[test]
+    fn published_ports_bind_loopback() {
+        let head = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        for (what, ports) in [
+            ("all interfaces", "      - 0.0.0.0:22:22\n"),
+            ("no host ip", "      - 22:22\n"),
+            ("container port only", "      - 22\n"),
+            ("number", "      - 8080\n"),
+            ("ipv6 any", "      - \"[::]:22:22\"\n"),
+            ("long without host_ip", "      - target: 80\n        published: 8080\n"),
+            ("long on all interfaces", "      - target: 80\n        published: 8080\n        host_ip: 0.0.0.0\n"),
+            ("long with an unknown key", "      - target: 80\n        host_ip: 127.0.0.1\n        x: 1\n"),
+        ] {
+            let e = validate(&with_storage(STATE, "", &format!("{head}    ports:\n{ports}"))).unwrap_err();
+            assert!(e.contains("127.0.0.1"), "{what}: {e}");
+        }
+        assert!(validate(&with_storage(STATE, "", &format!("{head}    ports: 80\n"))).is_err(), "not a list");
+        for ports in ["      - 127.0.0.1:${KONAK_PORT}:80/tcp\n", "      - '127.0.0.1:9000:9000'\n", "      - target: 80\n        published: 8080\n        host_ip: 127.0.0.1\n        protocol: tcp\n"] {
+            assert_eq!(validate(&with_storage(STATE, "", &format!("{head}    ports:\n{ports}"))), Ok(()), "{ports}");
+        }
+    }
+
+    #[test]
+    fn named_volume_rejected() {
+        let short = with_storage(STATE, "", &svc("      - db:/var/lib/db\n"));
+        assert!(check_contract(&short).unwrap_err().contains("${VAR}"), "a named volume is not a ${{VAR}} bind");
+        let top = with_storage(STATE, "", &format!("{}volumes:\n  db:\n", svc("      - ${DATA}:/a\n")));
+        assert!(check_contract(&top).unwrap_err().contains("top-level volumes"));
+    }
+
+    #[test]
+    fn dot_path_rejected() {
+        for src in ["./data", "../data"] {
+            let m = with_storage(STATE, "", &svc(&format!("      - {src}:/data\n")));
+            assert!(check_contract(&m).unwrap_err().contains("./ path"), "{src}");
+        }
+    }
+
+    #[test]
+    fn host_path_rejected() {
+        for src in ["/srv/data", "~/data", "C:\\data", "/mnt/c/x"] {
+            let m = with_storage(STATE, "", &svc(&format!("      - {src}:/data\n")));
+            assert!(check_contract(&m).unwrap_err().contains("host path"), "{src}");
+        }
+        let long = with_storage(STATE, "", &svc("      - type: bind\n        source: /etc\n        target: /x\n"));
+        assert!(check_contract(&long).unwrap_err().contains("host path"));
+    }
+
+    #[test]
+    fn undeclared_var_rejected() {
+        let m = with_storage(STATE, "", &svc("      - ${OTHER}:/data\n"));
+        let e = check_contract(&m).unwrap_err();
+        assert!(e.contains("OTHER") && e.contains("not a declared storage variable"), "{e}");
+        let default = with_storage(STATE, "", &svc("      - ${DATA:-./x}:/data\n"));
+        assert!(check_contract(&default).is_err(), "a default is not a declared variable");
+    }
+
+    #[test]
+    fn content_needs_runs_as_and_after_state_rewind() {
+        let content = r#"{"DATA":{"role":"state","path":"data"},"FILES":{"role":"content","owner":33,"mode":"0770"}}"#;
+        let rw = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"media","access":"rw","owner":0,"mode":"0777"}}"#;
+        let ro = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}}"#;
+        let compose = svc("      - ${DATA}:/a\n");
+        for storage in [content, rw] {
+            assert!(check_contract(&with_storage(storage, "", &compose)).unwrap_err().contains("runs_as"));
+            assert!(check_contract(&with_storage(storage, r#""runs_as":[33,33],"#, &compose)).unwrap_err().contains("after_state_rewind"));
+            assert!(check_contract(&with_storage(storage, r#""after_state_rewind":"true","#, &compose)).unwrap_err().contains("runs_as"));
+            assert_eq!(check_contract(&with_storage(storage, r#""runs_as":[33,33],"after_state_rewind":"true","#, &compose)), Ok(()));
+        }
+        assert_eq!(check_contract(&with_storage(ro, "", &compose)), Ok(()), "a read-only library needs neither");
+        // validate enforces the contract.
+        assert!(validate(&with_storage(rw, "", &compose)).unwrap_err().contains("runs_as"));
+        assert!(validate(&with_storage(STATE, "", &svc("      - ./data:/a\n"))).unwrap_err().contains("./ path"));
+        assert!(validate(&with_storage(STATE, "", &svc("      - /etc/localtime:/etc/localtime:ro\n"))).unwrap_err().contains("host path"));
+        assert_eq!(validate(&with_storage(rw, r#""runs_as":[33,33],"after_state_rewind":"true","#, &compose)), Ok(()));
+    }
+
+    #[test]
+    fn nested_storage_paths_rejected() {
+        let two = |role: &str, a: &str, b: &str| format!(r#"{{"DATA":{{"role":"state","path":"data"}},"A":{{"role":"{role}","path":"{a}"}},"B":{{"role":"{role}","path":"{b}"}}}}"#);
+        for role in ["state", "cache"] {
+            // A nested state path is refused before nesting is looked at (`state_paths_are_one_folder`).
+            let nested = |p: &str| role == "state" && p.contains('/');
+            for (a, b) in [("x", "x/y"), ("x/y", "x"), ("x", "x"), ("x/y", "x/y/z/w")].into_iter().filter(|(a, b)| !nested(a) && !nested(b)) {
+                let e = validate(&with_storage(&two(role, a, b), "", MIN)).unwrap_err();
+                assert!(e.contains("nest"), "{role} {a} {b}: {e}");
+            }
+            for (a, b) in [("x", "xy"), ("x/y", "x/z"), ("xy", "x")].into_iter().filter(|(a, b)| !nested(a) && !nested(b)) {
+                assert_eq!(validate(&with_storage(&two(role, a, b), "", MIN)), Ok(()), "{role} {a} {b}");
+            }
+        }
+        // State and cache live in different places: the same path in each does not nest.
+        let both = r#"{"DATA":{"role":"state","path":"data"},"C":{"role":"cache","path":"data"}}"#;
+        assert_eq!(validate(&with_storage(both, "", MIN)), Ok(()));
+        let under_data = r#"{"DATA":{"role":"state","path":"data"},"DB":{"role":"state","path":"data/db"}}"#;
+        assert!(validate(&with_storage(under_data, "", MIN)).is_err(), "refused (a nested state path is one folder too few)");
+    }
+
+    #[test]
+    fn cache_seed_names_are_plain_file_names() {
+        let with_seed = |seed: &str| format!(r#"{{"DATA":{{"role":"state","path":"data"}},"T":{{"role":"cache","path":"thumbs","seed":{seed}}}}}"#);
+        let m = with_storage(&with_seed(r#"[".immich","a_b-1.txt"]"#), "", MIN);
+        assert_eq!(m.storage["T"], Storage::Cache { path: "thumbs".into(), seed: vec![".immich".into(), "a_b-1.txt".into()] });
+        assert_eq!(validate(&m), Ok(()));
+        for bad in [r#"[""]"#, r#"["."]"#, r#"[".."]"#, r#"["a/b"]"#, r#"["/x"]"#, r#"["a b"]"#, r#"["a\\b"]"#, r#"["x","x"]"#] {
+            let e = validate(&with_storage(&with_seed(bad), "", MIN)).unwrap_err();
+            assert!(e.contains("seed"), "{bad}: {e}");
+        }
+        // Only a cache entry has seeds, and none is written out when it has none.
+        assert!(serde_json::from_str::<Storage>(r#"{"role":"state","path":"a","seed":["x"]}"#).is_err());
+        let plain = with_storage(r#"{"DATA":{"role":"state","path":"data"},"C":{"role":"cache","path":"c"}}"#, "", MIN);
+        assert_eq!(serde_json::to_value(&plain.storage["C"]).unwrap(), serde_json::json!({"role": "cache", "path": "c"}));
+    }
+
+    /// Container targets may nest (a cache bound inside a library's mount, as Immich's thumbnails
+    /// sit under /data): the sources are separate declared variables.
+    #[test]
+    fn nested_container_targets_accepted() {
+        let storage = r#"{"DATA":{"role":"state","path":"data"},"THUMBS":{"role":"cache","path":"thumbs"},"P":{"role":"library","library":"photos","access":"rw","owner":0,"mode":"0770"}}"#;
+        let compose = svc("      - ${P}:/data\n      - ${THUMBS}:/data/thumbs\n      - ${DATA}:/data/profile\n");
+        let m = with_storage(storage, r#""runs_as":[0,0],"after_state_rewind":"true","#, &compose);
+        assert_eq!(check_contract(&m), Ok(()));
+        assert_eq!(validate(&m), Ok(()));
+    }
+
+    #[test]
+    fn bad_mode_rejected() {
+        for (mode, ok) in [("0700", true), ("0777", true), ("0750", true), ("0600", false), ("777", false), ("0778", false), ("01777", false), ("abc", false), ("", false)] {
+            let storage = format!(r#"{{"DATA":{{"role":"state","path":"data"}},"F":{{"role":"content","owner":1,"mode":"{mode}"}}}}"#);
+            let r = validate(&with_storage(&storage, r#""runs_as":[1,1],"after_state_rewind":"true","#, MIN));
+            assert_eq!(r.is_ok(), ok, "{mode}: {r:?}");
+            if !ok {
+                assert!(r.unwrap_err().contains("mode"), "{mode}");
+            }
+        }
+        let lib = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0644"}}"#;
+        assert!(validate(&with_storage(lib, "", MIN)).unwrap_err().contains("mode"));
+        let unknown = r#"{"DATA":{"role":"state","path":"data"},"M":{"role":"library","library":"desktop","access":"ro","owner":0,"mode":"0755"}}"#;
+        assert!(validate(&with_storage(unknown, "", MIN)).unwrap_err().contains("library"));
+        for path in ["", "/abs", "../x", "a/../b", "a b", "a/./b", "a//b"] {
+            let storage = format!(r#"{{"DATA":{{"role":"state","path":"{path}"}}}}"#);
+            assert!(validate(&with_storage(&storage, "", MIN)).unwrap_err().contains("path"), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn needs_a_state_entry() {
+        let cache_only = r#"{"C":{"role":"cache","path":"c"}}"#;
+        assert!(validate(&with_storage(cache_only, "", MIN)).unwrap_err().contains("state"));
+        assert!(validate(&with_storage("{}", "", MIN)).unwrap_err().contains("state"));
+        assert_eq!(validate(&with_storage(STATE, "", MIN)), Ok(()));
+    }
+
+    /// Every catalog definition binds only its declared storage (so no host path such as
+    /// /etc/localtime: composes read `${KONAK_TZ}`) and declares who it runs as.
+    #[test]
+    fn catalog_meets_storage_contract() {
+        for m in every_definition() {
+            assert_eq!(check_contract(m), Ok(()), "{} {}", m.id, m.revision);
+            assert!(m.runs_as.is_some(), "{} declares runs_as", m.id);
+            assert!(m.named_volumes().is_empty(), "{}", m.id);
         }
     }
 

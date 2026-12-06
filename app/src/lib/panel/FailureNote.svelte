@@ -9,7 +9,8 @@
   <p class="font-medium">{t(`panel.failed.${failure.op}`)}</p>
   {#if failure.message}
     <p class="mt-1">{failure.message}</p>
-  {:else if failure.details}
+  {/if}
+  {#if failure.details}
     <details class="mt-1">
       <summary class="cursor-pointer">{t("errors.details")}</summary>
       <pre class="mt-2 text-xs break-all whitespace-pre-wrap">{failure.details}</pre>

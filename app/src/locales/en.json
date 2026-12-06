@@ -59,6 +59,12 @@
     "name_taken_on_lan": "Another device on your network already uses this name.",
     "record_newer": "This app was set up by a newer Konak. Update Konak to change its settings.",
     "record_unreadable": "Konak cannot read this app's install record. The app keeps running; see the log.",
+    "record_legacy": "This app was installed before Konak's app storage changed. This Konak version leaves it out of backups and cannot restore backups made before the change. To keep its data, use the previous Konak version and keep the backups it made.",
+    "storage_legacy_layout": "Konak's app storage changed, and this version cannot run the apps the previous one set up, nor restore their backups. To keep their data, use the previous Konak version and keep the backups it made.",
+    "storage_failed": "Konak could not prepare its app storage, so no app was started. Try again. If it keeps failing, free up space on the drive that holds Konak's data, then run diagnostics on the This PC page.",
+    "storage_stray_files": "Konak's app storage could not be mounted, and files were written in its place. Try again: Konak then mounts its storage over them (they are hidden, not deleted, and listed in Konak's log). If this keeps happening, run diagnostics on the This PC page.",
+    "storage_not_ready": "Konak is still preparing its app storage, or preparing it failed. See the notice at the top.",
+    "storage_folder_missing": "Konak could not open this app's folder {folder}. Check that the folder exists and its disk is connected, then try again.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",
@@ -69,6 +75,8 @@
     "settings_time": "Enter a time such as 03:00.",
     "settings_weekday": "Choose a day of the week.",
     "settings_keep": "Keep between 1 and 100 backups.",
+    "settings_location_in_app_files": "Choose a folder outside the folders where your apps keep your files.",
+    "settings_unknown_library": "One of the chosen folders is not a folder Konak knows.",
     "settings_unknown_app": "One of the chosen apps is not installed.",
     "settings_location_relative": "Choose a full folder path.",
     "settings_location_missing": "That folder does not exist.",
@@ -113,6 +121,7 @@
     "restore_app_data_left": "Data from an earlier copy of this app is still on this PC. To restore over it, tick the box above that names it and start the restore again; that data is then deleted.",
     "restore_app_newer": "This backup was made with a newer version of the app than this Konak has. Update Konak, then restore it.",
     "restore_record_newer": "This backup was made by a newer Konak. Update Konak to restore this app.",
+    "restore_legacy_app": "This app was backed up before Konak's app storage changed, and this Konak version cannot restore it. Keep that backup, and use the previous Konak version to get its data back.",
     "restore_update_konak_first": "This backup was made with a newer version of this app. Update Konak first.",
     "restore_record_not_trusted": "Konak cannot confirm which version of this app the backup was made with, so this app was not restored. Restore it on the PC that made the backup, or with a Konak that has that app version.",
     "update_running": "An app update is already running.",
@@ -122,6 +131,7 @@
     "update_no_install_key": "Konak cannot read its install key, which proves that an update copy is its own, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "update_no_path": "There is no update path from the version this app runs. It keeps running as it is.",
     "update_no_record": "Konak does not know yet how this app was set up, so it cannot update it. Restart Konak, then try again.",
+    "update_copy_not_files": "This app cannot be updated: its data holds a link that leads outside the app's folder, or a special file, which a copy cannot keep, so the update could not be undone if it failed. The app keeps running as it is.",
     "update_no_space": "There is not enough free disk space for this update. Konak needs room for a copy of the app. Free up space, then try again.",
     "update_not_in_catalog": "This app is no longer in Konak's catalog, so there is no update for it.",
     "update_not_installed": "This app is not installed.",
@@ -148,6 +158,9 @@
     "cert_check": "Before you trust it, compare its SHA-256 fingerprint with the one shown in the Konak window on the PC. If you cannot see that window, do not install the certificate."
   },
   "panel": {
+    "storage": {
+      "retry": "Try again"
+    },
     "repair": {
       "title": "Other devices cannot reach Konak",
       "body": "Konak's firewall rules are missing, for example after Konak was reinstalled. Until they are back, Konak keeps your apps off the network, so Windows does not ask to open them on every network. Repairing needs administrator permission once.",
@@ -236,7 +249,8 @@
       "body": "The app stops and disappears from your network.",
       "keep_note": "Its settings and data are kept, so installing it again brings them back.",
       "delete_label": "Also delete the app's data",
-      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its files, passwords, repositories, accounts, settings and database. For example, all files stored in Nextcloud and every password in Vaultwarden. It cannot be undone. Only your Media and Photos folders are kept.",
+      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its settings, accounts, passwords, repositories and database. It cannot be undone. The files in its Windows folders are kept.",
+      "folders": "These Windows folders stay where they are, with everything in them:",
       "confirm": "Remove",
       "confirm_delete": "Remove and delete data",
       "cancel": "Cancel"
@@ -499,7 +513,7 @@
       "effect": {
         "install": "Konak downloads {app} and starts it. Only this PC can open it until you finish its setup.",
         "remove": "{app} stops and disappears from your network. Its settings and data are kept.",
-        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its files, passwords, repositories, accounts, settings and database. This cannot be undone. Your Media and Photos folders are kept.",
+        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its settings, accounts, passwords, repositories and database. This cannot be undone. The files in its Windows folders are kept.",
         "start": "{app} starts again and becomes reachable.",
         "stop": "{app} stops. Nobody can use it until it is started again. Its data is kept.",
         "restart": "{app} restarts and is unavailable for a short time.",
@@ -582,7 +596,12 @@
       "password_change_note": "Backups made before this change still open only with the old password. Konak does not delete them automatically.",
       "folder_used_by": "Used by {apps}.",
       "folder_unused": "No installed app uses it now.",
-      "photos_left_out": "The photos of {apps} are not in your backups. Tick Photos folder to back them up."
+      "library_left_out": "{folder}: files saved there by {apps} are not in your backups. Tick it to back them up.",
+      "include_files": "Your files",
+      "include_files_hint": "Apps' settings and databases are always backed up. Your files are backed up only if you tick them here.",
+      "include_libraries": "Shared folders",
+      "include_content": "Files of each app",
+      "include_content_hint": "The files you keep in an app, in its own folder."
     },
     "backup": {
       "now": "Back up now",
@@ -612,7 +631,10 @@
         "restore_app": "Restoring app",
         "restore_photos": "Restoring the Photos folder",
         "restore_media": "Restoring the Media folder",
-        "restore_done": "Done"
+        "restore_done": "Done",
+        "content": "Copying the app's files",
+        "restore_content": "Restoring the app's files",
+        "restore_library": "Restoring a shared folder"
       },
       "cancel": "Cancel backup",
       "cancelled": "Backup cancelled. No file was kept.",
@@ -645,7 +667,13 @@
       "renamed": "Its name {from}.local is already used here, so it is now {to}.local.",
       "photos_done": "Photos folder",
       "media_done": "Media folder",
-      "folder_result": "{written} added, {identical} already there, {kept} kept both copies, {failed} failed",
+      "folder_result": "{written} added, {identical} already there, {kept} kept both copies, {replaced} replaced, {failed} failed",
+      "content": "Files of {app} ({size})",
+      "content_done": "Files of {app}",
+      "files_missing": "{app} may not start until its files are restored too. This folder is empty on this PC and nothing was restored into it:",
+      "content_not_chosen": "The files of {apps} are not restored; the ones here stay as they are. After the restore, each app checks its files against its restored settings.",
+      "replace_files": "Replace files that have the same name",
+      "replace_files_hint": "The backed-up file takes its place; the one here is kept next to it as \"name (before restore)\". Nothing is deleted.",
       "note": {
         "restore_ca_restored": "Konak's certificate from the backup is back, so devices that trusted it keep working.",
         "restore_ca_kept": "This Konak already has its own certificate, so it was kept. Devices that trusted the old one need this PC's certificate.",
@@ -656,7 +684,10 @@
         "restore_record_not_saved": "The app was restored, but Konak could not save its install record. See the log.",
         "restore_volume_ignored": "The backup had app data this version of the app does not use; it was left out.",
         "restore_app_older": "An app was restored from a backup made with an older database version. If it does not start, restore it with the Konak version that made the backup.",
-        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty."
+        "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty.",
+        "restore_after_state_rewind_failed": "An app's check of its files after the restore failed. The app runs; see the log.",
+        "restore_after_state_rewind_pending": "An app was restored stopped. When you start it, Konak first has it check its files.",
+        "restore_after_state_rewind_timed_out": "An app's check of its files after the restore took too long and was stopped. The app runs; see the log."
       },
       "log_saved": "The app's log was saved to:",
       "password_needed": "Enter the password this backup was made with.",
@@ -744,7 +775,7 @@
         "button": "Undo update",
         "title": "Undo the update of {app}?",
         "body": "{app} goes back to revision {from}, as it was just before the update.",
-        "warning": "Changes made in the app since the update are lost. Your Photos and Media folders are not rewound.",
+        "warning": "Changes made in the app since the update are lost. Your Photos and Media folders and the app's Windows folders are not rewound.",
         "stopped": "The app is stopped now; after the Undo it is running again.",
         "cancel": "Cancel",
         "confirm": "Undo update"
@@ -755,10 +786,7 @@
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device.",
-      "notes": {
-        "2": "Same Jellyfin 12.4, now pinned by its multi-platform image. Nothing changes for you."
-      }
+      "description": "Watch your movies, shows and music on any device."
     },
     "immich": {
       "name": "Immich",

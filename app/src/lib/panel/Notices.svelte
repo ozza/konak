@@ -9,6 +9,7 @@
     firewallMissing,
     repairing,
     repairError,
+    storageError,
     webPorts,
     backupFailure,
     onbackup,
@@ -17,12 +18,15 @@
     firewallMissing: boolean;
     repairing: boolean;
     repairError: string | null;
+    storageError: string | null;
     webPorts: WebPorts | null;
     backupFailure: ScheduledRun | null;
     onbackup: () => void;
   } = $props();
   let backupReason = $derived(backupFailure ? (errorText(backupFailure.error ?? "").message ?? backupFailure.detail ?? backupFailure.error ?? "") : "");
   let repairFailure = $derived(repairError ? errorText(repairError) : null);
+  // Set at start when the app storage cannot be used; Konak started no app then.
+  let storageFailure = $derived(storageError ? errorText(storageError) : null);
   // The exact programs the repair gives rules, so the user can check what the UAC prompt will do.
   let programs = $state<string[]>([]);
   const leaf = (path: string) => path.split(/[\\/]/).pop() ?? path;
@@ -30,6 +34,26 @@
     if (firewallMissing && programs.length === 0) invoke<string[]>("firewall_programs").then((p) => (programs = p)).catch(() => {});
   });
 </script>
+
+{#if storageFailure}
+  <section class="flex flex-wrap items-start gap-4 rounded-xl border border-error-border bg-error-bg px-[18px] py-4" role="alert" aria-labelledby="storage-title">
+    <div class="flex min-w-0 flex-[1_1_320px] flex-col gap-1.5">
+      <h2 id="storage-title" class="font-semibold text-error">{t("errors.title")}</h2>
+      <!-- A failure without a code of its own still says what failed and what to try. -->
+      <p class="text-[13px]">{storageFailure.message ?? t("errors.storage_failed")}</p>
+      {#if storageFailure.details}
+        <details class="text-[13px]">
+          <summary class="cursor-pointer">{t("errors.details")}</summary>
+          <pre class="mt-2 text-xs whitespace-pre-wrap">{storageFailure.details}</pre>
+        </details>
+      {/if}
+    </div>
+    <!-- An older Konak's layout does not change by trying again; the text says what to do. -->
+    {#if storageError !== "storage_legacy_layout"}
+      <button type="button" class="btn ml-auto shrink-0" onclick={() => invoke("retry_storage")}>{t("panel.storage.retry")}</button>
+    {/if}
+  </section>
+{/if}
 
 {#if webPorts && webPorts.http !== 80}
   <section class="flex items-start gap-4 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-4" aria-labelledby="port-title">

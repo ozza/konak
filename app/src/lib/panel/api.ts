@@ -17,15 +17,35 @@ export type AppInfo = {
   stopped: boolean;
   status: AppStatus;
   containers: { name: string; state: string; health: string | null }[];
+  /** The Windows folders the app uses (content folders, then libraries); no removal deletes them. */
+  folders: string[];
+  /** Why the distro's last boot did not start the app (`storage_folder_missing: <folder>`), while it is not running. */
+  blocked: string | null;
 };
-export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; mounts?: Record<string, string> };
+/** A catalog storage entry (`catalog::Storage`); only library entries matter to the panel. */
+export type Storage = { role: "state" | "cache" | "content" | "library"; library?: string; access?: "ro" | "rw" };
+export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; storage?: Record<string, Storage> };
 
-/** Konak's shared Windows folders (`catalog::MOUNT_KINDS`); apps mount them by kind, none owns them. */
+/** Konak's shared Windows folders (`catalog::LIBRARIES`); apps mount them as library storage, none owns them. */
 export type FolderKind = "photos" | "media";
+export const LIBRARIES: FolderKind[] = ["photos", "media"];
+
+/** The apps among `ids` whose catalog entry writes to the `kind` folder (their files there cannot be had again). */
+export function folderWriters(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
+  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "library" && s.library === kind && s.access === "rw")).map((m) => m.id);
+}
+
+/** The apps among `ids` with a content folder of their own. */
+export function contentApps(ids: string[], catalog: Manifest[]): string[] {
+  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "content")).map((m) => m.id);
+}
+
+/** `user_file_sizes`: bytes each user-file choice adds to a backup now; null when the folder does not exist. */
+export type UserFileSizes = { libraries: Record<string, number | null>; content: Record<string, number | null> };
 
 /** The apps among `ids` whose catalog entry mounts the `kind` folder, in catalog order. */
 export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
-  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.mounts ?? {}).includes(kind)).map((m) => m.id);
+  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "library" && s.library === kind)).map((m) => m.id);
 }
 export type CaInfo = { path: string; fingerprint: string };
 export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
@@ -58,8 +78,8 @@ export type Settings = {
     location: string | null;
     schedule: Schedule;
     keep: number;
-    /** `apps` empty = every installed app. */
-    include: { apps: string[]; photos: boolean; media: boolean };
+    /** `apps` empty = every installed app. User files (libraries, apps' content) only when listed; none by default. */
+    include: { apps: string[]; libraries: string[]; content: string[] };
     /** Read-only: whether a backup password is stored. */
     password_set: boolean;
   };
@@ -91,15 +111,16 @@ export type BackupManifest = {
   created_unix: number;
   /** `older_than_installed`: the app's revision in the backup is older than the one installed here (absent: false). */
   apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number; older_than_installed?: boolean }[];
-  photos_bytes: number | null;
-  media_bytes: number | null;
+  /** The user files in the backup and their sizes: libraries by name, content by app id. */
+  libraries: Record<string, number>;
+  content: Record<string, number>;
   /** Konak files in the backup, e.g. "ca/root.crt". */
   konak_files: string[];
   /** SHA-256 of the backup root certificate, when it has one; `ca_valid`: it passes the restore check. */
   ca_fingerprint: string | null;
   ca_valid: boolean;
 };
-export type FolderResult = { written: number; identical: number; kept_both: number; failed: number; error: string | null };
+export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null };
 export type BackupProgress = {
   state: "running" | "done" | "failed" | "cancelled";
   step: string;
@@ -117,9 +138,11 @@ export type BackupProgress = {
     restored: { id: string; name: string; renamed_from: string | null }[];
     /** `log`: a saved, redacted container log of the failed app. */
     failed: { id: string; error: string; detail: string | null; log: string | null }[];
-    photos: FolderResult | null;
-    media: FolderResult | null;
+    libraries: Record<string, FolderResult>;
+    content: Record<string, FolderResult>;
     notes: string[];
+    /** Apps whose user folders here got nothing from the restore and are empty. */
+    files_missing: { id: string; folder: string }[];
   };
 };
 
@@ -182,7 +205,15 @@ export function hostProblems(host: HostInfo | null, checks: Check[] | null): num
 
 export function errorText(error: unknown): ErrorText {
   const e = String(error);
-  return has(`errors.${e}`) ? { message: t(`errors.${e}`), details: null } : { message: null, details: e };
+  if (has(`errors.${e}`)) return { message: t(`errors.${e}`), details: null };
+  // A code with the folder it is about: `storage_folder_missing: C:\...`.
+  const m = /^(storage_folder_missing): (.+)$/s.exec(e);
+  if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
+  // Any other code with what it is about after it (`update_copy_not_files: <entry>`): the text,
+  // and the rest for the details.
+  const c = /^([a-z][a-z0-9_]*): (.+)$/s.exec(e);
+  if (c && has(`errors.${c[1]}`)) return { message: t(`errors.${c[1]}`), details: c[2] };
+  return { message: null, details: e };
 }
 
 // Same rule as catalog::valid_label, used by apps::validate_name: a lower-case DNS label.

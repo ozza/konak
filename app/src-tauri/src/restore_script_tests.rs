@@ -6,20 +6,37 @@ use super::*;
 use std::process::{Command, Stdio};
 
 /// Git for Windows' bash, never System32's bash.exe (that one is WSL); `None` when Git is not
-/// installed. `KONAK_TEST_BASH` overrides the path.
-fn git_bash() -> Option<PathBuf> {
+/// installed, and the script tests then skip. `KONAK_TEST_BASH` overrides the path; with
+/// `KONAK_REQUIRE_SCRIPT_TESTS=1` a missing bash fails the test instead of skipping it.
+pub(crate) fn git_bash() -> Option<PathBuf> {
     let p = std::env::var_os("KONAK_TEST_BASH").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"));
     let low = p.to_string_lossy().to_lowercase();
     assert!(!low.contains("system32") && !low.contains("windowsapps"), "{low} is WSL's bash");
-    p.is_file().then_some(p)
+    let found = p.is_file();
+    assert!(found || std::env::var("KONAK_REQUIRE_SCRIPT_TESTS").as_deref() != Ok("1"), "KONAK_REQUIRE_SCRIPT_TESTS=1 and no bash at {low}");
+    found.then_some(p)
 }
 
-fn slash(p: &Path) -> String {
+pub(crate) fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// A `BASH_ENV` entry that puts fakes of timedatectl and readlink first on PATH, both knowing no
+/// time zone, so app-install.sh writes `KONAK_TZ=UTC` whatever the host has. (Git's bash.exe puts
+/// /usr/bin before the inherited PATH, so PATH is set inside each bash.)
+pub(crate) fn no_time_zone(base: &Path) -> (&'static str, String) {
+    let shim = base.join("tz-shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    for tool in ["timedatectl", "readlink"] {
+        std::fs::write(shim.join(tool), "#!/bin/bash\nexit 1\n").unwrap();
+    }
+    let first = base.join("tz-first.sh");
+    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
+    ("BASH_ENV", slash(&first))
+}
+
 /// Runs `script` with `args`, `stdin` as its input and `env`; the exit code and the output.
-fn run(bash: &Path, dir: &Path, script: &str, args: &[&str], env: &[(&str, String)], stdin: &[u8]) -> (i32, String) {
+pub(crate) fn run(bash: &Path, dir: &Path, script: &str, args: &[&str], env: &[(&str, String)], stdin: &[u8]) -> (i32, String) {
     let file = dir.join("script.sh");
     std::fs::write(&file, script.replace("\r\n", "\n")).unwrap();
     let mut cmd = Command::new(bash);
@@ -75,7 +92,7 @@ fn archive(members: &[M]) -> Vec<u8> {
     b.into_inner().unwrap()
 }
 
-fn temp(tag: &str) -> PathBuf {
+pub(crate) fn temp(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("konak-script-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
@@ -88,6 +105,8 @@ fn restore_env(base: &Path) -> Vec<(&'static str, String)> {
     let shim = base.join("shim");
     std::fs::create_dir_all(&shim).unwrap();
     std::fs::write(shim.join("flock"), "#!/bin/sh\nexit 0\n").unwrap();
+    // The state store is mounted at the apps folder (and only there) unless FAKE_NO_STORE is set.
+    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
     std::fs::create_dir_all(base.join("run")).unwrap();
     let path = format!("{};{}", shim.display(), std::env::var("PATH").unwrap_or_default());
     vec![("KONAK_ROOT", slash(&base.join("root"))), ("KONAK_RUN_DIR", slash(&base.join("run"))), ("PATH", path)]
@@ -318,16 +337,58 @@ fn every_compose_call_names_the_rendered_compose_yml() {
     }
 }
 
+/// entry-rule.sh's test of a link's target, on text only: relative, no more `../` than folders
+/// above the link inside the app folder, then plain names; never at the top. Nextcloud's
+/// `*.js.map.license -> *.js.license` passes.
+#[test]
+fn which_links_stay_inside_the_app_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let cases: &[(&str, &str, bool)] = &[
+        ("html/apps/files/js/main.js.map.license", "main.js.license", true),
+        ("data/current", "v2", true),
+        ("a/b/c", "../x", true),
+        ("a/b/c", "../../x", true),
+        ("a/b/c", "../../../x", false),
+        ("a/b/c", "..", true),
+        ("a/b/c", "../..", true),
+        ("a/b/c", "../../..", false),
+        ("a/b", "/etc/passwd", false),
+        ("a/b", "x/../../y", false),
+        ("a/b", "./x", false),
+        ("a/b", "x/./y", false),
+        ("a/b", "x//y", false),
+        ("a/b", "", false),
+        ("top", "a", false),
+        ("a/b", "sub/dir/file", true),
+    ];
+    let base = temp("link-rule");
+    let mut script = String::from(include_str!("../scripts/entry-rule.sh"));
+    for (p, t, _) in cases {
+        script.push_str(&format!("if link_inside '{p}' '{t}'; then echo yes; else echo no; fi\n"));
+    }
+    let (code, out) = run(&bash, &base, &script, &[], &[], b"");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{out}");
+    let got: Vec<&str> = out.lines().collect();
+    for ((p, t, want), g) in cases.iter().zip(&got) {
+        assert_eq!(*g == "yes", *want, "{p} -> {t}");
+    }
+    assert_eq!(got.len(), cases.len(), "{out}");
+}
+
 /// The extract rules Git's bash cannot exercise (symlinks, devices, setuid, xattrs), pinned as text;
 /// `extract_refuses_links_devices_and_setuid_in_a_distro` runs them.
 #[test]
 fn the_extract_rules_stay_in_the_script() {
     for rule in [
         "tar -C \"$staging\" --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -",
-        "bad=$(find \"$staging/$id\" \\( -type l -o ! \\( -type f -o -type d \\) \\) -print -quit </dev/null)",
+        "bad=$(not_app_entries \"$staging/$id\" | tr '\\0' '\\n')",
         "bad=$(find \"$staging/$id\" -type f -links +1 -printf '%i %n\\n' </dev/null | sort | uniq -c | awk '$1 != $3 { print $2; exit }')",
         "find \"$staging/$id\" -type f -perm /6000 -exec chmod ug-s {} + </dev/null",
-        "[ ! -e \"$dir\" ] || { echo \"$dir exists\" >&2; exit 3; }",
+        "[ -d \"$dir\" ] && [ ! -L \"$dir\" ] && [ -z \"$(ls -A -- \"$dir\")\" ] || { echo \"$dir is not the empty app folder storage.sh app-create makes\" >&2; exit 3; }",
     ] {
         assert!(RESTORE_SH.contains(rule), "{rule}");
     }
@@ -358,7 +419,7 @@ fn extract_keeps_files_and_folders_and_refuses_the_rest() {
     let (override_yml, compose_yaml, docker_compose, other) = (hostile("forgejo/compose.override.yml"), hostile("forgejo/compose.yaml"), hostile("forgejo/docker-compose.yml"), hostile("forgejo/notes.txt"));
     let cases: [(&str, &[M], i32, &str); 9] = [
         ("good", good, 0, "extracted"),
-        ("fifo", &[M::Dir("forgejo"), M::Fifo("forgejo/pipe")], 4, "something other than files and folders: forgejo/pipe"),
+        ("fifo", &[M::Dir("forgejo"), M::Fifo("forgejo/pipe")], 4, "something other than files, folders and links: forgejo/pipe"),
         ("compose-dir", &[M::Dir("forgejo"), M::Dir("forgejo/compose.yml")], 4, "compose.yml is not a regular file"),
         ("bind-file", &[M::Dir("forgejo"), M::File("forgejo/forgejo", b"x")], 4, "forgejo is not a folder"),
         ("two-folders", &[M::Dir("forgejo"), M::Dir("other")], 4, "does not hold just the folder forgejo/"),
@@ -371,16 +432,18 @@ fn extract_keeps_files_and_folders_and_refuses_the_rest() {
     for (tag, members, want_code, want_text) in cases {
         let base = temp(&format!("extract-{tag}"));
         let root = base.join("root");
+        // The app's subvolume, made by storage.sh app-create before the extract.
+        std::fs::create_dir_all(root.join("apps").join("forgejo")).unwrap();
         let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &archive(members));
         let dir = root.join("apps").join("forgejo");
-        let placed = dir.is_dir();
+        let placed = !names(&dir).is_empty();
         let staging_left = root.join("restore-staging").join("forgejo").exists();
         let b = std::fs::read(dir.join("forgejo").join("b")).ok();
         let top = if placed { names(&dir) } else { vec![] };
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(code, want_code, "{tag}: {text}");
         assert!(text.contains(want_text), "{tag}: {text}");
-        assert_eq!(placed, want_code == 0, "{tag}: the folder is moved into place only when it passes");
+        assert_eq!(placed, want_code == 0, "{tag}: the folder's content is moved into place only when it passes");
         assert!(!staging_left, "{tag}: no staging folder is left");
         if want_code == 0 {
             assert_eq!(b.as_deref(), Some(&b"data"[..]));
@@ -393,17 +456,93 @@ fn extract_keeps_files_and_folders_and_refuses_the_rest() {
         std::fs::create_dir_all(base.join("outside")).unwrap();
         std::fs::write(base.join("outside").join("victim"), b"victim").unwrap();
         let members = [M::Dir("forgejo"), M::Dir("forgejo/forgejo"), M::Link("forgejo/forgejo/b", target)];
+        std::fs::create_dir_all(base.join("root").join("apps").join("forgejo")).unwrap();
         let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &archive(&members));
-        let placed = base.join("root").join("apps").join("forgejo").exists();
+        let placed = !names(&base.join("root").join("apps").join("forgejo")).is_empty();
         let _ = std::fs::remove_dir_all(&base);
         assert_ne!(code, 0, "{tag}: {text}");
         assert!(!placed, "{tag}: {text}");
     }
-    // Bind source names are checked like volume names.
+    // Without the app's (empty) subvolume nothing is extracted: no plain folder is made, and an app
+    // folder that holds anything is never extracted into.
+    let good_archive = archive(good);
+    for (tag, prepare) in [("no-subvolume", None), ("not-empty", Some("left.txt"))] {
+        let base = temp(&format!("extract-{tag}"));
+        let dir = base.join("root").join("apps").join("forgejo");
+        if let Some(f) = prepare {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &good_archive);
+        let after = names(&dir);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(code, 3, "{tag}: {text}");
+        assert!(text.contains("is not the empty app folder storage.sh app-create makes"), "{tag}: {text}");
+        assert_eq!(after, prepare.map(|f| vec![f.to_string()]).unwrap_or_default(), "{tag}");
+    }
+    // State folder names are checked like volume names.
     let base = temp("extract-badbind");
     let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "../x"], &restore_env(&base), &[]);
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(code, 2, "{text}");
+}
+
+/// A backup of a real catalog app's folder, made the way a backup reads it (`FOLDER_SH` over the
+/// layout app-install.sh leaves: `.env`, `compose.yml` and the state folders), is extracted with the
+/// arguments Konak passes (`Manifest::state_dirs`). Without them it is refused: the extract is told
+/// the folders its top may hold.
+#[test]
+fn extract_takes_the_backup_of_every_catalog_apps_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    for m in catalog::all() {
+        let id = m.id.as_str();
+        let base = temp(&format!("extract-layout-{id}"));
+        // The app's folder as an install leaves it, in its own root.
+        let src = base.join("src");
+        let app = src.join("apps").join(id);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(".env"), "A=1\n").unwrap();
+        std::fs::write(app.join("compose.yml"), "services: {}\n").unwrap();
+        let mut files = vec![];
+        for s in m.storage.values() {
+            if let catalog::Storage::State { path } = s {
+                std::fs::create_dir_all(app.join(path)).unwrap();
+                std::fs::write(app.join(path).join("kept"), path.as_bytes()).unwrap();
+                files.push(path.clone());
+            }
+        }
+        let script = base.join("folder.sh");
+        std::fs::write(&script, crate::backup::FOLDER_SH.replace("\r\n", "\n")).unwrap();
+        let out = Command::new(&bash).arg(slash(&script)).arg(id).env("KONAK_ROOT", slash(&src)).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{id}: {}", String::from_utf8_lossy(&out.stderr));
+        let tar = out.stdout;
+        let dirs = m.state_dirs();
+        let args: Vec<&str> = ["extract", id].into_iter().chain(dirs.iter().map(String::as_str)).collect();
+        let dest = base.join("root").join("apps").join(id);
+        // The app's empty subvolume, made by storage.sh app-create before the extract.
+        std::fs::create_dir_all(&dest).unwrap();
+        let (code, text) = run(&bash, &base, RESTORE_SH, &args, &restore_env(&base), &tar);
+        let top = names(&dest);
+        let kept: Vec<Option<Vec<u8>>> = files.iter().map(|p| std::fs::read(dest.join(p).join("kept")).ok()).collect();
+        // Told no state folders (the old rule's arguments for these definitions), the same file is refused.
+        let refused_base = base.join("refused");
+        std::fs::create_dir_all(refused_base.join("root").join("apps").join(id)).unwrap();
+        let (refused_code, refused_text) = run(&bash, &refused_base, RESTORE_SH, &["extract", id], &restore_env(&refused_base), &tar);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(code, 0, "{id}: {text}");
+        let mut want: Vec<String> = dirs.clone();
+        want.push(".env".into());
+        want.sort();
+        assert_eq!(top, want, "{id}: compose.yml is dropped, the state folders and .env are placed");
+        for (p, k) in files.iter().zip(kept) {
+            assert_eq!(k.as_deref(), Some(p.as_bytes()), "{id}: {p}");
+        }
+        assert_eq!(refused_code, 4, "{id}: {refused_text}");
+        assert!(refused_text.contains("which is not part of a Konak app folder"), "{id}: {refused_text}");
+    }
 }
 
 #[test]
@@ -427,7 +566,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     std::fs::hard_link(&victim, dir.join("compose.yml")).unwrap();
     std::fs::hard_link(&victim_env, dir.join(".env")).unwrap();
     std::fs::write(dir.join(".env.new"), b"left over").unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps_dir))];
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), no_time_zone(&base)];
     let (compose_b64, env_b64) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
     let args = ["forgejo", "17101", "/", &compose_b64, &env_b64, "FORGEJO_SECRET_KEY", "-", "-", "render"];
     let (code, text) = run(&bash, &base, install_sh, &args, &env, &[]);
@@ -448,7 +587,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     assert_eq!(victim_after, "[interop]\nenabled=false\n", "compose.yml was written through the link");
     assert_eq!(victim_env_after, "FORGEJO_SECRET_KEY=kept\n", ".env was written through the link");
     assert_eq!(compose, "services: {}\n");
-    assert_eq!(dotenv, "KONAK_HOST=git.local\nFORGEJO_SECRET_KEY=kept\n");
+    assert_eq!(dotenv, "KONAK_HOST=git.local\nKONAK_TZ=UTC\nFORGEJO_SECRET_KEY=kept\n");
     assert_eq!(names, [".env", "compose.yml"], "no temp files, no .env.new");
     assert_ne!(code2, 0, "{text2}");
     assert!(inside.is_empty(), "{inside:?}");
@@ -463,7 +602,8 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
 fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let distro = std::env::var("KONAK_TEST_DISTRO").expect("set KONAK_TEST_DISTRO");
     assert!(distro.starts_with("konak-") && distro != "konak", "only a throwaway Konak distro");
-    let script = format!("export KONAK_ROOT=/tmp/konak-extract-test KONAK_RUN_DIR=/tmp\nrm -rf /tmp/konak-extract-test\n{RESTORE_SH}");
+    // The app folder stands for the subvolume storage.sh app-create makes.
+    let script = format!("export KONAK_ROOT=/tmp/konak-extract-test KONAK_RUN_DIR=/tmp\nfindmnt() {{ echo btrfs; }}\nrm -rf /tmp/konak-extract-test\nmkdir -p /tmp/konak-extract-test/apps/vaultwarden\n{RESTORE_SH}");
     let header = |kind: tar::EntryType, mode: u32, size: u64| {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(kind);
@@ -488,7 +628,11 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let cases: Vec<(&str, Members, bool)> = vec![
         ("bind source to /", vec![top.clone(), sym("vaultwarden/vw-data", "/")], false),
         ("compose.yml to wsl.conf", vec![top.clone(), sym("vaultwarden/compose.yml", "/etc/wsl.conf")], false),
-        ("relative link inside", vec![top.clone(), file("vaultwarden/a", 0o644), sym("vaultwarden/b", "a")], false),
+        // At the top (where .env and the state folders are) no link at all.
+        ("relative link at the top", vec![top.clone(), file("vaultwarden/a", 0o644), sym("vaultwarden/b", "a")], false),
+        // Below it, a link that stays inside comes back as a link (entry-rule.sh).
+        ("inside link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), file("vaultwarden/vw-data/a.license", 0o644), sym("vaultwarden/vw-data/a.map.license", "a.license")], true),
+        ("escaping link", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), sym("vaultwarden/vw-data/up", "../../x")], false),
         ("char device", vec![top.clone(), dev("vaultwarden/null")], false),
         // Inside a bind source: a file at the top of the folder would be refused for its name.
         ("setuid stripped", vec![top.clone(), (header(tar::EntryType::Directory, 0o755, 0), "vaultwarden/vw-data".to_string()), file("vaultwarden/vw-data/su", 0o4755)], true),
@@ -508,6 +652,22 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let out = shell::distro_script(&distro, "stat -c %a /tmp/konak-extract-test/apps/vaultwarden/vw-data/su; rm -rf /tmp/konak-extract-test\n", &[]);
     assert_eq!(out.text.trim(), "755", "setuid bit stripped");
 
+    // A member whose path passes through an inside link: GNU tar makes a relative link without
+    // `..` at once and writes the member through it, into the folder the link names, which is
+    // inside too. Accepted: the file is in `real`, `l` is still a link.
+    let mut b = tar::Builder::new(vec![]);
+    let dir = |p: &str| (header(tar::EntryType::Directory, 0o755, 0), p.to_string());
+    for (mut h, p) in [top.clone(), dir("vaultwarden/vw-data"), dir("vaultwarden/vw-data/real"), sym("vaultwarden/vw-data/l", "real"), file("vaultwarden/vw-data/l/x", 0o644)] {
+        let body = vec![b'x'; h.size().unwrap() as usize];
+        b.append_data(&mut h, p, body.as_slice()).unwrap();
+    }
+    let mut w = shell::DistroWriter::start(&distro, &script, &["extract", "vaultwarden", "vw-data"]).unwrap();
+    w.write_all(&b.into_inner().unwrap()).unwrap();
+    let through = w.finish();
+    let out = shell::distro_script(&distro, "d=/tmp/konak-extract-test/apps/vaultwarden/vw-data; [ -f $d/real/x ] && [ -L $d/l ] && echo inside; rm -rf /tmp/konak-extract-test\n", &[]);
+    assert!(through.is_ok(), "through an inside link: {through:?}");
+    assert_eq!(out.text.trim(), "inside");
+
     // An extract cut off mid-stream on a header boundary: Konak kills wsl.exe, then `stop` ends
     // the Linux side, so nothing is moved into place behind the rollback's back.
     let mut b = tar::Builder::new(vec![]);
@@ -523,8 +683,56 @@ fn extract_refuses_links_devices_and_setuid_in_a_distro() {
     let stop = shell::distro_script(&distro, &script, &["stop", "vaultwarden"]);
     assert!(stop.ok && stop.text.contains("stopped"), "{}", stop.text);
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let out = shell::distro_script(&distro, "test -e /tmp/konak-extract-test/apps/vaultwarden && echo placed || echo absent; rm -rf /tmp/konak-extract-test\n", &[]);
+    let out = shell::distro_script(&distro, "test -e /tmp/konak-extract-test/apps/vaultwarden/a && echo placed || echo absent; rm -rf /tmp/konak-extract-test\n", &[]);
     assert_eq!(out.text.trim(), "absent");
+}
+
+/// A backup of an app's state (`FOLDER_SH`) whose folder holds a link that stays inside, one that
+/// escapes, a fifo, an empty folder, a hard link, a name with a newline and a setuid file, extracted
+/// again (`extract`): the escaping link and the fifo are left out and named (`NOT_FILES_SH`),
+/// everything else comes back (the inside link as a link), the hard link still one file, the setuid
+/// bit stripped. In a throwaway distro:
+/// `KONAK_TEST_DISTRO=konak-<name> cargo test a_backup_with_links_restores -- --ignored`. It works
+/// in temp folders of that distro, never in /var/lib/konak.
+#[test]
+#[ignore]
+fn a_backup_with_links_restores_in_a_distro() {
+    let distro = std::env::var("KONAK_TEST_DISTRO").expect("set KONAK_TEST_DISTRO");
+    assert!(distro.starts_with("konak-") && distro != "konak", "only a throwaway Konak distro");
+    let setup = r#"set -e
+r=/tmp/konak-folder-test; rm -rf "$r"; d=$r/apps/vaultwarden/vw-data; mkdir -p "$d/empty"
+echo A=1 > "$r/apps/vaultwarden/.env"
+echo a > "$d/file"; ln -s file "$d/link"; ln -s ../../../etc "$d/escape"; mkfifo "$d/fifo"; ln "$d/file" "$d/hard"
+printf x > "$d/new"$'\n'"line"; printf x > "$d/su"; chmod 4755 "$d/su"
+"#;
+    let made = shell::distro_script(&distro, setup, &[]);
+    assert!(made.ok, "{}", made.text);
+    let src = "export KONAK_ROOT=/tmp/konak-folder-test\n";
+    // Read as Konak reads it (`DistroApps::not_files`), with the test's root.
+    let mut not_files = crate::backup::not_files_in(&distro, &format!("{src}{}", crate::backup::NOT_FILES_SH), "vaultwarden").unwrap();
+    not_files.sort();
+    let archive = shell::distro_read(&distro, &format!("{src}{}", crate::backup::FOLDER_SH), &["vaultwarden"], |out| {
+        let mut v = vec![];
+        out.read_to_end(&mut v).map_err(|e| e.to_string())?;
+        Ok(v)
+    })
+    .unwrap();
+    let dest = format!("export KONAK_ROOT=/tmp/konak-folder-out KONAK_RUN_DIR=/tmp\nfindmnt() {{ echo btrfs; }}\nrm -rf /tmp/konak-folder-out\nmkdir -p /tmp/konak-folder-out/apps/vaultwarden\n{RESTORE_SH}");
+    let mut w = shell::DistroWriter::start(&distro, &dest, &["extract", "vaultwarden", "vw-data"]).unwrap();
+    w.write_all(&archive).unwrap();
+    let extracted = w.finish();
+    let check = r#"o=/tmp/konak-folder-out/apps/vaultwarden/vw-data
+for n in file empty hard su link escape fifo; do if [ -e "$o/$n" ] || [ -L "$o/$n" ]; then echo "$n yes"; else echo "$n no"; fi; done
+echo "link $(readlink "$o/link")"
+if [ -f "$o/new"$'\n'"line" ]; then echo "newline yes"; else echo "newline no"; fi
+echo "links $(stat -c %h "$o/file")"; echo "su $(stat -c %a "$o/su")"
+rm -rf /tmp/konak-folder-test /tmp/konak-folder-out
+"#;
+    let seen = shell::distro_script(&distro, check, &[]);
+    assert_eq!(not_files, ["vw-data/escape", "vw-data/fifo"]);
+    assert!(extracted.is_ok(), "{extracted:?}");
+    let lines: Vec<&str> = seen.text.lines().collect();
+    assert_eq!(lines, ["file yes", "empty yes", "hard yes", "su yes", "link yes", "escape no", "fifo no", "link file", "newline yes", "links 2", "su 755"], "{}", seen.text);
 }
 
 /// app-install.sh in `up` mode against stub docker-compose, podman and curl: the health timeout
@@ -545,6 +753,8 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
         std::fs::write(stubs.join(tool), "#!/bin/bash\nexit 0\n").unwrap();
     }
     let apps_dir = base.join("apps");
+    // The app's subvolume, made by storage.sh app-create.
+    std::fs::create_dir_all(apps_dir.join("forgejo")).unwrap();
     // Git's bash puts its own folders first in PATH, so the stubs go first inside the script.
     let stub_dir = slash(&stubs);
     let stub_dir = match stub_dir.split_once(":/") {
@@ -588,4 +798,167 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     assert!(hung_for < std::time::Duration::from_secs(30), "a hanging probe is cut at the deadline: {hung_for:?}");
     assert_eq!(bad, 2, "a timeout that is not a number is refused");
     assert_eq!(no_probe, 0, "{no_probe_text}");
+}
+
+/// An empty app folder (the subvolume a failed removal left, or one `storage.sh app-create` just
+/// made) is no data: the restore needs no Replace for it. One that holds anything is data.
+#[test]
+fn an_empty_app_folder_is_no_data() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("probe-empty");
+    let env = fake_env(&base, "");
+    let app = base.join("root").join("apps").join("nextcloud");
+    std::fs::create_dir_all(&app).unwrap();
+    let (code, empty) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
+    std::fs::write(app.join(".env"), "A=1").unwrap();
+    let (_, full) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{empty}");
+    assert_eq!(parse_probe(&empty).map(|p| p.folder), Ok(false), "{empty}");
+    assert_eq!(parse_probe(&full).map(|p| p.folder), Ok(true), "{full}");
+}
+
+/// `apps::HOOK_SH` (an app's `after_state_rewind`): a bad id is refused; the hook runs in the app
+/// folder with `.env` exported line by line, never run as shell code; its exit code and output come
+/// back; one that runs too long is ended with exit 124; one killed (by timeout's KILL or the
+/// out-of-memory killer) says so with exit 137.
+#[test]
+fn the_hook_script_runs_in_the_app_folder_with_its_env_and_a_time_limit() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("hook");
+    let marker = base.join("pwned");
+    let app = base.join("apps").join("nextcloud");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join(".env"), format!("A=1\n\nB=two words\nX=$(touch {})\n", slash(&marker))).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&base.join("apps")))];
+    let b64 = |h: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, h);
+    let hook = |h: &str, limit: &str| run(&bash, &base, crate::apps::HOOK_SH, &["nextcloud", &b64(h), limit], &env, &[]);
+    let (code, out) = hook("basename \"$PWD\"; echo \"A=$A B=$B\"; echo \"X=$X\"; exit 3", "60");
+    let (bad_code, bad) = run(&bash, &base, crate::apps::HOOK_SH, &["../x", &b64("true"), "60"], &env, &[]);
+    let (bad_limit, _) = hook("true", "0");
+    let (slow_code, slow) = hook("sleep 5", "1");
+    let (ok_code, ok) = hook("echo scanned", "60");
+    let (killed_code, killed) = hook("kill -9 $$", "60");
+    let pwned = marker.exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 3, "the hook's exit code: {out}");
+    assert!(out.contains("nextcloud\n") && out.contains("A=1 B=two words") && out.contains("X=$(touch"), "{out}");
+    assert!(!pwned, ".env values are never run");
+    assert_eq!(bad_code, 2, "{bad}");
+    assert_eq!(bad_limit, 2);
+    assert!(slow_code == 124 && slow.contains("timed out after 1 seconds"), "{slow_code} {slow}");
+    assert_eq!((ok_code, ok.trim()), (0, "scanned"));
+    assert!(killed_code == 137 && killed.contains("hook killed (time limit or out of memory)"), "{killed_code} {killed}");
+}
+
+/// Nextcloud's `after_state_rewind` (through `HOOK_SH`) rescans only a Nextcloud that is set up:
+/// before its own setup finished, `occ files:scan` fails, so the hook says so and succeeds; set up,
+/// both scans run. A failing `occ status` still fails the hook.
+#[test]
+fn nextcloud_rescans_only_when_it_is_set_up() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("nextcloud-rewind");
+    let app = base.join("apps").join("nextcloud");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join(".env"), "A=1\n").unwrap();
+    let shim = base.join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    // docker-compose answers `occ status` with FAKE_STATUS (fails when FAKE_STATUS_FAIL is set).
+    std::fs::write(
+        shim.join("docker-compose"),
+        "#!/bin/bash\necho \"compose $*\" >> \"$FAKE_LOG\"\ncase \" $* \" in *\" status \"*) [ -z \"$FAKE_STATUS_FAIL\" ] || exit 1; echo \"$FAKE_STATUS\" ;; esac\n",
+    )
+    .unwrap();
+    let first = base.join("path-first.sh");
+    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
+    let hook = crate::catalog::get("nextcloud").unwrap().after_state_rewind.clone().unwrap();
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &hook);
+    let log = base.join("fake.log");
+    let go = |status: &str, fail: &str| {
+        let _ = std::fs::remove_file(&log);
+        let env = [
+            ("KONAK_APPS_DIR", slash(&base.join("apps"))),
+            ("BASH_ENV", slash(&first)),
+            ("FAKE_LOG", slash(&log)),
+            ("FAKE_STATUS", status.to_string()),
+            ("FAKE_STATUS_FAIL", fail.to_string()),
+        ];
+        let (code, out) = run(&bash, &base, crate::apps::HOOK_SH, &["nextcloud", &b64, "60"], &env, &[]);
+        (code, out, std::fs::read_to_string(&log).unwrap_or_default())
+    };
+    let fresh = go(r#"{"installed":false,"version":"35.0.3.1"}"#, "");
+    let set_up = go(r#"{"installed":true,"version":"35.0.3.1"}"#, "");
+    let broken = go("", "1");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(fresh.0, 0, "{}", fresh.1);
+    assert!(fresh.1.contains("not set up yet") && !fresh.2.contains("files:scan"), "{:?}", fresh);
+    assert_eq!(set_up.0, 0, "{}", set_up.1);
+    assert!(set_up.2.contains("occ files:scan --all") && set_up.2.contains("occ files:scan-app-data"), "{}", set_up.2);
+    assert_ne!(broken.0, 0, "{:?}", broken);
+    assert!(!broken.2.contains("files:scan"), "{}", broken.2);
+}
+
+/// An app folder that cannot be listed counts as data (fails closed), never as empty.
+#[test]
+fn an_unreadable_app_folder_is_not_taken_for_empty() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("probe-unreadable");
+    let mut env = fake_env(&base, "");
+    std::fs::create_dir_all(base.join("root").join("apps").join("nextcloud")).unwrap();
+    // `ls` fails, as on a folder that cannot be read (a function: Git's bash puts /usr/bin first).
+    std::fs::write(base.join("ls-fails.sh"), "ls() { echo 'ls: cannot open directory' >&2; return 2; }\n").unwrap();
+    env.push(("BASH_ENV", slash(&base.join("ls-fails.sh"))));
+    let (code, out) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(code != 0 && out.contains("cannot read"), "{code} {out}");
+}
+
+/// While the state store is not mounted at the apps folder, aside, extract, rollback and commit refuse
+/// (exit 8) and move nothing: they would write app data on the bare mountpoint, which the store
+/// hides once it mounts.
+#[test]
+fn aside_extract_and_rollback_refuse_without_the_store() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("no-store");
+    let mut env = fake_env(&base, "-");
+    env.push(("FAKE_NO_STORE", "1".to_string()));
+    let apps = base.join("root").join("apps");
+    write_tree(&apps, &[("nextcloud/.env", "A=1")]);
+    write_tree(&base.join("vols"), &[("nextcloud_db/pg.txt", "old db")]);
+    std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    // A set-aside copy a commit would delete.
+    std::fs::create_dir_all(apps.join("forgejo.before-restore")).unwrap();
+    let tar = archive(&[M::Dir("forgejo/"), M::File("forgejo/.env", b"A=1")]);
+    let results = [
+        run(&bash, &base, RESTORE_SH, &["aside", "nextcloud"], &env, &[]),
+        run(&bash, &base, RESTORE_SH, &["extract", "forgejo"], &env, &tar),
+        run(&bash, &base, RESTORE_SH, &["rollback", "nextcloud", "0"], &env, &[]),
+        run(&bash, &base, RESTORE_SH, &["commit", "forgejo"], &env, &[]),
+    ];
+    let left = (names(&apps), tree(&apps.join("nextcloud")), tree(&base.join("vols")), names(&apps.join("forgejo")));
+    let _ = std::fs::remove_dir_all(&base);
+    for (code, text) in &results {
+        assert_eq!(*code, 8, "{text}");
+        assert!(text.contains("the state store is not mounted"), "{text}");
+    }
+    let s = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    assert_eq!(left.0, ["forgejo", "forgejo.before-restore", "nextcloud"], "nothing set aside, nothing committed");
+    assert_eq!(left.1, s(&[(".env", "A=1")]));
+    assert_eq!(left.2, s(&[("nextcloud_db/pg.txt", "old db")]));
+    assert!(left.3.is_empty(), "nothing extracted");
 }

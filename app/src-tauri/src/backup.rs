@@ -1,12 +1,16 @@
 //! The backup engine: one encrypted file per run in the user's backup folder (format in
 //! `backup_format`), the schedule, retention and the history the Settings page lists.
 //!
+//! What a run holds follows the storage roles: an app's state (its subvolume, read as one folder)
+//! always; its cache never; user files only when ticked in the settings, none by default: the
+//! content folders of the chosen apps, and the chosen libraries, each library once.
+//!
 //! Consistency, "the safe way" of the plan: apps are archived one at a time, each stopped
 //! (`docker-compose stop`) while its folder and named volumes stream out of the distro, then started
-//! again if it was running. Every database is thus copied at rest. The Windows Photos and Media
-//! folders are plain files, copied after the apps' parts while the apps run, so an app's database
-//! never refers to a file the archive misses. An app that cannot be stopped or is busy for too long
-//! is left out with a note, and the run goes on (status `partial`).
+//! again if it was running. Every database is thus copied at rest. User files are plain Windows
+//! files, copied after the apps' parts while the apps run, so an app's database never refers to a
+//! file the archive misses. An app that cannot be stopped or is busy for too long is left out with
+//! a note, and the run goes on (status `partial`).
 //!
 //! A run writes `<location>\konak-<YYYYMMDD-HHMMSS>.konakbackup.partial`, re-reads all of it
 //! (decrypt and checksums), and only then renames it to `.konakbackup`. A failure removes the
@@ -23,6 +27,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,8 +42,6 @@ pub(crate) const SPACE_MARGIN: u64 = 64 << 20;
 /// How long an app's turn waits for another operation on it to end.
 const BUSY_WAIT: Duration = Duration::from_secs(10 * 60);
 const HISTORY_MAX: usize = 30;
-/// Named volumes that are not backed up (re-downloadable).
-pub(crate) const SKIP_VOLUMES: &[(&str, &str)] = &[("immich", "model-cache")];
 
 // ---- One run at a time ---------------------------------------------------------------------------
 
@@ -193,7 +196,8 @@ pub fn running_elsewhere(paths: &Paths, exe: &Path) -> Option<(u32, String)> {
 pub struct Progress {
     /// running | done | failed | cancelled
     pub state: &'static str,
-    /// prepare | konak | app | photos | media | verify | finish | done
+    /// prepare | konak | app | content (with `app`) | a library's name (`photos`, `media`) | verify
+    /// | finish | done
     pub step: &'static str,
     pub app: Option<String>,
     pub done_bytes: Option<u64>,
@@ -207,6 +211,7 @@ pub struct Progress {
     /// (0 for a complete backup; the history lists it as `partial` then).
     pub skipped: Option<u64>,
     /// With state `done`: the first of those, e.g. `photos/2026/a.jpg (changed while it was read)`
+    /// or `content/nextcloud/FILES/a.txt (unreadable: ...)`
     /// or `apps/jellyfin (left out: busy)`, redacted.
     pub notes: Option<Vec<String>>,
 }
@@ -227,7 +232,10 @@ pub trait Apps {
     fn start(&self, id: &str) -> Result<(), String>;
     /// Folder and named-volume sizes of the given apps.
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String>;
-    /// Hands the tar stream of the app's folder to `read`.
+    /// What `read_folder` leaves out of the app's folder: entries that are neither a file nor a
+    /// folder (links, fifos, sockets, device nodes), as paths inside the folder.
+    fn not_files(&self, id: &str) -> Result<Vec<String>, String>;
+    /// Hands the tar stream of the app's folder to `read`: its files and folders only.
     fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String>;
     /// Hands `podman volume export <podman_name>` to `read`.
     fn read_volume(&self, podman_name: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String>;
@@ -255,12 +263,14 @@ impl Apps for DistroApps<'_> {
         out.ok.then_some(()).ok_or_else(|| format!("stop of {id} failed: {}", shell::tail(&out.text, 4)))
     }
     fn start(&self, id: &str) -> Result<(), String> {
-        let out = crate::apps::compose(self.0, id, "start");
-        out.ok.then_some(()).ok_or_else(|| format!("start of {id} failed: {}", shell::tail(&out.text, 4)))
+        crate::apps::compose_start(self.0, id, "start", "start")
     }
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
         let out = shell::distro_script(&self.0.distro, SIZES_SH, ids);
         parse_sizes(&out.text, ids)
+    }
+    fn not_files(&self, id: &str) -> Result<Vec<String>, String> {
+        not_files_in(&self.0.distro, NOT_FILES_SH, id)
     }
     fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
         shell::distro_read(&self.0.distro, FOLDER_SH, &[id], |out| read(out))
@@ -652,6 +662,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     let history = load_history(paths);
     if let Some(h) = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, path)) {
         manifest.apps.retain(|a| h.apps.contains(&a.id));
+        manifest.content.retain(|id, _| h.apps.contains(id));
     }
     // The restore dialog warns when an app's data would go back to an older revision than the one here.
     for a in &mut manifest.apps {
@@ -664,12 +675,12 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     }
     let (mut crt, mut key) = (None, None);
     if manifest.konak_files.iter().any(|f| f == "ca/root.crt") {
-        // Stopped with an error once both are read, or at the first Photos/Media entry.
+        // Stopped with an error once both are read, or at the first user file.
         let _ = b.for_each_entry(|e, _, r| {
             let slot = match e {
                 fmt::Entry::Konak(p) if p == "ca/root.crt" => &mut crt,
                 fmt::Entry::Konak(p) if p == "ca/root.key" => &mut key,
-                fmt::Entry::Photos(_) | fmt::Entry::Media(_) => return Err("past the CA".into()),
+                fmt::Entry::Content { .. } | fmt::Entry::Library { .. } => return Err("past the CA".into()),
                 _ => return Ok(()),
             };
             let mut body = String::new();
@@ -997,9 +1008,6 @@ pub fn parse_sizes(text: &str, ids: &[&str]) -> Result<Vec<AppSize>, String> {
         match f[..] {
             ["F", id, n] => app(&mut out, id)?.folder = n.parse().unwrap_or(0),
             ["V", id, podman, name, n] => {
-                if SKIP_VOLUMES.contains(&(id, name)) {
-                    continue;
-                }
                 app(&mut out, id)?.volumes.push(VolumeSize { podman_name: podman.into(), name: name.into(), bytes: n.parse().unwrap_or(0) });
             }
             // Tool warnings (podman prints some on stderr, which follows stdout here).
@@ -1103,13 +1111,60 @@ impl Ctx<'_> {
     }
 }
 
-const FOLDER_SH: &str = r#"set -euo pipefail
+/// The app's state: its subvolume `/var/lib/konak/apps/<id>`, and nothing else (the cache folder
+/// `/var/lib/konak/cache/<id>` and the content mounts under `/mnt/konak` are elsewhere, and
+/// `-xdev` never crosses into another mount). What it may hold is entry-rule.sh's rule, the same
+/// one a restore's extract applies: files, folders and links that stay inside the folder (kept as
+/// links). Anything else (an escaping link, a fifo, socket or device node) would make the whole
+/// backup of the app unrestorable, so it is left out here and named by `NOT_FILES_SH`. KONAK_ROOT
+/// only exists for tests.
+pub(crate) const FOLDER_SH: &str = concat!(
+    include_str!("../scripts/entry-rule.sh"),
+    r#"set -euo pipefail
 id="$1"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
-cd /var/lib/konak/apps
+cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
-exec tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --one-file-system -cpf - "$id" </dev/null
-"#;
+app_entries "$id" | tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --null --no-recursion -T - -cpf -
+"#
+);
+
+/// The entries of the app's folder that `FOLDER_SH` leaves out, each path inside the folder ended by
+/// a NUL (a name may hold a newline: `split_not_files`).
+pub(crate) const NOT_FILES_SH: &str = concat!(
+    include_str!("../scripts/entry-rule.sh"),
+    r#"set -euo pipefail
+id="$1"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+cd "${KONAK_ROOT:-/var/lib/konak}/apps"
+[ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
+not_app_entries "$id"
+"#
+);
+
+/// The end of the note for an entry of an app's state that entry-rule.sh leaves out.
+pub(crate) const NOT_FILE_NOTE: &str = " (a link that leaves the folder, or not a file or folder: left out)";
+
+/// Runs `script` (`NOT_FILES_SH`, or a test's variant of it) for app `id` and reads its raw
+/// stdout: `distro_script` would drop the NUL separators (`shell::decode`) and mix stderr (a wsl.exe
+/// notice) in with the entries.
+pub(crate) fn not_files_in(distro: &str, script: &str, id: &str) -> Result<Vec<String>, String> {
+    let bytes = shell::distro_read(distro, script, &[id], |out| {
+        let mut v = vec![];
+        out.read_to_end(&mut v).map_err(|e| e.to_string())?;
+        Ok(v)
+    })
+    .map_err(|e| format!("listing the folder of {id} failed: {e}"))?;
+    Ok(split_not_files(&bytes))
+}
+
+/// `NOT_FILES_SH`'s output: one entry per NUL-ended path, a newline inside a name kept.
+fn split_not_files(bytes: &[u8]) -> Vec<String> {
+    bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect()
+}
+
+/// At most this many left-out entries of one app are named in a backup's notes.
+const NOT_FILES_NAMED: usize = 20;
 
 const VOLUME_SH: &str = r#"set -euo pipefail
 [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "bad volume name: $1" >&2; exit 2; }
@@ -1276,8 +1331,10 @@ pub struct CopySpec {
     pub passphrase: SecretString,
     /// The installed apps to include, in `state.json` order.
     pub apps: Vec<String>,
-    pub photos: bool,
-    pub media: bool,
+    /// The libraries to include (`settings::Include::libraries`).
+    pub libraries: Vec<String>,
+    /// The apps of `apps` whose content folders are included.
+    pub content: Vec<String>,
     /// The age scrypt work factor (`backup_format::SCRYPT_LOG_N`; lower in tests).
     pub log_n: u8,
 }
@@ -1303,8 +1360,8 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
         file_name: file_name(local),
         passphrase: pw,
         apps: included(paths, &state, &s.backup.include.apps).iter().map(|a| a.id.clone()).collect(),
-        photos: s.backup.include.photos,
-        media: s.backup.include.media,
+        libraries: s.backup.include.libraries.clone(),
+        content: s.backup.include.content.clone(),
         log_n,
     };
     let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out)?;
@@ -1351,10 +1408,19 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     *ids_out = selected.iter().map(|a| a.id.clone()).collect();
     let id_refs: Vec<&str> = ids_out.iter().map(String::as_str).collect();
     let sizes = if id_refs.is_empty() { vec![] } else { apps.sizes(&id_refs).map_err(|e| fail("prepare", e))? };
-    let photos = (spec.photos && paths.photos.is_dir()).then(|| folder_size(&paths.photos));
-    let media = (spec.media && paths.media.is_dir()).then(|| folder_size(&paths.media));
+    let (files, mut missing) = user_files(paths, spec, &id_refs);
+    // A ticked library that no installed app uses may simply never have been made: not noted.
+    missing.retain(|f| f.app.is_some() || state.apps.iter().any(|a| definition_of(paths, &a.id).is_some_and(|m| m.uses_library(f.step))));
+    let (mut libraries, mut content) = (BTreeMap::new(), BTreeMap::new());
+    for f in &files {
+        let bytes = folder_size(&f.root);
+        match &f.app {
+            Some(id) => *content.entry(id.clone()).or_insert(0) += bytes,
+            None => *libraries.entry(f.step.to_string()).or_insert(0) += bytes,
+        }
+    }
     let app_bytes = |a: &AppSize| a.folder + a.volumes.iter().map(|v| v.bytes).sum::<u64>();
-    let total = sizes.iter().map(app_bytes).sum::<u64>() + photos.unwrap_or(0) + media.unwrap_or(0);
+    let total = sizes.iter().map(app_bytes).sum::<u64>() + libraries.values().sum::<u64>() + content.values().sum::<u64>();
     ctx.total.set(total);
     let free = free_space(dir).map_err(|e| fail("prepare", e))?;
     if free < total + SPACE_MARGIN {
@@ -1398,8 +1464,8 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
                 }
             })
             .collect(),
-        photos_bytes: photos,
-        media_bytes: media,
+        libraries,
+        content,
         konak_files,
     };
     // Over the manifest as written: its install id, time and every app's record.
@@ -1421,7 +1487,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     stored.backup.password_set = false;
     w.add_bytes("konak/settings.json", &serde_json::to_vec_pretty(&stored).unwrap(), 0o600, created).map_err(konak)?;
 
-    // The apps first, each at rest; Photos and Media after them (see the module comment).
+    // The apps first, each at rest; user files after them (see the module comment).
     let mut not_started = vec![];
     // Apps with no data in the file: the history lists only the others, and `inspect` offers only those.
     let mut absent: Vec<String> = vec![];
@@ -1494,13 +1560,23 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         }
     }
 
-    for (step, root, on) in [("photos", &paths.photos, photos.is_some()), ("media", &paths.media, media.is_some())] {
-        if !on {
+    // A chosen folder that is missing (renamed, its disk gone) is named, so the run is partial and
+    // retention never quietly replaces the backups that still hold its files.
+    for f in &missing {
+        if !f.app.as_ref().is_some_and(|a| absent.contains(a)) {
+            crate::log(paths, &format!("backup: {} left out: its folder is missing", f.prefix));
+            w.skip(format!("{} (folder missing: left out)", f.prefix));
+        }
+    }
+    for f in &files {
+        // An app left out of the file is left out with its files: they would come back without it.
+        if f.app.as_ref().is_some_and(|a| absent.contains(a)) {
             continue;
         }
-        ctx.step(step, None, w.bytes());
+        let (step, label, root, app) = (f.step, f.prefix.as_str(), &f.root, f.app.as_deref());
+        ctx.step(step, app, w.bytes());
         let mut skipped = vec![];
-        walk(root, &mut skipped, step, &mut |rel, abs, meta| {
+        walk(root, &mut skipped, label, &mut |rel, abs, meta| {
             if cancelled() {
                 return Err(CANCELLED.into());
             }
@@ -1508,22 +1584,22 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             match std::fs::File::open(abs) {
                 Ok(f) => {
                     let r = std::io::BufReader::with_capacity(1 << 20, Cancellable(f));
-                    let whole = w.add_reader(&format!("{step}/{rel}"), meta.len(), r, 0o644, mtime).map_err(write_error)?;
+                    let whole = w.add_reader(&format!("{label}/{rel}"), meta.len(), r, 0o644, mtime).map_err(write_error)?;
                     // A file still being written (an upload) grew or changed after its size was
                     // taken: what was archived is its start only. (One that shrank is flagged by
                     // the writer.)
                     if whole && changed_since(abs, meta) {
-                        w.skip(format!("{step}/{rel} (changed while it was read)"));
+                        w.skip(format!("{label}/{rel} (changed while it was read)"));
                     }
                 }
-                Err(e) => w.skip(format!("{step}/{rel} (unreadable: {e})")),
+                Err(e) => w.skip(format!("{label}/{rel} (unreadable: {e})")),
             }
-            ctx.bytes(step, None, w.bytes());
+            ctx.bytes(step, app, w.bytes());
             Ok(())
         })
         .map_err(|e| fail(step, e))?;
         if !skipped.is_empty() {
-            crate::log(paths, &format!("backup: {} entries of {step} left out, e.g. {}", skipped.len(), skipped[0]));
+            crate::log(paths, &format!("backup: {} entries of {label} left out, e.g. {}", skipped.len(), skipped[0]));
         }
         for s in skipped {
             w.skip(s);
@@ -1556,6 +1632,74 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     Ok((final_path, left_out))
 }
 
+/// One Windows folder of user files a run copies: `prefix` names its entries (`content/<id>/<VAR>`,
+/// or the library's name), `step` is the progress step (`content`, or the library's name).
+struct UserFolder {
+    prefix: String,
+    step: &'static str,
+    /// The app whose content it is; `None` for a library.
+    app: Option<String>,
+    root: PathBuf,
+}
+
+/// This PC's content folders of app `id`, by storage variable: from its install record (the
+/// folders it was given), else the catalog entry's defaults; none for an app neither knows.
+pub(crate) fn content_folders(paths: &Paths, id: &str) -> BTreeMap<String, String> {
+    definition_of(paths, id).map(|def| crate::records::local_storage_paths(paths, &def)).unwrap_or_default()
+}
+
+/// The app's definition: its install record's, else the catalog's.
+fn definition_of(paths: &Paths, id: &str) -> Option<crate::catalog::Manifest> {
+    match crate::records::load(paths, id) {
+        Ok(crate::records::Loaded::Known(r)) => Some(r.definition),
+        _ => crate::catalog::get(id).cloned(),
+    }
+}
+
+/// The user files of `spec`, in the order they are written: the content folders of each chosen
+/// app among `ids` (the apps in the file), then each chosen library once. The folders that exist
+/// now, and the chosen ones that do not.
+fn user_files(paths: &Paths, spec: &CopySpec, ids: &[&str]) -> (Vec<UserFolder>, Vec<UserFolder>) {
+    let mut all = vec![];
+    for id in ids.iter().filter(|id| spec.content.iter().any(|c| c == *id)) {
+        for (var, folder) in content_folders(paths, id) {
+            all.push(UserFolder { prefix: format!("content/{id}/{var}"), step: "content", app: Some(id.to_string()), root: PathBuf::from(folder) });
+        }
+    }
+    for library in crate::catalog::LIBRARIES.iter().filter(|l| spec.libraries.iter().any(|c| c == *l)) {
+        if let Some(root) = paths.library(library) {
+            all.push(UserFolder { prefix: library.to_string(), step: library, app: None, root: root.clone() });
+        }
+    }
+    all.into_iter().partition(|f| f.root.is_dir())
+}
+
+/// What each user-file choice of the Settings page would add to a backup now (`user_file_sizes`):
+/// every library, and the content folders of each installed app that has any; `None` when the
+/// folder does not exist (yet).
+#[derive(Serialize, Clone, Debug, PartialEq, Default)]
+pub struct UserFileSizes {
+    pub libraries: BTreeMap<String, Option<u64>>,
+    pub content: BTreeMap<String, Option<u64>>,
+}
+
+/// Walks every folder, so it takes a while on a large library: call it off the UI thread.
+pub fn user_file_sizes(paths: &Paths) -> UserFileSizes {
+    let size_of = |p: &Path| p.is_dir().then(|| folder_size(p));
+    let libraries = crate::catalog::LIBRARIES.iter().map(|l| (l.to_string(), paths.library(l).and_then(|p| size_of(p)))).collect();
+    let mut content = BTreeMap::new();
+    for a in State::load(paths).apps {
+        let folders = content_folders(paths, &a.id);
+        if folders.is_empty() {
+            continue;
+        }
+        let sizes: Vec<Option<u64>> = folders.values().map(|f| size_of(Path::new(f))).collect();
+        let total = sizes.iter().any(Option::is_some).then(|| sizes.iter().flatten().sum());
+        content.insert(a.id, total);
+    }
+    UserFileSizes { libraries, content }
+}
+
 /// The file's size or write time differs from `meta` (taken before it was read).
 fn changed_since(path: &Path, meta: &std::fs::Metadata) -> bool {
     match std::fs::metadata(path) {
@@ -1567,6 +1711,13 @@ fn changed_since(path: &Path, meta: &std::fs::Metadata) -> bool {
 /// Streams one app's folder and named volumes out of the distro into the archive.
 fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppSize, mtime: u64) -> Result<(), String> {
     let id = z.id.as_str();
+    let not_files = apps.not_files(id)?;
+    for entry in not_files.iter().take(NOT_FILES_NAMED) {
+        w.skip(format!("apps/{id}/{entry}{NOT_FILE_NOTE}"));
+    }
+    if not_files.len() > NOT_FILES_NAMED {
+        w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));
+    }
     apps.read_folder(id, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
         .map_err(|e| format!("archiving the folder of {id} failed: {e}"))?;
     for v in &z.volumes {
@@ -1619,6 +1770,8 @@ pub(crate) mod tests {
         sizes: Vec<AppSize>,
         data: Vec<u8>,
         on_read: Option<ReadHook>,
+        /// What `not_files` names for every app.
+        not_files: Vec<String>,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -1627,7 +1780,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![] }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -1653,6 +1806,9 @@ pub(crate) mod tests {
         }
         fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
             Ok(self.sizes.iter().filter(|s| ids.contains(&s.id.as_str())).cloned().collect())
+        }
+        fn not_files(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(self.not_files.clone())
         }
         fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             self.read(format!("folder {id}"), read)
@@ -1743,12 +1899,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sizes_are_parsed_and_the_model_cache_is_skipped() {
+    fn sizes_are_parsed() {
         let text = "F nextcloud 4096\nV nextcloud nextcloud_db db 1000\nV nextcloud nextcloud_nextcloud nextcloud 2000\nF immich 50\nV immich immich_model-cache model-cache 999999\ntime=\"x\" level=warning msg=\"y\"\nend\n";
         let s = parse_sizes(text, &["nextcloud", "immich"]).unwrap();
         assert_eq!(s[0].folder, 4096);
         assert_eq!(s[0].volumes.iter().map(|v| (v.podman_name.as_str(), v.name.as_str(), v.bytes)).collect::<Vec<_>>(), [("nextcloud_db", "db", 1000), ("nextcloud_nextcloud", "nextcloud", 2000)]);
-        assert_eq!((s[1].folder, s[1].volumes.len()), (50, 0));
+        assert_eq!((s[1].folder, s[1].volumes.len()), (50, 1));
         assert!(parse_sizes("F nextcloud 1\n", &["nextcloud"]).is_err(), "no end line");
         assert!(parse_sizes("V nextcloud x Bad/Name 1\nend\n", &["nextcloud"]).is_err());
     }
@@ -1923,7 +2079,7 @@ pub(crate) mod tests {
         let out = PathBuf::from(env("KONAK_TEST_OUT"));
         let photos = PathBuf::from(env("KONAK_TEST_PHOTOS"));
         let res = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
-        let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: photos.with_file_name("media"), photos: photos.clone() };
+        let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: photos.with_file_name("media"), photos: photos.clone(), data: photos.with_file_name("data") };
         std::fs::create_dir_all(&out).unwrap();
         std::fs::create_dir_all(&photos).unwrap();
         std::fs::write(photos.join("p1.jpg"), vec![7u8; 300_000]).unwrap();
@@ -2017,7 +2173,7 @@ pub(crate) mod tests {
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
         s.backup.schedule.kind = "off".into();
-        s.backup.include.photos = true;
+        s.backup.include.libraries = vec!["photos".into()];
         settings::save(&paths, &s).unwrap();
         settings::set_password(&paths, None, "a long enough secret").unwrap();
         // A partial left by an earlier run is cleared.
@@ -2047,8 +2203,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(is_backup_name(&names[0]));
-        assert_eq!(m.photos_bytes, Some(12));
-        assert!(m.apps.is_empty() && m.media_bytes.is_none());
+        assert_eq!(m.libraries, BTreeMap::from([("photos".to_string(), 12)]));
+        assert!(m.apps.is_empty() && m.content.is_empty());
         let paths_in: Vec<&str> = sums.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths_in, ["manifest.json", "konak/state.json", "konak/settings.json", "photos/b.png", "photos/2026/a.jpg"]);
         // The file is proven this PC's; inspect shows everything else of the manifest, not the proof.
@@ -2092,7 +2248,7 @@ pub(crate) mod tests {
         s.backup.location = Some(out.to_string_lossy().to_string());
         s.backup.schedule.kind = "off".into();
         // These runs cover the Photos folder; it is no longer in by default.
-        s.backup.include.photos = true;
+        s.backup.include.libraries = vec!["photos".into()];
         settings::save(&paths, &s).unwrap();
         settings::set_password(&paths, None, PW).unwrap();
         (paths, out)
@@ -2152,9 +2308,168 @@ pub(crate) mod tests {
         assert_eq!((history[0].status.as_str(), history[0].skipped), ("ok", 0));
     }
 
+    /// The distro's list of entries that are not files or folders is read raw: its NUL separators
+    /// survive (`distro_script` drops every NUL) and nothing on stderr becomes an entry.
+    #[test]
+    fn not_files_are_read_with_their_separators() {
+        let paths = crate::settings::tests::temp_paths("not-files-raw");
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "vw-data/fifo\0vw-data/link\0".into() });
+        let listed = DistroApps(&paths).not_files("vaultwarden");
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(listed, Ok(vec!["vw-data/fifo".to_string(), "vw-data/link".to_string()]));
+    }
+
+    /// An entry of an app's state that is neither a file nor a folder (a link, a socket) is left
+    /// out of the stream with a note naming it, and the run is partial: the app itself is backed up,
+    /// and its backup stays restorable (a restore takes files and folders only).
+    #[test]
+    fn links_and_special_files_are_left_out_with_a_note() {
+        let (paths, out) = konak_with_apps("run-not-files", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.not_files = vec!["data/current".into(), "run/db.sock".into()];
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let b = fmt::open(&file, &SecretString::from(PW.to_string())).unwrap();
+        let sums = b.for_each_entry(|_, _, _| Ok(())).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert!(sums.entries.iter().any(|e| e.path == "apps/nextcloud/folder/000000"), "the app is in the file");
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].skipped, 2);
+        assert_eq!(history[0].notes, [format!("apps/nextcloud/data/current{NOT_FILE_NOTE}"), format!("apps/nextcloud/run/db.sock{NOT_FILE_NOTE}")]);
+        // One rule (entry-rule.sh) for what the stream holds, what is named, and what a restore's
+        // extract accepts.
+        let rule = include_str!("../scripts/entry-rule.sh");
+        assert!(FOLDER_SH.starts_with(rule) && FOLDER_SH.contains("app_entries \"$id\" | tar") && FOLDER_SH.contains("--no-recursion -T -"));
+        assert!(NOT_FILES_SH.starts_with(rule) && NOT_FILES_SH.contains("not_app_entries \"$id\""));
+        assert!(include_str!("../scripts/app-restore.sh").contains(r#"bad=$(not_app_entries "$staging/$id" | tr '\0' '\n')"#));
+    }
+
+    /// An app's state is its subvolume, read whole (`FOLDER_SH`); its cache folder
+    /// (`/var/lib/konak/cache/<id>`) and other apps' folders are never in the stream.
+    #[test]
+    fn cache_never_in_backup() {
+        use crate::restore::script_tests::{git_bash, run, slash, temp};
+        let Some(bash) = git_bash() else { return };
+        let base = temp("folder-tar");
+        let root = base.join("root");
+        for (rel, body) in [("apps/nextcloud/state/db.sqlite", "db"), ("apps/nextcloud/.env", "X=1"), ("cache/nextcloud/thumbs/a-thumbnail.jpg", "thumb"), ("apps/forgejo/state/repo", "r")] {
+            let f = root.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        }
+        let (code, out) = run(&bash, &base, FOLDER_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
+        let (listed, names) = run(&bash, &base, NOT_FILES_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
+        assert_eq!(split_not_files(b"data/current\0odd\nname\0"), ["data/current", "odd\nname"]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((code, listed), (0, 0), "{out}{names}");
+        assert_eq!(names, "", "files and folders only");
+        assert!(out.contains("nextcloud/state/db.sqlite") && out.contains("nextcloud/.env"), "the state is in: {out}");
+        assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
+    }
+
+    /// Content (per app) and libraries are in a backup only when ticked; they come after every app's
+    /// state, each library once, each app's content from this PC's folders of it; the manifest lists them.
+    #[test]
+    fn user_files_are_in_only_when_chosen() {
+        let (paths, out) = konak_with_apps("run-files", &["nextcloud", "forgejo"]);
+        let mut folders = vec![];
+        for id in ["nextcloud", "forgejo"] {
+            let dir = paths.home.join(format!("{id}-files"));
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub").join("doc.txt"), b"document").unwrap();
+            let mut rec = crate::records::from_catalog(crate::catalog::get(id).unwrap());
+            rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+            rec.storage_paths.insert("FILES".into(), dir.to_string_lossy().into_owned());
+            crate::records::save(&paths, &rec).unwrap();
+            folders.push(dir);
+        }
+        std::fs::create_dir_all(&paths.media).unwrap();
+        std::fs::write(paths.media.join("film.mkv"), b"film").unwrap();
+        let mut s = settings::load(&paths);
+        s.backup.include.content = vec!["nextcloud".into()];
+        settings::save(&paths, &s).unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[]), size("forgejo", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false);
+        drop(guard);
+        let file = r.unwrap();
+        let (m, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        let steps: Vec<(&str, Option<String>)> = host.events.borrow().iter().map(|e| (e.step, e.app.clone())).collect();
+        cleanup(&paths, &out);
+        let order: Vec<&str> = sums.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(order, ["manifest.json", "konak/state.json", "konak/settings.json", "apps/nextcloud/folder/000000", "apps/forgejo/folder/000000", "content/nextcloud/FILES/sub/doc.txt", "photos/p.jpg"]);
+        assert_eq!(m.content, BTreeMap::from([("nextcloud".to_string(), 8)]));
+        assert_eq!(m.libraries, BTreeMap::from([("photos".to_string(), 4)]), "Media is not ticked");
+        assert!(steps.contains(&("content", Some("nextcloud".to_string()))), "{steps:?}");
+    }
+
+    /// A ticked content or library folder that is missing (renamed, its disk gone) is named in the
+    /// notes and the run is partial, so retention never quietly drops the backups that hold its files.
+    #[test]
+    fn a_missing_ticked_folder_makes_the_run_partial() {
+        let (paths, out) = konak_with_apps("run-missing-folder", &["nextcloud"]);
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.storage_paths.insert("NC_FILES".into(), paths.home.join("renamed-away").to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let mut s = settings::load(&paths);
+        s.backup.include.content = vec!["nextcloud".into()];
+        s.backup.include.libraries = vec!["photos".into(), "media".into()];
+        settings::save(&paths, &s).unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let (m, _) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, ["content/nextcloud/NC_FILES (folder missing: left out)"], "no installed app uses Media: not noted");
+        assert!(m.content.is_empty(), "{:?}", m.content);
+        assert_eq!(m.libraries, BTreeMap::from([("photos".to_string(), 4)]));
+    }
+
+    /// A ticked library that an installed app uses and that is missing is noted.
+    #[test]
+    fn a_missing_library_an_app_uses_is_noted() {
+        let (paths, out) = konak_with_apps("run-missing-media", &["jellyfin"]);
+        let mut s = settings::load(&paths);
+        s.backup.include.libraries = vec!["media".into()];
+        settings::save(&paths, &s).unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("jellyfin", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, ["media (folder missing: left out)"]);
+    }
+
     #[test]
     fn an_app_that_cannot_be_stopped_is_left_out_and_the_run_goes_on() {
         let (paths, out) = konak_with_apps("run-partial", &["nextcloud", "jellyfin"]);
+        // Its content was chosen: it is left out with the app.
+        let files = paths.home.join("nextcloud-files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("doc.txt"), b"doc").unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let mut s = settings::load(&paths);
+        s.backup.include.content = vec!["nextcloud".into()];
+        settings::save(&paths, &s).unwrap();
         let mut apps = FakeApps::new(true);
         apps.sizes = vec![size("nextcloud", &["db"]), size("jellyfin", &[])];
         apps.fail_stop_of = Some("nextcloud");
@@ -2167,14 +2482,16 @@ pub(crate) mod tests {
         let (_, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
         let listed = list(&paths);
         let history = load_history(&paths);
-        let offered: Vec<String> = inspect(&paths, &file.to_string_lossy(), PW).unwrap().manifest.apps.iter().map(|a| a.id.clone()).collect();
+        let inspected = inspect(&paths, &file.to_string_lossy(), PW).unwrap().manifest;
+        let offered: Vec<String> = inspected.apps.iter().map(|a| a.id.clone()).collect();
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         cleanup(&paths, &out);
         assert!(!log.contains(FAKE_SECRET) && log.contains("nextcloud left out: stop failed: .env line 3: [redacted]"), "{log}");
         assert_eq!(history[0].apps, ["jellyfin"], "the history lists only the apps in the file");
         assert_eq!(listed[0].apps, ["jellyfin"]);
         assert_eq!(offered, ["jellyfin"], "a restore does not offer the left-out app");
-        assert!(sums.entries.iter().all(|e| !e.path.starts_with("apps/nextcloud/")));
+        assert!(sums.entries.iter().all(|e| !e.path.starts_with("apps/nextcloud/") && !e.path.starts_with("content/nextcloud/")));
+        assert!(inspected.content.is_empty(), "its files are not offered either: {:?}", inspected.content);
         assert!(sums.entries.iter().any(|e| e.path == "apps/jellyfin/folder/000000"));
         assert_eq!(sums.skipped, ["apps/nextcloud (left out: stop failed: .env line 3: [redacted])"]);
         assert_eq!((history[0].status.as_str(), history[0].skipped, history[0].notes.as_slice()), ("partial", 1, &["apps/nextcloud (left out: stop failed: .env line 3: [redacted])".to_string()][..]));
@@ -2235,8 +2552,8 @@ pub(crate) mod tests {
             file_name: "nextcloud-7.konakbackup".into(),
             passphrase: SecretString::from("copy key".to_string()),
             apps: ids.iter().map(|s| s.to_string()).collect(),
-            photos: false,
-            media: false,
+            libraries: vec![],
+            content: vec![],
             log_n: 10,
         };
         let host = fake_host();
@@ -2253,7 +2570,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(file, dir.join("nextcloud-7.konakbackup"));
         assert_eq!(manifest.apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["nextcloud"]);
-        assert_eq!((manifest.photos_bytes, manifest.media_bytes), (None, None));
+        assert!(manifest.libraries.is_empty() && manifest.content.is_empty());
         assert!(sums.entries.iter().all(|e| !e.path.starts_with("photos/") && !e.path.starts_with("apps/jellyfin")));
         assert!(own, "the copy carries its own proof");
         assert!(history.is_empty(), "never in the backup history");
@@ -2543,7 +2860,7 @@ pub(crate) mod tests {
         assert_eq!(only, ["ghost"]);
     }
 
-    // The floor over real install records captured on the clean-PC VM (see testdata/records/format1).
+    // Real install records captured on the clean-PC VM (see testdata/records/format1).
     const FIXTURES: [(&str, &str); 4] = [
         ("jellyfin", include_str!("testdata/records/format1/jellyfin.json")),
         ("nextcloud", include_str!("testdata/records/format1/nextcloud.json")),
@@ -2572,33 +2889,29 @@ pub(crate) mod tests {
         routes.iter().find(|r| r.id == id).map(|r| r.port)
     }
 
+    /// Records of the layout before storage roles (the captured format-1 ones, and format 2) keep
+    /// nothing of the floor: the layout they describe is refused at start. Not served or routed, not
+    /// rendered, not in a backup, and the file is left as it is.
     #[test]
-    fn floor_holds_for_every_captured_record() {
+    fn legacy_records_keep_no_floor() {
         use crate::records::{self, Loaded};
         for (id, text) in FIXTURES {
-            let paths = crate::settings::tests::temp_paths(&format!("floor-{id}"));
-            put(&paths, id, text);
-            let on_disk = std::fs::read(paths.records_dir().join(format!("{id}.json"))).unwrap();
-            assert_eq!(on_disk, text.as_bytes());
-
-            let Ok(Loaded::Known(rec)) = records::load(&paths, id) else { panic!("{id}: not Known") };
-            assert_eq!(rec.definition.id, id);
-            assert_eq!(crate::apps::serve(&paths, id).map(|s| s.port), Some(rec.definition.port), "{id}: serve");
-            let state = state_of(&[id]);
-            assert_eq!(routed_port(&state, &paths, id), Some(rec.definition.port), "{id}: route");
-            assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: backup");
-            assert_eq!(crate::apps::definition(&paths, id), Ok(rec.definition.clone()), "{id}: definition");
-
-            // The same record under an id the catalog lacks: the record alone keeps it.
-            let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
-            v["definition"]["id"] = "gone-app".into();
-            put(&paths, "gone-app", &v.to_string());
-            assert!(crate::catalog::get("gone-app").is_none());
-            let state = state_of(&["gone-app"]);
-            assert_eq!(crate::apps::serve(&paths, "gone-app").map(|s| s.port), Some(rec.definition.port), "{id}: gone serve");
-            assert_eq!(routed_port(&state, &paths, "gone-app"), Some(rec.definition.port), "{id}: gone route");
-            assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: gone backup");
-            let _ = std::fs::remove_dir_all(&paths.home);
+            for format in [1, 2] {
+                let paths = crate::settings::tests::temp_paths(&format!("floor-legacy-{id}-{format}"));
+                let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+                v["format"] = format.into();
+                let text = v.to_string();
+                put(&paths, id, &text);
+                assert!(matches!(records::load(&paths, id), Ok(Loaded::Legacy { .. })), "{id} {format}");
+                assert_eq!(crate::apps::serve(&paths, id), None, "{id} {format}: serve");
+                let state = state_of(&[id]);
+                assert_eq!(routed_port(&state, &paths, id), None, "{id} {format}: route");
+                assert!(included(&paths, &state, &[]).is_empty(), "{id} {format}: backup");
+                assert_eq!(record_of(&paths, id).0, None, "{id} {format}: no record in a backup");
+                assert_eq!(crate::apps::definition(&paths, id), Err("record_legacy".to_string()), "{id} {format}: definition");
+                assert_eq!(std::fs::read_to_string(paths.records_dir().join(format!("{id}.json"))).unwrap(), text, "{id} {format}");
+                let _ = std::fs::remove_dir_all(&paths.home);
+            }
         }
     }
 

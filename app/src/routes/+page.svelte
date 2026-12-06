@@ -19,6 +19,7 @@
     firewall_missing: boolean;
     repairing: boolean;
     repair_error: string | null;
+    storage_error: string | null;
     web_ports: WebPorts | null;
     summary: { minutes: number; uac_prompts: number; reboots: number; download_mb: number } | null;
   };
@@ -47,6 +48,7 @@
     firewallMissing={status.firewall_missing}
     repairing={status.repairing}
     repairError={status.repair_error}
+    storageError={status.storage_error}
     summary={status.summary}
     homeUrl={status.url ?? DEFAULT_HOME_URL}
     webPorts={status.web_ports}

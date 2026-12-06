@@ -52,6 +52,9 @@ struct Runtime {
     firewall_missing: bool,
     repairing: bool,
     repair_error: Option<String>,
+    /// Set at start when the app storage cannot be used (`storage_legacy_layout`, or technical
+    /// text); services stay off.
+    storage_error: Option<String>,
 }
 
 struct Konak {
@@ -90,6 +93,8 @@ struct Status {
     firewall_missing: bool,
     repairing: bool,
     repair_error: Option<String>,
+    /// The app storage cannot be used, so nothing started: `storage_legacy_layout` or technical text.
+    storage_error: Option<String>,
     summary: Option<Summary>,
     /// `{http, https, port80_owner}`: 80/443, or a fallback pair such as 18080/18443 while another program holds port 80
     /// (then `port80_owner` names it when known, e.g. `httpd.exe (pid 1234)`).
@@ -131,6 +136,7 @@ fn build_status(k: &Konak) -> Status {
         firewall_missing: rt.firewall_missing,
         repairing: rt.repairing,
         repair_error: rt.repair_error.clone(),
+        storage_error: rt.storage_error.clone(),
         summary: s.done.then(|| Summary {
             minutes: (s.finished_unix.saturating_sub(s.started_unix)) as f64 / 60.0,
             uac_prompts: s.uac_prompts,
@@ -234,6 +240,10 @@ fn run_all(app: AppHandle, set_private: bool) {
         state.rx_baseline = None;
         state.save(&paths);
         log(&paths, &format!("install done: uac={} reboots={} rx_bytes={}", state.uac_prompts, state.reboots, state.rx_total));
+        if let Err(e) = after_setup(|| installer::storage_ensure(&paths, false), || k.sup.start()) {
+            log(&paths, &format!("app storage: {e}"));
+            k.rt.lock().unwrap().storage_error = Some(e);
+        }
     }
     {
         let mut rt = k.rt.lock().unwrap();
@@ -241,6 +251,16 @@ fn run_all(app: AppHandle, set_private: bool) {
         rt.current = None;
     }
     emit(&app);
+}
+
+/// Once setup is done in this process: the app storage is checked (`storage.sh ensure`; the engine
+/// step may have run it in an earlier process, which this one's gate never saw) and the services
+/// started, so app operations work without a restart. A failure is the panel's storage notice, with
+/// its Retry.
+fn after_setup(ensure: impl FnOnce() -> Result<(), String>, services: impl FnOnce()) -> Result<(), String> {
+    ensure()?;
+    services();
+    Ok(())
 }
 
 #[tauri::command]
@@ -318,6 +338,20 @@ fn repair_network(app: AppHandle) {
     });
 }
 
+/// "Try again" on the app storage notice: the start sequence again (storage check, then services
+/// and recovery), mounting the store over stray files this time (`storage.sh ensure --retry`).
+/// Only while a storage failure is shown, so a second click does nothing; the result arrives as a
+/// `status` event.
+#[tauri::command]
+fn retry_storage(app: AppHandle) {
+    let k = app.state::<Konak>();
+    if k.rt.lock().unwrap().storage_error.take().is_none() {
+        return;
+    }
+    emit(&app);
+    start_services_and_recover(app.clone(), k.sup.clone(), true, None);
+}
+
 /// Progress of a long app operation, emitted as `app-progress`: `state` is running, done or failed.
 #[derive(Serialize, Clone)]
 struct AppProgress {
@@ -341,6 +375,8 @@ fn spawn_op_notify(
     done: Option<mpsc::Sender<Result<(), String>>>,
     f: impl FnOnce(&Paths) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let k = app.state::<Konak>();
     if !k.busy.lock().unwrap().insert(id.clone()) {
         return Err("busy".into());
@@ -389,6 +425,8 @@ impl Drop for ReleaseBusy<'_> {
 /// an operation already running on one of them postpones the whole re-render (the supervisor
 /// retries a minute later), so two renders of one app never overlap.
 fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let k = app.try_state::<Konak>().ok_or("not ready")?;
     let state = State::try_load(&k.paths)?;
     if state.rendered_ports == ports {
@@ -614,6 +652,7 @@ impl confirm::Host for PipeHost<'_> {
         let revision = |id: &str| match records::load(p, id)? {
             records::Loaded::Known(r) => Ok(r.revision),
             records::Loaded::Newer { .. } => Err("record_newer".to_string()),
+            records::Loaded::Legacy { .. } => Err("record_legacy".to_string()),
             records::Loaded::Missing => Err("update_no_record".to_string()),
         };
         State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
@@ -894,6 +933,8 @@ impl backup::Host for BackupHost {
 /// Starts a backup on its own thread; `why` is for the log (`manual`, `scheduled`). A scheduled
 /// run marks its slot as done only here, once it has passed the checks and holds the run guard.
 fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
     backup::precheck(&paths)?;
     let guard = backup::Guard::acquire("backup")?;
@@ -1017,6 +1058,8 @@ fn spawn_update_op(
     done: Option<mpsc::Sender<Result<(), String>>>,
     work: impl FnOnce(&Paths, &dyn update::UpdateHost, &dyn update::UpdateTarget, &backup::Guard) -> Result<(), update::Failed> + Send + 'static,
 ) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let guard = backup::Guard::acquire("update").map_err(|_| held_reason(backup::running_op().as_deref()).to_string())?;
     let handle = app.clone();
     let id2 = id.clone();
@@ -1118,14 +1161,35 @@ impl restore::Host for RestoreHost {
     }
 }
 
+/// What each user-file choice of the backup settings would add to a backup now (sizes of the
+/// libraries and of each installed app's content folders).
+#[tauri::command]
+async fn user_file_sizes(app: AppHandle) -> Result<backup::UserFileSizes, String> {
+    blocking(app, backup::user_file_sizes).await
+}
+
 /// Starts a restore; progress arrives as `restore-progress` events, the last one with a summary.
-/// An empty `password` uses the stored one. `ca` (default false): also restore the backup's root
-/// CA, only on a Konak with no apps.
+/// An empty `password` uses the stored one. `libraries` and `content` (app ids): the user files to
+/// restore, merged unless named in `replace_libraries` / `replace_content`. `ca` (default false):
+/// also restore the backup's root CA, only on a Konak with no apps.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn restore_backup(app: AppHandle, path: String, password: String, apps: Vec<String>, replace: Vec<String>, photos: bool, media: bool, ca: Option<bool>) -> Result<(), String> {
+fn restore_backup(
+    app: AppHandle,
+    path: String,
+    password: String,
+    apps: Vec<String>,
+    replace: Vec<String>,
+    libraries: Vec<String>,
+    content: Vec<String>,
+    replace_libraries: Vec<String>,
+    replace_content: Vec<String>,
+    ca: Option<bool>,
+) -> Result<(), String> {
+    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+    installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
-    let req = restore::Request { path, password, apps, replace, photos, media, ca: ca.unwrap_or(false), for_update: false };
+    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), for_update: false };
     restore::precheck(&paths, &req)?;
     let guard = backup::Guard::acquire("restore")?;
     log(&paths, &format!("restore of {} starting", req.path));
@@ -1177,12 +1241,15 @@ fn hold_busy(busy: &Mutex<HashSet<String>>, ids: &[(String, &'static str)]) -> V
     ids.iter().filter(|(id, _)| set.insert(id.clone())).cloned().collect()
 }
 
-/// The startup order: leftover processes stopped, then the web stack started (the LAN reaches the
-/// apps at once), then the recovery of an unfinished backup or restore, which can take minutes.
-fn startup_sequence(stop_leftovers: impl FnOnce(), start_services: impl FnOnce(), recover: impl FnOnce()) {
+/// The startup order: leftover processes stopped, then the app storage checked (nothing else
+/// starts when that fails), then the web stack started (the LAN reaches the apps at once), then the
+/// recovery of an unfinished backup or restore, which can take minutes.
+fn startup_sequence(stop_leftovers: impl FnOnce(), ensure_storage: impl FnOnce() -> Result<(), String>, start_services: impl FnOnce(), recover: impl FnOnce()) -> Result<(), String> {
     stop_leftovers();
+    ensure_storage()?;
     start_services();
     recover();
+    Ok(())
 }
 
 /// At start of a set-up Konak: Caddy, mDNS and the keepalive first, then the recovery of an
@@ -1190,7 +1257,8 @@ fn startup_sequence(stop_leftovers: impl FnOnce(), start_services: impl FnOnce()
 /// and with the apps it touches held busy (no panel, MCP or re-render operation on them). The
 /// guard and the busy entries are taken here, before the window and the MCP pipe can ask for
 /// anything.
-fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
+/// `pending` (the startup's own call) is held by the thread until it ends.
+fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool, pending: Option<installer::PendingEnsure>) {
     let k = app.state::<Konak>();
     let paths = k.paths.clone();
     // Only with something to recover: otherwise Quit and "Back up now" would be refused meanwhile
@@ -1198,16 +1266,19 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
     let guard = if has_unfinished_run(&paths) { backup::Guard::acquire("recover").ok() } else { None };
     let held = if guard.is_some() { hold_busy(&k.busy, &recovery_apps(&paths)) } else { vec![] };
     std::thread::spawn(move || {
+        let _pending = pending;
         let k = app.state::<Konak>();
         for (id, op) in &held {
             let _ = app.emit("app-progress", AppProgress { id: id.clone(), op, state: "running", error: None });
         }
-        startup_sequence(
+        let started = startup_sequence(
             // A Caddy left from an earlier run would keep port 80 and serve its old config.
             || match uninstall::stop_leftovers(&paths) {
                 Ok(s) if s == "nothing running" => {}
                 r => log(&paths, &format!("leftover processes: {r:?}")),
             },
+            // App folders must be on the btrfs store before any app, backup or update touches them.
+            || installer::storage_ensure(&paths, retry),
             || {
                 // Without Konak's firewall rules (a reinstall that kept the data, a moved install),
                 // Caddy and mDNS wait for Repair instead of triggering Windows' firewall prompt.
@@ -1233,14 +1304,15 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
                 update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone(), guard));
             },
         );
+        if let Err(e) = &started {
+            log(&paths, &format!("app storage: {e}; services not started"));
+        }
         // Under the run guard, so an update (or a restore) started in the first seconds never has
         // its committed record overwritten by these. Without a recovery the guard is taken only
         // now, and only when they have something to do (a cheap look at the files, no distro call),
         // and waited for when an operation already holds it.
-        if guard.is_some() || records::migrate_or_backfill_due(&paths) || update::copies_to_prune(&paths, installer::now()) {
+        if started.is_ok() && (guard.is_some() || records::backfill_due(&paths) || update::copies_to_prune(&paths, installer::now())) {
             let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
-            // Records an older Konak wrote move to the current format, keeping the original as `.prev`.
-            records::migrate_all(&paths);
             // Apps installed before install records existed get one from the compose file they run.
             records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
             // Copies kept for Undo expire after `update::UNDO_DAYS`.
@@ -1253,6 +1325,22 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>) {
         drop(guard);
         if !held.is_empty() {
             k.sup.tick();
+        }
+        // Shown only now, with the run guard and the busy apps released, so "Try again" starts
+        // over from a clean slate.
+        if let Err(e) = started {
+            k.rt.lock().unwrap().storage_error = Some(e);
+            emit(&app);
+            return;
+        }
+        // Apps from before the catalog layout are re-rendered once (new port, env), as ordinary
+        // operations: the panel sees them as busy and cannot start another one on the same app.
+        // Only once the app storage is ready, which these operations need.
+        for id in State::load(&paths).rerender {
+            let id2 = id.clone();
+            if let Err(e) = spawn_op(app.clone(), id.clone(), "install", move |p| apps::install(p, &id2).map(|_| ())) {
+                log(&paths, &format!("re-render of {id} not started: {e}"));
+            }
         }
     });
 }
@@ -1364,21 +1452,12 @@ pub fn run() {
                 confirm: Mutex::new(confirm::Slot::default()),
             });
             if state.done {
-                start_services_and_recover(app.handle().clone(), sup);
+                let pending = installer::storage_ensure_pending();
+                start_services_and_recover(app.handle().clone(), sup, false, Some(pending));
             }
             // MCP write requests; each one waits for the user's answer in the window.
             let handle = app.handle().clone();
             std::thread::spawn(move || serve_pipe(handle));
-            // Apps from before the catalog layout are re-rendered once (new port, env), as ordinary
-            // operations: the panel sees them as busy and cannot start another one on the same app.
-            if state.done {
-                for id in state.rerender.clone() {
-                    let id2 = id.clone();
-                    if let Err(e) = spawn_op(app.handle().clone(), id.clone(), "install", move |p| apps::install(p, &id2).map(|_| ())) {
-                        log(&paths, &format!("re-render of {id} not started: {e}"));
-                    }
-                }
-            }
 
             let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
@@ -1441,6 +1520,7 @@ pub fn run() {
             refresh_network,
             firewall_programs,
             repair_network,
+            retry_storage,
             restart_pc,
             list_catalog,
             list_apps,
@@ -1468,6 +1548,7 @@ pub fn run() {
             last_scheduled_backup,
             list_backups,
             inspect_backup,
+            user_file_sizes,
             restore_backup,
             pending_updates,
             update_app,
@@ -1492,11 +1573,65 @@ mod tests {
         assert_eq!(*busy.lock().unwrap(), HashSet::from(["immich".to_string()]));
     }
 
+    /// Setup finished in this process: the storage is ensured, then the services start; a failed
+    /// ensure starts nothing (the panel shows it with Retry).
+    #[test]
+    fn a_finished_setup_ensures_the_storage() {
+        let calls = std::cell::RefCell::new(vec![]);
+        let ok = after_setup(
+            || {
+                calls.borrow_mut().push("storage");
+                Ok(())
+            },
+            || calls.borrow_mut().push("services"),
+        );
+        assert_eq!(ok, Ok(()));
+        assert_eq!(*calls.borrow(), ["storage", "services"]);
+        calls.borrow_mut().clear();
+        let failed = after_setup(|| Err("storage_stray_files".into()), || calls.borrow_mut().push("services"));
+        assert_eq!(failed, Err("storage_stray_files".into()));
+        assert!(calls.borrow().is_empty());
+    }
+
     #[test]
     fn startup_starts_the_web_stack_before_the_recovery() {
         let calls = std::cell::RefCell::new(vec![]);
-        startup_sequence(|| calls.borrow_mut().push("leftovers"), || calls.borrow_mut().push("services"), || calls.borrow_mut().push("recover"));
-        assert_eq!(*calls.borrow(), ["leftovers", "services", "recover"]);
+        let storage = || {
+            calls.borrow_mut().push("storage");
+            Ok(())
+        };
+        let r = startup_sequence(|| calls.borrow_mut().push("leftovers"), storage, || calls.borrow_mut().push("services"), || calls.borrow_mut().push("recover"));
+        assert_eq!(r, Ok(()));
+        assert_eq!(*calls.borrow(), ["leftovers", "storage", "services", "recover"]);
+    }
+
+    /// Every path that starts an app, backup, restore or update operation (panel commands, the MCP
+    /// pipe through `start_action`, the scheduler, the port re-render) passes the storage gate first.
+    #[test]
+    fn every_operation_entry_checks_the_storage() {
+        let src = include_str!("lib.rs");
+        for f in ["fn spawn_op_notify(", "fn start_backup(", "fn restore_backup(", "fn spawn_update_op(", "fn rerender_for_ports("] {
+            let body = &src[src.find(f).unwrap_or_else(|| panic!("{f}"))..];
+            let body = &body[..body.find("
+}
+").unwrap()];
+            assert!(body.contains("installer::storage_ready(&app.state::<Konak>().paths)?"), "{f} does not check the storage");
+        }
+    }
+
+    /// App folders outside the btrfs store (an older Konak's distro): nothing starts, and the
+    /// panel gets the code.
+    #[test]
+    fn startup_stops_at_a_legacy_storage_layout() {
+        let calls = std::cell::RefCell::new(vec![]);
+        let out = shell::Out { ok: false, code: Some(3), text: "legacy layout: /var/lib/konak/apps".into() };
+        let storage = || {
+            calls.borrow_mut().push("storage");
+            installer::storage_result(&out)
+        };
+        let r = startup_sequence(|| calls.borrow_mut().push("leftovers"), storage, || calls.borrow_mut().push("services"), || calls.borrow_mut().push("recover"));
+        assert_eq!(r, Err("storage_legacy_layout".to_string()));
+        assert_eq!(*calls.borrow(), ["leftovers", "storage"]);
     }
 
     #[test]
@@ -1546,6 +1681,7 @@ mod tests {
             include_str!("redact.rs"),
             include_str!("update.rs"),
             include_str!("updates.rs"),
+            include_str!("installer.rs"),
         ];
         let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let has_text = |code: &str| {
@@ -1553,7 +1689,7 @@ mod tests {
                 [&l["errors"][code], &l["panel"]["restore"]["note"][code], &l["panel"]["backup"]["step"][code]].iter().any(|v| v.is_string())
             })
         };
-        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo)_[a-z_]+)""#).unwrap();
+        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage)_[a-z_]+)""#).unwrap();
         // Literals of that shape that are not codes (a settings field in tests).
         const NOT_CODES: &[&str] = &["password_set"];
         let mut missing: Vec<&str> = sources

@@ -1,0 +1,9 @@
+# Test only: the image declares VOLUME /data and nothing here binds it, so the release check must
+# report an anonymous volume.
+services:
+  cache:
+    image: docker.io/library/redis:7.4.1-alpine@sha256:c1e88455c85225310bbea54816e9c3f4b5295815e6dbf80c34d40afc6df28275
+    ports:
+      - 127.0.0.1:${KONAK_PORT}:6379
+    volumes:
+      - ${STATE_DIR}:/etc/redis
