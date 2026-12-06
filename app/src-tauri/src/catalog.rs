@@ -607,10 +607,12 @@ pub(crate) fn service_storage_targets(m: &Manifest) -> Result<Vec<(String, Strin
     Ok(out)
 }
 
-/// The storage contract a definition's compose file must meet: it binds only `${VAR}` or
-/// `${VAR}/sub` of a declared storage variable (no named volume, no `./` folder, no host path,
-/// nothing `compose_bind_sources` refuses), and content or a writable library comes with `runs_as`
-/// and `after_state_rewind`. Part of `validate`.
+/// The storage contract a definition's compose file must meet: it binds only exactly `${VAR}` of a
+/// declared storage variable (no named volume, no `./` folder, no host path, nothing
+/// `compose_bind_sources` refuses), and content or a writable library comes with `runs_as` and
+/// `after_state_rewind`. Part of `validate`. A sub-folder (`${VAR}/sub`) is refused: a container
+/// that writes `${VAR}` could swap `sub` for a symlink, which the host resolves at the next start
+/// and so binds any distro path; an entry that needs a sub-folder declares it as its own variable.
 pub fn check_contract(m: &Manifest) -> Result<(), String> {
     for source in compose_bind_sources(&m.compose)? {
         let s = source.as_str();
@@ -621,11 +623,9 @@ pub fn check_contract(m: &Manifest) -> Result<(), String> {
         if s.starts_with('/') || s.starts_with('~') || s.contains('\\') || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':') {
             return Err(format!("bind source {s}: host paths are not allowed"));
         }
-        let form = || format!("bind source {s} must be ${{VAR}} or ${{VAR}}/sub of a declared storage variable");
-        let (var, sub) = s.strip_prefix("${").and_then(|r| r.split_once('}')).ok_or_else(form)?;
-        let segment_ok = |c: &str| !c.is_empty() && c != "." && c != ".." && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        let sub_ok = sub.is_empty() || sub.strip_prefix('/').is_some_and(|p| p.split('/').all(segment_ok));
-        if !valid_env_name(var) || !sub_ok {
+        let form = || format!("bind source {s} must be exactly ${{VAR}} of a declared storage variable");
+        let var = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')).ok_or_else(form)?;
+        if !valid_env_name(var) {
             return Err(form());
         }
         if !m.storage.contains_key(var) {
@@ -1222,7 +1222,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
   web:
     image: x/y:1@sha256:1111111111111111111111111111111111111111111111111111111111111111
     volumes:
-      - ${STATE_DIR}/db:/var/lib/db:ro
+      - ${STATE_DIR}:/var/lib/db:ro
       - type: bind
         source: ${CACHE_DIR}
         target: /cache
@@ -1437,14 +1437,17 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(serde_json::from_str::<Storage>(r#"{"role":"other","path":"a"}"#).is_err(), "unknown role");
     }
 
+    /// Only exactly `${VAR}`: a sub-folder of a container-writable folder could be swapped for a
+    /// symlink the host follows at the next start.
     #[test]
-    fn var_subpath_allowed() {
-        let m = with_storage(STATE, "", &svc("      - ${DATA}:/data\n      - ${DATA}/db:/var/lib/db:rw\n      - \"${DATA}/x/y:/y\"\n"));
-        assert_eq!(compose_bind_sources(&m.compose), Ok(vec!["${DATA}".to_string(), "${DATA}/db".into(), "${DATA}/x/y".into()]));
+    fn only_exact_var_binds() {
+        let m = with_storage(STATE, "", &svc("      - ${DATA}:/data\n      - \"${DATA}:/y:ro\"\n"));
         assert_eq!(check_contract(&m), Ok(()));
-        for sub in ["/../x", "/a/../x", "/$X", "/${X}", "/a b", "//a", "/./a", "/a:b"] {
+        let m = with_storage(STATE, "", &svc("      - ${DATA}/db:/var/lib/db:rw\n"));
+        assert_eq!(compose_bind_sources(&m.compose), Ok(vec!["${DATA}/db".to_string()]));
+        for sub in ["/db", "/x/y", "/../x", "/a/../x", "/$X", "/${X}", "/a b", "//a", "/./a", "/a:b", "x"] {
             let m = with_storage(STATE, "", &svc(&format!("      - type: bind\n        source: ${{DATA}}{sub}\n        target: /x\n")));
-            assert!(check_contract(&m).unwrap_err().contains("${VAR}/sub"), "{sub}");
+            assert!(check_contract(&m).unwrap_err().contains("must be exactly ${VAR}"), "{sub}");
         }
     }
 
@@ -1452,7 +1455,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn long_syntax_bind_parsed() {
         let compose = svc("      - type: bind\n        source: ${DATA}/db\n        target: /db\n      - type: bind\n        source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
         assert_eq!(compose_bind_sources(&compose), Ok(vec!["${DATA}/db".to_string(), "${DATA}".into()]));
-        assert_eq!(check_contract(&with_storage(STATE, "", &compose)), Ok(()));
+        assert!(check_contract(&with_storage(STATE, "", &compose)).is_err(), "a sub-folder bind");
+        let exact = svc("      - type: bind\n        source: \"${DATA}\" # note\n        target: /x\n        read_only: true\n");
+        assert_eq!(check_contract(&with_storage(STATE, "", &exact)), Ok(()));
         let inline = "services:\n  a:\n    image: x@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    volumes: [\"${DATA}:/a\", ./b:/b]\n";
         assert_eq!(compose_bind_sources(inline), Ok(vec!["${DATA}".to_string(), "./b".into()]));
         let tmpfs = svc("      - type: tmpfs\n        target: /tmp\n        tmpfs:\n          size: 1000\n");

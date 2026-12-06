@@ -6,4 +6,4 @@ services:
     ports:
       - 127.0.0.1:${KONAK_PORT}:6379
     volumes:
-      - ${STATE_DIR}/conf:/etc/redis
+      - ${STATE_DIR}:/etc/redis
