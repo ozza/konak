@@ -8,11 +8,12 @@
 #                                    ones' (the backup has no data for them), to
 #                                    <id>.before-restore-volumes/<vol>
 #   extract id [state folders]       stdin: GNU tar of the app folder (members <id>/...), unpacked in
-#                                    a staging folder, checked (entry-rule.sh: files, folders and
+#                                    a staging subvolume inside the store (.staging-<id>/<id>),
+#                                    checked (entry-rule.sh: files, folders and
 #                                    links that stay inside the folder; at the top
 #                                    only .env and the folders the definition's state entries use,
 #                                    which must be folders)
-#                                    and its content moved into the app's empty subvolume, which
+#                                    and renamed into place over the app's empty subvolume, which
 #                                    storage.sh app-create made before. The archive's compose.yml is dropped:
 #                                    app-install.sh renders it from the restore definition (the
 #                                    backup's record when trusted, else the catalog's entry).
@@ -37,7 +38,9 @@ cmd="$1" id="$2"
 root=${KONAK_ROOT:-/var/lib/konak}
 apps=$root/apps
 dir=$apps/$id aside=$apps/$id.before-restore vaside=$apps/$id.before-restore-volumes
-staging=$root/restore-staging/$id
+# Inside the store, so the staged folder is renamed into place, never copied: files moved between
+# two subvolumes are copied, a subvolume renamed is not.
+staging=$apps/.staging-$id
 run=${KONAK_RUN_DIR:-/run}
 lockf=$run/konak-restore-$id.lock pidf=$run/konak-restore-$id.pid
 export DOCKER_HOST=unix:///run/podman/podman.sock
@@ -50,6 +53,14 @@ mountpoint_of() { podman volume inspect "$1" --format '{{.Mountpoint}}' </dev/nu
 empty() { find "$1" -mindepth 1 -delete </dev/null; }
 # Moves everything inside $1 (dotfiles too) into $2.
 move_content() { find "$1" -mindepth 1 -maxdepth 1 -exec mv -t "$2" {} + </dev/null; }
+
+# Deletes the staging folder and the subvolume in it (rm never deletes into another subvolume).
+drop_staging() {
+  if [ ! -L "$staging" ] && [ ! -L "$staging/$id" ] && btrfs subvolume show "$staging/$id" >/dev/null 2>&1 </dev/null; then
+    btrfs subvolume delete "$staging/$id" >/dev/null </dev/null
+  fi
+  rm -rf --one-file-system -- "$staging"
+}
 
 # The app's lock, held by extract and import (and by whatever they start) until they end.
 hold_lock() {
@@ -152,16 +163,18 @@ case "$cmd" in
     # The app's subvolume (storage.sh app-create), empty: never a plain folder made here, and never
     # a folder that holds anything.
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -z "$(ls -A -- "$dir")" ] || { echo "$dir is not the empty app folder storage.sh app-create makes" >&2; exit 3; }
-    rm -rf --one-file-system "$staging"
+    drop_staging
     mkdir -p "$staging"
     # A refused or failed extract leaves no staging folder behind.
-    trap 'rm -rf --one-file-system "$staging"' EXIT
+    trap drop_staging EXIT
+    btrfs subvolume create "$staging/$id" >/dev/null </dev/null
     # GNU tar refuses members with "..", strips leading "/", and makes a link that is absolute or
     # holds ".." only at the end (a placeholder file until then, so nothing is written through
     # one): nothing is written outside the staging folder. A relative link without ".." is made at
     # once, and a later member through it lands in the folder it names, inside as well. Only user.* xattrs (and POSIX ACLs) come back:
-    # trusted.* and security.* (file capabilities) are not taken from a backup file.
-    tar -C "$staging" --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -
+    # trusted.* and security.* (file capabilities) are not taken from a backup file. The top folder
+    # (the staging subvolume) keeps its own owner, mode and ACLs, as the app's subvolume had them.
+    tar -C "$staging" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -
     top=("$staging"/* "$staging"/.[!.]* "$staging"/..?*)
     if [ "${#top[@]}" != 1 ] || [ "${top[0]}" != "$staging/$id" ] || [ -L "${top[0]}" ] || [ ! -d "${top[0]}" ]; then
       echo "the archive does not hold just the folder $id/" >&2
@@ -200,8 +213,10 @@ case "$cmd" in
       echo "the archive holds $n, which is not part of a Konak app folder" >&2
       exit 4
     done
-    move_content "$staging/$id" "$dir"
-    rmdir "$staging/$id" "$staging"
+    # The app's empty subvolume makes way for the staged one, renamed into its place.
+    if btrfs subvolume show "$dir" >/dev/null 2>&1 </dev/null; then btrfs subvolume delete "$dir" >/dev/null </dev/null; else rmdir "$dir"; fi
+    mv -T "$staging/$id" "$dir"
+    rmdir "$staging"
     trap - EXIT
     echo extracted
     ;;
@@ -230,7 +245,7 @@ case "$cmd" in
       exit 7
     fi
     remove_containers
-    rm -rf --one-file-system "$staging"
+    drop_staging
     if [ "$had_old" != 1 ]; then
       # Nothing of this app existed before the restore: the folder and volumes are the restored ones.
       rm -rf --one-file-system "$dir"

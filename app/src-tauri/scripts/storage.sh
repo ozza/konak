@@ -11,7 +11,16 @@
 #   app-create <id> the app's subvolume (a no-op when it is one) and its cache folder; prints
 #                   `created` when it made the subvolume now, `existed` when it was there
 #   app-delete <id> the app's subvolume, its snapshots (<id>@*), the copies a restore set aside
-#                   (<id>.before-restore, <id>.before-restore-volumes) and its cache folder
+#                   (<id>.before-restore, <id>.before-restore-volumes), a leftover <id>.revert-new, a
+#                   restore's leftover staging folder (.staging-<id>) and its cache folder
+#   snapshot <id> <name>   a read-only snapshot of the app's subvolume at <id>@<name>; <name> is
+#                   update-<unix> or backup-<unix>. Exit 2 on a bad id or name, 5 when the store is
+#                   not mounted, 6 when the app has no subvolume or the snapshot exists.
+#   revert <id> <name>     the app's subvolume replaced by a writable snapshot of <id>@<name>, which
+#                   stays; made as <id>.revert-new first, so a failure leaves the live state as it
+#                   was. Exit 6, nothing touched, when <id>@<name> is missing.
+#   snapshot-delete <id> <name>  deletes <id>@<name>; a no-op when it is not there
+#   snapshots <id>  the names of the app's snapshots, one per line, sorted
 #   cache-delete <id> the app's cache folder only (rebuildable; a keep-data removal)
 #   mounts-write <id> <spec_b64> [start]
 #                   one oneshot unit per "VAR<TAB>owner<TAB>mode<TAB>ro|rw<TAB>C:\folder" line of the
@@ -74,6 +83,28 @@ app_stopped() {
   local running
   running=$(podman ps -q --filter "label=com.docker.compose.project=$1") || return 1
   [ -z "$running" ]
+}
+# A snapshot name is update-<unix> or backup-<unix>: no slash or dot can reach a path.
+snap_name() {
+  [[ "${1:-}" =~ ^(update|backup)-[0-9]+$ ]] || { echo "bad snapshot name: ${1:-}" >&2; exit 2; }
+  echo "$1"
+}
+# The store is mounted and the storage lock is held (taken once per run).
+snap_lock() {
+  is_store || { echo "the state store is not mounted at $apps" >&2; exit 5; }
+  exec 9> "$root/.storage.lock"
+  flock 9
+}
+# Deletes the snapshot or subvolume $1; a link at that name is removed itself, never followed.
+delete_subvol() {
+  if [ -L "$1" ]; then rm -f -- "$1"; return; fi
+  [ -e "$1" ] || return 0
+  if btrfs subvolume show "$1" >/dev/null 2>&1; then btrfs subvolume delete "$1" >/dev/null; else rm -rf --one-file-system -- "$1"; fi
+}
+# Deletes a restore's staging folder $1 (app-restore.sh extract) and the subvolume $2 in it.
+drop_staging() {
+  if [ ! -L "$1" ] && [ -d "$1" ]; then delete_subvol "$1/$2" || return; fi
+  delete_subvol "$1"
 }
 # A unit rewritten (new owner or mode) while its app ran: mounted again once the app is stopped.
 pending=$root/mounts-pending
@@ -181,6 +212,22 @@ EOF
     if [ -z "$was_mounted" ] && [ -f "$units/konak-boot.service" ]; then
       systemctl start --no-block konak-boot.service || echo "konak-boot.service could not be queued" >&2
     fi
+    # Housekeeping only: a leftover that cannot be deleted is named and tried again at the next
+    # start, never fails the store.
+    # A backup snapshot is only kept while its run lives: one left here died mid-run.
+    for s in "$apps"/*.revert-new; do
+      [ -e "$s" ] || [ -L "$s" ] || continue
+      if delete_subvol "$s"; then echo "removed stale revert copy: ${s##*/}"; else echo "could not remove stale revert copy: ${s##*/}"; fi
+    done
+    for s in "$apps"/*@backup-*; do
+      [ -e "$s" ] || [ -L "$s" ] || continue
+      if delete_subvol "$s"; then echo "removed stale backup snapshot: ${s##*/}"; else echo "could not remove stale backup snapshot: ${s##*/}"; fi
+    done
+    # A restore's staging folder only lives while its extract runs.
+    for s in "$apps"/.staging-*; do
+      [ -e "$s" ] || [ -L "$s" ] || continue
+      if drop_staging "$s" "${s##*/.staging-}"; then echo "removed stale restore staging: ${s##*/}"; else echo "could not remove stale restore staging: ${s##*/}"; fi
+    done
     ;;
   app-create)
     id=$(app_id "${2:-}")
@@ -201,13 +248,49 @@ EOF
   app-delete)
     id=$(app_id "${2:-}")
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
-    for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes"; do
+    for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.revert-new"; do
       # A link at that name is removed itself, never followed.
       if [ -L "$s" ]; then rm -f -- "$s"; continue; fi
       [ -e "$s" ] || continue
       if btrfs subvolume show "$s" >/dev/null 2>&1; then btrfs subvolume delete "$s" >/dev/null; else rm -rf --one-file-system -- "$s"; fi
     done
+    drop_staging "$apps/.staging-$id" "$id"
     rm -rf -- "${root:?}/cache/$id"
+    ;;
+  snapshot)
+    id=$(app_id "${2:-}")
+    name=$(snap_name "${3:-}")
+    snap_lock
+    btrfs subvolume show "$apps/$id" >/dev/null 2>&1 || { echo "$id has no subvolume" >&2; exit 6; }
+    { [ ! -e "$apps/$id@$name" ] && [ ! -L "$apps/$id@$name" ]; } || { echo "snapshot $id@$name exists" >&2; exit 6; }
+    btrfs subvolume snapshot -r "$apps/$id" "$apps/$id@$name" >/dev/null
+    ;;
+  revert)
+    id=$(app_id "${2:-}")
+    name=$(snap_name "${3:-}")
+    snap_lock
+    { [ ! -L "$apps/$id@$name" ] && btrfs subvolume show "$apps/$id@$name" >/dev/null 2>&1; } || { echo "snapshot $id@$name is missing" >&2; exit 6; }
+    # The copy is made beside the live subvolume first: a failure before the swap leaves the app's
+    # state untouched, and a leftover copy of an earlier failed revert goes first.
+    delete_subvol "$apps/$id.revert-new"
+    btrfs subvolume snapshot "$apps/$id@$name" "$apps/$id.revert-new" >/dev/null
+    delete_subvol "$apps/$id"
+    mv -T -- "$apps/$id.revert-new" "$apps/$id"
+    ;;
+  snapshot-delete)
+    id=$(app_id "${2:-}")
+    name=$(snap_name "${3:-}")
+    snap_lock
+    delete_subvol "$apps/$id@$name"
+    ;;
+  snapshots)
+    id=$(app_id "${2:-}")
+    snap_lock
+    for s in "$apps/$id"@*; do
+      [ -e "$s" ] || continue
+      n=${s##*@}
+      if [[ "$n" =~ ^(update|backup)-[0-9]+$ ]]; then echo "$n"; fi
+    done
     ;;
   mounts-write)
     id=$(app_id "${2:-}")
@@ -322,7 +405,7 @@ WantedBy=multi-user.target")
     echo "app storage removed"
     ;;
   *)
-    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove|cache-delete <id> | uninstall" >&2
+    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | snapshot|revert|snapshot-delete <id> <name> | snapshots <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove|cache-delete <id> | uninstall" >&2
     exit 64
     ;;
 esac

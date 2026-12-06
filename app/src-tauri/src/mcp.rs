@@ -87,11 +87,11 @@ fn update_request(args: UpdateArgs) -> Request {
     Request { op: Op::Update, app: args.app, name: None, delete_data: None, to: Some(args.to), accept_breaking: Some(args.accept_breaking.unwrap_or_default()) }
 }
 
-/// Every installed app's update state (`updates::pending_apps`); `sizes` measures the apps' disk use.
-fn pending_updates(paths: &Paths, sizes: &crate::updates::Sizes) -> Value {
+/// Every installed app's update state (`updates::pending_apps`).
+fn pending_updates(paths: &Paths) -> Value {
     json!({
-        "apps": crate::updates::pending_apps(paths, sizes, &|_| false),
-        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is null when it could not be measured (distro not running). offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: its copy is kept; no_copy: none was made); Konak tries again at its next start.",
+        "apps": crate::updates::pending_apps(paths, &|_| false),
+        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is the free room the update needs on the disk that holds Konak's Linux system (null when there is no update). offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: the app's snapshot is kept; no_snapshot: none was taken); Konak tries again at its next start.",
     })
 }
 
@@ -331,13 +331,9 @@ impl Server {
         self.run(|p, _| Ok(json!({"checks": diag::diagnose(&diag::gather(p))}))).await
     }
 
-    #[tool(description = "Pending app updates: for each installed app, its update state (up to date, the steps to the newest revision with their breaking and security flags, or why there is no update), its last update (Undo is in the Konak window only, within 7 days), a revision the person skipped, and an estimate (downtime upper bound in seconds, disk space in bytes). Read-only; never starts the distro.")]
+    #[tool(description = "Pending app updates: for each installed app, its update state (up to date, the steps to the newest revision with their breaking and security flags, or why there is no update), its last update (Undo is in the Konak window only, within 7 days), a revision the person skipped, and an estimate (downtime upper bound in seconds, free room kept for downloading the new images, in bytes). Read-only; never starts the distro.")]
     async fn pending_updates(&self) -> Result<String, String> {
-        self.run(|p, d| {
-            let running = d.running;
-            Ok(pending_updates(p, &|ids| crate::updates::distro_sizes(p, running, ids)))
-        })
-        .await
+        self.run(|p, _| Ok(pending_updates(p))).await
     }
 
     /// Sends a write request to the Konak window and waits for the person's answer and the result.
@@ -384,7 +380,7 @@ impl Server {
         self.write(Op::Claim, args.app, None, None).await
     }
 
-    #[tool(description = "Updates an installed app to a newer revision, along the steps pending_updates lists. Konak keeps a copy of the app first and puts it back if any step fails. Every breaking step up to `to` must be in accept_breaking, after you asked the person about it. A person must approve this in the Konak window, which lists every step, the downtime and the disk space; the call waits for that answer (up to 5 minutes) and then for the update (up to 15 minutes). Fails if Konak is not running, the app is stopped, or a backup, restore or update runs.")]
+    #[tool(description = "Updates an installed app to a newer revision, along the steps pending_updates lists. Konak saves the app's state first and puts it back if any step fails. Every breaking step up to `to` must be in accept_breaking, after you asked the person about it. A person must approve this in the Konak window, which lists every step, the downtime and the disk space; the call waits for that answer (up to 5 minutes) and then for the update (up to 15 minutes). Fails if Konak is not running, the app is stopped, or a backup, restore or update runs.")]
     async fn update_app(&self, Parameters(args): Parameters<UpdateArgs>) -> Result<String, String> {
         self.send(update_request(args)).await
     }
@@ -601,7 +597,6 @@ mod tests {
 
     #[test]
     fn pending_updates_tool_output_shape() {
-        use crate::backup::{AppSize, VolumeSize};
         let home = std::env::temp_dir().join(format!("konak-mcp-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
@@ -614,16 +609,10 @@ mod tests {
         // A record without a revision: one breaking step to the newest definition.
         crate::records::save(&paths, &crate::records::InstallRecord { revision: None, ..crate::records::from_catalog(newest) }).unwrap();
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
-        // An Undo of jellyfin that did not finish: offline, with its copy kept.
-        let inflight = json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "undoing", "copy": home.join("c.konakbackup"), "old_record": null});
+        // An Undo of jellyfin that did not finish: offline, with its snapshot kept.
+        let inflight = json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "undoing", "snapshot": "update-1", "old_record": null});
         std::fs::write(home.join("update-inflight.json"), inflight.to_string()).unwrap();
-        let asked = std::cell::RefCell::new(vec![]);
-        let sizes = |ids: &[&str]| {
-            asked.borrow_mut().extend(ids.iter().map(|i| i.to_string()));
-            Ok(vec![AppSize { id: "forgejo".into(), folder: 100, volumes: vec![VolumeSize { podman_name: "forgejo_db".into(), name: "db".into(), bytes: 50 }] }])
-        };
-        let v = pending_updates(&paths, &sizes);
-        let failed = pending_updates(&paths, &|_| Err("distro not running".into()));
+        let v = pending_updates(&paths);
         let _ = std::fs::remove_dir_all(&home);
         let step = json!({"from": null, "to": newest.revision, "breaking": true, "security": newest.security});
         assert_eq!(
@@ -633,16 +622,13 @@ mod tests {
                 "pending": {"kind": "unknown_version", "steps": [step]},
                 "last_update": null,
                 "skipped_revision": 7,
-                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": 300},
+                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::disk_needed()},
                 "offline": false,
                 "offline_cause": null,
             })
         );
         assert_eq!(v["apps"][1], json!({"id": "jellyfin", "pending": {"kind": "up_to_date"}, "last_update": null, "skipped_revision": null, "estimate": {"downtime_s": null, "disk_bytes": null}, "offline": true, "offline_cause": "undo"}));
         assert_eq!(v["apps"].as_array().unwrap().len(), 2);
-        // Only apps with steps are measured; a measuring failure never blocks the list.
-        assert_eq!(*asked.borrow(), ["forgejo"]);
-        assert_eq!(failed["apps"][0]["estimate"], json!({"downtime_s": newest.health_timeout_s, "disk_bytes": null}));
         assert!(v["note"].as_str().is_some_and(|n| n.contains("update_app")), "{v}");
     }
 }

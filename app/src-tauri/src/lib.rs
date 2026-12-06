@@ -658,9 +658,8 @@ impl confirm::Host for PipeHost<'_> {
         State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
     }
 
-    fn disk_bytes(&self, id: &str) -> Option<u64> {
-        let p = &self.k.paths;
-        updates::distro_sizes(p, diag::distro(p).running, &[id]).ok().and_then(|m| updates::disk_need(&m, id))
+    fn disk_bytes(&self, _id: &str) -> Option<u64> {
+        Some(update::disk_needed())
     }
 
     fn busy(&self, id: &str) -> bool {
@@ -1018,20 +1017,18 @@ fn held_reason(op: Option<&str>) -> &'static str {
 
 // ---- Updates -----------------------------------------------------------------------------------
 
-/// Every installed app's update state, with the estimate of its whole chain. Never starts the
-/// distro: while it is stopped the disk estimates are null.
+/// Every installed app's update state, with the estimate of its whole chain.
 #[tauri::command]
 async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, String> {
     let sup = app.state::<Konak>().sup.clone();
     blocking(app, move |p| {
-        let running = diag::distro(p).running;
-        updates::pending_apps(p, &|ids| updates::distro_sizes(p, running, ids), &|id| sup.route_paused(id))
+        updates::pending_apps(p, &|id| sup.route_paused(id))
     })
     .await
 }
 
 /// Progress of an update or an Undo, emitted as `update-progress`: `step` is the engine's (`check`,
-/// `pull`, `copy`, `render:<rev>`, `rollback`, ...), `state` running, done or failed.
+/// `pull`, `snapshot`, `render:<rev>`, `rollback`, ...), `state` running, done or failed.
 #[derive(Serialize, Clone)]
 struct UpdateProgress {
     id: String,
@@ -1066,7 +1063,7 @@ fn spawn_update_op(
     spawn_op_notify(app, id, op, done, move |p| {
         let _awake = backup::KeepAwake::new();
         let k = handle.state::<Konak>();
-        let target = update::DistroUpdateTarget(p, k.sup.clone(), &guard);
+        let target = update::DistroUpdateTarget(p, k.sup.clone());
         let host = ProgressHost(handle.clone());
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(p, &host, &target, &guard))) {
             Ok(r) => r,
@@ -1189,7 +1186,7 @@ fn restore_backup(
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
-    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), for_update: false };
+    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false) };
     restore::precheck(&paths, &req)?;
     let guard = backup::Guard::acquire("restore")?;
     log(&paths, &format!("restore of {} starting", req.path));
@@ -1290,7 +1287,9 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 sup.start()
             },
             || {
-                let Some(guard) = guard.as_ref() else { return };
+                if guard.is_none() {
+                    return;
+                }
                 let _awake = backup::KeepAwake::new();
                 // Seen by an uninstall or the installer's `--stop`, which wait for it instead of
                 // cutting a rollback in the middle.
@@ -1299,9 +1298,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 // left half done goes back to its previous data.
                 backup::recover(&paths, &backup::DistroApps(&paths));
                 restore::recover(&paths, &restore::DistroTarget(&paths));
-                // An update that did not finish is undone from its copy, or finished at its commit;
-                // after the restore's recovery, since an update's rollback is a restore.
-                update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone(), guard));
+                // An update that did not finish is rewound to its snapshot, or finished at its commit.
+                update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone()));
             },
         );
         if let Err(e) = &started {
@@ -1311,12 +1309,12 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
         // its committed record overwritten by these. Without a recovery the guard is taken only
         // now, and only when they have something to do (a cheap look at the files, no distro call),
         // and waited for when an operation already holds it.
-        if started.is_ok() && (guard.is_some() || records::backfill_due(&paths) || update::copies_to_prune(&paths, installer::now())) {
+        if started.is_ok() && (guard.is_some() || records::backfill_due(&paths) || update::snapshots_to_prune(&paths, installer::now())) {
             let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
             // Apps installed before install records existed get one from the compose file they run.
             records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
-            // Copies kept for Undo expire after `update::UNDO_DAYS`.
-            update::prune_copies(&paths, installer::now());
+            // Snapshots kept for Undo expire after `update::UNDO_DAYS`, and so does one no update names.
+            update::prune_snapshots(&paths, &update::DistroUpdateTarget(&paths, sup.clone()), installer::now());
         }
         for (id, op) in &held {
             k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);

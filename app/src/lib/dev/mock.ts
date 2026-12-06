@@ -3,10 +3,10 @@
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
 // ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=update shows the step list). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
-// Immich (stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
+// Immich (stopped, and it stays stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
-// rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the copy and
-// the restart of the old app (offline, no copy), ?undofail fails an Undo there. ?offline starts with
+// rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the restart of
+// the old app before a snapshot (offline, no snapshot), ?undofail fails an Undo there. ?offline starts with
 // Jellyfin offline after a failed update (as after a reload).
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
@@ -263,15 +263,15 @@ export function installMock() {
           if (a.expectedFrom !== steps[0].from) throw "update_changed";
           if (steps.some((s) => s.breaking && !(a.acceptedBreaking as number[]).includes(s.to))) throw "update_breaking_not_accepted";
           const renders = steps.filter((s) => s.to <= a.to).map((s) => `render:${s.to}`);
-          const base = ["check", "preflight", "pull", "stop", "copy"];
+          const base = ["check", "preflight", "pull", "stop", "snapshot"];
           if (q.has("updrestart")) {
-            const error = "copy failed: no space left on device; starting the old app failed: health check timed out";
-            return updateRun(a.id, "update", base, "restart_old", error, () => {}, 1200, () => setUpdate(a.id, { offline: true, offline_cause: "no_copy" }));
+            const error = "stop failed: the app did not stop; starting the old app failed: health check timed out";
+            return updateRun(a.id, "update", base, "restart_old", error, () => {}, 1200, () => setUpdate(a.id, { offline: true, offline_cause: "no_snapshot" }));
           }
           if (q.has("updfail") || q.has("updrollback")) {
             const rollback = q.has("updrollback");
             const error = rollback
-              ? "health: revision 3 did not become healthy within 300 s; rollback failed: the copy could not be restored"
+              ? "health: revision 3 did not become healthy within 300 s; rollback failed: the snapshot could not be rewound"
               : "revision 3 did not become healthy within 300 s";
             return updateRun(a.id, "update", [...base, ...renders, "rollback"], rollback ? "rollback" : "health", error, () => {}, 1200, () => rollback && setUpdate(a.id, { offline: true, offline_cause: "update" }));
           }
@@ -284,9 +284,8 @@ export function installMock() {
           if (!u.last_update) throw "undo_unavailable";
           const last = u.last_update;
           const undoFailed = () => setUpdate(a.id, { offline: true, offline_cause: "undo" });
-          return updateRun(a.id, "undo", ["check", "undo", "done"], q.has("undofail") ? "undo" : null, q.has("undofail") ? "the copy could not be restored" : null, () => {
+          return updateRun(a.id, "undo", ["check", "undo", "done"], q.has("undofail") ? "undo" : null, q.has("undofail") ? "the snapshot could not be rewound" : null, () => {
             setUpdate(a.id, { pending: { kind: "steps", steps: [{ from: last.from, to: last.to, breaking: false, security: false }] }, last_update: null, skipped_revision: last.to, estimate: { downtime_s: 300, disk_bytes: null } });
-            apps = apps.map((x) => (x.id === a.id ? { ...x, stopped: false, status: "running", containers: containers[x.id] ?? [] } : x));
           }, 1200, undoFailed);
         }
         case "mcp_answer":

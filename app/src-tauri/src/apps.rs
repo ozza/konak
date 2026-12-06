@@ -940,7 +940,7 @@ fn run_remove_steps(paths: &Paths, id: &str, delete_data: bool, run: &Run, what:
 }
 
 /// `remove` with the distro script runner passed in, so it is tested without a distro.
-fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run) -> Result<(), String> {
+pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run) -> Result<(), String> {
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
@@ -1179,6 +1179,50 @@ pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
 /// empty mount points: `storage_folder_missing: <folder>` when a Windows folder is missing.
 pub(crate) fn mounts_start(paths: &Paths, id: &str) -> Result<(), String> {
     mounts_result(&shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]))
+}
+
+/// The name of a snapshot of an app's state: `<kind>-<unix>` (`update` or `backup`).
+pub(crate) fn snapshot_name(kind: &str, unix: u64) -> String {
+    format!("{kind}-{unix}")
+}
+
+/// storage.sh's answer to a snapshot command: exit 5 is the store not mounted, any other failure
+/// is the script's own message.
+fn snapshot_result(what: &str, out: &shell::Out) -> Result<(), String> {
+    match out.code {
+        _ if out.ok => Ok(()),
+        Some(5) => Err("storage_not_ready".into()),
+        _ => Err(format!("{what} failed: {}", tail(&out.text, 3))),
+    }
+}
+
+fn snapshot_call(paths: &Paths, what: &str, sub: &str, id: &str, name: &str) -> Result<(), String> {
+    snapshot_result(&format!("{what} of {id}"), &shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &[sub, id, name]))
+}
+
+/// A read-only snapshot of app `id`'s state, named `name` (`snapshot_name`): `storage.sh snapshot`.
+pub(crate) fn snapshot(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
+    snapshot_call(paths, "snapshot", "snapshot", id, name)
+}
+
+/// App `id`'s state replaced by a writable copy of its snapshot `name`, which stays.
+pub(crate) fn revert(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
+    snapshot_call(paths, "revert", "revert", id, name)
+}
+
+/// Deletes snapshot `name` of app `id`; none there is fine.
+pub(crate) fn snapshot_delete(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
+    snapshot_call(paths, "snapshot delete", "snapshot-delete", id, name)
+}
+
+/// The names of app `id`'s snapshots, sorted.
+pub(crate) fn snapshots(paths: &Paths, id: &str) -> Result<Vec<String>, String> {
+    shell::distro_read(&paths.distro, crate::installer::STORAGE_SH, &["snapshots", id], |out| {
+        let mut text = String::new();
+        out.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+    })
+    .map_err(|e| if e.starts_with("exit Some(5)") { "storage_not_ready".to_string() } else { format!("snapshots of {id} failed: {e}") })
 }
 
 /// Runs the docker-compose command `args` that starts app `id`'s containers (`up`, `start`,
@@ -1456,18 +1500,15 @@ mod tests {
 
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;
     /// other apps are not affected. Removing the app cancels the unfinished update once the removal
-    /// worked (a failed removal leaves it), keeping its copy file; then the app installs again.
+    /// worked (a failed removal leaves it); then the app installs again.
     #[test]
     fn install_refuses_an_app_an_unfinished_update_names_and_remove_cancels_it() {
         let paths = crate::settings::tests::temp_paths("unfinished-update");
         let mut st = state_with(&[("jellyfin", "media")]);
         st.done = true;
         st.save(&paths);
-        let copy = paths.home.join("update-copies").join("jellyfin-1.konakbackup");
-        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-        std::fs::write(&copy, b"c").unwrap();
         let inflight = paths.home.join("update-inflight.json");
-        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "copy": copy, "old_record": null});
+        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "snapshot": "update-1", "old_record": null});
         std::fs::write(&inflight, serde_json::to_vec(&body).unwrap()).unwrap();
         let ran = std::cell::Cell::new(0);
         let render = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> {
@@ -1481,7 +1522,7 @@ mod tests {
         let failed_remove = remove_with(&paths, "jellyfin", false, &|_, _| shell::Out { ok: false, code: Some(1), text: "no".into() });
         let left_after_failure = inflight.is_file();
         let removed = remove_with(&paths, "jellyfin", false, &|_, _| ran_ok());
-        let (left, copy_kept) = (inflight.is_file(), copy.is_file());
+        let left = inflight.is_file();
         let reinstalled = install("jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(repaired.unwrap_err(), "update_unfinished");
@@ -1489,7 +1530,7 @@ mod tests {
         assert_eq!(ran_before_remove, 1, "only the other app's install ran");
         assert!(failed_remove.is_err() && left_after_failure, "a failed removal cancels nothing");
         assert_eq!(removed, Ok(()));
-        assert!(!left && copy_kept, "the update is cancelled, its copy kept");
+        assert!(!left, "the update is cancelled");
         assert!(reinstalled.is_ok(), "{reinstalled:?}");
     }
 
@@ -1755,6 +1796,98 @@ mod tests {
         (calls, guard)
     }
 
+    /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
+    /// storage.sh revert, between its delete and its rename): stopping the new containers never
+    /// needs the folder. The fake fails any script that cds into the app folder unconditionally.
+    /// Its order: the new containers down, the revert, the record written back, the render, then
+    /// `after_state_rewind`; a failed hook is a note, not an error. A stopped app (`up` false) is
+    /// rendered without starting, and its hook is not run.
+    #[test]
+    fn a_rewind_reaches_the_revert_without_the_app_folder() {
+        use crate::update::UpdateTarget as _;
+        let paths = crate::settings::tests::temp_paths("rewind-no-folder");
+        state_with(&[("jellyfin", "films")]).save(&paths);
+        for dir in [&paths.media, &paths.photos, &paths.data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // The render's check from Windows reaches this port.
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut old = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
+        old.definition.port = answering.local_addr().unwrap().port();
+        old.definition.after_state_rewind = Some("true".into());
+        // The two renders that start the app check it once each.
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..2 {
+                let (mut c, _) = answering.accept().unwrap();
+                let _ = c.read(&mut [0u8; 64]);
+                c.write_all(b"HTTP/1.0 200 OK
+
+").unwrap();
+            }
+        });
+        let hook_fails = std::rc::Rc::new(std::cell::Cell::new(false));
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let (seen, fails, record) = (calls.clone(), hook_fails.clone(), crate::records::path(&paths, "jellyfin").unwrap());
+        let fake = shell::fake::distro(move |script, args| {
+            let call = if script == crate::installer::STORAGE_SH && args[0] == "mounts-write" {
+                "mounts".into()
+            } else if script == crate::installer::STORAGE_SH {
+                format!("storage {}", args.join(" "))
+            } else if script == crate::update::DOWN_SH {
+                "down".into()
+            } else if script == INSTALL_SH {
+                format!("{} (record {})", args[8], if record.is_file() { "written" } else { "missing" })
+            } else if script == HOOK_SH {
+                "hook".into()
+            } else {
+                "other".into()
+            };
+            seen.borrow_mut().push(call.clone());
+            if script.contains("cd /var/lib/konak/apps/\"$1\"
+") {
+                return shell::Out { ok: false, code: Some(1), text: "cd: /var/lib/konak/apps/jellyfin: No such file or directory".into() };
+            }
+            if call == "hook" && fails.get() {
+                return shell::Out { ok: false, code: Some(1), text: "scan failed".into() };
+            }
+            ran_ok()
+        });
+        let target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()));
+        let take = || std::mem::take(&mut *calls.borrow_mut()).into_iter().filter(|c| c != "other").collect::<Vec<_>>();
+        let up = target.rewind("jellyfin", "update-1", &old, "films", true, true);
+        let up_calls = take();
+        hook_fails.set(true);
+        let failed = target.rewind("jellyfin", "update-1", &old, "films", true, true);
+        let failed_calls = take();
+        let stopped = target.rewind("jellyfin", "update-1", &old, "films", true, false);
+        let stopped_calls = take();
+        drop(fake);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(up, Ok(None));
+        assert_eq!(up_calls, ["down", "storage revert jellyfin update-1", "mounts", "up (record written)", "hook"], "{up_calls:?}");
+        assert_eq!(failed, Ok(Some(crate::update::REWIND_HOOK_FAILED)));
+        assert_eq!(failed_calls.last().map(String::as_str), Some("hook"));
+        assert_eq!(stopped, Ok(None));
+        assert_eq!(stopped_calls, ["down", "storage revert jellyfin update-1", "mounts", "render (record written)"], "not started, no hook: {stopped_calls:?}");
+    }
+
+    /// The snapshot wrappers call storage.sh with the id and name, and map exit 5 to the not-ready code.
+    #[test]
+    fn snapshot_wrappers_call_storage_and_map_exit_codes() {
+        let home = std::env::temp_dir().join("konak-snap-wrappers");
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
+        let (calls, _g) = fake_distro(false);
+        snapshot(&paths, "a", &snapshot_name("update", 100)).unwrap();
+        revert(&paths, "a", "update-100").unwrap();
+        snapshot_delete(&paths, "a", "update-100").unwrap();
+        assert_eq!(*calls.borrow(), ["storage snapshot a update-100", "storage revert a update-100", "storage snapshot-delete a update-100"]);
+        let down = |code, text: &str| shell::Out { ok: false, code: Some(code), text: text.into() };
+        assert_eq!(snapshot_result("x", &down(5, "not mounted")), Err("storage_not_ready".into()));
+        assert!(snapshot_result("x", &down(6, "exists")).unwrap_err().contains("exists"));
+    }
+
     /// Every path that starts an app's containers starts its mount units first (an app konak-boot
     /// skipped for a missing folder has exited containers that `restart`, `start` or `up` would
     /// start on empty mount points); a missing folder stops it before any container starts.
@@ -1765,8 +1898,7 @@ mod tests {
         use crate::update::UpdateTarget as _;
         let paths = crate::settings::tests::temp_paths("start-mounts-first");
         state_with(&[("jellyfin", "films")]).save(&paths);
-        let guard = crate::backup::tests::test_guard();
-        let update_target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()), &guard);
+        let update_target = crate::update::DistroUpdateTarget(&paths, crate::services::Supervisor::new(paths.clone()));
         type Start<'a> = (&'static str, &'a dyn Fn() -> Result<(), String>, &'static str);
         let starts: [Start; 4] = [
             ("restart", &|| restart(&paths, "jellyfin"), "compose restart"),
@@ -1784,7 +1916,6 @@ mod tests {
                 results.push((what, missing, compose, r, calls));
             }
         }
-        drop(guard);
         let _ = std::fs::remove_dir_all(&paths.home);
         for (what, missing, compose, r, calls) in results {
             if missing {

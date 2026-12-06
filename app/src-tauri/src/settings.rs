@@ -393,8 +393,6 @@ pub mod dpapi {
     const ENTROPY: &[u8] = b"konak-backup-password-v1";
     /// The install key's own entropy, so a key blob never unprotects as the backup password or back.
     pub const KEY_ENTROPY: &[u8] = b"konak-install-key-v1";
-    /// The update key's own (`update.rs`), apart from the install key and the backup password.
-    pub const UPDATE_KEY_ENTROPY: &[u8] = b"konak-update-key-v1";
 
     fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
         CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }

@@ -6,8 +6,9 @@
 //! content folders of the chosen apps, and the chosen libraries, each library once.
 //!
 //! Consistency, "the safe way" of the plan: apps are archived one at a time, each stopped
-//! (`docker-compose stop`) while its folder and named volumes stream out of the distro, then started
-//! again if it was running. Every database is thus copied at rest. User files are plain Windows
+//! (`docker-compose stop`) only while a read-only snapshot of its state is taken, then started
+//! again if it was running; its folder streams out of the distro from the snapshot, which is then
+//! deleted. Every database is thus copied at rest. User files are plain Windows
 //! files, copied after the apps' parts while the apps run, so an app's database never refers to a
 //! file the archive misses. An app that cannot be stopped or is busy for too long is left out with
 //! a note, and the run goes on (status `partial`).
@@ -232,11 +233,16 @@ pub trait Apps {
     fn start(&self, id: &str) -> Result<(), String>;
     /// Folder and named-volume sizes of the given apps.
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String>;
-    /// What `read_folder` leaves out of the app's folder: entries that are neither a file nor a
-    /// folder (links, fifos, sockets, device nodes), as paths inside the folder.
-    fn not_files(&self, id: &str) -> Result<Vec<String>, String>;
-    /// Hands the tar stream of the app's folder to `read`: its files and folders only.
-    fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String>;
+    /// Takes a read-only snapshot of the app's state for a backup; returns its name (`backup-<unix>`).
+    fn snapshot(&self, id: &str) -> Result<String, String>;
+    /// Deletes the app's backup snapshot `name`.
+    fn drop_snapshot(&self, id: &str, name: &str) -> Result<(), String>;
+    /// What `read_folder` leaves out of the app's snapshot `snapshot`: entries that are neither a
+    /// file nor a folder (links, fifos, sockets, device nodes), as paths inside the folder.
+    fn not_files(&self, id: &str, snapshot: &str) -> Result<Vec<String>, String>;
+    /// Hands the tar stream of the app's snapshot `snapshot` to `read`, its members named `<id>/...`
+    /// as the app's folder: its files and folders only.
+    fn read_folder(&self, id: &str, snapshot: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String>;
     /// Hands `podman volume export <podman_name>` to `read`.
     fn read_volume(&self, podman_name: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String>;
     /// Masks the installed apps' secrets (and the generic patterns) in texts for the log and the
@@ -269,11 +275,19 @@ impl Apps for DistroApps<'_> {
         let out = shell::distro_script(&self.0.distro, SIZES_SH, ids);
         parse_sizes(&out.text, ids)
     }
-    fn not_files(&self, id: &str) -> Result<Vec<String>, String> {
-        not_files_in(&self.0.distro, NOT_FILES_SH, id)
+    fn snapshot(&self, id: &str) -> Result<String, String> {
+        let name = crate::apps::snapshot_name("backup", now());
+        crate::apps::snapshot(self.0, id, &name)?;
+        Ok(name)
     }
-    fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
-        shell::distro_read(&self.0.distro, FOLDER_SH, &[id], |out| read(out))
+    fn drop_snapshot(&self, id: &str, name: &str) -> Result<(), String> {
+        crate::apps::snapshot_delete(self.0, id, name)
+    }
+    fn not_files(&self, id: &str, snapshot: &str) -> Result<Vec<String>, String> {
+        not_files_in(&self.0.distro, NOT_FILES_SH, id, snapshot)
+    }
+    fn read_folder(&self, id: &str, snapshot: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
+        shell::distro_read(&self.0.distro, FOLDER_SH, &[id, snapshot], |out| read(out))
     }
     fn read_volume(&self, podman_name: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
         shell::distro_read(&self.0.distro, VOLUME_SH, &[podman_name], |out| read(out))
@@ -297,7 +311,7 @@ pub fn with_stopped<T>(apps: &dyn Apps, id: &str, f: impl FnOnce() -> Result<T, 
     if was_running {
         if let Err(e) = apps.start(id) {
             return Err(match result {
-                Ok(_) => format!("{id} was backed up, but did not start again: {e}"),
+                Ok(_) => format!("{id} did not start again: {e}"),
                 Err(r) => format!("{r}; {id} did not start again: {e}"),
             });
         }
@@ -832,12 +846,6 @@ fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
     }
 }
 
-/// Whether this PC's install key can be read (or made, on first need), so a file written now
-/// carries an `own_proof` and a restore of it trusts its records.
-pub fn install_key_available(paths: &Paths) -> bool {
-    install_key(paths, true).is_some()
-}
-
 type HmacSha256 = Hmac<Sha256>;
 
 /// Hex SHA-256 of the canonical JSON of the manifest's ordered `[app id, record]` pairs (a missing
@@ -1116,40 +1124,44 @@ impl Ctx<'_> {
 /// `-xdev` never crosses into another mount). What it may hold is entry-rule.sh's rule, the same
 /// one a restore's extract applies: files, folders and links that stay inside the folder (kept as
 /// links). Anything else (an escaping link, a fifo, socket or device node) would make the whole
-/// backup of the app unrestorable, so it is left out here and named by `NOT_FILES_SH`. KONAK_ROOT
-/// only exists for tests.
+/// backup of the app unrestorable, so it is left out here and named by `NOT_FILES_SH`. It is read
+/// from the backup snapshot `$2` (`apps/<id>@<snapshot>`), its members named `<id>/...` as the
+/// app's folder (the restore's extract takes only those); a link's target is left as it is.
+/// KONAK_ROOT only exists for tests.
 pub(crate) const FOLDER_SH: &str = concat!(
     include_str!("../scripts/entry-rule.sh"),
     r#"set -euo pipefail
-id="$1"
+id="$1" snap="$2"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+[[ "$snap" =~ ^backup-[0-9]+$ ]] || { echo "bad snapshot name: $snap" >&2; exit 2; }
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
-[ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
-app_entries "$id" | tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --null --no-recursion -T - -cpf -
+[ -d "$id@$snap" ] || { echo "no snapshot $snap of $id" >&2; exit 3; }
+app_entries "$id@$snap" | tar --numeric-owner --xattrs --xattrs-include='*' --acls --sparse --transform "s,^$id@$snap,$id,S" --null --no-recursion -T - -cpf -
 "#
 );
 
-/// The entries of the app's folder that `FOLDER_SH` leaves out, each path inside the folder ended by
-/// a NUL (a name may hold a newline: `split_not_files`).
+/// The entries of the app's snapshot `$2` that `FOLDER_SH` leaves out, each path inside the folder
+/// ended by a NUL (a name may hold a newline: `split_not_files`).
 pub(crate) const NOT_FILES_SH: &str = concat!(
     include_str!("../scripts/entry-rule.sh"),
     r#"set -euo pipefail
-id="$1"
+id="$1" snap="$2"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+[[ "$snap" =~ ^backup-[0-9]+$ ]] || { echo "bad snapshot name: $snap" >&2; exit 2; }
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
-[ -d "$id" ] || { echo "no folder for $id" >&2; exit 3; }
-not_app_entries "$id"
+[ -d "$id@$snap" ] || { echo "no snapshot $snap of $id" >&2; exit 3; }
+not_app_entries "$id@$snap"
 "#
 );
 
 /// The end of the note for an entry of an app's state that entry-rule.sh leaves out.
 pub(crate) const NOT_FILE_NOTE: &str = " (a link that leaves the folder, or not a file or folder: left out)";
 
-/// Runs `script` (`NOT_FILES_SH`, or a test's variant of it) for app `id` and reads its raw
-/// stdout: `distro_script` would drop the NUL separators (`shell::decode`) and mix stderr (a wsl.exe
-/// notice) in with the entries.
-pub(crate) fn not_files_in(distro: &str, script: &str, id: &str) -> Result<Vec<String>, String> {
-    let bytes = shell::distro_read(distro, script, &[id], |out| {
+/// Runs `script` (`NOT_FILES_SH`, or a test's variant of it) for app `id`'s snapshot `snapshot` and
+/// reads its raw stdout: `distro_script` would drop the NUL separators (`shell::decode`) and mix
+/// stderr (a wsl.exe notice) in with the entries.
+pub(crate) fn not_files_in(distro: &str, script: &str, id: &str, snapshot: &str) -> Result<Vec<String>, String> {
+    let bytes = shell::distro_read(distro, script, &[id, snapshot], |out| {
         let mut v = vec![];
         out.read_to_end(&mut v).map_err(|e| e.to_string())?;
         Ok(v)
@@ -1534,13 +1546,28 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             continue;
         }
         let before = w.bytes();
-        let archived = Cell::new(false);
-        let result = with_stopped(apps, id, || {
-            let r = archive_app(apps, ctx, &mut w, z, created);
-            archived.set(r.is_ok());
-            r
-        });
+        // Stopped only while its snapshot is taken; its state is then read from the snapshot while
+        // it runs again, and the snapshot goes whatever the read did (a Konak that ends first leaves
+        // it to `storage.sh ensure`, which removes it at the next start).
+        let mut snapshot = None;
+        let stopped = with_stopped(apps, id, || apps.snapshot(id).map(|name| snapshot = Some(name)));
         let _ = std::fs::remove_file(inflight_file(paths));
+        let mut archived = false;
+        let result = match snapshot {
+            None => stopped,
+            Some(name) => {
+                let read = archive_app(apps, ctx, &mut w, z, &name, created);
+                if let Err(e) = apps.drop_snapshot(id, &name) {
+                    crate::log(paths, &format!("backup: snapshot {name} of {id} not deleted, removed at the next start: {}", redact(&e)));
+                }
+                archived = read.is_ok();
+                match (read, stopped) {
+                    (Ok(()), s) => s,
+                    (Err(r), Ok(())) => Err(r),
+                    (Err(r), Err(s)) => Err(format!("{r}; {s}")),
+                }
+            }
+        };
         // A cancel is not the app's failure; one whose restart failed too (text after the code) is.
         let user_cancel = matches!(&result, Err(e) if e.ends_with(CANCELLED));
         ctx.host.release(id, if user_cancel { &Ok(()) } else { &result });
@@ -1548,12 +1575,13 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             Ok(()) => {}
             Err(e) if cancelled() => return Err(app_fail(e)),
             // Its data is all in the file; the app is reported failed through `release`.
-            Err(e) if archived.get() => {
+            Err(e) if archived => {
                 let e = redact(&e);
-                crate::log(paths, &format!("backup: {id} was backed up but did not start again: {e}"));
-                not_started.push(format!("apps/{id} (backed up, but did not start again: {e})"));
+                // `e` says it: "<id> did not start again: ..." (`with_stopped`).
+                crate::log(paths, &format!("backup: {id} was backed up, but {e}"));
+                not_started.push(format!("apps/{id} (backed up, but {e})"));
             }
-            // Nothing of it was written (it could not be stopped, the distro could not list it):
+            // Nothing of it was written (it could not be stopped or snapshotted, the distro could not list it):
             // the file stays whole without it.
             Err(e) if w.bytes() == before && !is_write_error(&e) => left_out(&mut w, &e),
             Err(e) => return Err(app_fail(e)),
@@ -1708,17 +1736,18 @@ fn changed_since(path: &Path, meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Streams one app's folder and named volumes out of the distro into the archive.
-fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppSize, mtime: u64) -> Result<(), String> {
+/// Streams one app's folder (from its snapshot `snapshot`) and named volumes out of the distro into
+/// the archive.
+fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppSize, snapshot: &str, mtime: u64) -> Result<(), String> {
     let id = z.id.as_str();
-    let not_files = apps.not_files(id)?;
+    let not_files = apps.not_files(id, snapshot)?;
     for entry in not_files.iter().take(NOT_FILES_NAMED) {
         w.skip(format!("apps/{id}/{entry}{NOT_FILE_NOTE}"));
     }
     if not_files.len() > NOT_FILES_NAMED {
         w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));
     }
-    apps.read_folder(id, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
+    apps.read_folder(id, snapshot, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
         .map_err(|e| format!("archiving the folder of {id} failed: {e}"))?;
     for v in &z.volumes {
         apps.read_volume(&v.podman_name, &mut |out| w.add_stream(&format!("apps/{id}/volumes/{}", v.name), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
@@ -1772,6 +1801,10 @@ pub(crate) mod tests {
         on_read: Option<ReadHook>,
         /// What `not_files` names for every app.
         not_files: Vec<String>,
+        /// Every app's folder read fails.
+        fail_read: bool,
+        /// `snapshot` fails (as storage.sh's exit 5 maps it).
+        fail_snapshot: bool,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -1780,7 +1813,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![] }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -1807,11 +1840,23 @@ pub(crate) mod tests {
         fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
             Ok(self.sizes.iter().filter(|s| ids.contains(&s.id.as_str())).cloned().collect())
         }
-        fn not_files(&self, _: &str) -> Result<Vec<String>, String> {
+        fn snapshot(&self, id: &str) -> Result<String, String> {
+            self.calls.borrow_mut().push(format!("snapshot {id}"));
+            if self.fail_snapshot { Err("storage_not_ready".into()) } else { Ok("backup-1".into()) }
+        }
+        fn drop_snapshot(&self, id: &str, name: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!("drop {id}@{name}"));
+            Ok(())
+        }
+        fn not_files(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
             Ok(self.not_files.clone())
         }
-        fn read_folder(&self, id: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
-            self.read(format!("folder {id}"), read)
+        fn read_folder(&self, id: &str, snapshot: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
+            if self.fail_read {
+                self.calls.borrow_mut().push(format!("read folder {id}@{snapshot}"));
+                return Err("tar failed".into());
+            }
+            self.read(format!("folder {id}@{snapshot}"), read)
         }
         fn read_volume(&self, podman_name: &str, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             self.read(format!("volume {podman_name}"), read)
@@ -2294,12 +2339,14 @@ pub(crate) mod tests {
         assert_eq!(order, ["manifest.json", "konak/state.json", "konak/settings.json", "apps/nextcloud/folder/000000", "apps/nextcloud/volumes/db/000000", "apps/jellyfin/folder/000000", "photos/p.jpg"], "apps first, Photos after them");
         assert_eq!(
             *apps.calls.borrow(),
-            ["running nextcloud", "stop nextcloud", "read folder nextcloud", "read volume nextcloud_db", "start nextcloud", "running jellyfin", "stop jellyfin", "read folder jellyfin", "start jellyfin"],
-            "each app stopped while it is read"
+            [
+                "running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "read volume nextcloud_db", "drop nextcloud@backup-1",
+                "running jellyfin", "stop jellyfin", "snapshot jellyfin", "start jellyfin", "read folder jellyfin@backup-1", "drop jellyfin@backup-1"
+            ],
+            "each app stopped for its snapshot only, then read from the snapshot"
         );
         for (what, marker) in seen.borrow().iter() {
-            let app = what.split(' ').nth(1).unwrap().split('_').next().unwrap();
-            assert_eq!(marker.as_deref(), Some(app), "the inflight marker names the app while it is read ({what})");
+            assert_eq!(*marker, None, "the app runs again while it is read: no inflight marker ({what})");
         }
         assert_eq!(left_inflight, None);
         assert!(settings_entry.contains("\"password_set\": false"), "{settings_entry}");
@@ -2308,13 +2355,80 @@ pub(crate) mod tests {
         assert_eq!((history[0].status.as_str(), history[0].skipped), ("ok", 0));
     }
 
+    /// What `one_app_run` saw: the apps (their calls), the file's entries, the history, the releases.
+    type OneRun = (FakeApps, Vec<String>, Vec<HistoryEntry>, Vec<(String, Result<(), String>)>);
+
+    /// One app's backup run through `run`.
+    fn one_app_run(tag: &str, apps: FakeApps) -> OneRun {
+        let (paths, out) = konak_with_apps(tag, &["nextcloud"]);
+        let apps = FakeApps { sizes: vec![size("nextcloud", &[])], ..apps };
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let sums = fmt::open(&file, &SecretString::from(PW.to_string())).unwrap().for_each_entry(|_, _, _| Ok(())).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        let entries = sums.entries.into_iter().map(|e| e.path).collect();
+        let released = host.released.borrow().clone();
+        (apps, entries, history, released)
+    }
+
+    #[test]
+    fn the_app_is_stopped_only_for_its_snapshot() {
+        let (apps, entries, history, _) = one_app_run("snap-stop", FakeApps::new(true));
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "drop nextcloud@backup-1"], "the read comes after the start");
+        assert!(entries.contains(&"apps/nextcloud/folder/000000".to_string()));
+        assert_eq!((history[0].status.as_str(), history[0].skipped), ("ok", 0));
+    }
+
+    #[test]
+    fn a_user_stopped_app_is_snapshotted_without_a_start() {
+        let (apps, entries, history, _) = one_app_run("snap-user-stopped", FakeApps::new(false));
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "snapshot nextcloud", "read folder nextcloud@backup-1", "drop nextcloud@backup-1"]);
+        assert!(entries.contains(&"apps/nextcloud/folder/000000".to_string()));
+        assert_eq!(history[0].status, "ok");
+    }
+
+    #[test]
+    fn a_failed_restart_after_the_snapshot_is_reported_as_today() {
+        let (apps, entries, history, released) = one_app_run("snap-no-start", FakeApps { fail_start: true, ..FakeApps::new(true) });
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "drop nextcloud@backup-1"]);
+        assert!(entries.contains(&"apps/nextcloud/folder/000000".to_string()), "the file holds the app: {entries:?}");
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].apps, ["nextcloud"]);
+        assert_eq!(history[0].notes, ["apps/nextcloud (backed up, but nextcloud did not start again: start failed)"]);
+        assert!(matches!(&released[..], [(id, Err(e))] if id == "nextcloud" && e.contains("did not start again")), "{released:?}");
+    }
+
+    /// A snapshot that cannot be taken (the store not ready, a name that exists) starts the app
+    /// again, reads and drops nothing, and leaves the app out of the file with a note.
+    #[test]
+    fn a_failed_snapshot_restarts_the_app_and_leaves_it_out() {
+        let (apps, entries, history, released) = one_app_run("snap-fails", FakeApps { fail_snapshot: true, ..FakeApps::new(true) });
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud"], "no read, no drop");
+        assert!(entries.iter().all(|e| !e.starts_with("apps/nextcloud/")), "{entries:?}");
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, ["apps/nextcloud (left out: storage_not_ready)"]);
+        assert!(matches!(&released[..], [(id, Err(e))] if id == "nextcloud" && e == "storage_not_ready"), "{released:?}");
+    }
+
+    #[test]
+    fn the_snapshot_goes_even_when_the_read_fails() {
+        let (apps, entries, history, _) = one_app_run("snap-read-fails", FakeApps { fail_read: true, ..FakeApps::new(true) });
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "drop nextcloud@backup-1"]);
+        assert!(entries.iter().all(|e| !e.starts_with("apps/nextcloud/")), "{entries:?}");
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, ["apps/nextcloud (left out: archiving the folder of nextcloud failed: tar failed)"]);
+    }
+
     /// The distro's list of entries that are not files or folders is read raw: its NUL separators
     /// survive (`distro_script` drops every NUL) and nothing on stderr becomes an entry.
     #[test]
     fn not_files_are_read_with_their_separators() {
         let paths = crate::settings::tests::temp_paths("not-files-raw");
         let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "vw-data/fifo\0vw-data/link\0".into() });
-        let listed = DistroApps(&paths).not_files("vaultwarden");
+        let listed = DistroApps(&paths).not_files("vaultwarden", "backup-1");
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(listed, Ok(vec!["vw-data/fifo".to_string(), "vw-data/link".to_string()]));
@@ -2344,32 +2458,47 @@ pub(crate) mod tests {
         // One rule (entry-rule.sh) for what the stream holds, what is named, and what a restore's
         // extract accepts.
         let rule = include_str!("../scripts/entry-rule.sh");
-        assert!(FOLDER_SH.starts_with(rule) && FOLDER_SH.contains("app_entries \"$id\" | tar") && FOLDER_SH.contains("--no-recursion -T -"));
-        assert!(NOT_FILES_SH.starts_with(rule) && NOT_FILES_SH.contains("not_app_entries \"$id\""));
+        assert!(FOLDER_SH.starts_with(rule) && FOLDER_SH.contains("app_entries \"$id@$snap\" | tar") && FOLDER_SH.contains("--no-recursion -T -"));
+        assert!(NOT_FILES_SH.starts_with(rule) && NOT_FILES_SH.contains("not_app_entries \"$id@$snap\""));
         assert!(include_str!("../scripts/app-restore.sh").contains(r#"bad=$(not_app_entries "$staging/$id" | tr '\0' '\n')"#));
     }
 
-    /// An app's state is its subvolume, read whole (`FOLDER_SH`); its cache folder
-    /// (`/var/lib/konak/cache/<id>`) and other apps' folders are never in the stream.
+    /// An app's state is read whole from its snapshot (`FOLDER_SH`), its members named `<id>/...`;
+    /// the live subvolume, its cache folder (`/var/lib/konak/cache/<id>`) and other apps' folders are
+    /// never in the stream. Only a backup snapshot's name is taken.
     #[test]
     fn cache_never_in_backup() {
         use crate::restore::script_tests::{git_bash, run, slash, temp};
         let Some(bash) = git_bash() else { return };
         let base = temp("folder-tar");
         let root = base.join("root");
-        for (rel, body) in [("apps/nextcloud/state/db.sqlite", "db"), ("apps/nextcloud/.env", "X=1"), ("cache/nextcloud/thumbs/a-thumbnail.jpg", "thumb"), ("apps/forgejo/state/repo", "r")] {
+        for (rel, body) in [
+            ("apps/nextcloud@backup-1/state/db.sqlite", "db"),
+            ("apps/nextcloud@backup-1/.env", "X=1"),
+            ("apps/nextcloud/live-only", "written after the snapshot"),
+            ("cache/nextcloud/thumbs/a-thumbnail.jpg", "thumb"),
+            ("apps/forgejo/state/repo", "r"),
+        ] {
             let f = root.join(rel);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, body).unwrap();
         }
-        let (code, out) = run(&bash, &base, FOLDER_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
-        let (listed, names) = run(&bash, &base, NOT_FILES_SH, &["nextcloud"], &[("KONAK_ROOT", slash(&root))], b"");
+        let env = [("KONAK_ROOT", slash(&root))];
+        let (code, out) = run(&bash, &base, FOLDER_SH, &["nextcloud", "backup-1"], &env, b"");
+        let (listed, names) = run(&bash, &base, NOT_FILES_SH, &["nextcloud", "backup-1"], &env, b"");
+        let bad: Vec<i32> = [["nextcloud", "update-1"], ["nextcloud", "backup-1/.."], ["nextcloud", "backup-2"]].iter().map(|args| run(&bash, &base, FOLDER_SH, args, &env, b"").0).collect();
         assert_eq!(split_not_files(b"data/current\0odd\nname\0"), ["data/current", "odd\nname"]);
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!((code, listed), (0, 0), "{out}{names}");
         assert_eq!(names, "", "files and folders only");
         assert!(out.contains("nextcloud/state/db.sqlite") && out.contains("nextcloud/.env"), "the state is in: {out}");
+        // (GNU tar's pax header records keep the snapshot's folder in their own names; a reader
+        // never makes them members.)
+        let members: Vec<String> = tar::Archive::new(out.as_bytes()).entries().unwrap().map(|e| String::from_utf8_lossy(&e.unwrap().path_bytes()).into_owned()).collect();
+        assert_eq!(members.iter().filter(|m| !m.starts_with("nextcloud/")).count(), 0, "named by the app: {members:?}");
+        assert!(!out.contains("live-only"), "read from the snapshot: {out}");
         assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
+        assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
     }
 
     /// Content (per app) and libraries are in a backup only when ticked; they come after every app's
@@ -2649,7 +2778,7 @@ pub(crate) mod tests {
         assert_eq!((history[0].status.as_str(), history[0].error.as_deref()), ("cancelled", Some(CANCELLED)));
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!((last.state, last.error.as_deref()), ("cancelled", Some(CANCELLED)));
-        assert_eq!(apps.calls.borrow().last().map(String::as_str), Some("start nextcloud"), "started again");
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "drop nextcloud@backup-1"], "started again, the snapshot dropped");
     }
 
     #[test]

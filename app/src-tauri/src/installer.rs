@@ -37,8 +37,9 @@ pub struct InstalledApp {
     /// it again until `apps::start`. Older state files have no such field and load as running.
     #[serde(default)]
     pub stopped: bool,
-    /// The newest update of this app that can still be undone (`update::undo`).
-    #[serde(default)]
+    /// The newest update of this app that can still be undone (`update::undo`). One stored without
+    /// its snapshot or the record from before it (phase B's copies) loads as none.
+    #[serde(default, deserialize_with = "last_update_or_none")]
     pub last_update: Option<LastUpdate>,
     /// The catalog revision the user undid an update to: not offered again (only that revision, a
     /// newer one is).
@@ -46,13 +47,23 @@ pub struct InstalledApp {
     pub skipped_revision: Option<u32>,
 }
 
-/// An update kept for Undo: its pre-update copy (a file name in `update-copies`) and when it ended.
+/// An update kept for Undo: when it ended, its pre-update snapshot and the install record from
+/// before it (what Undo renders the app from again).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LastUpdate {
     pub from: Option<u32>,
     pub to: u32,
     pub unix: u64,
-    pub copy: String,
+    /// The snapshot's name, `update-<unix>`.
+    pub snapshot: String,
+    pub old_record: serde_json::Value,
+}
+
+/// A `last_update` that is not a whole `LastUpdate` naming an update snapshot (a phase-B entry with
+/// a `copy`, one without `old_record`) is dropped, so no other name ever reaches a snapshot delete.
+fn last_update_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LastUpdate>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value::<LastUpdate>(v).ok()).filter(|l| !l.old_record.is_null() && crate::update::update_snapshot_unix(&l.snapshot).is_some()))
 }
 
 fn claimed_by_default() -> bool {
@@ -88,6 +99,9 @@ pub struct State {
     /// The web ports the claimed apps' settings were last rendered for (`apps::rerender_for_ports`).
     /// State files from before the port fallback were rendered for 80/443.
     pub rendered_ports: WebPorts,
+    /// When the apps' snapshots were last listed for update snapshots that aged out
+    /// (`update::prune_snapshots`); listed again a day later.
+    pub snapshots_listed_unix: u64,
     pub done: bool,
 }
 
@@ -614,8 +628,9 @@ pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
 fn ensure_run(paths: &Paths, retry: bool) -> Result<(), String> {
     let args: &[&str] = if retry { &["ensure", "--retry"] } else { &["ensure"] };
     let out = shell::distro_script(&paths.distro, STORAGE_SH, args);
-    if let Some(line) = out.text.lines().find(|l| l.starts_with("stray files hidden under the state store:")) {
-        crate::log(paths, line);
+    let logged = ["stray files hidden under the state store:", "removed stale ", "could not remove stale "];
+    for line in out.text.lines().filter(|l| logged.iter().any(|p| l.starts_with(p))) {
+        crate::log(paths, &format!("storage: {line}"));
     }
     storage_result(&out)
 }
@@ -811,6 +826,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// What `ensure` removed at start, or could not, goes into Konak's log; the store is ready
+    /// either way.
+    #[test]
+    fn ensure_logs_its_housekeeping() {
+        let paths = crate::settings::tests::temp_paths("ensure-housekeeping");
+        let text = "removed stale backup snapshot: a@backup-2
+could not remove stale restore staging: .staging-b
+some other line";
+        let _fake = shell::fake::distro(move |_, _| shell::Out { ok: true, code: Some(0), text: text.into() });
+        let r = ensure_run(&paths, false);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r, Ok(()));
+        assert!(log.contains("removed stale backup snapshot: a@backup-2") && log.contains("could not remove stale restore staging: .staging-b"), "{log}");
+        assert!(!log.contains("some other line"), "{log}");
+    }
 
     /// The startup thread's guard clears the pending flag also when the thread dies before its
     /// ensure (a panic), so the gate never stays closed without a Retry.

@@ -42,10 +42,12 @@ exit 0
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
     (
         "btrfs",
-        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume delete') rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
+        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
     ),
     // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
+    // Logs, then moves for real; a moved subvolume is renamed in the fake's list too.
+    ("mv", "echo \"mv $*\" >> \"$FAKE_LOG\"\n/usr/bin/mv \"$@\" || exit $?\nsrc=\"${@: -2:1}\"; dst=\"${@: -1}\"\nif grep -qxF \"$src\" \"$FAKE_STATE/subvols\" 2>/dev/null; then { grep -vxF \"$src\" \"$FAKE_STATE/subvols\"; echo \"$dst\"; } > \"$FAKE_STATE/s.tmp\"; /usr/bin/mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\"; fi\n"),
     // Runs the command after `--`, as nsenter does once it entered the namespace.
     ("nsenter", "echo \"nsenter $*\" >> \"$FAKE_LOG\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"),
 ];
@@ -280,9 +282,12 @@ fn app_create_and_delete() {
     let created = root.join("apps").join("forgejo").is_dir() && root.join("cache").join("forgejo").is_dir();
     // A snapshot of forgejo, as a later update would take it.
     std::fs::create_dir_all(root.join("apps").join("forgejo@pre")).unwrap();
+    std::fs::create_dir_all(root.join("apps").join("forgejo@update-5")).unwrap();
+    std::fs::create_dir_all(root.join("apps").join("forgejo@backup-6")).unwrap();
+    std::fs::create_dir_all(root.join("apps").join("forgejo.revert-new")).unwrap();
     let subvols = base.join("fake").join("subvols");
     let mut list = std::fs::read_to_string(&subvols).unwrap();
-    list.push_str(&format!("{apps}/forgejo@pre\n"));
+    list.push_str(&format!("{apps}/forgejo@pre\n{apps}/forgejo@update-5\n{apps}/forgejo@backup-6\n{apps}/forgejo.revert-new\n"));
     // The copies a restore set aside and never committed: the old subvolume and its volumes folder.
     std::fs::create_dir_all(root.join("apps").join("forgejo.before-restore")).unwrap();
     list.push_str(&format!("{apps}/forgejo.before-restore\n"));
@@ -309,6 +314,7 @@ fn app_create_and_delete() {
     assert_eq!(d, 0, "{dt}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@pre\n")), "{log}");
     assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo.before-restore\n")), "{log}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/forgejo@update-5\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo@backup-6\n")) && log.contains(&format!("btrfs subvolume delete {apps}/forgejo.revert-new\n")), "{log}");
     assert_eq!(left, ["immich"], "the other app is untouched");
     assert!(cache_gone);
     assert_eq!((bad, bad_del), (2, 2), "{bad_text}");
@@ -1141,4 +1147,223 @@ fn a_missing_drive_root_is_named_with_its_backslash() {
     assert_eq!(start, 5, "{start_text}");
     assert!(start_text.lines().any(|l| l == r"storage_folder_missing: E:\"), "{start_text}");
     assert_eq!(reason, "storage_folder_missing: E:\\\n");
+}
+
+/// Runs `storage.sh <args>` and returns its exit code and text.
+fn store(bash: &Path, base: &Path, env: &[(&'static str, String)], args: &[&str]) -> (i32, String) {
+    run(bash, base, STORAGE_SH, args, env, &[])
+}
+
+/// A mounted store holding app `a`'s subvolume, with the fake btrfs log cleared.
+fn store_with_app(bash: &Path, tag: &str) -> (PathBuf, Vec<(&'static str, String)>, String) {
+    let (base, env) = setup(bash, tag);
+    assert_eq!(store(bash, &base, &env, &["ensure"]).0, 0);
+    assert_eq!(store(bash, &base, &env, &["app-create", "a"]).0, 0);
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let apps = slash(&base.join("root").join("apps"));
+    (base, env, apps)
+}
+
+#[test]
+fn snapshot_is_read_only_and_named() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "snap-ro");
+    let (code, text) = store(&bash, &base, &env, &["snapshot", "a", "update-100"]);
+    let (again, _) = store(&bash, &base, &env, &["snapshot", "a", "update-100"]);
+    let (missing, _) = store(&bash, &base, &env, &["snapshot", "b", "update-100"]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(log.contains(&format!("btrfs subvolume snapshot -r {apps}/a {apps}/a@update-100\n")), "{log}");
+    assert_eq!((again, missing), (6, 6), "an existing snapshot or a missing app is exit 6");
+    assert_eq!(count(&log, "btrfs subvolume snapshot"), 1, "{log}");
+}
+
+#[test]
+fn snapshot_refuses_bad_names() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-bad");
+    let mut codes = vec![];
+    for sub in ["snapshot", "revert", "snapshot-delete"] {
+        for name in ["../x", "update-", "foo-1", "update-1/x", "update-1x", ""] {
+            codes.push(store(&bash, &base, &env, &[sub, "a", name]).0);
+        }
+    }
+    let bad_id = store(&bash, &base, &env, &["snapshot", "../a", "update-1"]).0;
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(codes.iter().all(|c| *c == 2), "{codes:?}");
+    assert_eq!(bad_id, 2);
+    assert!(!log.contains("btrfs"), "no btrfs call for a bad name: {log}");
+}
+
+#[test]
+fn revert_swaps_and_keeps_the_snapshot() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "snap-revert");
+    let dir = base.join("root").join("apps").join("a");
+    std::fs::write(dir.join("f"), "old").unwrap();
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-100"]).0, 0);
+    std::fs::write(dir.join("f"), "new").unwrap();
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (code, text) = store(&bash, &base, &env, &["revert", "a", "update-100"]);
+    let content = std::fs::read_to_string(dir.join("f")).unwrap_or_default();
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(content, "old");
+    let snap = log.find(&format!("btrfs subvolume snapshot {apps}/a@update-100 {apps}/a.revert-new\n")).expect(&log);
+    let del = log.find(&format!("btrfs subvolume delete {apps}/a\n")).expect(&log);
+    let moved = log.find(&format!("mv -T -- {apps}/a.revert-new {apps}/a\n")).expect(&log);
+    assert!(snap < del && del < moved, "the copy is made first, then the live one goes, then the swap: {log}");
+    assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@")), 0, "{log}");
+}
+
+#[test]
+fn revert_without_the_snapshot_touches_nothing() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-revert-missing");
+    let (code, text) = store(&bash, &base, &env, &["revert", "a", "update-100"]);
+    let log = log(&base);
+    let kept = base.join("root").join("apps").join("a").is_dir();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 6, "{text}");
+    assert!(kept);
+    assert_eq!(count(&log, "btrfs subvolume delete"), 0, "{log}");
+    assert_eq!(count(&log, "btrfs subvolume snapshot"), 0, "{log}");
+}
+
+#[test]
+fn two_kinds_of_snapshots_coexist() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-kinds");
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    let (_, both) = store(&bash, &base, &env, &["snapshots", "a"]);
+    let (d, dt) = store(&bash, &base, &env, &["snapshot-delete", "a", "backup-2"]);
+    let (d2, _) = store(&bash, &base, &env, &["snapshot-delete", "a", "backup-2"]);
+    let (_, rest) = store(&bash, &base, &env, &["snapshots", "a"]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(both, "backup-2\nupdate-1\n");
+    assert_eq!((d, d2), (0, 0), "{dt}");
+    assert_eq!(rest, "update-1\n");
+}
+
+#[test]
+fn snapshot_commands_need_the_mounted_store() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-unmounted");
+    unmount(&base);
+    let codes: Vec<i32> = [["snapshot", "a", "update-1"], ["revert", "a", "update-1"], ["snapshot-delete", "a", "update-1"]].iter().map(|a| store(&bash, &base, &env, a).0).collect();
+    let list = store(&bash, &base, &env, &["snapshots", "a"]).0;
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(codes, [5, 5, 5]);
+    assert_eq!(list, 5);
+}
+
+#[test]
+fn ensure_removes_stale_backup_snapshots_only() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "snap-stale");
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    // A copy an earlier failed revert left beside the live subvolume.
+    std::fs::create_dir(base.join("root").join("apps").join("a.revert-new")).unwrap();
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let stale_gone = !base.join("root").join("apps").join("a.revert-new").exists();
+    let (_, rest) = store(&bash, &base, &env, &["snapshots", "a"]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(stale_gone, "{text}");
+    assert!(text.contains("removed stale backup snapshot: a@backup-2"), "{text}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/a@backup-2\n")), "{log}");
+    assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@update-1")), 0, "{log}");
+    assert_eq!(rest, "update-1\n");
+}
+
+/// A leftover that cannot be deleted (a busy subvolume, an I/O error) never fails `ensure`: each
+/// is named in a line for Konak's log and tried again at the next start; the store is ready.
+#[test]
+fn ensure_goes_on_when_a_leftover_cannot_be_deleted() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env, apps) = store_with_app(&bash, "stale-busy");
+    let root = base.join("root").join("apps");
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    std::fs::create_dir(root.join("a.revert-new")).unwrap();
+    std::fs::create_dir_all(root.join(".staging-b").join("b")).unwrap();
+    let subvols = base.join("fake").join("subvols");
+    let mut list = std::fs::read_to_string(&subvols).unwrap();
+    list.push_str(&format!("{apps}/a.revert-new
+{apps}/.staging-b/b
+"));
+    std::fs::write(&subvols, list).unwrap();
+    env.push(("FAKE_DELETE_FAIL", "1".into()));
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let left = (root.join("a@backup-2").exists(), root.join("a.revert-new").exists(), root.join(".staging-b").join("b").exists());
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    for line in ["could not remove stale revert copy: a.revert-new", "could not remove stale backup snapshot: a@backup-2", "could not remove stale restore staging: .staging-b"] {
+        assert!(text.contains(line), "{line} in {text}");
+    }
+    assert!(!text.contains("removed stale"), "{text}");
+    assert_eq!(left, (true, true, true), "a failed delete leaves its leftover for the next start");
+}
+
+/// A restore's staging folder (`apps/.staging-<id>`, the staging subvolume inside) is only there
+/// while its extract runs: one left at start is deleted, with a line for Konak's log. app-delete
+/// removes the app's own leftover too.
+#[test]
+fn ensure_removes_a_leftover_staging_subvolume() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "staging-stale");
+    let root = base.join("root").join("apps");
+    let subvols = base.join("fake").join("subvols");
+    for id in ["a", "b"] {
+        std::fs::create_dir_all(root.join(format!(".staging-{id}")).join(id).join("data")).unwrap();
+        let mut list = std::fs::read_to_string(&subvols).unwrap();
+        list.push_str(&format!("{apps}/.staging-{id}/{id}\n"));
+        std::fs::write(&subvols, list).unwrap();
+    }
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let after_ensure = (root.join(".staging-a").exists(), root.join(".staging-b").exists(), root.join("a").is_dir());
+    std::fs::create_dir_all(root.join(".staging-a").join("a")).unwrap();
+    let (dcode, dtext) = store(&bash, &base, &env, &["app-delete", "a"]);
+    let after_delete = root.join(".staging-a").exists();
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("removed stale restore staging: .staging-a") && text.contains("removed stale restore staging: .staging-b"), "{text}");
+    assert!(log.contains(&format!("btrfs subvolume delete {apps}/.staging-a/a\n")) && log.contains(&format!("btrfs subvolume delete {apps}/.staging-b/b\n")), "{log}");
+    assert_eq!(after_ensure, (false, false, true), "the app's own subvolume stays");
+    assert_eq!(dcode, 0, "{dtext}");
+    assert!(!after_delete);
 }

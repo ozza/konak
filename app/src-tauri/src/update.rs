@@ -1,26 +1,28 @@
 //! The update engine: moves one installed app along its chain of catalog definitions
-//! (`updates::path`) to a newer revision, with a copy of the app first, a rollback from that copy
-//! when any step fails, and a recovery at the next start when Konak ended mid-update.
+//! (`updates::path`) to a newer revision, with a read-only snapshot of the app's state first, a
+//! rewind to that snapshot when any step fails, and a recovery at the next start when Konak ended
+//! mid-update.
 //!
-//! Order of a run (one chain = one copy):
-//! 1. check: the request against `updates::path` (every breaking step accepted), the copy's key;
-//! 2. preflight: room for the copy, for the restore of it a rollback needs, and for the new images;
+//! Order of a run (one chain = one snapshot):
+//! 1. check: the request against `updates::path` (every breaking step accepted);
+//! 2. preflight: room in the distro for the new images;
 //! 3. pull: every image of every definition in the chain, while the app keeps running; then the
 //!    room is checked again with the images in;
-//! 4. the app's route is paused, the app stopped, and copied (`backup::write`, one app);
+//! 4. the app's route is paused, the app stopped, and its state subvolume snapshotted
+//!    (`update-<unix>`; content and library folders are not part of it);
 //! 5. each step: rendered from its definition, started, health-checked and its migration probe
 //!    passed (app-install.sh, within `health_timeout_s`);
-//! 6. commit: the last step's install record is saved, the route resumed, the copy kept.
+//! 6. commit: the last step's install record is saved, the route resumed, the snapshot kept.
 //!
-//! A failure after the stop restores the copy (`restore::run`, which brings back the old compose,
-//! images and data), a failed copy starts the old app again; the route resumes once the app is
-//! back, and stays closed (until the next start retries) when that fails.
+//! A failure after the snapshot rewinds the app to it (`UpdateTarget::rewind`: the state reverted,
+//! the old record written back and rendered, its `after_state_rewind` run) and drops the snapshot;
+//! a failed snapshot starts the old app again. The route resumes once the app is back, and stays
+//! closed (until the next start retries) when that fails.
 //! `update-inflight.json` records the phase at each change, so `recover` can finish or undo it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use age::secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::backup::Guard;
@@ -33,14 +35,27 @@ use crate::settings;
 use crate::shell;
 use crate::updates;
 
-/// How long an update can be undone, and how long its copy is kept.
+/// How long an update can be undone, and how long its snapshot is kept.
 pub const UNDO_DAYS: u64 = 7;
 const DAY: u64 = 24 * 60 * 60;
 
 /// The new images are not measured before the pull: until it is done, this much room is kept for
-/// them in the distro and on the Windows volume of its VHDX. The check after the pull sees the real
-/// free space instead.
-const IMAGE_ALLOWANCE: u64 = 2 << 30;
+/// them in the distro. The check after the pull sees the real free space instead.
+pub const IMAGE_ALLOWANCE: u64 = 2 << 30;
+
+/// What the distro keeps free beyond the images: the new revision writes into the app's state
+/// while the snapshot holds the old blocks.
+const MARGIN: u64 = 1 << 30;
+
+/// The free room an update needs before its pull, as the panel and MCP show it: what `preflight`
+/// needs on the Windows volume of the distro's VHDX (`restore::short_of_space`). The distro's own
+/// disk needs the same without `backup::SPACE_MARGIN`.
+pub fn disk_needed() -> u64 {
+    crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN).saturating_add(crate::backup::SPACE_MARGIN)
+}
+
+/// The note a rewind gives when the app's `after_state_rewind` failed; the rewind itself is done.
+pub const REWIND_HOOK_FAILED: &str = "update_after_state_rewind_failed";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateRequest {
@@ -59,8 +74,8 @@ pub struct Outcome {
     pub id: String,
     pub from: Option<u32>,
     pub to: u32,
-    /// The pre-update copy, kept for Undo.
-    pub copy: PathBuf,
+    /// The pre-update snapshot's name, kept for Undo.
+    pub snapshot: String,
 }
 
 /// Where an update failed; `reason` is a code (`update_no_space`, ...) or the technical text.
@@ -72,31 +87,6 @@ pub struct Failed {
 
 fn fail(step: &'static str, reason: impl Into<String>) -> Failed {
     Failed { step, reason: reason.into() }
-}
-
-/// Why a restore of the copy did not put the app back.
-#[derive(Debug, PartialEq)]
-pub enum NotRestored {
-    /// Refused before it changed anything (a code: `restore_no_space`, `record_unreadable`, ...):
-    /// the app is as it was before the restore was tried.
-    Refused(String),
-    /// It ran and failed, or the app did not come back with the copy's own definition.
-    Failed(String),
-}
-
-impl std::fmt::Display for NotRestored {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NotRestored::Refused(code) => write!(f, "refused, nothing changed: {code}"),
-            NotRestored::Failed(e) => f.write_str(e),
-        }
-    }
-}
-
-impl From<String> for NotRestored {
-    fn from(e: String) -> Self {
-        NotRestored::Failed(e)
-    }
 }
 
 /// Progress of a run, for the panel.
@@ -122,18 +112,28 @@ pub trait UpdateTarget {
     fn stop(&self, id: &str) -> Result<(), String>;
     /// Starts the app again from what it ran before the update.
     fn start_old(&self, id: &str) -> Result<(), String>;
-    /// Writes the copy of the stopped app to `dest` (the backup engine, one app).
-    fn copy(&self, id: &str, dest: &Path) -> Result<(), String>;
+    /// A read-only snapshot `name` of the stopped app's state (`apps::snapshot`).
+    fn snapshot(&self, id: &str, name: &str) -> Result<(), String>;
     /// Renders the app from `def`, starts it, waits for its health check and migration probe.
     fn render(&self, def: &Manifest, name: &str, claimed: bool) -> Result<(), String>;
-    /// Puts the app back as the copy holds it: data, compose, images and install record.
-    fn restore_copy(&self, id: &str, copy: &Path) -> Result<(), NotRestored>;
-    /// Bytes free on the Windows volume of `dir`.
-    fn free_windows(&self, dir: &Path) -> Result<u64, String>;
+    /// Puts the app back as snapshot `name` holds it: the new containers down, the state reverted
+    /// (the snapshot stays), `old` written back as the install record and rendered from its
+    /// definition, then its `after_state_rewind`. `Ok(Some(REWIND_HOOK_FAILED))` when that hook
+    /// failed: the rewind is done all the same. Without `up` (an app the user stopped) the app is
+    /// rendered but not started, and the hook is not run.
+    fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String>;
+    /// Deletes snapshot `name`; a failure is logged (the snapshot ages out later).
+    fn drop_snapshot(&self, id: &str, name: &str);
+    /// The names of the app's snapshots (`apps::snapshots`).
+    fn snapshots(&self, id: &str) -> Result<Vec<String>, String>;
     /// Bytes free on the distro's disk (`/var/lib/konak`).
     fn free_distro(&self) -> Result<u64, String>;
-    /// The app's folder and volumes, in bytes.
-    fn app_bytes(&self, id: &str) -> Result<u64, String>;
+    /// Bytes free for this user on the Windows volume that holds `dir` (or would: the nearest
+    /// folder that exists on the way).
+    fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
+        let existing = dir.ancestors().find(|a| a.is_dir()).ok_or_else(|| format!("no folder on the way to {}", dir.display()))?;
+        crate::backup::free_space(existing)
+    }
     /// Every image of the definition's compose is in the distro's store (`podman image exists`).
     fn images_present(&self, def: &Manifest) -> Result<bool, String>;
 }
@@ -146,88 +146,16 @@ struct Inflight {
     from: Option<u32>,
     to: u32,
     steps_done: Vec<u32>,
-    /// `pulled` | `stopped` | `copied` | `rendered` | `commit`.
+    /// `pulled` | `stopped` | `snapshotted` | `rendered` | `commit`.
     phase: String,
-    copy: Option<PathBuf>,
+    /// The name of the pre-update snapshot, once it exists.
+    snapshot: Option<String>,
     /// The install record before the update, as the record file held it.
     old_record: serde_json::Value,
 }
 
 fn inflight_file(paths: &Paths) -> PathBuf {
     paths.home.join("update-inflight.json")
-}
-
-fn copies_dir(paths: &Paths) -> PathBuf {
-    paths.home.join("update-copies")
-}
-
-fn update_key_file(paths: &Paths) -> PathBuf {
-    paths.home.join("update-key.dpapi")
-}
-
-/// Why an update is refused when its copy would have no key (the update key cannot be read);
-/// nothing is touched then.
-const NO_KEY: &str = "update_no_copy_key";
-
-/// The passphrase of a copy: always this PC's update key (made on first need), never the backup
-/// password, so a later password change cannot break Undo; copies serve only Undo on this PC. A
-/// key file that cannot be read is never replaced: `update_no_copy_key` until it can be read again.
-pub(crate) fn copy_passphrase(paths: &Paths) -> Result<SecretString, String> {
-    match update_key(paths, true) {
-        Ok(Some(k)) => Ok(k),
-        Ok(None) => Err(NO_KEY.into()),
-        Err(e) => {
-            crate::log(paths, &format!("update: {e} (kept as it is); no copy can be made"));
-            Err(NO_KEY.into())
-        }
-    }
-}
-
-fn hex(bytes: &[u8]) -> SecretString {
-    SecretString::from(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
-}
-
-/// The stored update key as hex; `Ok(None)` when there is none.
-fn read_update_key(paths: &Paths) -> Result<Option<SecretString>, String> {
-    use age::secrecy::zeroize::Zeroize;
-    let blob = match std::fs::read(update_key_file(paths)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read the update key: {e}")),
-    };
-    let mut plain = settings::dpapi::unprotect_bytes(&blob, settings::dpapi::UPDATE_KEY_ENTROPY).map_err(|e| format!("cannot unprotect the update key: {e}"))?;
-    let key = (plain.len() == 32).then(|| hex(&plain));
-    plain.zeroize();
-    key.map(Some).ok_or_else(|| "the update key file does not hold a key".into())
-}
-
-/// The update key: 32 random bytes, DPAPI-protected for this Windows user in the Konak home, so a
-/// copy made with it opens only on this PC. With `create`, made on first need with create-new
-/// semantics (a temp file hard-linked to the name): two makers never make two keys.
-fn update_key(paths: &Paths, create: bool) -> Result<Option<SecretString>, String> {
-    use age::secrecy::zeroize::Zeroize;
-    match read_update_key(paths)? {
-        Some(k) => return Ok(Some(k)),
-        None if !create => return Ok(None),
-        None => {}
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| format!("no random bytes for the update key: {e}"))?;
-    let blob = settings::dpapi::protect_with(&bytes, settings::dpapi::UPDATE_KEY_ENTROPY);
-    let key = hex(&bytes);
-    bytes.zeroize();
-    let blob = blob.map_err(|e| format!("cannot protect a new update key: {e}"))?;
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = paths.home.join(format!("update-key.new{}-{n}", std::process::id()));
-    let linked = settings::write_atomic(&tmp, &blob).and_then(|()| settings::link_new(&tmp, &update_key_file(paths)));
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => Ok(Some(key)),
-        // Made meanwhile by another thread or process: that key is the one.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_update_key(paths),
-        Err(e) => Err(format!("cannot save a new update key: {e}")),
-    }
 }
 
 fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
@@ -273,24 +201,22 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     Ok((plan, rec, app))
 }
 
-/// Room for what a failed update needs: its copy (about the app's size, in the Konak home) and the
-/// restore of that copy as its rollback (`restore::short_of_space`, the restore's own check), with
-/// `images` bytes more for images not pulled yet. Checked before the pull and again after it (with
-/// the images in), before the app is stopped.
-fn preflight(paths: &Paths, t: &dyn UpdateTarget, id: &str, images: u64) -> Result<(), Failed> {
-    let pre = |e: String| fail("preflight", e);
-    let bytes = t.app_bytes(id).map_err(pre)?;
-    let short = crate::restore::short_of_space(paths, crate::restore::restore_bytes(bytes).saturating_add(images), &[(&paths.home, bytes)], &|| t.free_distro(), &|d| t.free_windows(d)).map_err(pre)?;
-    if let Some(why) = short {
-        crate::log(paths, &format!("update {id}: not enough room for the copy and its rollback ({bytes} bytes of app data, {images} kept for images): {why}"));
-        return Err(fail("preflight", "update_no_space"));
+/// Room for `images` bytes of images not pulled yet and `MARGIN` more, in the distro and on the
+/// Windows volume of its VHDX, with the margins a restore keeps (`restore::short_of_space`): a full
+/// volume under the VHDX stops every app's database. The snapshot shares the app's data, and its
+/// rewind needs no new room, so the app's size does not count. Checked before the pull and again
+/// after it (with the images in), before the app is stopped.
+fn preflight(paths: &Paths, t: &dyn UpdateTarget, images: u64) -> Result<(), Failed> {
+    let writes = images.saturating_add(MARGIN);
+    match crate::restore::short_of_space(paths, writes, &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => {
+            crate::log(paths, &format!("update: not enough room: {why} ({images} kept for images)"));
+            Err(fail("preflight", "update_no_space"))
+        }
+        Err(e) => Err(fail("preflight", e)),
     }
-    Ok(())
 }
-
-/// Why an update is refused when its copy would not prove to be this install's (the install key
-/// cannot be read): its rollback could not trust the copy's definition. Nothing is touched then.
-const NO_INSTALL_KEY: &str = "update_no_install_key";
 
 /// The step a failed render is told as: its migration probe, its health checks, or the render.
 fn render_step(e: &str) -> &'static str {
@@ -317,21 +243,16 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     }
     host.step(id, "check");
     let (plan, old, app) = check(paths, req, defs)?;
-    copy_passphrase(paths).map_err(|e| fail("check", e))?;
-    // The copy's own proof is what lets its rollback (and Undo) run the copy's own definition.
-    if !crate::backup::install_key_available(paths) {
-        return Err(fail("check", NO_INSTALL_KEY));
-    }
     host.step(id, "preflight");
-    preflight(paths, t, id, IMAGE_ALLOWANCE)?;
+    preflight(paths, t, IMAGE_ALLOWANCE)?;
 
     // The app keeps running while the new images come in; a failure here touches nothing.
     host.step(id, "pull");
     for d in &plan {
         t.pull(d).map_err(|e| fail("pull", e))?;
     }
-    // The images took their real room now: the copy and its rollback must still fit.
-    preflight(paths, t, id, 0)?;
+    // The images took their real room now: the margin must still be free.
+    preflight(paths, t, 0)?;
     crate::log(paths, &format!("update {id}: {:?} -> {} starting", old.revision, req.to));
     let mut m = Inflight {
         id: id.to_string(),
@@ -339,7 +260,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         to: req.to,
         steps_done: vec![],
         phase: "pulled".into(),
-        copy: None,
+        snapshot: None,
         old_record: serde_json::to_value(&old).expect("a record serializes"),
     };
     mark(paths, &m).map_err(|e| fail("pull", e))?;
@@ -354,28 +275,27 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         return Err(back_to_old(paths, t, id, fail("stop", e)));
     }
 
-    host.step(id, "copy");
-    let copy = copies_dir(paths).join(format!("{id}-{}.konakbackup", now()));
-    let copied = std::fs::create_dir_all(copies_dir(paths)).map_err(|e| format!("cannot create {}: {e}", copies_dir(paths).display())).and_then(|()| t.copy(id, &copy));
-    if let Err(e) = copied {
-        return Err(back_to_old(paths, t, id, fail("copy", e)));
+    host.step(id, "snapshot");
+    let snapshot = crate::apps::snapshot_name("update", now());
+    if let Err(e) = t.snapshot(id, &snapshot) {
+        return Err(back_to_old(paths, t, id, fail("snapshot", e)));
     }
-    m.phase = "copied".into();
-    m.copy = Some(copy.clone());
+    m.phase = "snapshotted".into();
+    m.snapshot = Some(snapshot.clone());
     if let Err(e) = mark(paths, &m) {
-        let _ = std::fs::remove_file(&copy);
-        return Err(back_to_old(paths, t, id, fail("copy", e)));
+        t.drop_snapshot(id, &snapshot);
+        return Err(back_to_old(paths, t, id, fail("snapshot", e)));
     }
 
     for d in &plan {
         host.step(id, &format!("render:{}", d.revision));
         if let Err(e) = t.render(d, &app.name, app.claimed) {
-            return Err(roll_back(paths, host, t, &m, fail(render_step(&e), e)));
+            return Err(roll_back(paths, host, t, &m, &app, fail(render_step(&e), e)));
         }
         m.steps_done.push(d.revision);
         m.phase = "rendered".into();
         if let Err(e) = mark(paths, &m) {
-            return Err(roll_back(paths, host, t, &m, fail("render", e)));
+            return Err(roll_back(paths, host, t, &m, &app, fail("render", e)));
         }
         crate::log(paths, &format!("update {id}: revision {} is up and healthy", d.revision));
     }
@@ -389,19 +309,19 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         // mark would be finished as a success.
         m.phase = "rendered".into();
         let _ = mark(paths, &m);
-        return Err(roll_back(paths, host, t, &m, fail("commit", e)));
+        return Err(roll_back(paths, host, t, &m, &app, fail("commit", e)));
     }
-    record_last_update(paths, id, old.revision, req.to, &copy);
+    record_last_update(paths, t, id, old.revision, req.to, &snapshot, &m.old_record);
     t.resume_route(id);
     unmark(paths);
-    crate::log(paths, &format!("update {id}: {:?} -> {} done; copy kept at {}", old.revision, req.to, copy.display()));
-    prune_copies(paths, now());
+    crate::log(paths, &format!("update {id}: {:?} -> {} done; snapshot {snapshot} kept", old.revision, req.to));
+    prune_snapshots(paths, t, now());
     host.step(id, "done");
-    Ok(Outcome { id: id.to_string(), from: old.revision, to: req.to, copy })
+    Ok(Outcome { id: id.to_string(), from: old.revision, to: req.to, snapshot })
 }
 
-/// Before the copy exists: the app's own containers start again and the route resumes. When the
-/// start fails the route stays paused and the operation record stays, so the next start tries again.
+/// Before the snapshot exists: the app's own containers start again and the route resumes. When
+/// the start fails the route stays paused and the operation record stays, so the next start tries again.
 fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) -> Failed {
     let started = t.start_old(id);
     crate::log(paths, &format!("update {id} failed at {}: {}; the old app was started again: {started:?}", failed.step, failed.reason));
@@ -411,64 +331,81 @@ fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) ->
             unmark(paths);
             failed
         }
-        // A step of its own, so the panel can say the app is offline without a copy to come back from.
+        // A step of its own, so the panel can say the app is offline without a snapshot to come back from.
         Err(e) => Failed { step: "restart_old", reason: format!("{} failed: {}; starting the old app failed: {e}", failed.step, failed.reason) },
     }
 }
 
-/// Why the copy before an update failed. An app whose state holds a link, socket or fifo cannot be
-/// copied whole (a backup leaves those out, and its restore, the update's rollback, would bring the
-/// app back without them): `update_copy_not_files: <first such entry>`, so the panel says why.
-fn copy_error(f: &crate::backup::Failed) -> String {
-    match f.error.split("; ").find_map(|n| n.strip_suffix(crate::backup::NOT_FILE_NOTE)) {
-        Some(entry) => format!("update_copy_not_files: {entry}"),
-        None => format!("copy failed at {}: {}", f.step, f.error),
-    }
-}
-
 /// The install record before the update, written back when the record file holds another.
-fn put_back_record(paths: &Paths, id: &str, old: &serde_json::Value) {
-    let Ok(old) = records::decode(old.clone()) else {
-        return crate::log(paths, &format!("update {id}: the old install record in the operation record is unreadable"));
-    };
-    if matches!(records::load(paths, id), Ok(Loaded::Known(r)) if r == old) {
-        return;
+fn put_back_record(paths: &Paths, old: &InstallRecord) -> Result<(), String> {
+    if matches!(records::load(paths, &old.definition.id), Ok(Loaded::Known(r)) if r == *old) {
+        return Ok(());
     }
-    if let Err(e) = records::save(paths, &old) {
-        crate::log(paths, &format!("update {id}: the old install record could not be written back: {e}"));
-    }
+    records::save(paths, old).map_err(|e| format!("the old install record could not be written back: {e}"))
 }
 
-/// After the copy: the app comes back from it (data, compose, images, record), the route resumes.
-/// A rollback that fails keeps the operation record and the route paused (in memory): the next
-/// start tries again and resumes the route once it worked.
-fn roll_back(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, m: &Inflight, failed: Failed) -> Failed {
+/// The app as `state.json` holds it: its name, claim and whether the user stopped it (for a rewind).
+fn app_of(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
+    let state = State::try_load(paths)?;
+    state.apps.into_iter().find(|a| a.id == id).ok_or_else(|| format!("{id} is not in state.json"))
+}
+
+/// Rewinds app `m.id` to the operation record's snapshot with the record from before the update
+/// (`UpdateTarget::rewind`), and makes sure the record file holds that record. An app the user
+/// stopped stays stopped. Its `after_state_rewind`, when it was not run (the app is stopped) or
+/// failed, is listed in `rewind` for the app's next start. The note of a failed hook, if any.
+fn rewind_to(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight, app: &InstalledApp) -> Result<Option<&'static str>, String> {
+    let id = m.id.as_str();
+    let snapshot = m.snapshot.as_deref().ok_or("the operation record names no snapshot")?;
+    let old = records::decode(m.old_record.clone()).map_err(|e| format!("the old install record in the operation record is unreadable: {e}"))?;
+    let note = t.rewind(id, snapshot, &old, &app.name, app.claimed, !app.stopped)?;
+    put_back_record(paths, &old)?;
+    if let Some(n) = note {
+        crate::log(paths, &format!("update {id}: rewound to {snapshot}, but its after_state_rewind failed ({n}); tried again at its next start"));
+    }
+    let pending = note.is_some() || (app.stopped && old.definition.after_state_rewind.is_some());
+    if pending {
+        let listed = crate::apps::update_state(paths, |s| {
+            if !s.rewind.iter().any(|r| r == id) {
+                s.rewind.push(id.to_string());
+            }
+        });
+        if let Err(e) = listed {
+            crate::log(paths, &format!("update {id}: its after_state_rewind could not be listed for its next start: {e}"));
+        }
+    }
+    Ok(note)
+}
+
+/// After the snapshot: the app is rewound to it (state, record, render, hook), the route resumes
+/// and the snapshot goes. A rollback that fails keeps the operation record, the snapshot and the
+/// route paused (in memory): the next start tries again and resumes the route once it worked.
+fn roll_back(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, m: &Inflight, app: &InstalledApp, failed: Failed) -> Failed {
     let id = m.id.as_str();
     host.step(id, "rollback");
-    crate::log(paths, &format!("update {id} failed at {}: {}; rolling back from the copy", failed.step, failed.reason));
-    let copy = m.copy.as_deref().expect("a rollback follows the copy");
-    match t.restore_copy(id, copy) {
-        Ok(()) => {
-            put_back_record(paths, id, &m.old_record);
+    crate::log(paths, &format!("update {id} failed at {}: {}; rewinding to the snapshot", failed.step, failed.reason));
+    match rewind_to(paths, t, m, app) {
+        Ok(note) => {
             unmark(paths);
             t.resume_route(id);
+            // Only a committed update keeps its snapshot (for Undo).
+            if let Some(s) = &m.snapshot {
+                t.drop_snapshot(id, s);
+            }
             crate::log(paths, &format!("update {id}: rolled back to {:?}", m.from));
-            failed
-        }
-        // Nothing changed, but the app's data is in the new containers now: the route stays
-        // closed and the next start tries again; the panel is told why.
-        Err(NotRestored::Refused(code)) => {
-            crate::log(paths, &format!("update {id}: ROLLBACK REFUSED ({code}); nothing was changed, the route stays closed, the copy stays at {} and the next start tries again", copy.display()));
-            Failed { step: "rollback", reason: code }
+            match note {
+                Some(n) => Failed { reason: format!("{}; {n}", failed.reason), ..failed },
+                None => failed,
+            }
         }
         Err(e) => {
-            crate::log(paths, &format!("update {id}: ROLLBACK FAILED, the app may be broken; its route stays closed, the copy stays at {} and the next start tries again: {e}", copy.display()));
+            crate::log(paths, &format!("update {id}: ROLLBACK FAILED, the app may be broken; its route stays closed, the snapshot stays and the next start tries again: {e}"));
             Failed { step: "rollback", reason: format!("{}: {}; rollback failed: {e}", failed.step, failed.reason) }
         }
     }
 }
 
-// ---- Undo, copy retention, skip ---------------------------------------------------------------------
+// ---- Undo, retention, skip ---------------------------------------------------------------------
 
 fn unavailable() -> Failed {
     fail("check", "undo_unavailable")
@@ -478,121 +415,118 @@ fn expired(last: &LastUpdate, now: u64) -> bool {
     now.saturating_sub(last.unix) > UNDO_DAYS * DAY
 }
 
-/// A copy named in `state.json`, as a path in `update-copies`; a name with a directory part is not one.
-fn copy_path(paths: &Paths, name: &str) -> Option<PathBuf> {
-    (Path::new(name).file_name().is_some_and(|n| n == name)).then(|| copies_dir(paths).join(name))
-}
-
-fn remove_copy(paths: &Paths, name: &str) {
-    let Some(p) = copy_path(paths, name) else { return };
-    if let Err(e) = std::fs::remove_file(&p) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            crate::log(paths, &format!("update: cannot remove {}: {e}", p.display()));
-        }
+/// The time in an update snapshot's name (`update-<unix>`); None for any other name.
+pub(crate) fn update_snapshot_unix(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("update-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    digits.parse().ok()
 }
 
-/// Keeps the new copy for Undo; the app's previous copy goes (its Undo would rewind past this update).
-fn record_last_update(paths: &Paths, id: &str, from: Option<u32>, to: u32, copy: &Path) {
-    let Some(name) = copy.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+/// Keeps the new snapshot and the record from before the update for Undo; the app's previous
+/// snapshot goes (its Undo would rewind past this update).
+fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value) {
     let mut previous = None;
     let saved = crate::apps::update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
             if a.skipped_revision.is_some_and(|r| r <= to) {
                 a.skipped_revision = None;
             }
-            previous = a.last_update.replace(LastUpdate { from, to, unix: now(), copy: name.clone() }).map(|l| l.copy);
+            let last = LastUpdate { from, to, unix: now(), snapshot: snapshot.to_string(), old_record: old_record.clone() };
+            previous = a.last_update.replace(last).map(|l| l.snapshot);
         }
     });
     match saved {
         Ok(()) => {
-            if let Some(old) = previous.filter(|o| *o != name) {
-                remove_copy(paths, &old);
+            if let Some(old) = previous.filter(|o| o != snapshot) {
+                t.drop_snapshot(id, &old);
             }
         }
-        Err(e) => crate::log(paths, &format!("update {id}: the copy for Undo could not be recorded (it expires with the others): {e}")),
+        Err(e) => crate::log(paths, &format!("update {id}: the snapshot for Undo could not be recorded: {e}")),
     }
 }
 
-/// The time a copy's file name carries (`<id>-<unix>.konakbackup`).
-fn copy_time(name: &str) -> Option<u64> {
-    name.strip_suffix(".konakbackup")?.rsplit_once('-')?.1.parse().ok()
-}
-
-/// The file name of the copy the operation record names, if there is one.
-fn pending_copy_name(paths: &Paths) -> Option<String> {
+/// The app and snapshot the operation record names, if it names one.
+fn pending_snapshot(paths: &Paths) -> Option<(String, String)> {
     let m = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok())?;
-    m.copy?.file_name().map(|n| n.to_string_lossy().to_string())
+    Some((m.id, m.snapshot?))
 }
 
-/// Whether `prune_copies` has anything to do: a copy older than `UNDO_DAYS` that no unfinished
-/// operation names, by its `last_update` or by its file name. Reads `state.json` and lists the
-/// copies folder only; an unreadable `state.json` counts (the prune logs it).
-pub fn copies_to_prune(paths: &Paths, now: u64) -> bool {
+/// Whether `prune_snapshots` has anything to do: an update older than `UNDO_DAYS` that no unfinished
+/// operation names, or no listing of the apps' snapshots for a day (one no `last_update` names
+/// ages out by its name). Reads `state.json` only; an unreadable one counts (the prune logs it).
+pub fn snapshots_to_prune(paths: &Paths, now: u64) -> bool {
     let Ok(state) = State::try_load(paths) else { return true };
-    let pending = pending_copy_name(paths);
-    let lasts: Vec<&LastUpdate> = state.apps.iter().filter_map(|a| a.last_update.as_ref()).collect();
-    if lasts.iter().any(|l| expired(l, now) && pending.as_deref() != Some(l.copy.as_str())) {
-        return true;
-    }
-    let Ok(rd) = std::fs::read_dir(copies_dir(paths)) else { return false };
-    rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).any(|name| {
-        copy_time(&name).is_some_and(|t| now.saturating_sub(t) > UNDO_DAYS * DAY) && !lasts.iter().any(|l| l.copy == name) && pending.as_deref() != Some(name.as_str())
-    })
+    let pending = pending_snapshot(paths);
+    let named = |id: &str, l: &LastUpdate| pending.as_ref().is_some_and(|(i, s)| i == id && *s == l.snapshot);
+    now.saturating_sub(state.snapshots_listed_unix) > DAY || state.apps.iter().any(|a| a.last_update.as_ref().is_some_and(|l| expired(l, now) && !named(&a.id, l)))
 }
 
-/// Deletes the copies older than `UNDO_DAYS` and clears their apps' `last_update`; run at start
-/// and after each update. A copy an unfinished operation still names stays.
-pub fn prune_copies(paths: &Paths, now: u64) {
-    let state = match State::try_load(paths) {
-        Ok(s) => s,
-        Err(e) => return crate::log(paths, &format!("update: copies not pruned, state.json unreadable: {e}")),
-    };
-    // The copy a pending operation (an Undo to retry) names is never pruned, nor its `last_update`.
-    let pending = pending_copy_name(paths);
-    let prunable = |l: &LastUpdate| expired(l, now) && pending.as_deref() != Some(l.copy.as_str());
-    let old: Vec<String> = state.apps.iter().filter_map(|a| a.last_update.as_ref()).filter(|l| prunable(l)).map(|l| l.copy.clone()).collect();
-    if !old.is_empty() {
-        let cleared = crate::apps::update_state(paths, |s| {
-            for a in &mut s.apps {
-                if a.last_update.as_ref().is_some_and(prunable) {
-                    a.last_update = None;
-                }
+/// Run at start and after each update. Clears the `last_update` of updates older than `UNDO_DAYS`,
+/// then lists the snapshots of every app with state in the distro (installed, or removed with its
+/// data kept) and deletes each `update-<unix>` older than `UNDO_DAYS` that no `last_update` and no
+/// unfinished operation names. What an unfinished operation names stays, however old. Backup
+/// snapshots are not the update's.
+pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
+    let pending = pending_snapshot(paths);
+    let is_pending = |id: &str, name: &str| pending.as_ref().is_some_and(|(i, s)| i == id && s == name);
+    let mut kept: Vec<(String, String)> = vec![];
+    let cleared = crate::apps::update_state(paths, |s| {
+        for a in &mut s.apps {
+            if a.last_update.as_ref().is_some_and(|l| expired(l, now) && !is_pending(&a.id, &l.snapshot)) {
+                a.last_update = None;
             }
-        });
-        match cleared {
-            Ok(()) => old.iter().for_each(|c| remove_copy(paths, c)),
-            Err(e) => return crate::log(paths, &format!("update: copies not pruned: {e}")),
+            if let Some(l) = &a.last_update {
+                kept.push((a.id.clone(), l.snapshot.clone()));
+            }
+        }
+    });
+    if let Err(e) = cleared {
+        crate::log(paths, &format!("update: expired updates not pruned: {e}"));
+        return;
+    }
+    // A removal that kept the data keeps the install record, and the state with its snapshots.
+    let installed = State::load(paths).apps.into_iter().map(|a| a.id);
+    let kept_data = crate::catalog::all().iter().map(|m| m.id.clone()).filter(|id| records::path(paths, id).is_ok_and(|p| p.is_file()));
+    let mut ids: Vec<String> = installed.chain(kept_data).collect();
+    ids.sort();
+    ids.dedup();
+    let mut listed = true;
+    for id in &ids {
+        let names = match t.snapshots(id) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::log(paths, &format!("update: the snapshots of {id} could not be listed: {e}"));
+                listed = false;
+                continue;
+            }
+        };
+        for name in names {
+            let old = update_snapshot_unix(&name).is_some_and(|at| now.saturating_sub(at) > UNDO_DAYS * DAY);
+            if old && !is_pending(id, &name) && !kept.iter().any(|(i, s)| i == id && *s == name) {
+                crate::log(paths, &format!("update {id}: snapshot {name} is older than {UNDO_DAYS} days; deleted"));
+                t.drop_snapshot(id, &name);
+            }
         }
     }
-    // Copies no app names any more (a failed bookkeeping, a removed app) age out by their file name.
-    let state = State::load(paths);
-    let kept: Vec<&str> = state.apps.iter().filter_map(|a| a.last_update.as_ref()).map(|l| l.copy.as_str()).collect();
-    let Ok(rd) = std::fs::read_dir(copies_dir(paths)) else { return };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let aged = copy_time(&name).is_some_and(|t| now.saturating_sub(t) > UNDO_DAYS * DAY);
-        if aged && e.path().is_file() && !kept.contains(&name.as_str()) && pending.as_deref() != Some(name.as_str()) {
-            remove_copy(paths, &name);
-            crate::log(paths, &format!("update: removed {name}, older than {UNDO_DAYS} days"));
+    if listed {
+        if let Err(e) = crate::apps::update_state(paths, |s| s.snapshots_listed_unix = now) {
+            crate::log(paths, &format!("update: the time of the snapshot listing was not recorded: {e}"));
         }
     }
 }
 
-/// What Undo does after the checks; also what the start retries after a crash. The copy goes back
-/// (`restore_copy` also saves the old record; written again here when it did not), the app is marked
-/// skipped for the revision it left, the copy is deleted and the route resumes. Needs the route
-/// paused. An Err leaves the operation record and the closed route for the next start.
-fn finish_undo(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight) -> Result<(), NotRestored> {
+/// What Undo does after the checks; also what the start retries after a crash. The app is rewound
+/// to the snapshot (`rewind_to`), marked skipped for the revision it left, the snapshot is deleted
+/// and the route resumes. Needs the route paused. An Err leaves the operation record and the closed
+/// route for the next start.
+fn finish_undo(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight) -> Result<(), String> {
     let id = m.id.as_str();
-    let copy = m.copy.as_deref().ok_or_else(|| NotRestored::Failed("an Undo without a copy".into()))?;
-    // Only a record at `undone` says the copy was restored; a missing copy at `undoing` is a broken app.
+    let snapshot = m.snapshot.as_deref().ok_or("an Undo without a snapshot")?;
+    // Only a record at `undone` says the app was rewound.
     if m.phase != "undone" {
-        if !copy.is_file() {
-            return Err(format!("the copy {} is missing and the app was not restored", copy.display()).into());
-        }
-        t.restore_copy(id, copy)?;
-        put_back_record(paths, id, &m.old_record);
+        rewind_to(paths, t, m, &app_of(paths, id)?)?;
         mark(paths, &Inflight { phase: "undone".into(), ..m.clone() })?;
     }
     crate::apps::update_state(paths, |s| {
@@ -601,40 +535,24 @@ fn finish_undo(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight) -> Result<(), 
             a.last_update = None;
         }
     })
-    .map_err(|e| NotRestored::Failed(format!("the Undo could not be recorded in state.json: {e}")))?;
-    if let Some(name) = copy.file_name() {
-        remove_copy(paths, &name.to_string_lossy());
-    }
+    .map_err(|e| format!("the Undo could not be recorded in state.json: {e}"))?;
+    t.drop_snapshot(id, snapshot);
     unmark(paths);
     t.resume_route(id);
     crate::log(paths, &format!("update {id}: undone, back at revision {:?}", m.from));
     Ok(())
 }
 
-/// The install record a copy holds for `id`, and the size of the app's data in it: read with the
-/// update key.
-fn open_copy(paths: &Paths, id: &str, copy: &Path) -> Result<(InstallRecord, u64), String> {
-    let pw = copy_password(paths, copy)?;
-    let inspected = crate::backup::inspect(paths, &copy.to_string_lossy(), &pw)?;
-    let app = inspected.manifest.apps.into_iter().find(|a| a.id == id).ok_or("the copy does not hold the app")?;
-    let value = app.record.ok_or("the copy holds no install record")?;
-    Ok((records::decode(value)?, app.size_bytes))
-}
-
-/// Puts the app back as it was before its last update, from that update's copy. Refused with
-/// `undo_unavailable` (nothing touched) after `UNDO_DAYS`, without the copy or the key, or without
-/// the old definition's images in the distro; with `undo_no_space` without room for the restore.
-/// A restore refused before it changed anything leaves the app running the new revision, its route
-/// open, and returns the refusal's code. Goes through the operation record, so a crash part-way is
-/// finished at the next start. Rewinds the app's own data only.
+/// Puts the app back as it was before its last update: rewound to that update's snapshot with the
+/// install record kept with it. Refused with `undo_unavailable` (nothing touched) after
+/// `UNDO_DAYS`, when the install record is not at the revision that update ended at, when the snapshot is not in the distro any more, when the kept record is
+/// unreadable, or without the old definition's images in the distro. Goes through the operation
+/// record, so a crash part-way is finished at the next start. Rewinds the app's own state only.
 pub fn undo(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, guard: &Guard, id: &str) -> Result<(), Failed> {
-    undo_with(paths, host, t, guard, id, now(), &|copy| open_copy(paths, id, copy))
+    undo_with(paths, host, t, guard, id, now())
 }
 
-/// Reads a copy: its install record for the app and the size of the app's data (`open_copy`).
-type OpenCopy<'a> = dyn Fn(&Path) -> Result<(InstallRecord, u64), String> + 'a;
-
-fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: &Guard, id: &str, now: u64, open: &OpenCopy) -> Result<(), Failed> {
+fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: &Guard, id: &str, now: u64) -> Result<(), Failed> {
     let _marker = crate::backup::RunMarker::new(paths, "update");
     if inflight_file(paths).is_file() {
         recover_with(paths, host, t, &|i, rev| crate::catalog::definition(i, rev).cloned());
@@ -646,49 +564,36 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
     let state = State::try_load(paths).map_err(|e| fail("check", e))?;
     let app = state.apps.iter().find(|a| a.id == id).ok_or_else(|| fail("check", "update_not_installed"))?;
     let last = app.last_update.clone().filter(|l| !expired(l, now)).ok_or_else(unavailable)?;
-    let copy = copy_path(paths, &last.copy).filter(|p| p.is_file()).ok_or_else(unavailable)?;
-    let (old, bytes) = open(&copy).map_err(|e| {
-        crate::log(paths, &format!("undo {id}: the copy cannot be read: {e}"));
+    let refuse = |why: String| {
+        crate::log(paths, &format!("undo {id}: {why}"));
         unavailable()
-    })?;
+    };
+    // A newer update whose `last_update` could not be saved leaves this one behind: its snapshot
+    // would rewind past the newer update. Only the update the record is at can be undone.
+    match records::load(paths, id) {
+        Ok(Loaded::Known(r)) if r.revision == Some(last.to) => {}
+        Ok(Loaded::Known(r)) => return Err(refuse(format!("the record is at revision {:?}, not {} the kept update ended at", r.revision, last.to))),
+        _ => return Err(refuse("the install record is missing, unreadable or of another format".into())),
+    }
+    match t.snapshots(id) {
+        Ok(names) if names.contains(&last.snapshot) => {}
+        Ok(_) => return Err(refuse(format!("snapshot {} is not in the distro", last.snapshot))),
+        Err(e) => return Err(refuse(format!("the snapshots could not be listed: {e}"))),
+    }
+    let old = records::decode(last.old_record.clone()).map_err(|e| refuse(format!("the record from before the update is unreadable: {e}")))?;
     match t.images_present(&old.definition) {
         Ok(true) => {}
-        Ok(false) => {
-            crate::log(paths, &format!("undo {id}: the images of revision {:?} are not all in the distro", old.revision));
-            return Err(unavailable());
-        }
-        Err(e) => {
-            crate::log(paths, &format!("undo {id}: the images of revision {:?} could not be checked: {e}", old.revision));
-            return Err(unavailable());
-        }
-    }
-    // The restore of the copy checks this too, but only after the route is closed.
-    match crate::restore::short_of_space(paths, crate::restore::restore_bytes(bytes), &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
-        Ok(None) => {}
-        Ok(Some(why)) => {
-            crate::log(paths, &format!("undo {id}: not enough room to restore the copy ({bytes} bytes): {why}"));
-            return Err(fail("check", "undo_no_space"));
-        }
-        Err(e) => return Err(fail("check", e)),
+        Ok(false) => return Err(refuse(format!("the images of revision {:?} are not all in the distro", old.revision))),
+        Err(e) => return Err(refuse(format!("the images of revision {:?} could not be checked: {e}", old.revision))),
     }
     // `from` is the revision Undo returns to, `to` the one it leaves.
-    let m = Inflight { id: id.to_string(), from: last.from, to: last.to, steps_done: vec![], phase: "undoing".into(), copy: Some(copy), old_record: serde_json::to_value(&old).expect("a record serializes") };
+    let m = Inflight { id: id.to_string(), from: last.from, to: last.to, steps_done: vec![], phase: "undoing".into(), snapshot: Some(last.snapshot), old_record: last.old_record };
     mark(paths, &m).map_err(|e| fail("check", e))?;
     host.step(id, "undo");
     t.pause_route(id);
-    match finish_undo(paths, t, &m) {
-        Ok(()) => {}
-        // Nothing changed: the app keeps running the new revision, reachable again.
-        Err(NotRestored::Refused(code)) => {
-            unmark(paths);
-            t.resume_route(id);
-            crate::log(paths, &format!("undo {id}: refused before anything changed ({code}); the app keeps running revision {}", m.to));
-            return Err(fail("undo", if code == "restore_no_space" { "undo_no_space".to_string() } else { code }));
-        }
-        Err(e) => {
-            crate::log(paths, &format!("undo {id}: FAILED, the route stays closed and the next start tries again: {e}"));
-            return Err(fail("undo", e.to_string()));
-        }
+    if let Err(e) = finish_undo(paths, t, &m) {
+        crate::log(paths, &format!("undo {id}: FAILED, the route stays closed and the next start tries again: {e}"));
+        return Err(fail("undo", e));
     }
     host.step(id, "done");
     Ok(())
@@ -707,15 +612,15 @@ pub fn inflight_app(paths: &Paths) -> Option<String> {
 }
 
 /// The app `id` was removed: an update or Undo of it that did not finish is cancelled, so no later
-/// start puts its copy back over a reinstall or a restore. The copy file stays (its path is logged;
-/// it ages out with the other copies after `UNDO_DAYS`). The caller resumes the app's route.
+/// start rewinds it over a reinstall or a restore. The caller resumes the app's route.
 /// Returns whether there was one.
 pub fn cancel_for_removal(paths: &Paths, id: &str) -> bool {
     if inflight_app(paths).as_deref() != Some(id) {
         return false;
     }
-    let copy = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).and_then(|m| m.copy);
-    let kept = copy.map_or("it had no copy".to_string(), |c| format!("its copy is kept at {}", c.display()));
+    let snapshot = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).and_then(|m| m.snapshot);
+    // Deleted with the data, or kept with it until it ages out (`prune_snapshots`).
+    let kept = snapshot.map_or("it had no snapshot".to_string(), |s| format!("its snapshot {s} is left to the removal"));
     crate::log(paths, &format!("update {id}: the app was removed, so its unfinished update or Undo is cancelled; {kept}"));
     unmark(paths);
     true
@@ -725,12 +630,12 @@ pub fn cancel_for_removal(paths: &Paths, id: &str) -> bool {
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Offline {
-    /// An update whose rollback is pending: the pre-update copy is kept.
+    /// An update whose rollback is pending: the pre-update snapshot is kept.
     Update,
-    /// An Undo that did not finish: its copy is kept.
+    /// An Undo that did not finish: its snapshot is kept.
     Undo,
-    /// The old app did not start again before any copy was made (or the record is unreadable).
-    NoCopy,
+    /// The old app did not start again before any snapshot was taken (or the record is unreadable).
+    NoSnapshot,
 }
 
 /// The app an unfinished update or Undo left with its route closed, and why. A record at its commit
@@ -738,33 +643,18 @@ pub enum Offline {
 pub fn inflight_offline(paths: &Paths) -> Option<(String, Offline)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
-        return inflight_app(paths).map(|id| (id, Offline::NoCopy));
+        return inflight_app(paths).map(|id| (id, Offline::NoSnapshot));
     };
-    let cause = match (m.phase.as_str(), &m.copy) {
+    let cause = match (m.phase.as_str(), &m.snapshot) {
         ("commit", _) => return None,
         ("undoing" | "undone", _) => Offline::Undo,
         (_, Some(_)) => Offline::Update,
-        (_, None) => Offline::NoCopy,
+        (_, None) => Offline::NoSnapshot,
     };
     Some((m.id, cause))
 }
 
-/// Partial copies a run that ended mid-copy left in `update-copies`.
-fn remove_partial_copies(paths: &Paths) {
-    let Ok(rd) = std::fs::read_dir(copies_dir(paths)) else { return };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.ends_with(".konakbackup.partial") && e.path().is_file() {
-            match std::fs::remove_file(e.path()) {
-                Ok(()) => crate::log(paths, &format!("update: removed {name}, left by a copy that did not finish")),
-                Err(err) => crate::log(paths, &format!("update: cannot remove {name}: {err}")),
-            }
-        }
-    }
-}
-
 fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_of: &dyn Fn(&str, u32) -> Option<Manifest>) -> Option<String> {
-    remove_partial_copies(paths);
     let body = std::fs::read(inflight_file(paths)).ok()?;
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
         crate::log(paths, "update: the record of an unfinished update is unreadable; removed");
@@ -777,7 +667,7 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
     };
     let id = m.id.clone();
     host.step(&id, "recover");
-    match (m.phase.as_str(), &m.copy) {
+    match (m.phase.as_str(), &m.snapshot) {
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
             let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| {
@@ -794,8 +684,8 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
             });
             match &saved {
                 Ok(()) => {
-                    if let Some(copy) = &m.copy {
-                        record_last_update(paths, &id, m.from, m.to, copy);
+                    if let Some(snapshot) = &m.snapshot {
+                        record_last_update(paths, t, &id, m.from, m.to, snapshot, &m.old_record);
                     }
                     crate::log(paths, &format!("update {id}: an update had reached its commit; the record of revision {} is saved now", m.to));
                 }
@@ -807,8 +697,8 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 unmark(paths);
             }
         }
-        // An Undo that did not finish: its copy goes back again (or, when the copy is already gone,
-        // only the bookkeeping is finished).
+        // An Undo that did not finish: its rewind runs again (or, once it is done, only the
+        // bookkeeping is finished).
         ("undoing" | "undone", Some(_)) => {
             t.pause_route(&id);
             match finish_undo(paths, t, &m) {
@@ -816,25 +706,25 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 Err(e) => crate::log(paths, &format!("update {id}: AN UNFINISHED UNDO FAILED; its route stays closed and the next start tries again: {e}")),
             }
         }
-        // No copy to restore from: the app may be half restored, so the route stays closed and the
+        // No snapshot to rewind to: the app may be half rewound, so the route stays closed and the
         // record stays for a person to look at.
         ("undoing" | "undone", None) => {
             t.pause_route(&id);
-            crate::log(paths, &format!("update {id}: an unfinished Undo names no copy; its route stays closed"));
+            crate::log(paths, &format!("update {id}: an unfinished Undo names no snapshot; its route stays closed"));
         }
-        ("copied" | "rendered", Some(copy)) => {
+        ("snapshotted" | "rendered", Some(snapshot)) => {
             t.pause_route(&id);
-            match t.restore_copy(&id, copy) {
-                Ok(()) => {
-                    put_back_record(paths, &id, &m.old_record);
+            match app_of(paths, &id).and_then(|app| rewind_to(paths, t, &m, &app)) {
+                Ok(_) => {
                     unmark(paths);
                     t.resume_route(&id);
-                    crate::log(paths, &format!("update {id}: an unfinished update was rolled back from {}", copy.display()));
+                    t.drop_snapshot(&id, snapshot);
+                    crate::log(paths, &format!("update {id}: an unfinished update was rewound to {snapshot}"));
                 }
                 Err(e) => crate::log(paths, &format!("update {id}: ROLLBACK OF AN UNFINISHED UPDATE FAILED; its route stays closed and the next start tries again: {e}")),
             }
         }
-        // Before the copy the app's data was never changed: its old containers start again.
+        // Before the snapshot the app's data was never changed: its old containers start again.
         _ => {
             t.pause_route(&id);
             let started = t.start_old(&id);
@@ -850,9 +740,9 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
 
 // ---- In Konak's distro ------------------------------------------------------------------------
 
-/// The update's side in Konak's distro: the backup engine for the copy, the restore engine for the
-/// rollback (under the guard the update holds), and the supervisor for the route.
-pub struct DistroUpdateTarget<'a>(pub &'a Paths, pub Arc<Supervisor>, pub &'a Guard);
+/// The update's side in Konak's distro: the app's containers and its state snapshots, and the
+/// supervisor for the route.
+pub struct DistroUpdateTarget<'a>(pub &'a Paths, pub Arc<Supervisor>);
 
 const PULL_SH: &str = r#"set -euo pipefail
 for ref in "$@"; do
@@ -864,41 +754,27 @@ echo pulled
 
 const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib/konak </dev/null | tail -n 1\n";
 
-/// The copy's busy set is the update's: the app is held by the operation that runs the update.
-struct CopyHost;
-
-impl crate::backup::Host for CopyHost {
-    fn progress(&self, _p: &crate::backup::Progress) {}
-    fn try_busy(&self, _id: &str) -> bool {
-        true
-    }
-    fn release(&self, _id: &str, _result: &Result<(), String>) {}
-}
-
-struct RollbackHost<'a>(&'a Arc<Supervisor>);
-
-impl crate::restore::Host for RollbackHost<'_> {
-    fn progress(&self, _p: &crate::restore::Progress) {}
-    fn try_busy(&self, _id: &str) -> bool {
-        true
-    }
-    fn release(&self, _id: &str, _result: &Result<(), String>) {}
-    fn apps_changed(&self) {
-        self.0.tick();
-    }
-    fn ca_changed(&self) {
-        self.0.restart_web();
-    }
-}
-
-/// The password a restore of `copy` needs: the update key it was made with.
-fn copy_password(paths: &Paths, copy: &Path) -> Result<String, String> {
-    match update_key(paths, false) {
-        Ok(Some(k)) => Ok(k.expose_secret().to_string()),
-        Ok(None) => Err(format!("no update key to open {}", copy.display())),
-        Err(e) => Err(format!("{e}; {} cannot be opened", copy.display())),
-    }
-}
+/// Stops and removes app `$1`'s containers before its rewind, the way app-restore.sh's
+/// `remove_containers` does: `down --remove-orphans` from its compose file when there is one (so a
+/// service only the new revision has goes too), then whatever still carries the project label. It
+/// never needs the app folder: Konak may have ended inside storage.sh revert, between its delete
+/// and its rename, and only the revert that follows puts the folder back. KONAK_APPS_DIR only
+/// exists so the script can be tested outside the distro.
+pub(crate) const DOWN_SH: &str = r#"set -euo pipefail
+id="$1"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+dir="${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id"
+export DOCKER_HOST=unix:///run/podman/podman.sock
+unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
+label="label=com.docker.compose.project=$id"
+if [ -f "$dir/compose.yml" ]; then
+  # Up to a minute per container for a clean database shutdown; what it leaves, the label finds.
+  (cd "$dir" && docker-compose -f compose.yml -p "$id" down --remove-orphans -t 60 </dev/null) || echo "compose down of $id failed; removing its containers by label" >&2
+fi
+for c in $(podman ps -aq --filter "$label" </dev/null); do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
+for n in $(podman network ls -q --filter "$label" </dev/null); do podman network rm -f "$n" </dev/null >/dev/null; done
+echo down
+"#;
 
 const IMAGES_SH: &str = r#"set -euo pipefail
 for ref in "$@"; do
@@ -907,31 +783,6 @@ for ref in "$@"; do
 done
 echo present
 "#;
-
-/// Per-app codes a restore gives an app it refused before touching it (`restore::refusals`,
-/// `Walk::begin`); `backup_damaged` is not one (it is also a failure part-way).
-const REFUSED_APP: [&str; 8] = ["restore_app_not_in_backup", "restore_app_newer", "restore_record_newer", "restore_update_konak_first", "restore_record_not_trusted", "record_newer", "record_unreadable", "unknown_app"];
-
-/// What a restore of the copy of `id` came to. Refused: failed at its check step (except
-/// `restore_aside_exists`, an earlier restore's turn that could not be put right), or the app
-/// listed as refused (among them a copy whose record cannot be trusted, `restore_record_not_trusted`:
-/// no other definition is rendered over the app in its place).
-fn copy_restored(id: &str, result: Result<crate::restore::Summary, crate::restore::Failed>) -> Result<(), NotRestored> {
-    match result {
-        Err(f) if f.step == crate::restore::CHECK && f.error != "restore_aside_exists" => Err(NotRestored::Refused(f.error)),
-        Err(f) => Err(NotRestored::Failed(format!("restore failed at {}: {}", f.step, f.error))),
-        Ok(s) => {
-            if let Some(f) = s.failed.iter().find(|f| f.id == id && REFUSED_APP.contains(&f.error.as_str())) {
-                return Err(NotRestored::Refused(f.error.clone()));
-            }
-            if s.failed.is_empty() && s.restored.iter().any(|r| r.id == id) {
-                Ok(())
-            } else {
-                Err(NotRestored::Failed(format!("the copy was not restored: {}", serde_json::to_string(&s.failed).unwrap_or_default())))
-            }
-        }
-    }
-}
 
 impl UpdateTarget for DistroUpdateTarget<'_> {
     fn pull(&self, def: &Manifest) -> Result<(), String> {
@@ -963,40 +814,43 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
     fn start_old(&self, id: &str) -> Result<(), String> {
         crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
     }
-    fn copy(&self, id: &str, dest: &Path) -> Result<(), String> {
-        let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else { return Err(format!("bad copy path {}", dest.display())) };
-        let spec = crate::backup::CopySpec {
-            dir: dir.to_path_buf(),
-            file_name: name.to_string_lossy().to_string(),
-            passphrase: copy_passphrase(self.0)?,
-            apps: vec![id.to_string()],
-            // The app's state only: its user files stay where they are through an update.
-            libraries: vec![],
-            content: vec![],
-            log_n: crate::backup_format::SCRYPT_LOG_N,
-        };
-        crate::backup::write(self.0, &CopyHost, &crate::backup::DistroApps(self.0), &spec).map(|_| ()).map_err(|f| copy_error(&f))
+    fn snapshot(&self, id: &str, name: &str) -> Result<(), String> {
+        crate::apps::snapshot(self.0, id, name)
     }
     fn render(&self, def: &Manifest, name: &str, claimed: bool) -> Result<(), String> {
         crate::apps::run_install(self.0, def, name, claimed, None, crate::services::render_ports(self.0)?, true)
     }
-    fn restore_copy(&self, id: &str, copy: &Path) -> Result<(), NotRestored> {
-        let password = copy_password(self.0, copy).map_err(|e| {
-            crate::log(self.0, &format!("update {id}: {e}"));
-            NotRestored::Refused(NO_KEY.into())
-        })?;
-        let req = crate::restore::Request {
-            path: copy.to_string_lossy().to_string(),
-            password,
-            apps: vec![id.to_string()],
-            replace: vec![id.to_string()],
-            for_update: true,
-            ..crate::restore::Request::default()
-        };
-        copy_restored(id, crate::restore::run(self.0, &RollbackHost(&self.1), &crate::restore::DistroTarget(self.0), self.2, &req))
+    fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String> {
+        // The new revision's containers go first: none may write into the state while it is swapped.
+        let down = shell::distro_script(&self.0.distro, DOWN_SH, &[id]);
+        if !down.ok {
+            return Err(format!("down of {id} failed: {}", shell::tail(&down.text, 6)));
+        }
+        crate::apps::revert(self.0, id, name)?;
+        // The record first: the render writes the mounts from its definition and `storage_paths`.
+        put_back_record(self.0, old)?;
+        crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up)?;
+        // A stopped app's hook waits for its start (`rewind_to` lists it).
+        let Some(hook) = old.definition.after_state_rewind.as_deref().filter(|_| up) else { return Ok(None) };
+        match crate::apps::run_hook(self.0, id, hook) {
+            Ok(out) => {
+                crate::log(self.0, &format!("update {id}: after_state_rewind done: {}", shell::tail(&out, 3)));
+                Ok(None)
+            }
+            // `run_hook` gives redacted text.
+            Err(e) => {
+                crate::log(self.0, &format!("update {id}: after_state_rewind failed: {e}"));
+                Ok(Some(REWIND_HOOK_FAILED))
+            }
+        }
     }
-    fn free_windows(&self, dir: &Path) -> Result<u64, String> {
-        crate::backup::free_space(dir)
+    fn drop_snapshot(&self, id: &str, name: &str) {
+        if let Err(e) = crate::apps::snapshot_delete(self.0, id, name) {
+            crate::log(self.0, &format!("update {id}: snapshot {name} not deleted: {e}"));
+        }
+    }
+    fn snapshots(&self, id: &str) -> Result<Vec<String>, String> {
+        crate::apps::snapshots(self.0, id)
     }
     fn free_distro(&self) -> Result<u64, String> {
         let out = shell::distro_script(&self.0.distro, FREE_SH, &[]);
@@ -1005,10 +859,6 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
             return Err(format!("cannot read the distro's free space: {}", shell::tail(text, 2)));
         }
         text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the distro's free space: {text}"))
-    }
-    fn app_bytes(&self, id: &str) -> Result<u64, String> {
-        let sizes = crate::backup::Apps::sizes(&crate::backup::DistroApps(self.0), &[id])?;
-        Ok(sizes.iter().map(|a| a.folder + a.volumes.iter().map(|v| v.bytes).sum::<u64>()).sum())
     }
     fn images_present(&self, def: &Manifest) -> Result<bool, String> {
         let mut refs = crate::catalog::compose_image_refs(&def.compose);
@@ -1029,38 +879,63 @@ mod tests {
 
     use std::cell::RefCell;
 
-    /// A target without a distro: records every call; `fail` names the calls that fail
-    /// (`pull 2`, `stop`, `copy`, `render 3`, `restore`).
+    /// A snapshot name as the fake records it: `update-T` for any `update-<unix>` (its time varies).
+    fn norm(name: &str) -> String {
+        if name.strip_prefix("update-").is_some_and(|t| t.parse::<u64>().is_ok()) {
+            "update-T".into()
+        } else {
+            name.into()
+        }
+    }
+
+    /// A target without a distro: records every call; `fail` names the calls that fail, by the
+    /// whole call (`pull 2`, `render 3`) or its first word (`stop`, `snapshot`, `rewind`, `start_old`).
     struct Fake {
         calls: RefCell<Vec<String>>,
         fail: Vec<String>,
-        free_windows: u64,
         free_distro: u64,
-        app_bytes: u64,
-        /// `restore_copy` runs a restore's own `RunMarker` in this home, then records the op the
-        /// marker file names afterwards (`marker <op>`).
-        nest: Option<Paths>,
+        /// What `free_windows` answers; every folder it was asked about.
+        free_windows: u64,
+        windows_dirs: RefCell<Vec<std::path::PathBuf>>,
         /// `render` of the last step writes a record of a newer format here, so the commit's save fails.
         spoil_record: Option<Paths>,
+        /// `render` makes `state.json` in this home unreadable, so the commit's `last_update` save fails.
+        spoil_state: Option<Paths>,
         /// `images_present` answers false.
         images_missing: bool,
-        /// `restore_copy` is refused with this code, nothing changed.
-        refuse_restore: Option<&'static str>,
         /// What `free_distro` answers once an image was pulled.
         after_pull_distro: Option<u64>,
         /// `resume_route` first records the phase the operation record in this home holds (`phase <p>`).
         watch_phase: Option<Paths>,
+        /// The record each `rewind` was given.
+        rewound: RefCell<Vec<InstallRecord>>,
+        /// `rewind` runs the definition's `after_state_rewind` (recorded as `hook`); it fails with
+        /// `hook_fails`.
+        hook: bool,
+        hook_fails: bool,
+        /// What `snapshots` lists, as (app, name); `list_fails` makes it fail.
+        listed: Vec<(String, String)>,
+        list_fails: bool,
+        /// Every `drop_snapshot` as `<id> <name>`, the name as given.
+        dropped: RefCell<Vec<String>>,
     }
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_windows: 100 << 30, free_distro: 100 << 30, app_bytes: 1 << 30, nest: None, spoil_record: None, images_missing: false, refuse_restore: None, after_pull_distro: None, watch_phase: None }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
+        }
+        /// A fake whose `snapshots` lists `names` of the test app.
+        fn holding(names: &[&str]) -> Self {
+            Fake { listed: names.iter().map(|n| (ID.to_string(), n.to_string())).collect(), ..Fake::new() }
+        }
+        fn dropped(&self) -> Vec<String> {
+            self.dropped.borrow().clone()
         }
         fn failing(what: &[&str]) -> Self {
             Fake { fail: what.iter().map(|s| s.to_string()).collect(), ..Fake::new() }
         }
         fn call(&self, c: String) -> Result<(), String> {
-            let failed = self.fail.contains(&c);
+            let failed = self.fail.iter().any(|f| *f == c || c.split(' ').next() == Some(f.as_str()));
             self.calls.borrow_mut().push(c.clone());
             if failed { Err(format!("{c} failed")) } else { Ok(()) }
         }
@@ -1089,39 +964,49 @@ mod tests {
         fn start_old(&self, _id: &str) -> Result<(), String> {
             self.call("start_old".into())
         }
-        fn copy(&self, _id: &str, dest: &Path) -> Result<(), String> {
-            self.call("copy".into())?;
-            std::fs::write(dest, b"copy").map_err(|e| e.to_string())
+        fn snapshot(&self, id: &str, name: &str) -> Result<(), String> {
+            assert!(name.starts_with("update-"), "{name}");
+            self.call(format!("snapshot {id} {}", norm(name)))
         }
         fn render(&self, def: &Manifest, name: &str, claimed: bool) -> Result<(), String> {
             assert_eq!((name, claimed), ("films", true));
+            if let Some(p) = &self.spoil_state {
+                std::fs::write(p.state_file(), b"not json").unwrap();
+            }
             if let Some(p) = &self.spoil_record {
                 std::fs::write(records::path(p, ID).unwrap(), br#"{"format":99,"definition":{"port":17150,"health_path":"/"}}"#).unwrap();
             }
             self.call(format!("render {}", def.revision))
         }
-        fn restore_copy(&self, _id: &str, copy: &Path) -> Result<(), NotRestored> {
-            assert!(copy.is_file(), "the copy that was written");
-            if let Some(p) = &self.nest {
-                drop(crate::backup::RunMarker::new(p, "restore"));
-                let op = std::fs::read(p.home.join("op-running.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map(|v| v["op"].as_str().unwrap_or_default().to_string());
-                self.calls.borrow_mut().push(format!("marker {}", op.unwrap_or_default()));
+        fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String> {
+            assert_eq!((app_name, claimed), ("films", true));
+            self.rewound.borrow_mut().push(old.clone());
+            self.call(format!("rewind {id} {}{}", norm(name), if up { "" } else { " stopped" }))?;
+            if self.hook && up {
+                self.calls.borrow_mut().push("hook".into());
+                if self.hook_fails {
+                    return Ok(Some(REWIND_HOOK_FAILED));
+                }
             }
-            if let Some(code) = self.refuse_restore {
-                self.calls.borrow_mut().push("restore".into());
-                return Err(NotRestored::Refused(code.into()));
-            }
-            self.call("restore".into()).map_err(NotRestored::Failed)
+            Ok(None)
         }
-        fn free_windows(&self, _dir: &Path) -> Result<u64, String> {
-            Ok(self.free_windows)
+        fn drop_snapshot(&self, id: &str, name: &str) {
+            self.dropped.borrow_mut().push(format!("{id} {name}"));
+            let _ = self.call(format!("drop {id} {}", norm(name)));
+        }
+        fn snapshots(&self, id: &str) -> Result<Vec<String>, String> {
+            if self.list_fails {
+                return Err("snapshots failed".into());
+            }
+            Ok(self.listed.iter().filter(|(i, _)| i == id).map(|(_, n)| n.clone()).collect())
         }
         fn free_distro(&self) -> Result<u64, String> {
             let pulled = self.calls.borrow().iter().any(|c| c.starts_with("pull "));
             Ok(self.after_pull_distro.filter(|_| pulled).unwrap_or(self.free_distro))
         }
-        fn app_bytes(&self, _id: &str) -> Result<u64, String> {
-            Ok(self.app_bytes)
+        fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
+            self.windows_dirs.borrow_mut().push(dir.to_path_buf());
+            Ok(self.free_windows)
         }
         fn images_present(&self, _def: &Manifest) -> Result<bool, String> {
             self.calls.borrow_mut().push("images".into());
@@ -1171,12 +1056,15 @@ mod tests {
         UpdateRequest { id: ID.into(), to, accepted_breaking: accepted.to_vec(), expected_from: Some(1) }
     }
 
-    fn go(paths: &Paths, t: &Fake, r: &UpdateRequest) -> Result<Outcome, Failed> {
+    fn go_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, r: &UpdateRequest) -> Result<Outcome, Failed> {
         let defs = chain();
         let refs: Vec<&Manifest> = defs.iter().collect();
         let guard = crate::backup::tests::test_guard();
-        let host = Steps(RefCell::new(vec![]));
-        run_with(paths, &host, t, &guard, r, &refs)
+        run_with(paths, host, t, &guard, r, &refs)
+    }
+
+    fn go(paths: &Paths, t: &Fake, r: &UpdateRequest) -> Result<Outcome, Failed> {
+        go_with(paths, &Quiet, t, r)
     }
 
     fn revision(paths: &Paths) -> Option<u32> {
@@ -1208,7 +1096,7 @@ mod tests {
         let defs = chain();
         let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
         let old = serde_json::to_value(with_folders()).unwrap();
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "commit".into(), copy: None, old_record: old };
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "commit".into(), snapshot: None, old_record: old };
         settings::write_atomic(&inflight_file(&paths2), &serde_json::to_vec(&m).unwrap()).unwrap();
         recover_with(&paths2, &Quiet, &Fake::new(), &def_of);
         let recovered = records::load(&paths2, ID);
@@ -1221,20 +1109,22 @@ mod tests {
         assert_eq!((recovered.revision, &recovered.storage_paths), (Some(3), &folders));
     }
 
+    /// The app is stopped, snapshotted (no copy), rendered step by step, and committed; the
+    /// snapshot is kept for Undo.
     #[test]
     fn happy_path_order() {
         let paths = konak("happy");
         let t = Fake::new();
-        let r = go(&paths, &t, &req(3, &[3]));
-        let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
-        let copy_left = r.as_ref().map(|o| o.copy.is_file()).unwrap_or(false);
-        let in_copies = r.as_ref().map(|o| o.copy.starts_with(copies_dir(&paths))).unwrap_or(false);
+        let host = Steps(RefCell::new(vec![]));
+        let r = go_with(&paths, &host, &t, &req(3, &[3]));
+        let (rev, inflight, last) = (revision(&paths), inflight_file(&paths).exists(), State::load(&paths).apps[0].last_update.clone());
         let _ = std::fs::remove_dir_all(&paths.home);
         let o = r.unwrap();
-        assert_eq!(t.calls(), s(&["pull 2", "pull 3", "pause jellyfin", "stop", "copy", "render 2", "render 3", "resume jellyfin"]));
+        assert_eq!(t.calls(), s(&["pull 2", "pull 3", "pause jellyfin", "stop", "snapshot jellyfin update-T", "render 2", "render 3", "resume jellyfin"]));
+        assert_eq!(host.0.borrow().clone(), s(&["check", "preflight", "pull", "stop", "snapshot", "render:2", "render:3", "commit", "done"]));
         assert_eq!((o.id.as_str(), o.from, o.to), (ID, Some(1), 3));
-        assert!(copy_left && in_copies, "the copy is kept in update-copies");
-        assert!(o.copy.file_name().unwrap().to_string_lossy().starts_with("jellyfin-") && o.copy.to_string_lossy().ends_with(".konakbackup"));
+        assert_eq!(norm(&o.snapshot), "update-T");
+        assert_eq!(last.map(|l| l.snapshot), Some(o.snapshot.clone()), "kept for Undo");
         assert_eq!(rev, Some(3), "the last step's record is saved");
         assert!(!inflight, "the operation record is gone");
     }
@@ -1263,39 +1153,62 @@ mod tests {
         assert_eq!((rev, inflight), (Some(1), false));
     }
 
-    /// A copy that left out an entry of the app's state that is not a file or folder fails with a
-    /// code and that entry; any other copy failure keeps its text.
     #[test]
-    fn a_copy_without_every_entry_fails_with_a_code() {
-        let f = |error: &str| crate::backup::Failed { step: "app", app: Some("forgejo".into()), error: error.into() };
-        let notes = format!("apps/forgejo/data/current{n}; apps/forgejo/run/x.sock{n}", n = crate::backup::NOT_FILE_NOTE);
-        assert_eq!(copy_error(&f(&notes)), "update_copy_not_files: apps/forgejo/data/current");
-        assert_eq!(copy_error(&f("apps/forgejo (left out: busy)")), "copy failed at app: apps/forgejo (left out: busy)");
-    }
-
-    #[test]
-    fn copy_failure_restarts_old_app() {
-        let paths = konak("copy");
-        let t = Fake::failing(&["copy"]);
+    fn snapshot_failure_restarts_old_app() {
+        let paths = konak("snapshot");
+        let t = Fake::failing(&["snapshot"]);
         let r = go(&paths, &t, &req(3, &[3]));
         let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(r.unwrap_err().step, "copy");
-        assert_eq!(t.calls(), s(&["pull 2", "pull 3", "pause jellyfin", "stop", "copy", "start_old", "resume jellyfin"]));
+        assert_eq!(r.unwrap_err().step, "snapshot");
+        assert_eq!(t.calls(), s(&["pull 2", "pull 3", "pause jellyfin", "stop", "snapshot jellyfin update-T", "start_old", "resume jellyfin"]));
         assert_eq!((rev, inflight), (Some(1), false));
     }
 
+    /// A failed health check rewinds the app to its snapshot with the record from before the
+    /// update, then the route resumes and the snapshot goes (only a committed update keeps one).
     #[test]
-    fn health_failure_rolls_back_from_copy() {
+    fn health_failure_rewinds_the_snapshot() {
         let paths = konak("health");
         let t = Fake::failing(&["render 2"]);
         let r = go(&paths, &t, &req(2, &[]));
-        let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
+        let (rev, inflight, last) = (revision(&paths), inflight_file(&paths).exists(), State::load(&paths).apps[0].last_update.clone());
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = r.unwrap_err();
         assert!(f.reason.contains("render 2 failed"), "{f:?}");
-        assert_eq!(t.calls(), s(&["pull 2", "pause jellyfin", "stop", "copy", "render 2", "restore", "resume jellyfin"]));
+        assert_eq!(t.calls(), s(&["pull 2", "pause jellyfin", "stop", "snapshot jellyfin update-T", "render 2", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]));
+        assert_eq!(*t.rewound.borrow(), [records::from_catalog(&chain()[0])], "the record from before the update");
         assert_eq!((rev, inflight), (Some(1), false), "the old record, no operation record");
+        assert!(last.is_none(), "nothing to undo");
+    }
+
+    #[test]
+    fn a_rewind_runs_the_hook_before_the_route_resumes() {
+        let paths = konak("rewind-hook");
+        let t = Fake { hook: true, ..Fake::failing(&["render 2"]) };
+        let r = go(&paths, &t, &req(2, &[]));
+        let listed = State::load(&paths).rewind;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!r.unwrap_err().reason.contains(REWIND_HOOK_FAILED));
+        assert!(listed.is_empty(), "{listed:?}");
+        assert_eq!(t.calls()[4..], s(&["render 2", "rewind jellyfin update-T", "hook", "resume jellyfin", "drop jellyfin update-T"]));
+    }
+
+    /// A hook that fails after the rewind is told as a note; the rewind still counts as done, so
+    /// the route resumes and the operation record goes.
+    #[test]
+    fn a_failed_hook_still_resumes_with_a_note() {
+        let paths = konak("rewind-hook-fails");
+        let t = Fake { hook: true, hook_fails: true, ..Fake::failing(&["render 2"]) };
+        let r = go(&paths, &t, &req(2, &[]));
+        let (rev, inflight, listed) = (revision(&paths), inflight_file(&paths).exists(), State::load(&paths).rewind);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let f = r.unwrap_err();
+        assert_eq!(f.step, "render");
+        assert!(f.reason.starts_with("render 2 failed") && f.reason.ends_with(REWIND_HOOK_FAILED), "{f:?}");
+        assert_eq!(t.calls()[5..], s(&["rewind jellyfin update-T", "hook", "resume jellyfin", "drop jellyfin update-T"]));
+        assert_eq!((rev, inflight), (Some(1), false));
+        assert_eq!(listed, [ID], "the hook is tried again at the app's next start");
     }
 
     #[test]
@@ -1308,9 +1221,25 @@ mod tests {
         let rev = revision(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err().step, "migrate");
-        assert_eq!(t.calls().last().map(String::as_str), Some("resume jellyfin"));
-        assert!(t.calls().contains(&"restore".to_string()));
+        assert_eq!(t.calls().last().map(String::as_str), Some("drop jellyfin update-T"));
+        assert!(t.calls().contains(&"rewind jellyfin update-T".to_string()));
         assert_eq!(rev, Some(1));
+    }
+
+    /// The store filled up while the new revision ran: the render fails and the snapshot still
+    /// rewinds the app (a revert needs no new room).
+    #[test]
+    fn a_render_out_of_space_rolls_back() {
+        let paths = konak("render-no-space");
+        let t = Fake::failing(&["render 2"]);
+        let r = run_failing_with(&paths, &t, "jellyfin: write /config/data/library.db: No space left on device");
+        let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let f = r.unwrap_err();
+        assert_eq!(f.step, "render");
+        assert!(f.reason.contains("No space left on device"), "{f:?}");
+        assert_eq!(t.calls()[4..], s(&["render 2", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]));
+        assert_eq!((rev, inflight), (Some(1), false));
     }
 
     /// A run whose failing render says `why`.
@@ -1322,18 +1251,16 @@ mod tests {
             fn resume_route(&self, id: &str) { self.0.resume_route(id) }
             fn stop(&self, id: &str) -> Result<(), String> { self.0.stop(id) }
             fn start_old(&self, id: &str) -> Result<(), String> { self.0.start_old(id) }
-            fn copy(&self, id: &str, dest: &Path) -> Result<(), String> { self.0.copy(id, dest) }
+            fn snapshot(&self, id: &str, name: &str) -> Result<(), String> { self.0.snapshot(id, name) }
             fn render(&self, d: &Manifest, n: &str, c: bool) -> Result<(), String> { self.0.render(d, n, c).map_err(|_| self.1.to_string()) }
-            fn restore_copy(&self, id: &str, copy: &Path) -> Result<(), NotRestored> { self.0.restore_copy(id, copy) }
-            fn free_windows(&self, dir: &Path) -> Result<u64, String> { self.0.free_windows(dir) }
+            fn rewind(&self, id: &str, name: &str, old: &InstallRecord, n: &str, c: bool, up: bool) -> Result<Option<&'static str>, String> { self.0.rewind(id, name, old, n, c, up) }
+            fn drop_snapshot(&self, id: &str, name: &str) { self.0.drop_snapshot(id, name) }
+            fn snapshots(&self, id: &str) -> Result<Vec<String>, String> { self.0.snapshots(id) }
             fn free_distro(&self) -> Result<u64, String> { self.0.free_distro() }
-            fn app_bytes(&self, id: &str) -> Result<u64, String> { self.0.app_bytes(id) }
+            fn free_windows(&self, d: &std::path::Path) -> Result<u64, String> { self.0.free_windows(d) }
             fn images_present(&self, d: &Manifest) -> Result<bool, String> { self.0.images_present(d) }
         }
-        let defs = chain();
-        let refs: Vec<&Manifest> = defs.iter().collect();
-        let guard = crate::backup::tests::test_guard();
-        run_with(paths, &Quiet, &Saying(t, why), &guard, &req(2, &[]), &refs)
+        go_with(paths, &Quiet, &Saying(t, why), &req(2, &[]))
     }
 
     #[test]
@@ -1344,64 +1271,51 @@ mod tests {
         let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_err());
-        assert_eq!(t.calls(), s(&["pull 2", "pull 3", "pause jellyfin", "stop", "copy", "render 2", "render 3", "restore", "resume jellyfin"]));
+        assert_eq!(t.calls(), s(&["pull 2", "pull 3", "pause jellyfin", "stop", "snapshot jellyfin update-T", "render 2", "render 3", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]));
         assert_eq!((rev, inflight), (Some(1), false), "back at revision 1, not 2");
     }
 
     #[test]
     fn rollback_failure_is_reported_and_the_route_stays_closed() {
         let paths = konak("rollback");
-        let t = Fake::failing(&["render 2", "restore"]);
+        let t = Fake::failing(&["render 2", "rewind"]);
         let r = go(&paths, &t, &req(2, &[]));
         let inflight = inflight_file(&paths).exists();
         let offline = inflight_offline(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(offline, Some(("jellyfin".into(), Offline::Update)), "the copy is kept");
+        assert_eq!(offline, Some(("jellyfin".into(), Offline::Update)), "the snapshot is kept");
         let f = r.unwrap_err();
         assert_eq!(f.step, "rollback");
-        assert!(f.reason.contains("render 2 failed") && f.reason.contains("restore failed"), "{f:?}");
-        assert_eq!(t.calls().last().map(String::as_str), Some("restore"), "the route stays closed");
-        assert!(!t.calls().contains(&"resume jellyfin".to_string()));
+        assert!(f.reason.contains("render 2 failed") && f.reason.contains("rewind jellyfin update-T failed"), "{f:?}");
+        assert_eq!(t.calls().last().map(String::as_str), Some("rewind jellyfin update-T"), "the route stays closed, the snapshot stays");
         assert!(inflight, "kept, so the next start tries the rollback again");
     }
 
     #[test]
     fn a_failed_start_of_the_old_app_keeps_the_route_closed() {
         let paths = konak("start-old-fail");
-        let t = Fake::failing(&["copy", "start_old"]);
+        let t = Fake::failing(&["snapshot", "start_old"]);
         let r = go(&paths, &t, &req(2, &[]));
         let inflight = inflight_file(&paths).exists();
         let offline = inflight_offline(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = r.unwrap_err();
         assert_eq!(f.step, "restart_old");
-        assert!(f.reason.starts_with("copy failed") && f.reason.contains("starting the old app failed"), "{f:?}");
-        assert_eq!(offline, Some(("jellyfin".into(), Offline::NoCopy)));
-        assert_eq!(t.calls(), s(&["pull 2", "pause jellyfin", "stop", "copy", "start_old"]));
+        assert!(f.reason.starts_with("snapshot failed") && f.reason.contains("starting the old app failed"), "{f:?}");
+        assert_eq!(offline, Some(("jellyfin".into(), Offline::NoSnapshot)));
+        assert_eq!(t.calls(), s(&["pull 2", "pause jellyfin", "stop", "snapshot jellyfin update-T", "start_old"]));
         assert!(inflight, "the next start tries again");
     }
 
     #[test]
     fn a_commit_that_fails_and_cannot_roll_back_is_not_finished_later() {
         let paths = konak("commit-fail");
-        let t = Fake { fail: s(&["restore"]), spoil_record: Some(paths.clone()), ..Fake::new() };
+        let t = Fake { fail: s(&["rewind"]), spoil_record: Some(paths.clone()), ..Fake::new() };
         let r = go(&paths, &t, &req(2, &[]));
         let phase = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).map(|m| m.phase);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err().step, "rollback");
         assert_eq!(phase.as_deref(), Some("rendered"), "the next start rolls it back, never commits it");
-    }
-
-    #[test]
-    fn the_update_marker_survives_a_rollback() {
-        let paths = konak("marker");
-        let t = Fake { fail: s(&["render 2"]), nest: Some(paths.clone()), ..Fake::new() };
-        let r = go(&paths, &t, &req(2, &[]));
-        let after = paths.home.join("op-running.json").exists();
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert!(r.is_err());
-        assert!(t.calls().contains(&"marker update".to_string()), "{:?}", t.calls());
-        assert!(!after, "gone once the update ends");
     }
 
     #[test]
@@ -1461,42 +1375,58 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
-    /// What the rollback's restore keeps free beyond the data (`restore::short_of_space`).
-    const RESTORE_MARGIN: u64 = GIB + crate::backup::SPACE_MARGIN;
 
-    /// Before the pull, room for the rollback's restore of the copy (twice the app + 1 GiB in the
-    /// distro: `restore::restore_bytes`; on the VHDX's Windows volume twice the app + 1 GiB + 64 MiB),
-    /// the copy itself (about the app's size, on
-    /// the Konak home's volume, here the same one) and an allowance for the images not pulled yet.
+    /// Only the images need room (a snapshot shares the app's data): however large the app,
+    /// `images + MARGIN` and the distro's margin free is enough in the distro, one byte less is not.
+    #[test]
+    fn preflight_counts_images_only() {
+        let paths = konak("preflight");
+        let at = |free: u64| preflight(&paths, &Fake { free_distro: free, ..Fake::new() }, GIB);
+        let need = crate::restore::restore_bytes(GIB + MARGIN);
+        let (more, boundary, short) = (at(need + GIB), at(need), at(need - 1));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(need, 3 * GIB, "the images, MARGIN and the distro's margin");
+        assert_eq!((more, boundary), (Ok(()), Ok(())));
+        assert_eq!(short, Err(fail("preflight", "update_no_space")));
+    }
+
+    /// Before the pull, room for the images not pulled yet, in the distro and on the Windows volume
+    /// of its VHDX (which the pull and the new revision's writes grow): nothing is pulled or stopped
+    /// without it. What the panel and MCP show (`disk_needed`) is exactly what that volume needs.
     #[test]
     fn no_space_refused_before_anything() {
         let paths = konak("space");
-        let app = GIB;
-        let need_distro = 2 * app + IMAGE_ALLOWANCE + GIB;
-        let need_windows = 2 * app + IMAGE_ALLOWANCE + RESTORE_MARGIN + app;
-        let t = Fake { free_windows: need_windows - 1, ..Fake::new() };
-        let win = go(&paths, &t, &req(2, &[]));
-        let win_calls = t.calls();
-        let t2 = Fake { free_distro: need_distro - 1, ..Fake::new() };
-        let distro = go(&paths, &t2, &req(2, &[]));
-        let t3 = Fake { free_windows: need_windows, free_distro: need_distro, ..Fake::new() };
-        let enough = go(&paths, &t3, &req(2, &[]));
+        let need = crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN);
+        let t = Fake { free_distro: need - 1, ..Fake::new() };
+        let short = go(&paths, &t, &req(2, &[]));
+        let t2 = Fake { free_distro: need, ..Fake::new() };
+        let enough = go(&paths, &t2, &req(2, &[]));
+        let paths2 = konak("space-windows");
+        let w = Fake { free_windows: disk_needed() - 1, ..Fake::new() };
+        let short_windows = go(&paths2, &w, &req(2, &[]));
+        let w2 = Fake { free_windows: disk_needed(), ..Fake::new() };
+        let enough_windows = go(&paths2, &w2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(win.unwrap_err(), fail("preflight", "update_no_space"));
-        assert_eq!(distro.unwrap_err(), fail("preflight", "update_no_space"));
-        assert!(win_calls.is_empty() && t2.calls().is_empty(), "nothing pulled or stopped");
+        let _ = std::fs::remove_dir_all(&paths2.home);
+        assert_eq!(short.unwrap_err(), fail("preflight", "update_no_space"));
+        assert!(t.calls().is_empty(), "nothing pulled or stopped");
         assert!(enough.is_ok(), "exactly enough is enough: {enough:?}");
+        assert_eq!(short_windows.unwrap_err(), fail("preflight", "update_no_space"));
+        assert!(w.calls().is_empty(), "nothing pulled or stopped");
+        assert!(enough_windows.is_ok(), "exactly enough is enough: {enough_windows:?}");
+        assert_eq!(w2.windows_dirs.borrow()[0], paths2.distro_dir(), "the volume of the distro's VHDX");
     }
 
-    /// After the pull the images are in: the copy and the rollback's restore must still fit, or the
-    /// update stops there, the app still running and nothing marked.
+    /// After the pull the images are in: the margin must still be free, or the update stops there,
+    /// the app still running and nothing marked.
     #[test]
     fn no_space_after_the_pull_is_refused_before_the_stop() {
         let paths = konak("space-after-pull");
-        let t = Fake { after_pull_distro: Some(2 * GIB + GIB - 1), ..Fake::new() };
+        let need = crate::restore::restore_bytes(MARGIN);
+        let t = Fake { after_pull_distro: Some(need - 1), ..Fake::new() };
         let r = go(&paths, &t, &req(2, &[]));
         let (rev, inflight) = (revision(&paths), inflight_file(&paths).exists());
-        let t2 = Fake { after_pull_distro: Some(2 * GIB + GIB), ..Fake::new() };
+        let t2 = Fake { after_pull_distro: Some(need), ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("preflight", "update_no_space"));
@@ -1505,135 +1435,25 @@ mod tests {
         assert!(enough.is_ok(), "{enough:?}");
     }
 
-    #[test]
-    fn no_install_key_refused_before_anything() {
-        let paths = konak("no-install-key");
-        // A key file that does not unprotect: the copy would carry no own proof. Never replaced.
-        std::fs::write(paths.home.join("install-key.dpapi"), b"not a dpapi blob").unwrap();
-        let t = Fake::new();
-        let r = go(&paths, &t, &req(2, &[]));
-        let kept = std::fs::read(paths.home.join("install-key.dpapi")).unwrap();
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(r.unwrap_err(), fail("check", "update_no_install_key"));
-        assert!(t.calls().is_empty());
-        assert_eq!(kept, b"not a dpapi blob");
-    }
-
-    /// A rollback whose restore was refused before it changed anything: the data is in the new
-    /// containers, so the route stays closed and the record stays for the next start, and the
-    /// refusal's code is the failure's reason (what the panel shows).
-    #[test]
-    fn a_refused_rollback_keeps_the_route_closed_and_says_why() {
-        let paths = konak("rollback-refused");
-        let t = Fake { fail: s(&["render 2"]), refuse_restore: Some("restore_no_space"), ..Fake::new() };
-        let r = go(&paths, &t, &req(2, &[]));
-        let (inflight, offline) = (inflight_file(&paths).exists(), inflight_offline(&paths));
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(r.unwrap_err(), fail("rollback", "restore_no_space"));
-        assert!(!t.calls().contains(&"resume jellyfin".to_string()), "{:?}", t.calls());
-        assert!(inflight);
-        assert_eq!(offline, Some((ID.into(), Offline::Update)));
-    }
-
-    #[test]
-    fn copy_restored_tells_a_refusal_from_a_failure() {
-        use crate::restore::{AppFailure, Failed as RF, Restored, Summary, CHECK};
-        let refused = |e: &str| AppFailure { id: ID.into(), error: e.into(), detail: None, log: None };
-        let restored = Restored { id: ID.into(), name: "films".into(), renamed_from: None };
-        assert_eq!(copy_restored(ID, Err(RF { step: CHECK, error: "restore_no_space".into() })), Err(NotRestored::Refused("restore_no_space".into())));
-        // An earlier restore's turn that could not be put right: the app may not be as it was.
-        assert!(matches!(copy_restored(ID, Err(RF { step: CHECK, error: "restore_aside_exists".into() })), Err(NotRestored::Failed(_))));
-        assert!(matches!(copy_restored(ID, Err(RF { step: "restore_verify", error: "backup_damaged".into() })), Err(NotRestored::Failed(_))));
-        let s = |failed: Vec<AppFailure>, restored: Vec<Restored>, notes: Vec<&'static str>| Ok(Summary { failed, restored, notes, ..Summary::default() });
-        assert_eq!(copy_restored(ID, s(vec![refused("record_unreadable")], vec![], vec![])), Err(NotRestored::Refused("record_unreadable".into())));
-        assert!(matches!(copy_restored(ID, s(vec![refused("restore_app_unhealthy")], vec![], vec![])), Err(NotRestored::Failed(_))));
-        assert!(matches!(copy_restored(ID, s(vec![refused("backup_damaged")], vec![], vec![])), Err(NotRestored::Failed(_))));
-        // A copy whose record cannot be trusted is refused before the app is touched.
-        assert_eq!(copy_restored(ID, s(vec![refused("restore_record_not_trusted")], vec![], vec![])), Err(NotRestored::Refused("restore_record_not_trusted".into())));
-        assert_eq!(copy_restored(ID, s(vec![], vec![restored], vec!["restore_volume_missing"])), Ok(()));
-    }
-
-    #[test]
-    fn no_copy_key_refused_before_anything() {
-        let paths = crate::settings::tests::temp_paths("update-nokey");
-        let mut st = State::default();
-        st.done = true;
-        st.apps = vec![InstalledApp { id: ID.into(), name: "films".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }];
-        st.save(&paths);
-        records::save(&paths, &records::from_catalog(&chain()[0])).unwrap();
-        // No backup password, and a key file that does not unprotect: never replaced.
-        std::fs::write(update_key_file(&paths), b"not a dpapi blob").unwrap();
-        let t = Fake::new();
-        let r = go(&paths, &t, &req(2, &[]));
-        let kept = std::fs::read(update_key_file(&paths)).unwrap();
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(r.unwrap_err(), fail("check", "update_no_copy_key"));
-        assert!(t.calls().is_empty());
-        assert_eq!(kept, b"not a dpapi blob");
-    }
-
-    #[test]
-    fn the_copy_key_is_always_the_update_key() {
-        let paths = crate::settings::tests::temp_paths("update-key");
-        let a = copy_passphrase(&paths).unwrap();
-        let b = copy_passphrase(&paths).unwrap();
-        let blob = std::fs::read(update_key_file(&paths)).unwrap();
-        settings::set_password(&paths, None, "a long enough secret").unwrap();
-        let c = copy_passphrase(&paths).unwrap();
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(a.expose_secret(), b.expose_secret());
-        assert_eq!(a.expose_secret().len(), 64);
-        assert!(!blob.windows(64).any(|w| w == a.expose_secret().as_bytes()), "kept protected");
-        assert_eq!(c.expose_secret(), a.expose_secret(), "never the backup password, so changing it cannot break Undo");
-    }
-
-    /// Makers racing for the first update key all end with the one key stored (create-new).
-    #[test]
-    fn racing_makers_of_the_update_key_get_one_key() {
-        let paths = crate::settings::tests::temp_paths("update-key-race");
-        std::fs::create_dir_all(&paths.home).unwrap();
-        let start = std::sync::Barrier::new(8);
-        let keys: Vec<String> = std::thread::scope(|s| {
-            let makers: Vec<_> = (0..8)
-                .map(|_| {
-                    s.spawn(|| {
-                        start.wait();
-                        copy_passphrase(&paths).unwrap().expose_secret().to_string()
-                    })
-                })
-                .collect();
-            makers.into_iter().map(|m| m.join().unwrap()).collect()
-        });
-        let stored = copy_passphrase(&paths).unwrap().expose_secret().to_string();
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert!(keys.iter().all(|k| *k == stored), "every maker got the stored key");
-    }
-
-    fn mark_phase(paths: &Paths, phase: &str, copy: bool) {
-        let copy = copy.then(|| {
-            std::fs::create_dir_all(copies_dir(paths)).unwrap();
-            let p = copies_dir(paths).join("jellyfin-1.konakbackup");
-            std::fs::write(&p, b"copy").unwrap();
-            p
-        });
+    fn mark_phase(paths: &Paths, phase: &str, snapshot: bool) {
         let old = serde_json::to_value(records::from_catalog(&chain()[0])).unwrap();
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: phase.into(), copy, old_record: old };
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: phase.into(), snapshot: snapshot.then(|| "update-1".to_string()), old_record: old };
         settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(&m).unwrap()).unwrap();
     }
 
-    /// A record at its commit is not offline (every step passed); before it, an update with a copy,
-    /// one without, and an Undo each tell their own cause.
+    /// A record at its commit is not offline (every step passed); before it, an update with a
+    /// snapshot, one without, and an Undo each tell their own cause.
     #[test]
     fn inflight_offline_tells_each_phase() {
         let paths = konak("offline-phases");
         let mut got = vec![];
-        for (phase, copy) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false)] {
-            mark_phase(&paths, phase, copy);
+        for (phase, snapshot) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false)] {
+            mark_phase(&paths, phase, snapshot);
             got.push(inflight_offline(&paths));
         }
         let _ = std::fs::remove_dir_all(&paths.home);
         let off = |c| Some((ID.to_string(), c));
-        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoCopy), off(Offline::Undo), off(Offline::Undo)]);
+        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoSnapshot), off(Offline::Undo), off(Offline::Undo)]);
     }
 
     /// At start, a commit whose record cannot be saved keeps its operation record (the next start
@@ -1661,29 +1481,54 @@ mod tests {
         assert_eq!(rev, Some(3));
     }
 
+    /// Konak ended after the snapshot (or mid-render): the next start rewinds the app to it, with
+    /// the record from before the update, then resumes the route and drops the snapshot.
     #[test]
-    fn crash_at_each_step_recovers() {
-        let defs = chain();
-        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
-        let cases: [(&str, bool, &[&str], Option<u32>); 5] = [
-            ("pulled", false, &["pause jellyfin", "start_old", "resume jellyfin"], Some(1)),
-            ("stopped", false, &["pause jellyfin", "start_old", "resume jellyfin"], Some(1)),
-            ("copied", true, &["pause jellyfin", "restore", "resume jellyfin"], Some(1)),
-            ("rendered", true, &["pause jellyfin", "restore", "resume jellyfin"], Some(1)),
-            ("commit", true, &["resume jellyfin"], Some(3)),
-        ];
-        for (phase, copy, want, rev) in cases {
+    fn recover_after_snapshot_rewinds() {
+        for phase in ["snapshotted", "rendered"] {
             let paths = konak(&format!("recover-{phase}"));
-            mark_phase(&paths, phase, copy);
+            mark_phase(&paths, phase, true);
+            // The record file may already hold a newer revision.
+            records::save(&paths, &records::from_catalog(&chain()[2])).unwrap();
             let t = Fake::new();
-            let got = recover_with(&paths, &Quiet, &t, &def_of);
-            let (left, now_rev) = (inflight_file(&paths).exists(), revision(&paths));
+            let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
+            let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(got.as_deref(), Some(ID), "{phase}");
-            assert_eq!(t.calls(), s(want), "{phase}");
-            assert_eq!(now_rev, rev, "{phase}");
+            assert_eq!(t.calls(), s(&["pause jellyfin", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]), "{phase}");
+            assert_eq!(*t.rewound.borrow(), [records::from_catalog(&chain()[0])], "{phase}");
+            assert_eq!(rev, Some(1), "{phase}");
             assert!(!left, "{phase}: the operation record is gone");
         }
+    }
+
+    /// Before the snapshot the app's data was never changed: its old containers start again, no rewind.
+    #[test]
+    fn recover_before_snapshot_starts_old() {
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        for phase in ["pulled", "stopped"] {
+            let paths = konak(&format!("recover-{phase}"));
+            mark_phase(&paths, phase, false);
+            let t = Fake::new();
+            let got = recover_with(&paths, &Quiet, &t, &def_of);
+            let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(got.as_deref(), Some(ID), "{phase}");
+            assert_eq!(t.calls(), s(&["pause jellyfin", "start_old", "resume jellyfin"]), "{phase}");
+            assert_eq!(rev, Some(1), "{phase}");
+            assert!(!left, "{phase}");
+        }
+        // At its commit: the record of the last step is saved, nothing rewound.
+        let paths = konak("recover-commit");
+        mark_phase(&paths, "commit", true);
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &def_of);
+        let (left, rev, last) = (inflight_file(&paths).exists(), revision(&paths), State::load(&paths).apps[0].last_update.clone());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.calls(), s(&["resume jellyfin"]));
+        assert_eq!((left, rev), (false, Some(3)));
+        assert_eq!(last.map(|l| l.snapshot).as_deref(), Some("update-1"));
         // Nothing to recover.
         let paths = konak("recover-none");
         let t = Fake::new();
@@ -1697,14 +1542,14 @@ mod tests {
     fn a_failed_rollback_at_start_keeps_the_record_and_keeps_the_route_closed() {
         let paths = konak("recover-fail");
         mark_phase(&paths, "rendered", true);
-        let t = Fake::failing(&["restore"]);
+        let t = Fake::failing(&["rewind"]);
         let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
         let left = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(got.as_deref(), Some(ID));
-        assert_eq!(t.calls(), s(&["pause jellyfin", "restore"]), "the route stays closed until a rollback works");
+        assert_eq!(t.calls(), s(&["pause jellyfin", "rewind jellyfin update-T"]), "the route stays closed until a rollback works");
         assert!(left, "the next start tries again");
-        // Before the copy: a start of the old app that fails keeps the route closed too.
+        // Before the snapshot: a start of the old app that fails keeps the route closed too.
         let paths = konak("recover-start-fail");
         mark_phase(&paths, "stopped", false);
         let t = Fake::failing(&["start_old"]);
@@ -1716,24 +1561,11 @@ mod tests {
     }
 
     #[test]
-    fn recover_removes_partial_copies() {
-        let paths = konak("partials");
-        std::fs::create_dir_all(copies_dir(&paths)).unwrap();
-        std::fs::write(copies_dir(&paths).join("jellyfin-5.konakbackup.partial"), b"half").unwrap();
-        std::fs::write(copies_dir(&paths).join("jellyfin-4.konakbackup"), b"copy").unwrap();
-        recover_with(&paths, &Quiet, &Fake::new(), &|_, _| None);
-        let mut left: Vec<String> = std::fs::read_dir(copies_dir(&paths)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-        left.sort();
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(left, ["jellyfin-4.konakbackup"]);
-    }
-
-    #[test]
     fn another_apps_unfinished_commit_is_finished_from_the_catalog() {
         let paths = konak("other-commit");
         let other = crate::catalog::get("forgejo").unwrap();
         let old = serde_json::to_value(records::from_catalog(other)).unwrap();
-        let m = Inflight { id: "forgejo".into(), from: None, to: other.revision, steps_done: vec![other.revision], phase: "commit".into(), copy: None, old_record: old };
+        let m = Inflight { id: "forgejo".into(), from: None, to: other.revision, steps_done: vec![other.revision], phase: "commit".into(), snapshot: None, old_record: old };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         let t = Fake::new();
         let r = go(&paths, &t, &req(2, &[]));
@@ -1755,15 +1587,15 @@ mod tests {
         assert_eq!(&t.calls()[..3], s(&["pause jellyfin", "start_old", "resume jellyfin"]));
     }
 
-    // ---- Undo, copy retention, skip -----------------------------------------------------------------
+    // ---- Undo, retention, skip --------------------------------------------------------------------
 
     fn old_record() -> InstallRecord {
         records::from_catalog(&chain()[0])
     }
 
-    fn undo_go(paths: &Paths, t: &Fake, now: u64, open: &OpenCopy) -> Result<(), Failed> {
+    fn undo_go(paths: &Paths, t: &Fake, now: u64) -> Result<(), Failed> {
         let guard = crate::backup::tests::test_guard();
-        undo_with(paths, &Quiet, t, &guard, ID, now, open)
+        undo_with(paths, &Quiet, t, &guard, ID, now)
     }
 
     fn app_state(paths: &Paths) -> InstalledApp {
@@ -1778,68 +1610,139 @@ mod tests {
         (paths, unix)
     }
 
+    /// The snapshot the app's update kept for Undo.
+    fn kept(paths: &Paths) -> String {
+        app_state(paths).last_update.expect("the update is kept for Undo").snapshot
+    }
+
+    fn last_update(from: Option<u32>, to: u32, unix: u64, snapshot: &str) -> LastUpdate {
+        LastUpdate { from, to, unix, snapshot: snapshot.into(), old_record: serde_json::to_value(old_record()).unwrap() }
+    }
+
+    fn other_app(id: &str, last: Option<LastUpdate>) -> InstalledApp {
+        InstalledApp { id: id.into(), name: format!("{id}-name"), installed_unix: 1, claimed: true, stopped: false, last_update: last, skipped_revision: None }
+    }
+
     #[test]
-    fn a_commit_keeps_the_copy_for_undo_and_drops_the_previous_one() {
+    fn a_newer_update_drops_the_previous_snapshot() {
         let paths = konak("last-update");
-        std::fs::create_dir_all(copies_dir(&paths)).unwrap();
-        let previous = copies_dir(&paths).join("jellyfin-1.konakbackup");
-        std::fs::write(&previous, b"old").unwrap();
-        crate::apps::update_state(&paths, |s| s.apps[0].last_update = Some(LastUpdate { from: None, to: 1, unix: 1, copy: "jellyfin-1.konakbackup".into() })).unwrap();
-        let o = go(&paths, &Fake::new(), &req(3, &[3])).unwrap();
+        crate::apps::update_state(&paths, |s| s.apps[0].last_update = Some(last_update(None, 1, 1, "update-1"))).unwrap();
+        let t = Fake::new();
+        let o = go(&paths, &t, &req(3, &[3])).unwrap();
         let last = app_state(&paths).last_update;
-        let (old_left, new_left) = (previous.is_file(), o.copy.is_file());
         let _ = std::fs::remove_dir_all(&paths.home);
         let last = last.unwrap();
         assert_eq!((last.from, last.to), (Some(1), 3));
-        assert_eq!(Some(last.copy.as_str()), o.copy.file_name().and_then(|n| n.to_str()));
-        assert!(!old_left, "an older copy would rewind past this update");
-        assert!(new_left);
+        assert_eq!(last.snapshot, o.snapshot);
+        assert_eq!(records::decode(last.old_record).unwrap(), old_record(), "the record from before this update");
+        assert_eq!(t.dropped(), s(&["jellyfin update-1"]), "an older snapshot would rewind past this update");
     }
 
+    /// Undo rewinds to the kept snapshot with the record `last_update` holds, then drops the
+    /// snapshot and skips the revision it left.
     #[test]
-    fn undo_restores_copy_and_marks_skip() {
+    fn undo_rewinds_to_the_snapshot_and_marks_skipped() {
         let (paths, unix) = updated("undo");
-        let copy = copies_dir(&paths).join(app_state(&paths).last_update.unwrap().copy);
-        let t = Fake::new();
-        let r = undo_go(&paths, &t, unix + 60, &|_| Ok((old_record(), GIB)));
-        let (app, rec, inflight, copy_left) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists(), copy.exists());
+        // The record kept with the update is the one rewound to (not the record file's).
+        let mut before = old_record();
+        before.storage_paths.insert("FILES".into(), r"D:\Films".into());
+        crate::apps::update_state(&paths, |s| s.apps[0].last_update.as_mut().unwrap().old_record = serde_json::to_value(&before).unwrap()).unwrap();
+        let snapshot = kept(&paths);
+        let t = Fake::holding(&[&snapshot]);
+        let r = undo_go(&paths, &t, unix + 60);
+        let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
         let _ = std::fs::remove_dir_all(&paths.home);
         r.unwrap();
-        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "restore", "resume jellyfin"]));
-        assert_eq!(rec, Loaded::Known(old_record()), "the record from before the update");
+        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "rewind jellyfin update-T", "drop jellyfin update-T", "resume jellyfin"]));
+        assert_eq!(t.dropped(), [format!("jellyfin {snapshot}")]);
+        assert_eq!(*t.rewound.borrow(), [before.clone()]);
+        assert_eq!(rec, Loaded::Known(before), "the record from before the update");
         assert_eq!((app.skipped_revision, app.last_update), (Some(3), None));
-        assert!(!copy_left && !inflight);
+        assert!(!inflight);
+    }
+
+    /// Undo of an app the user stopped leaves it stopped: rendered without starting, its
+    /// `after_state_rewind` left to its next start (listed in `rewind`), as a restore does.
+    #[test]
+    fn undo_of_a_stopped_app_keeps_it_stopped() {
+        let (paths, unix) = updated("undo-stopped");
+        let mut before = old_record();
+        before.definition.after_state_rewind = Some("true".into());
+        crate::apps::update_state(&paths, |s| {
+            s.apps[0].stopped = true;
+            s.apps[0].last_update.as_mut().unwrap().old_record = serde_json::to_value(&before).unwrap();
+        })
+        .unwrap();
+        let t = Fake { hook: true, ..Fake::holding(&[&kept(&paths)]) };
+        let r = undo_go(&paths, &t, unix + 60);
+        let (app, listed) = (app_state(&paths), State::load(&paths).rewind);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        r.unwrap();
+        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "rewind jellyfin update-T stopped", "drop jellyfin update-T", "resume jellyfin"]));
+        assert!(app.stopped, "still stopped");
+        assert_eq!(listed, [ID], "the hook runs when the app next starts");
+    }
+
+    /// A kept update whose snapshot is gone (or cannot be listed) cannot be undone; nothing is touched.
+    #[test]
+    fn undo_without_its_snapshot_is_unavailable() {
+        for (what, t) in [("not listed", Fake::holding(&["update-1", "backup-5"])), ("listing failed", Fake { list_fails: true, ..Fake::new() })] {
+            let (paths, unix) = updated(&format!("undo-gone-{}", what.replace(' ', "-")));
+            let r = undo_go(&paths, &t, unix + 1);
+            let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"), "{what}");
+            assert!(t.calls().is_empty(), "{what}: nothing touched: {:?}", t.calls());
+            assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight, "{what}");
+            assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)), "{what}");
+        }
+    }
+
+    /// The second update's `last_update` could not be saved: state.json still names the first
+    /// update's snapshot. Undo must not rewind past the second update to it; nothing is touched.
+    #[test]
+    fn undo_refuses_a_last_update_older_than_the_record() {
+        let paths = konak("undo-stale");
+        go(&paths, &Fake::new(), &req(2, &[])).unwrap();
+        let first = kept(&paths);
+        let good = std::fs::read(paths.state_file()).unwrap();
+        let t = Fake { spoil_state: Some(paths.clone()), ..Fake::new() };
+        let second = go(&paths, &t, &UpdateRequest { expected_from: Some(2), ..req(3, &[3]) });
+        std::fs::write(paths.state_file(), &good).unwrap();
+        let (unix, rev) = (app_state(&paths).last_update.unwrap().unix, revision(&paths));
+        let u = Fake::holding(&[&first]);
+        let r = undo_go(&paths, &u, unix + 60);
+        let (app, rev_after, inflight) = (app_state(&paths), revision(&paths), inflight_file(&paths).exists());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(rev, Some(3), "the second update is committed");
+        assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"));
+        assert!(u.calls().is_empty() && u.dropped().is_empty(), "nothing touched: {:?}", u.calls());
+        assert_eq!(app.last_update.map(|l| (l.to, l.snapshot)), Some((2, first)));
+        assert_eq!((rev_after, app.skipped_revision, inflight), (Some(3), None, false));
     }
 
     #[test]
-    fn undo_refuses_without_copy_or_images() {
+    fn undo_refuses_without_its_record_or_images() {
         // No update kept for Undo at all.
         let paths = konak("undo-none");
         let t = Fake::new();
-        let none = undo_go(&paths, &t, 10, &|_| Ok((old_record(), GIB)));
+        let none = undo_go(&paths, &t, 10);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(none.unwrap_err(), fail("check", "undo_unavailable"));
         assert!(t.calls().is_empty());
 
-        let cases: [(&str, Fake, bool, bool); 3] = [
-            ("copy gone", Fake::new(), true, false),
-            ("images missing", Fake { images_missing: true, ..Fake::new() }, false, false),
-            ("copy unreadable", Fake::new(), false, true),
-        ];
-        for (what, t, delete_copy, unreadable) in cases {
+        for (what, unreadable) in [("images missing", false), ("record unreadable", true)] {
             let (paths, unix) = updated(&format!("undo-refused-{}", what.replace(' ', "-")));
-            let name = app_state(&paths).last_update.unwrap().copy;
-            if delete_copy {
-                std::fs::remove_file(copies_dir(&paths).join(&name)).unwrap();
+            if unreadable {
+                crate::apps::update_state(&paths, |s| s.apps[0].last_update.as_mut().unwrap().old_record = serde_json::json!({"format": 99})).unwrap();
             }
-            let before = t.calls().len();
-            let r = undo_go(&paths, &t, unix + 1, &|_| if unreadable { Err("wrong key".into()) } else { Ok((old_record(), GIB)) });
+            let t = Fake { images_missing: !unreadable, ..Fake::holding(&[&kept(&paths)]) };
+            let r = undo_go(&paths, &t, unix + 1);
             let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"), "{what}");
-            let touched: Vec<String> = t.calls()[before..].iter().filter(|c| *c != "images").cloned().collect();
-            assert!(touched.is_empty(), "{what}: nothing touched, {touched:?}");
-            assert_eq!(t.calls().len() - before, usize::from(what == "images missing"), "{what}: the images are checked only after the copy opens");
+            assert_eq!(t.calls(), if unreadable { vec![] } else { s(&["images"]) }, "{what}: nothing touched");
             assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight, "{what}");
             assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)), "{what}");
         }
@@ -1848,182 +1751,243 @@ mod tests {
     #[test]
     fn undo_after_7_days_unavailable() {
         let (paths, unix) = updated("undo-late");
-        let t = Fake::new();
-        let late = undo_go(&paths, &t, unix + UNDO_DAYS * DAY + 1, &|_| Ok((old_record(), GIB)));
+        let t = Fake::holding(&[&kept(&paths)]);
+        let late = undo_go(&paths, &t, unix + UNDO_DAYS * DAY + 1);
         assert!(t.calls().is_empty());
-        let on_time = undo_go(&paths, &t, unix + UNDO_DAYS * DAY, &|_| Ok((old_record(), GIB)));
+        let on_time = undo_go(&paths, &t, unix + UNDO_DAYS * DAY);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(late.unwrap_err(), fail("check", "undo_unavailable"));
         assert!(on_time.is_ok(), "the last second of the window still counts: {on_time:?}");
     }
 
+    /// An expired update loses its `last_update` and its snapshot; a recent one and the one an
+    /// unfinished operation names stay, and a backup snapshot is never the update's to delete.
     #[test]
-    fn prune_copies_keeps_recent() {
+    fn prune_drops_snapshots_older_than_seven_days_and_keeps_a_pending_one() {
         let paths = konak("prune");
-        let dir = copies_dir(&paths);
-        std::fs::create_dir_all(&dir).unwrap();
         let now = 100 * DAY;
         let old_t = now - UNDO_DAYS * DAY - 1;
-        let write = |n: &str| std::fs::write(dir.join(n), b"c").unwrap();
-        let (tracked_old, tracked_new) = (format!("jellyfin-{old_t}.konakbackup"), format!("jellyfin-{}.konakbackup", now - 60));
-        let (orphan_old, orphan_new, pending_old) = (format!("forgejo-{old_t}.konakbackup"), format!("forgejo-{}.konakbackup", now - 60), format!("nextcloud-{old_t}.konakbackup"));
-        for n in [&tracked_old, &tracked_new, &orphan_old, &orphan_new, &pending_old] {
-            write(n);
-        }
-        write("notes.txt");
+        let (old, fresh, pending) = (format!("update-{old_t}"), format!("update-{}", now - 60), format!("update-{}", old_t - 5));
         crate::apps::update_state(&paths, |s| {
-            s.apps[0].last_update = Some(LastUpdate { from: Some(1), to: 2, unix: old_t, copy: tracked_old.clone() });
-            s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: Some(LastUpdate { from: None, to: 2, unix: now - 60, copy: tracked_new.clone() }), skipped_revision: None });
+            s.apps[0].last_update = Some(last_update(Some(1), 2, old_t, &old));
+            s.apps.push(other_app("forgejo", Some(last_update(None, 2, now - 60, &fresh))));
+            s.apps.push(other_app("nextcloud", Some(last_update(None, 2, old_t - 5, &pending))));
+            // Its snapshot was taken before a long render: older by its name than the update it serves.
+            s.apps.push(other_app("vaultwarden", Some(last_update(None, 2, now - UNDO_DAYS * DAY + 10, &format!("update-{}", now - UNDO_DAYS * DAY - 100)))));
         })
         .unwrap();
-        // An unfinished operation's copy stays, however old.
-        let m = Inflight { id: "nextcloud".into(), from: None, to: 2, steps_done: vec![], phase: "rendered".into(), copy: Some(dir.join(&pending_old)), old_record: serde_json::Value::Null };
+        // An unfinished operation's snapshot stays, however old.
+        let m = Inflight { id: "nextcloud".into(), from: None, to: 2, steps_done: vec![], phase: "undoing".into(), snapshot: Some(pending.clone()), old_record: serde_json::Value::Null };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
-        let due = copies_to_prune(&paths, now);
-        prune_copies(&paths, now);
-        // What is left is recent, or named by the unfinished operation: nothing more to do.
-        let due_after = copies_to_prune(&paths, now);
+        let slow = format!("update-{}", now - UNDO_DAYS * DAY - 100);
+        let listed = [(ID, old.as_str()), (ID, "backup-1"), ("forgejo", fresh.as_str()), ("nextcloud", pending.as_str()), ("vaultwarden", slow.as_str())];
+        let t = Fake { listed: listed.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect(), ..Fake::new() };
+        let due = snapshots_to_prune(&paths, now);
+        prune_snapshots(&paths, &t, now);
+        let due_after = snapshots_to_prune(&paths, now);
         let st = State::load(&paths);
-        let exists = |n: &str| dir.join(n).exists();
-        let got = (exists(&tracked_old), exists(&tracked_new), exists(&orphan_old), exists(&orphan_new), exists(&pending_old), exists("notes.txt"));
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(got, (false, true, false, true, true, true));
         assert_eq!((due, due_after), (true, false));
-        assert!(st.apps[0].last_update.is_none(), "cleared with its copy");
+        assert!(st.apps[0].last_update.is_none(), "expired");
         assert!(st.apps[1].last_update.is_some(), "the recent one stays");
+        assert!(st.apps[2].last_update.is_some(), "the pending one stays");
+        assert!(st.apps[3].last_update.is_some(), "still within its window");
+        assert_eq!(t.dropped(), [format!("jellyfin {old}")], "a snapshot a last_update names stays");
     }
 
-    /// Undo checks the room its restore needs before it closes the route: nothing touched.
+    /// Snapshots no `last_update` names (a crash before their drop, a removed app's): an
+    /// `update-<unix>` older than `UNDO_DAYS` goes by its name, a fresh one stays.
     #[test]
-    fn undo_without_room_is_refused_before_anything() {
-        let (paths, unix) = updated("undo-space");
-        let t = Fake { free_distro: 2 * GIB + GIB - 1, ..Fake::new() };
-        let r = undo_go(&paths, &t, unix + 1, &|_| Ok((old_record(), GIB)));
-        let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
-        let t2 = Fake { free_distro: 2 * GIB + GIB, free_windows: 2 * GIB + RESTORE_MARGIN, ..Fake::new() };
-        let enough = undo_go(&paths, &t2, unix + 1, &|_| Ok((old_record(), GIB)));
+    fn snapshots_no_record_names_age_out_by_their_name() {
+        let paths = konak("prune-orphans");
+        let now = 100 * DAY;
+        let (old, fresh, edge) = (format!("update-{}", now - UNDO_DAYS * DAY - 1), format!("update-{}", now - DAY), format!("update-{}", now - UNDO_DAYS * DAY));
+        let t = Fake::holding(&[&old, &fresh, &edge, "backup-1"]);
+        let due = snapshots_to_prune(&paths, now);
+        prune_snapshots(&paths, &t, now);
+        let due_after = snapshots_to_prune(&paths, now);
+        let due_next_day = snapshots_to_prune(&paths, now + DAY + 1);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(r.unwrap_err(), fail("check", "undo_no_space"));
-        assert_eq!(t.calls(), s(&["images"]), "the route never closed");
-        assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight);
-        assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)));
-        assert!(enough.is_ok(), "exactly enough is enough: {enough:?}");
+        assert_eq!(t.dropped(), [format!("jellyfin {old}")]);
+        assert!(due, "never listed yet");
+        assert!(!due_after && due_next_day, "listed again a day later");
     }
 
-    /// A restore refused before it changed anything (a per-app refusal, or room that went away):
-    /// the app keeps running the new revision, its route opens again, and the code is returned.
+    /// A listing that fails is tried again at the next start.
     #[test]
-    fn a_refused_undo_reopens_the_route_and_leaves_the_app_as_it_is() {
-        let (paths, unix) = updated("undo-refused-restore");
-        let t = Fake { refuse_restore: Some("record_unreadable"), ..Fake::new() };
-        let r = undo_go(&paths, &t, unix + 1, &|_| Ok((old_record(), GIB)));
-        let (app, rec, inflight, offline) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists(), inflight_offline(&paths));
-        let t2 = Fake { refuse_restore: Some("restore_no_space"), ..Fake::new() };
-        let space = undo_go(&paths, &t2, unix + 1, &|_| Ok((old_record(), GIB)));
+    fn a_failed_listing_keeps_the_prune_due() {
+        let paths = konak("prune-list-fails");
+        let t = Fake { list_fails: true, ..Fake::new() };
+        prune_snapshots(&paths, &t, 100 * DAY);
+        let due = snapshots_to_prune(&paths, 100 * DAY);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(r.unwrap_err(), fail("undo", "record_unreadable"));
-        assert_eq!(t.calls(), s(&["images", "pause jellyfin", "restore", "resume jellyfin"]));
-        assert!(!inflight && offline.is_none(), "no unfinished Undo is left");
-        assert!(app.last_update.is_some() && app.skipped_revision.is_none(), "still undoable later");
-        assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)));
-        assert_eq!(space.unwrap_err(), fail("undo", "undo_no_space"));
+        assert!(due);
+        assert!(t.dropped().is_empty());
+    }
+
+    /// A removal that keeps the data keeps the app's update snapshot; it goes once it is older than
+    /// `UNDO_DAYS`, like any snapshot no `last_update` names.
+    #[test]
+    fn remove_keep_data_keeps_the_undo_snapshot_until_it_expires() {
+        let (paths, _) = updated("remove-keep");
+        let snapshot = kept(&paths);
+        let taken: u64 = snapshot.strip_prefix("update-").unwrap().parse().unwrap();
+        let ran = RefCell::new(vec![]);
+        crate::apps::remove_with(&paths, ID, false, &|_, args| {
+            ran.borrow_mut().push(args.join(" "));
+            crate::shell::Out { ok: true, code: Some(0), text: String::new() }
+        })
+        .unwrap();
+        let installed = State::load(&paths).apps.iter().any(|a| a.id == ID);
+        let t = Fake::holding(&[&snapshot]);
+        prune_snapshots(&paths, &t, taken + UNDO_DAYS * DAY);
+        let within = t.dropped();
+        prune_snapshots(&paths, &t, taken + UNDO_DAYS * DAY + 1);
+        let after = t.dropped();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!installed);
+        assert!(!ran.borrow().iter().any(|a| a.contains("snapshot") || a.starts_with("app-delete")), "{:?}", ran.borrow());
+        assert!(within.is_empty(), "kept within the window");
+        assert_eq!(after, [format!("jellyfin {snapshot}")]);
+    }
+
+    /// A `last_update` without a snapshot and the record from before (phase B's copies, Task 3's
+    /// entries) or one naming something that is not an update snapshot loads as none, so its name
+    /// never reaches `drop_snapshot`.
+    #[test]
+    fn a_phase_b_last_update_is_dropped_on_load() {
+        let paths = konak("phase-b");
+        let rec = serde_json::to_value(old_record()).unwrap();
+        let cases = [
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "copy": "x-123.konakbackup"}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "copy": "update-5"}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "update-5"}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "update-5", "old_record": null}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "x-123.konakbackup", "old_record": rec}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "backup-5", "old_record": rec}), false),
+            (serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "update-5", "old_record": rec}), true),
+        ];
+        let mut got = vec![];
+        for (last, loads) in cases {
+            let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.state_file()).unwrap()).unwrap();
+            v["apps"][0]["last_update"] = last.clone();
+            std::fs::write(paths.state_file(), serde_json::to_vec(&v).unwrap()).unwrap();
+            let app = State::try_load(&paths).unwrap().apps.remove(0);
+            got.push((last, app.last_update.is_some() == loads, app.name));
+        }
+        let t = Fake::new();
+        prune_snapshots(&paths, &t, 100 * DAY);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for (last, ok, name) in got {
+            assert!(ok, "{last}");
+            assert_eq!(name, "films", "the rest of the entry loads: {last}");
+        }
+        assert!(t.dropped().is_empty());
     }
 
     #[test]
     fn a_failed_undo_keeps_everything_and_the_route_closed() {
         let (paths, unix) = updated("undo-fail");
-        let t = Fake::failing(&["restore"]);
-        let r = undo_go(&paths, &t, unix + 1, &|_| Ok((old_record(), GIB)));
+        let t = Fake { fail: s(&["rewind"]), ..Fake::holding(&[&kept(&paths)]) };
+        let r = undo_go(&paths, &t, unix + 1);
         let (app, phase) = (app_state(&paths), std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()).map(|m| m.phase));
-        let copy_left = copies_dir(&paths).join(app.last_update.as_ref().unwrap().copy.as_str()).is_file();
         let offline = inflight_offline(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err().step, "undo");
         assert_eq!(offline, Some((ID.into(), Offline::Undo)));
-        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "restore"]));
+        assert_eq!(&t.calls()[..], s(&["images", "pause jellyfin", "rewind jellyfin update-T"]));
         assert_eq!(phase.as_deref(), Some("undoing"), "the next start retries");
-        assert!(copy_left && app.skipped_revision.is_none());
+        assert!(app.last_update.is_some() && app.skipped_revision.is_none());
     }
 
+    /// Konak ended mid-Undo: the next start rewinds again (before the rewind was recorded done),
+    /// then finishes the bookkeeping; once the rewind is recorded, nothing is rewound twice.
     #[test]
-    fn a_crash_mid_undo_is_finished_at_start() {
-        // Before the restore finished: it is retried, then everything else follows.
+    fn recover_an_unfinished_undo_rewinds_again() {
         let (paths, _) = updated("undo-crash");
-        let last = app_state(&paths).last_update.unwrap();
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), copy: Some(copies_dir(&paths).join(&last.copy)), old_record: serde_json::to_value(old_record()).unwrap() };
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: Some(kept(&paths)), old_record: serde_json::to_value(old_record()).unwrap() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         let t = Fake::new();
         let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
         let (app, rec, left) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
         assert_eq!(got.as_deref(), Some(ID));
-        assert_eq!(&t.calls()[..], s(&["pause jellyfin", "restore", "resume jellyfin"]));
+        assert_eq!(&t.calls()[..], s(&["pause jellyfin", "rewind jellyfin update-T", "drop jellyfin update-T", "resume jellyfin"]));
+        assert_eq!(*t.rewound.borrow(), [old_record()]);
         assert_eq!(rec, Loaded::Known(old_record()));
         assert_eq!((app.skipped_revision, app.last_update, left), (Some(3), None, false));
-        // After the copy was deleted but before the record was removed: nothing is restored again.
+        // After the rewind but before the record was removed: nothing is rewound again.
         let undone = Inflight { phase: "undone".into(), ..m.clone() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&undone).unwrap()).unwrap();
         let t = Fake::new();
         recover_with(&paths, &Quiet, &t, &|_, _| None);
         let left = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(&t.calls()[..], s(&["pause jellyfin", "resume jellyfin"]));
+        assert_eq!(&t.calls()[..], s(&["pause jellyfin", "drop jellyfin update-T", "resume jellyfin"]));
         assert!(!left);
+    }
+
+    /// Konak ended at the commit: the next start keeps the snapshot for Undo, with the record from
+    /// before the update the operation record holds.
+    #[test]
+    fn recover_at_commit_records_the_snapshot() {
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let paths = konak("recover-commit-last");
+        crate::apps::update_state(&paths, |s| s.apps[0].last_update = Some(last_update(None, 1, 1, "update-0"))).unwrap();
+        mark_phase(&paths, "commit", true);
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &def_of);
+        let last = app_state(&paths).last_update;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let last = last.expect("kept for Undo");
+        assert_eq!((last.from, last.to, last.snapshot.as_str()), (Some(1), 3, "update-1"));
+        assert_eq!(records::decode(last.old_record).unwrap(), old_record());
+        assert_eq!(t.dropped(), s(&["jellyfin update-0"]), "the previous update's snapshot goes");
     }
 
     #[test]
     fn a_failed_undo_survives_the_window_and_never_reopens_the_route() {
         let (paths, unix) = updated("undo-window");
-        let name = app_state(&paths).last_update.unwrap().copy;
-        let copy = copies_dir(&paths).join(&name);
-        let t = Fake::failing(&["restore"]);
-        undo_go(&paths, &t, unix + 1, &|_| Ok((old_record(), GIB))).unwrap_err();
+        let snapshot = kept(&paths);
+        let t = Fake { fail: s(&["rewind"]), ..Fake::holding(&[&snapshot]) };
+        undo_go(&paths, &t, unix + 1).unwrap_err();
         // The window ends while the retry keeps failing: nothing is pruned.
         let late = unix + UNDO_DAYS * DAY + 10;
-        prune_copies(&paths, late);
-        let t2 = Fake::failing(&["restore"]);
+        let lister = Fake::holding(&[&snapshot]);
+        prune_snapshots(&paths, &lister, late);
+        let t2 = Fake::failing(&["rewind"]);
         recover_with(&paths, &Quiet, &t2, &|_, _| None);
-        prune_copies(&paths, late + 1);
-        let (app, left, copy_left) = (app_state(&paths), inflight_file(&paths).exists(), copy.is_file());
+        prune_snapshots(&paths, &lister, late + 2 * DAY);
+        let (app, left) = (app_state(&paths), inflight_file(&paths).exists());
         let t3 = Fake::new();
         recover_with(&paths, &Quiet, &t3, &|_, _| None);
         let done = (inflight_file(&paths).exists(), app_state(&paths).skipped_revision);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert!(left && copy_left && app.last_update.is_some(), "the pending Undo keeps its copy and record");
-        assert_eq!(t2.calls(), s(&["pause jellyfin", "restore"]), "route stays closed");
-        assert_eq!(t3.calls(), s(&["pause jellyfin", "restore", "resume jellyfin"]));
+        assert!(lister.dropped().is_empty(), "the pending Undo's snapshot stays");
+        assert!(left && app.last_update.is_some(), "the pending Undo keeps its record");
+        assert_eq!(t2.calls(), s(&["pause jellyfin", "rewind jellyfin update-T"]), "route stays closed");
+        assert_eq!(t3.calls(), s(&["pause jellyfin", "rewind jellyfin update-T", "drop jellyfin update-T", "resume jellyfin"]));
         assert_eq!(done, (false, Some(3)));
     }
 
+    /// An unfinished Undo that names no snapshot keeps the route closed for a person to look at.
     #[test]
-    fn a_missing_copy_is_not_read_as_restored() {
-        let (paths, _) = updated("undo-nocopy");
-        let last = app_state(&paths).last_update.unwrap();
-        let path = copies_dir(&paths).join(&last.copy);
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), copy: Some(path.clone()), old_record: serde_json::to_value(old_record()).unwrap() };
+    fn an_undo_without_a_snapshot_keeps_the_route_closed() {
+        let (paths, _) = updated("undo-nosnapshot");
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: None, old_record: serde_json::to_value(old_record()).unwrap() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         let t = Fake::new();
         recover_with(&paths, &Quiet, &t, &|_, _| None);
         let (left, app) = (inflight_file(&paths).exists(), app_state(&paths));
-        // A record without any copy keeps the route closed too.
-        let bare = Inflight { copy: None, ..m.clone() };
-        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&bare).unwrap()).unwrap();
-        let t2 = Fake::new();
-        recover_with(&paths, &Quiet, &t2, &|_, _| None);
-        let left2 = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(t.calls(), s(&["pause jellyfin"]));
         assert!(left && app.skipped_revision.is_none() && app.last_update.is_some());
-        assert_eq!(t2.calls(), s(&["pause jellyfin"]));
-        assert!(left2);
     }
 
     #[test]
     fn a_failed_state_save_keeps_the_undo_record() {
         let (paths, _) = updated("undo-state");
-        let last = app_state(&paths).last_update.unwrap();
-        let path = copies_dir(&paths).join(&last.copy);
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undone".into(), copy: Some(path.clone()), old_record: serde_json::to_value(old_record()).unwrap() };
+        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undone".into(), snapshot: Some(kept(&paths)), old_record: serde_json::to_value(old_record()).unwrap() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         // A state.json that cannot be read makes the bookkeeping fail.
         let state_file = paths.home.join("state.json");
@@ -2031,18 +1995,17 @@ mod tests {
         std::fs::write(&state_file, b"not json").unwrap();
         let t = Fake::new();
         recover_with(&paths, &Quiet, &t, &|_, _| None);
-        let (left, copy_left) = (inflight_file(&paths).exists(), path.is_file());
+        let left = inflight_file(&paths).exists();
         std::fs::write(&state_file, good).unwrap();
         let t2 = Fake::new();
         recover_with(&paths, &Quiet, &t2, &|_, _| None);
         let (left2, app) = (inflight_file(&paths).exists(), app_state(&paths));
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert!(left && copy_left, "kept for a retry");
-        assert_eq!(t.calls(), s(&["pause jellyfin"]));
-        assert_eq!(t2.calls(), s(&["pause jellyfin", "resume jellyfin"]), "undone: no second restore");
+        assert!(left, "kept for a retry");
+        assert_eq!(t.calls(), s(&["pause jellyfin"]), "the snapshot stays");
+        assert_eq!(t2.calls(), s(&["pause jellyfin", "drop jellyfin update-T", "resume jellyfin"]), "undone: no second rewind");
         assert!(!left2 && app.skipped_revision == Some(3));
     }
-
     #[test]
     fn an_update_clears_an_older_skip() {
         let paths = konak("skip-clear");

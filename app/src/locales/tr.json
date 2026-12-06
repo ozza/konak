@@ -108,8 +108,8 @@
     "restore_path_refused": "Yedekte Konak'ın yazmayacağı bir dosya yolu var.",
     "restore_file_changed": "Yedek dosyası geri yükleme sırasında değişti.",
     "restore_some_failed": "Bazı kısımlar geri yüklenemedi.",
-    "restore_app_unhealthy": "Uygulama geri yüklemeden sonra düzgün başlamadı, bu yüzden Konak önceki halini geri koydu.",
-    "restore_app_failed": "Bu uygulama geri yüklenemedi; Konak önceki halini geri koydu.",
+    "restore_app_unhealthy": "Uygulama geri yüklemeden sonra düzgün başlamadı, bu yüzden Konak önceki hâlini geri koydu.",
+    "restore_app_failed": "Bu uygulama geri yüklenemedi; Konak önceki hâlini geri koydu.",
     "backup_app_failed": "Bu uygulama yedeklenemedi.",
     "backup_failed": "Yedekleme tamamlanmadı.",
     "restore_no_space": "Bu geri yükleme için yeterli boş disk alanı yok. Yer açın ya da daha az öğe geri yükleyin.",
@@ -127,19 +127,16 @@
     "update_running": "Zaten bir uygulama güncellemesi sürüyor.",
     "update_app_stopped": "Bu uygulama durdurulmuş. Önce başlatın: güncelleme, çalıştığını denetlemek için uygulamayı başlatır.",
     "update_breaking_not_accepted": "Bu güncellemede onayınızı gerektiren adımlar var. Her birini işaretleyip tekrar deneyin.",
-    "update_no_copy_key": "Konak, güncelleme kopyalarını koruyan anahtarı okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler. Bu yüzden bir uygulama çevrimdışı kaldıysa o uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-    "update_no_install_key": "Konak, bir güncelleme kopyasının kendisine ait olduğunu kanıtlayan kurulum anahtarını okuyamıyor, bu yüzden hiçbir şeyi değiştirmedi. Nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_no_path": "Bu uygulamanın çalıştığı sürümden bir güncelleme yolu yok. Uygulama olduğu gibi çalışmaya devam ediyor.",
     "update_no_record": "Konak bu uygulamanın nasıl kurulduğunu henüz bilmiyor, bu yüzden güncelleyemiyor. Konak'ı yeniden başlatıp tekrar deneyin.",
-    "update_copy_not_files": "Bu uygulama güncellenemiyor: verilerinde uygulamanın klasörü dışına çıkan bir bağlantı ya da özel bir dosya var ve bir kopya bunları saklayamaz, bu yüzden güncelleme başarısız olursa geri alınamaz. Uygulama olduğu gibi çalışmaya devam ediyor.",
-    "update_no_space": "Bu güncelleme için yeterli boş disk alanı yok. Konak'ın uygulamanın bir kopyası için yere ihtiyacı var. Yer açıp tekrar deneyin.",
+    "update_no_space": "Bu güncelleme için yeterli boş disk alanı yok. Konak'ın yeni sürümü indirmek için yere ihtiyacı var. Yer açıp tekrar deneyin.",
+    "update_after_state_rewind_failed": "Uygulamanın ayarları ve veritabanları geri konuldu, ancak uygulamanın bundan sonraki kendi denetimi geçilemedi. Uygulamayı yeniden başlatın; yine çalışmazsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
     "update_not_in_catalog": "Bu uygulama artık Konak'ın kataloğunda değil, bu yüzden bir güncellemesi yok.",
     "update_not_installed": "Bu uygulama kurulu değil.",
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
     "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
-    "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kopyasının süresi dolmuş ya da kopya kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
-    "undo_no_space": "Bu güncellemeyi geri almak için yeterli boş disk alanı yok. Uygulama olduğu gibi çalışmaya devam ediyor. Yer açıp tekrar deneyin.",
+    "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
   },
   "tray": {
@@ -519,7 +516,7 @@
         "restart": "{app} yeniden başlar ve kısa bir süre erişilemez.",
         "rename": "{app} yeni adrese taşınır: {name}.local. Eski adresi kullanan yer imleri ve telefon uygulamaları çalışmaz olur.",
         "claim": "{app} evdeki ağınızdaki tüm cihazlardan erişilebilir olur. Bunu yalnızca yönetici hesabını oluşturduktan sonra yapın.",
-        "update": "{app}, {from} revizyonundan {to} revizyonuna güncellenir. Konak önce uygulamanın bir kopyasını alır ve bir adım başarısız olursa onu geri koyar. Güncelleme sürerken uygulama kullanılamaz."
+        "update": "{app}, {from} revizyonundan {to} revizyonuna güncellenir. Konak önce uygulamanın hâlini kaydeder ve bir adım başarısız olursa onu geri koyar. Güncelleme sürerken uygulama kullanılamaz."
       },
       "update": {
         "unknown": "bilinmeyen",
@@ -527,7 +524,7 @@
         "breaking": "Uyumu bozan değişiklik: uygulama sonrasında farklı çalışabilir.",
         "security": "Güvenlik düzeltmesi",
         "downtime": "Uygulama en fazla {minutes} dakika kullanılamayabilir.",
-        "disk": "Yaklaşık {size} boş disk alanı gerekir.",
+        "disk": "Yeni sürümü indirip kurmak için en az {size} boş disk alanı gerekir.",
         "disk_unknown": "Gereken disk alanı şu an ölçülemedi.",
         "accept": "Bu uyumu bozan değişikliği kabul ediyorum",
         "tick_all": "Onaylamak için uyumu bozan her değişikliği işaretleyin."
@@ -731,16 +728,16 @@
       "record_newer": "Bu uygulama daha yeni bir Konak ile kuruldu, bu yüzden bu sürüm onu güncellemez. Uygulama çalışmaya devam eder; güncellemelerini almak için Konak'ı güncelleyin.",
       "not_in_catalog": "Artık güncellenmiyor: bu uygulama artık Konak'ın kataloğunda değil. Çalışmaya devam eder; başlatma, durdurma, yedekleme ve kaldırma çalışır.",
       "offline": {
-        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kopya saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "no_copy": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin."
+        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
+        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
+        "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin."
       },
       "run": {
         "update": {
           "running": "Güncelleniyor. Uygulama bir süre kullanılamaz.",
           "failed": "Güncelleme tamamlanmadı.",
           "done": "Güncelleme tamamlandı.",
-          "as_before": "Uygulama güncellemeden önceki haliyle duruyor."
+          "as_before": "Uygulama güncellemeden önceki hâliyle duruyor."
         },
         "undo": {
           "running": "Güncelleme geri alınıyor.",
@@ -753,18 +750,18 @@
         "preflight": "Boş disk alanı denetleniyor",
         "pull": "Yeni sürüm indiriliyor",
         "stop": "Uygulama durduruluyor",
-        "copy": "Uygulamanın kopyası alınıyor",
+        "snapshot": "Uygulamanın şu anki hâli kaydediliyor",
         "render": "Revizyon {rev}: başlatılıyor ve denetleniyor",
         "commit": "Tamamlanıyor",
-        "rollback": "Kopya geri yükleniyor",
-        "undo": "Güncelleme öncesi kopya geri yükleniyor",
+        "rollback": "Kaydedilen hâl geri yükleniyor",
+        "undo": "Güncelleme öncesi hâl geri yükleniyor",
         "recover": "Önceki bir güncelleme tamamlanıyor"
       },
       "dialog": {
         "title": "{app} güncellensin mi?",
         "intro": "{app}, revizyon {from} sürümünden {to} sürümüne adım adım güncellenir:",
         "steps": "Güncelleme adımları",
-        "copy": "Konak hiçbir şeyi değiştirmeden önce uygulamayı durdurur ve kopyasını alır. Bir adım başarısız olursa kopyayı geri yükler ve uygulama eskisi gibi çalışır.",
+        "snapshot": "Konak hiçbir şeyi değiştirmeden önce uygulamayı durdurur ve ayarlarının ve veritabanlarının şu anki hâlini kaydeder. Bir adım başarısız olursa o hâli geri koyar ve uygulama eskisi gibi çalışır. Dosya klasörlerinize hiç dokunulmaz.",
         "undo": "Güncellemeyi {days} gün boyunca geri alabilirsiniz.",
         "tick_all": "Güncellemek için her uyumsuz değişikliği işaretleyin.",
         "cancel": "Vazgeç",
@@ -774,9 +771,9 @@
         "available": "{date} tarihinde revizyon {from} sürümünden {to} sürümüne güncellendi. {until} tarihine kadar geri alabilirsiniz.",
         "button": "Güncellemeyi geri al",
         "title": "{app} güncellemesi geri alınsın mı?",
-        "body": "{app}, güncellemeden hemen önceki haline, revizyon {from} sürümüne döner.",
-        "warning": "Güncellemeden bu yana uygulamada yapılan değişiklikler kaybolur. Fotoğraflar ve Medya klasörleriniz ile uygulamanın Windows klasörleri geri sarılmaz.",
-        "stopped": "Uygulama şu an durdurulmuş; geri almadan sonra yeniden çalışır.",
+        "body": "{app}, güncellemeden hemen önceki hâline, revizyon {from} sürümüne döner.",
+        "warning": "Uygulamanın ayarları ve veritabanları güncellemeden önceki hâline döner; bunlarda güncellemeden bu yana yapılan değişiklikler kaybolur. Dosya klasörleri (Fotoğraflar ve Medya gibi) ile uygulamanın Windows klasörleri geri sarılmaz.",
+        "stopped": "Uygulama şu an durdurulmuş ve geri almadan sonra da durdurulmuş kalır.",
         "cancel": "Vazgeç",
         "confirm": "Güncellemeyi geri al"
       },

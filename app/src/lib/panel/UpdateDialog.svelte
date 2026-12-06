@@ -63,7 +63,7 @@
         </li>
       {/each}
     </ol>
-    <p class="text-sm">{t("panel.update.dialog.copy")} {t("panel.update.dialog.undo", { days: UNDO_DAYS })}</p>
+    <p class="text-sm">{t("panel.update.dialog.snapshot")} {t("panel.update.dialog.undo", { days: UNDO_DAYS })}</p>
     <p class="text-[13px] text-muted">
       {#if update.estimate.downtime_s !== null}{t("panel.mcp.update.downtime", { minutes: String(Math.max(1, Math.ceil(update.estimate.downtime_s / 60))) })}{/if}
       {update.estimate.disk_bytes === null ? t("panel.mcp.update.disk_unknown") : t("panel.mcp.update.disk", { size: formatBytes(update.estimate.disk_bytes) })}

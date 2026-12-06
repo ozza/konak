@@ -2,9 +2,8 @@
 
 use serde::Serialize;
 
-use crate::backup::AppSize;
 use crate::catalog::{self, Manifest};
-use crate::installer::{LastUpdate, State};
+use crate::installer::State;
 use crate::paths::Paths;
 use crate::records::{self, Loaded};
 
@@ -98,8 +97,17 @@ pub fn downtime_s(steps: &[Step], defs: &[&Manifest]) -> u64 {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Estimate {
     pub downtime_s: Option<u64>,
-    /// Two copies of the app's folder and volumes: the copy kept for Undo, and room for one more.
+    /// The free room the update needs for the new images (`update::disk_needed`); the app's own data is snapshotted, not copied.
     pub disk_bytes: Option<u64>,
+}
+
+/// The update an app can still undo, as the panel and MCP see it: the snapshot's name and the
+/// record from before it (with its Windows folders) stay in `state.json`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct UndoWindow {
+    pub from: Option<u32>,
+    pub to: u32,
+    pub unix: u64,
 }
 
 /// One installed app's update state, for the panel and the MCP `pending_updates` tool.
@@ -107,38 +115,20 @@ pub struct Estimate {
 pub struct PendingApp {
     pub id: String,
     pub pending: Pending,
-    pub last_update: Option<LastUpdate>,
+    pub last_update: Option<UndoWindow>,
     pub skipped_revision: Option<u32>,
     pub estimate: Estimate,
     /// The app's route is closed after an update or Undo that did not finish (the operation record
     /// names it, or its route is paused): Konak tries again at the next start.
     pub offline: bool,
-    /// Why, when the operation record says: whether a copy is kept, and whether it was an Undo.
+    /// Why, when the operation record says: whether a snapshot is kept, and whether it was an Undo.
     pub offline_cause: Option<crate::update::Offline>,
 }
 
-/// Measures the given apps' folders and volumes (`backup::Apps::sizes`).
-pub type Sizes<'a> = dyn Fn(&[&str]) -> Result<Vec<AppSize>, String> + 'a;
-
-/// The disk space an update of `id` needs: two copies of its folder and volumes, as `measured`.
-pub fn disk_need(measured: &[AppSize], id: &str) -> Option<u64> {
-    let a = measured.iter().find(|a| a.id == id)?;
-    Some(a.folder.saturating_add(a.volumes.iter().map(|v| v.bytes).sum::<u64>()).saturating_mul(2))
-}
-
-/// The apps' sizes in Konak's distro, only while it runs: an estimate never starts it.
-pub fn distro_sizes(paths: &Paths, running: bool, ids: &[&str]) -> Result<Vec<AppSize>, String> {
-    if !running {
-        return Err("distro not running".into());
-    }
-    crate::backup::Apps::sizes(&crate::backup::DistroApps(paths), ids)
-}
-
-/// `pending` with each app's Undo and skip state and the estimate of its whole chain. `sizes` measures
-/// the apps that have steps, all at once; when it fails the disk estimates are null, never an error.
+/// `pending` with each app's Undo and skip state and the estimate of its whole chain.
 /// `paused` says whether an app's route is paused in this process (the MCP server has no supervisor
 /// and passes `|_| false`; the operation record still marks the app offline there).
-pub fn pending_apps(paths: &Paths, sizes: &Sizes, paused: &dyn Fn(&str) -> bool) -> Vec<PendingApp> {
+pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool) -> Vec<PendingApp> {
     let state = State::load(paths);
     let inflight = crate::update::inflight_offline(paths);
     let verdicts = pending(paths);
@@ -146,20 +136,17 @@ pub fn pending_apps(paths: &Paths, sizes: &Sizes, paused: &dyn Fn(&str) -> bool)
         Pending::Steps { steps } | Pending::UnknownVersion { steps } => Some(steps.clone()),
         _ => None,
     };
-    let to_size: Vec<&str> = verdicts.iter().filter(|(_, p)| steps_of(p).is_some()).map(|(id, _)| id.as_str()).collect();
-    let measured = if to_size.is_empty() { Ok(vec![]) } else { sizes(&to_size) };
-    let bytes = |id: &str| measured.as_ref().ok().and_then(|m| disk_need(m, id));
     verdicts
         .into_iter()
         .map(|(id, pending)| {
             let app = state.apps.iter().find(|a| a.id == id);
             let estimate = match steps_of(&pending) {
-                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: bytes(&id) },
+                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: Some(crate::update::disk_needed()) },
                 None => Estimate { downtime_s: None, disk_bytes: None },
             };
             let offline_cause = inflight.as_ref().filter(|(i, _)| *i == id).map(|(_, c)| *c);
             let offline = offline_cause.is_some() || paused(&id);
-            PendingApp { last_update: app.and_then(|a| a.last_update.clone()), skipped_revision: app.and_then(|a| a.skipped_revision), id, pending, estimate, offline, offline_cause }
+            PendingApp { last_update: app.and_then(|a| a.last_update.as_ref()).map(|l| UndoWindow { from: l.from, to: l.to, unix: l.unix }), skipped_revision: app.and_then(|a| a.skipped_revision), id, pending, estimate, offline, offline_cause }
         })
         .collect()
 }
