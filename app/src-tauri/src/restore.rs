@@ -424,8 +424,21 @@ impl Target for DistroTarget<'_> {
         args.extend(kept.iter().map(String::as_str));
         self.script(&args).map(|_| ())
     }
+    /// An app new to this PC (`had_old` false) also loses the mount units and cache folder its
+    /// render made, as after a failed install (`apps::remove_steps`); Windows folders are never
+    /// touched. The first step that fails stops the rest.
     fn roll_back(&self, id: &str, had_old: bool) -> Result<(), String> {
-        self.script(&["rollback", id, if had_old { "1" } else { "0" }]).map(|_| ())
+        self.script(&["rollback", id, if had_old { "1" } else { "0" }])?;
+        if !had_old {
+            for step in ["mounts-remove", "app-delete"] {
+                let out = shell::distro_script(&self.0.distro, crate::installer::STORAGE_SH, &[step, id]);
+                log(self.0, &format!("restore rollback {id} ({step}): {}", shell::tail(&out.text, 2)));
+                if !out.ok {
+                    return Err(format!("rollback of {id} failed at {step}: {}", shell::tail(&out.text, 4)));
+                }
+            }
+        }
+        Ok(())
     }
     fn commit(&self, id: &str) -> Result<(), String> {
         self.script(&["commit", id]).map(|_| ())
@@ -2695,6 +2708,28 @@ mod tests {
         let cat = catalog::get("vaultwarden").unwrap();
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose.clone())]);
         assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))));
+    }
+
+    /// A rollback of an app new to this PC also removes its mount units, then its subvolume and
+    /// cache (`app-delete`); one with data from before only puts that back.
+    #[test]
+    fn a_rollback_of_a_new_app_removes_its_units_and_cache() {
+        let paths = crate::settings::tests::temp_paths("restore-rollback-new");
+        let calls = std::rc::Rc::new(RefCell::new(vec![]));
+        let seen = calls.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            let name = if script == RESTORE_SH { "restore" } else if script == crate::installer::STORAGE_SH { "storage" } else { "other" };
+            seen.borrow_mut().push(format!("{name} {}", args.join(" ")));
+            shell::Out { ok: true, code: Some(0), text: String::new() }
+        });
+        let new = DistroTarget(&paths).roll_back("jellyfin", false);
+        let new_calls = std::mem::take(&mut *calls.borrow_mut());
+        let old = DistroTarget(&paths).roll_back("jellyfin", true);
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((new, old), (Ok(()), Ok(())));
+        assert_eq!(new_calls, ["restore rollback jellyfin 0", "storage mounts-remove jellyfin", "storage app-delete jellyfin"]);
+        assert_eq!(*calls.borrow(), ["restore rollback jellyfin 1"]);
     }
 
     /// The extract of every catalog app is given the folders its state uses (`state_dirs`): what
