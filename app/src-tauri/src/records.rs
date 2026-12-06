@@ -148,9 +148,19 @@ pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, Stri
 impl InstallRecord {
     /// This record with the content folders of `previous`, the app's record before it (an update
     /// never forgets where its content lives); a content entry `previous` lacks (a new revision
-    /// added it) gets its default.
+    /// added it) gets its default. A default inside a kept folder (the app's single-entry default
+    /// `<data>\<app>` holds the several-entry defaults `<data>\<app>\<var>`) would let the kept
+    /// entry's mount see the new one's files: it goes to the sibling `<data>\<app>-<var>` instead.
     pub fn keeping(mut self, paths: &Paths, previous: &InstallRecord) -> InstallRecord {
-        self.storage_paths = content_folders(paths, &self.definition, &previous.storage_paths);
+        let mut folders = content_folders(paths, &self.definition, &previous.storage_paths);
+        let kept: Vec<String> = folders.iter().filter(|(var, _)| previous.storage_paths.contains_key(*var)).map(|(_, f)| f.trim_end_matches('\\').to_lowercase()).collect();
+        for (var, folder) in folders.iter_mut().filter(|(var, _)| !previous.storage_paths.contains_key(*var)) {
+            let low = folder.to_lowercase();
+            if kept.iter().any(|k| low.starts_with(&format!("{k}\\"))) {
+                *folder = paths.data.join(format!("{}-{}", self.definition.default_name, var.to_lowercase())).to_string_lossy().into_owned();
+            }
+        }
+        self.storage_paths = folders;
         self
     }
 }
@@ -433,6 +443,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let uploads = paths.data.join(&newer.default_name).join("uploads").to_string_lossy().into_owned();
         assert_eq!(kept.storage_paths, [("FILES".to_string(), r"D:\Files".to_string()), ("UPLOADS".to_string(), uploads)].into_iter().collect());
+    }
+
+    /// From the default layout: the app's single content entry kept its default `<data>\<app>`; an
+    /// entry a later revision adds goes to the sibling `<data>\<app>-<var>`, never inside it.
+    #[test]
+    fn keeping_puts_a_new_entry_beside_the_single_entry_default() {
+        use crate::catalog::Storage;
+        let paths = temp_paths("rec-keeping-default");
+        let mut old_def = rec(1).definition;
+        old_def.storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        let old = from_catalog(&old_def).keeping(&paths, &InstallRecord { storage_paths: BTreeMap::new(), ..rec(1) });
+        let app = paths.data.join(&old_def.default_name);
+        assert_eq!(old.storage_paths["FILES"], app.to_string_lossy(), "the single-entry default");
+        let mut newer = old_def.clone();
+        newer.storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        let kept = from_catalog(&newer).keeping(&paths, &old);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let sibling = paths.data.join(format!("{}-uploads", newer.default_name)).to_string_lossy().into_owned();
+        assert_eq!(kept.storage_paths, [("FILES".to_string(), app.to_string_lossy().into_owned()), ("UPLOADS".to_string(), sibling)].into_iter().collect());
     }
 
     #[test]
