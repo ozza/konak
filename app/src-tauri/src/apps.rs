@@ -463,8 +463,10 @@ pub(crate) fn new_record(paths: &Paths, m: &Manifest) -> records::InstallRecord 
 /// (the install record) or the default; libraries from their folder on this PC. `saved` is `None`
 /// for a new install (no record yet): it makes every folder. Otherwise only a content folder that
 /// has no saved path yet is made; any other missing folder is `storage_folder_missing: <folder>`
-/// (a deleted folder or a disk that is gone is never replaced by an empty one).
-pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>) -> Result<String, String> {
+/// (a deleted folder or a disk that is gone is never replaced by an empty one). Without `start`
+/// (a render of an app that is not started) folders are neither made nor checked: the units are
+/// only rewritten, and the next start checks them.
+pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, start: bool) -> Result<String, String> {
     let none = BTreeMap::new();
     let content = records::content_folders(paths, m, saved.unwrap_or(&none));
     let mut spec = String::new();
@@ -481,9 +483,9 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             return Err(format!("storage {var}: {folder} is not a folder Konak can mount (a drive path without quotes or . and .. steps)"));
         }
         let missing = || format!("storage_folder_missing: {folder}");
-        if make {
+        if start && make {
             std::fs::create_dir_all(&folder).map_err(|_| missing())?;
-        } else if !std::path::Path::new(&folder).is_dir() {
+        } else if start && !std::path::Path::new(&folder).is_dir() {
             return Err(missing());
         }
         spec += &format!("{var}\t{owner}\t{mode}\t{access}\t{folder}\n");
@@ -515,7 +517,7 @@ fn write_mounts(paths: &Paths, m: &Manifest, start: bool) -> Result<(), String> 
         Ok(Loaded::Known(r)) => Some(r.storage_paths),
         _ => Some(BTreeMap::new()),
     };
-    let spec = b64(&mount_spec(paths, m, saved.as_ref())?);
+    let spec = b64(&mount_spec(paths, m, saved.as_ref(), start)?);
     let mut args = vec!["mounts-write", m.id.as_str(), spec.as_str()];
     if start {
         args.push("start");
@@ -763,9 +765,14 @@ fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifes
 
 /// Installs an app, or re-renders and restarts an installed one under its current name (repair).
 pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
-    install_with(paths, id, &|state, base| pick_name(paths, state, id, base), &|m, name, claimed, ports| run_install(paths, m, name, claimed, None, ports, true), &|script, args| {
-        shell::distro_script(&paths.distro, script, args)
-    })
+    install_with(
+        paths,
+        id,
+        &|state, base| pick_name(paths, state, id, base),
+        &|m, name, claimed, ports| run_install(paths, m, name, claimed, None, ports, true),
+        &|script, args| shell::distro_script(&paths.distro, script, args),
+        &|m, h| run_hook(paths, &m.id, h),
+    )
 }
 
 /// Picks and reserves a name from a base (`pick_name`, which asks the LAN).
@@ -774,6 +781,8 @@ type PickName<'a> = dyn Fn(&State, &str) -> Result<(String, Reservation), String
 type Render<'a> = dyn Fn(&Manifest, &str, bool, WebPorts) -> Result<(), String> + 'a;
 /// Runs a script in the distro with its arguments (`shell::distro_script`).
 type Run<'a> = dyn Fn(&str, &[&str]) -> shell::Out + 'a;
+/// Runs a definition hook for an app that is up (`run_hook`).
+type Hook<'a> = dyn Fn(&Manifest, &str) -> Result<String, String> + 'a;
 
 /// `install` with the name pick (a LAN check), the render and the distro script runner passed in,
 /// so it is tested without a network or a distro.
@@ -783,7 +792,10 @@ type Run<'a> = dyn Fn(&str, &[&str]) -> shell::Out + 'a;
 /// volumes, mount units, subvolume, cache) for a fresh app; for an app removed with its data kept,
 /// only what the reinstall started, so the kept data stays. A failed repair changes nothing.
 /// Windows folders are never deleted.
-fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: &Run) -> Result<InstalledApp, String> {
+///
+/// A repair brings a stopped app up like `start`: a pending `after_state_rewind` runs then
+/// (`start_with_pending_rewind`).
+fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: &Run, hook: &Hook) -> Result<InstalledApp, String> {
     refuse_unfinished_update(paths, id)?;
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id)?;
@@ -807,13 +819,12 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: 
         }
         made_subvolume = out.text.lines().map(str::trim).any(|l| l == "created");
     }
-    let rendered = render(m, &name, claimed, render_ports(paths)?).and_then(|()| {
+    let rendered = match state.apps.iter().find(|a| a.id == id) {
+        Some(a) => start_with_pending_rewind(paths, a, &|m| render(m, &name, claimed, render_ports(paths)?), hook)
+            .and_then(|pending| if pending { Ok(()) } else { render(m, &name, claimed, render_ports(paths)?) }),
         // Freeze the definition once the app is up, before it is listed as installed.
-        match &new_record {
-            Some(rec) if !repair => records::save(paths, rec),
-            _ => Ok(()),
-        }
-    });
+        None => render(m, &name, claimed, render_ports(paths)?).and_then(|()| new_record.as_ref().map_or(Ok(()), |rec| records::save(paths, rec))),
+    };
     if let Err(e) = rendered {
         if !repair {
             // The containers may already run, holding the port and RAM, while the panel shows the app
@@ -1357,22 +1368,22 @@ mod tests {
         let existed = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "existed\n".into() } } else { ran_ok() };
 
         let fresh = Calls::default();
-        let r_fresh = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&fresh, &run_ok));
+        let r_fresh = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&fresh, &run_ok), &no_hook);
         let fresh_record = crate::records::load(&paths, "forgejo");
         // No record, but the subvolume was there before this install (a leftover): never deleted.
         let leftover = Calls::default();
-        let r_leftover = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&leftover, &existed));
+        let r_leftover = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&leftover, &existed), &no_hook);
         let kept = Calls::default();
-        let r_kept = install_with(&paths, "jellyfin", &pick("jellyfin"), &failing, &recorder(&kept, &run_ok));
+        let r_kept = install_with(&paths, "jellyfin", &pick("jellyfin"), &failing, &recorder(&kept, &run_ok), &no_hook);
         let kept_record = crate::records::load(&paths, "jellyfin");
         let repair = Calls::default();
-        let r_repair = install_with(&paths, "immich", &pick("immich"), &failing, &recorder(&repair, &run_ok));
+        let r_repair = install_with(&paths, "immich", &pick("immich"), &failing, &recorder(&repair, &run_ok), &no_hook);
         // The subvolume cannot be made: nothing renders, nothing is deleted.
         let refused = Calls::default();
         let rendered = std::cell::Cell::new(false);
-        let r_refused = install_with(&paths, "vaultwarden", &pick("vaultwarden"), &|_, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted token=s3cr3t-value".into() }));
+        let r_refused = install_with(&paths, "vaultwarden", &pick("vaultwarden"), &|_, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted token=s3cr3t-value".into() }), &no_hook);
         let good = Calls::default();
-        let r_good = install_with(&paths, "forgejo", &pick("forgejo"), &ok, &recorder(&good, &run_ok));
+        let r_good = install_with(&paths, "forgejo", &pick("forgejo"), &ok, &recorder(&good, &run_ok), &no_hook);
         let listed: Vec<String> = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
 
@@ -1441,7 +1452,7 @@ mod tests {
             ran.set(ran.get() + 1);
             Ok(())
         };
-        let install = |id: &str| install_with(&paths, id, &|_, base| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok());
+        let install = |id: &str| install_with(&paths, id, &|_, base| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
         let repaired = install("jellyfin");
         let other = install("forgejo");
         let ran_before_remove = ran.get();
@@ -1496,7 +1507,7 @@ mod tests {
         let r = install_with(&paths, "jellyfin", &|_, base| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &|m, name, _, _| {
             rendered.borrow_mut().push((m.compose.clone(), name.to_string()));
             Ok(())
-        }, &|_, _| ran_ok());
+        }, &|_, _| ran_ok(), &no_hook);
         let after = std::fs::read(&file).unwrap();
         let prev = paths.records_dir().join("jellyfin.json.prev").exists();
         let listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
@@ -2038,6 +2049,39 @@ time="2026-11-24" level=warning msg="something""#;
     /// A start of an app listed in `rewind` brings it up with the health checks, then runs its
     /// `after_state_rewind`; it is unlisted only when the hook worked (a failure is retried at the
     /// next start, and the start goes on). An app not listed starts as usual.
+    fn no_hook(_: &Manifest, _: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    /// A repair of an app listed in `rewind` brings it up, then runs its `after_state_rewind` and
+    /// unlists it, as a start does.
+    #[test]
+    fn a_repair_runs_a_pending_rewind() {
+        let paths = crate::settings::tests::temp_paths("repair-rewind");
+        let mut s = state_with(&[("forgejo", "git")]);
+        s.done = true;
+        s.rewind = vec!["forgejo".into()];
+        s.save(&paths);
+        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        rec.definition.after_state_rewind = Some("rescan".into());
+        crate::records::save(&paths, &rec).unwrap();
+        let calls = std::cell::RefCell::new(vec![]);
+        let render = |m: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> {
+            calls.borrow_mut().push(format!("up {}", m.id));
+            Ok(())
+        };
+        let hook = |m: &Manifest, h: &str| -> Result<String, String> {
+            calls.borrow_mut().push(format!("hook {} {h}", m.id));
+            Ok("done".into())
+        };
+        let r = install_with(&paths, "forgejo", &|_, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
+        let left = State::load(&paths).rewind;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert!(left.is_empty());
+    }
+
     #[test]
     fn a_pending_rewind_runs_at_the_next_start() {
         let paths = crate::settings::tests::temp_paths("rewind-pending");
@@ -2237,23 +2281,28 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(loaded.storage_paths, rec.storage_paths);
         // A new install (no record yet) makes its folders.
         let media = paths.media.to_string_lossy().to_string();
-        let spec = mount_spec(&paths, &m, None).unwrap();
+        let spec = mount_spec(&paths, &m, None, true).unwrap();
         assert_eq!(spec, format!("MEDIA_DIR\t1000\t0750\tro\t{media}\nNC_FILES\t33\t0770\trw\t{default}\n"));
         assert!(std::path::Path::new(&default).is_dir() && paths.media.is_dir(), "a new install makes the Windows folders");
         // The content root moves later: the app keeps its folder; libraries follow this PC's folders.
         let mut moved = paths.clone();
         moved.data = paths.home.join("elsewhere");
         moved.media = paths.home.join("Media2");
-        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths)), Err(format!("storage_folder_missing: {}", moved.media.display())), "an installed app's folders are never made again");
+        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths), true), Err(format!("storage_folder_missing: {}", moved.media.display())), "an installed app's folders are never made again");
         std::fs::create_dir_all(&moved.media).unwrap();
-        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths)).unwrap();
+        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths), true).unwrap();
         assert!(spec.ends_with(&format!("NC_FILES\t33\t0770\trw\t{default}\n")), "{spec}");
         // A content folder gone since: refused, not made empty.
         std::fs::remove_dir_all(&default).unwrap();
-        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths)), Err(format!("storage_folder_missing: {default}")));
+        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths), true), Err(format!("storage_folder_missing: {default}")));
+        assert!(!std::path::Path::new(&default).exists());
+        // A render that does not start the app (a web-port re-render of a stopped app) only rewrites
+        // the units: the missing folder neither fails it nor is made.
+        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths), false).unwrap();
+        assert!(spec.ends_with(&format!("NC_FILES\t33\t0770\trw\t{default}\n")), "{spec}");
         assert!(!std::path::Path::new(&default).exists());
         // A content entry the record does not name yet (no saved path) gets the default under the current root.
-        let spec = mount_spec(&moved, &m, Some(&std::collections::BTreeMap::new())).unwrap();
+        let spec = mount_spec(&moved, &m, Some(&std::collections::BTreeMap::new()), true).unwrap();
         assert!(spec.contains(&format!("NC_FILES\t33\t0770\trw\t{}\n", moved.data.join("nextcloud").display())), "{spec}");
         let _ = std::fs::remove_dir_all(&paths.home);
     }
@@ -2284,7 +2333,7 @@ time="2026-11-24" level=warning msg="something""#;
         let m = with_all_roles();
         let saved = [("NC_FILES".to_string(), "C:\\a\"b".to_string())].into_iter().collect();
         std::fs::create_dir_all(&paths.media).unwrap();
-        assert!(mount_spec(&paths, &m, Some(&saved)).unwrap_err().contains("NC_FILES"));
+        assert!(mount_spec(&paths, &m, Some(&saved), true).unwrap_err().contains("NC_FILES"));
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 
