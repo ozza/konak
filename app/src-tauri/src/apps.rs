@@ -1182,14 +1182,12 @@ pub(crate) fn mounts_start(paths: &Paths, id: &str) -> Result<(), String> {
 }
 
 /// The name of a snapshot of an app's state: `<kind>-<unix>` (`update` or `backup`).
-#[allow(dead_code)] // callers arrive with the update and backup flows
 pub(crate) fn snapshot_name(kind: &str, unix: u64) -> String {
     format!("{kind}-{unix}")
 }
 
 /// storage.sh's answer to a snapshot command: exit 5 is the store not mounted, any other failure
 /// is the script's own message.
-#[allow(dead_code)] // callers arrive with the update and backup flows
 fn snapshot_result(what: &str, out: &shell::Out) -> Result<(), String> {
     match out.code {
         _ if out.ok => Ok(()),
@@ -1198,13 +1196,11 @@ fn snapshot_result(what: &str, out: &shell::Out) -> Result<(), String> {
     }
 }
 
-#[allow(dead_code)] // callers arrive with the update and backup flows
 fn snapshot_call(paths: &Paths, what: &str, sub: &str, id: &str, name: &str) -> Result<(), String> {
     snapshot_result(&format!("{what} of {id}"), &shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &[sub, id, name]))
 }
 
 /// A read-only snapshot of app `id`'s state, named `name` (`snapshot_name`): `storage.sh snapshot`.
-#[allow(dead_code)] // callers arrive with the update and backup flows
 pub(crate) fn snapshot(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
     snapshot_call(paths, "snapshot", "snapshot", id, name)
 }
@@ -1216,7 +1212,6 @@ pub(crate) fn revert(paths: &Paths, id: &str, name: &str) -> Result<(), String> 
 }
 
 /// Deletes snapshot `name` of app `id`; none there is fine.
-#[allow(dead_code)] // callers arrive with the update and backup flows
 pub(crate) fn snapshot_delete(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
     snapshot_call(paths, "snapshot delete", "snapshot-delete", id, name)
 }

@@ -500,9 +500,9 @@ fn extract_takes_the_backup_of_every_catalog_apps_folder() {
     for m in catalog::all() {
         let id = m.id.as_str();
         let base = temp(&format!("extract-layout-{id}"));
-        // The app's folder as an install leaves it, in its own root.
+        // The app's folder as an install leaves it, in its own root, as a backup's snapshot of it.
         let src = base.join("src");
-        let app = src.join("apps").join(id);
+        let app = src.join("apps").join(format!("{id}@backup-1"));
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(app.join(".env"), "A=1\n").unwrap();
         std::fs::write(app.join("compose.yml"), "services: {}\n").unwrap();
@@ -516,9 +516,12 @@ fn extract_takes_the_backup_of_every_catalog_apps_folder() {
         }
         let script = base.join("folder.sh");
         std::fs::write(&script, crate::backup::FOLDER_SH.replace("\r\n", "\n")).unwrap();
-        let out = Command::new(&bash).arg(slash(&script)).arg(id).env("KONAK_ROOT", slash(&src)).stdin(Stdio::null()).output().unwrap();
+        let out = Command::new(&bash).arg(slash(&script)).arg(id).arg("backup-1").env("KONAK_ROOT", slash(&src)).stdin(Stdio::null()).output().unwrap();
         assert!(out.status.success(), "{id}: {}", String::from_utf8_lossy(&out.stderr));
         let tar = out.stdout;
+        // Named by the app, never by its snapshot: the extract takes `<id>/...` only.
+        let members: Vec<String> = tar::Archive::new(tar.as_slice()).entries().unwrap().map(|e| String::from_utf8_lossy(&e.unwrap().path_bytes()).into_owned()).collect();
+        assert!(!members.is_empty() && members.iter().all(|n| n.starts_with(&format!("{id}/"))), "{id}: {members:?}");
         let dirs = m.state_dirs();
         let args: Vec<&str> = ["extract", id].into_iter().chain(dirs.iter().map(String::as_str)).collect();
         let dest = base.join("root").join("apps").join(id);
@@ -700,8 +703,8 @@ fn a_backup_with_links_restores_in_a_distro() {
     let distro = std::env::var("KONAK_TEST_DISTRO").expect("set KONAK_TEST_DISTRO");
     assert!(distro.starts_with("konak-") && distro != "konak", "only a throwaway Konak distro");
     let setup = r#"set -e
-r=/tmp/konak-folder-test; rm -rf "$r"; d=$r/apps/vaultwarden/vw-data; mkdir -p "$d/empty"
-echo A=1 > "$r/apps/vaultwarden/.env"
+r=/tmp/konak-folder-test; rm -rf "$r"; d=$r/apps/vaultwarden@backup-1/vw-data; mkdir -p "$d/empty"
+echo A=1 > "$r/apps/vaultwarden@backup-1/.env"
 echo a > "$d/file"; ln -s file "$d/link"; ln -s ../../../etc "$d/escape"; mkfifo "$d/fifo"; ln "$d/file" "$d/hard"
 printf x > "$d/new"$'\n'"line"; printf x > "$d/su"; chmod 4755 "$d/su"
 "#;
@@ -709,9 +712,9 @@ printf x > "$d/new"$'\n'"line"; printf x > "$d/su"; chmod 4755 "$d/su"
     assert!(made.ok, "{}", made.text);
     let src = "export KONAK_ROOT=/tmp/konak-folder-test\n";
     // Read as Konak reads it (`DistroApps::not_files`), with the test's root.
-    let mut not_files = crate::backup::not_files_in(&distro, &format!("{src}{}", crate::backup::NOT_FILES_SH), "vaultwarden").unwrap();
+    let mut not_files = crate::backup::not_files_in(&distro, &format!("{src}{}", crate::backup::NOT_FILES_SH), "vaultwarden", "backup-1").unwrap();
     not_files.sort();
-    let archive = shell::distro_read(&distro, &format!("{src}{}", crate::backup::FOLDER_SH), &["vaultwarden"], |out| {
+    let archive = shell::distro_read(&distro, &format!("{src}{}", crate::backup::FOLDER_SH), &["vaultwarden", "backup-1"], |out| {
         let mut v = vec![];
         out.read_to_end(&mut v).map_err(|e| e.to_string())?;
         Ok(v)
