@@ -843,6 +843,56 @@ fn the_hook_script_runs_in_the_app_folder_with_its_env_and_a_time_limit() {
     assert!(killed_code == 137 && killed.contains("hook killed (time limit or out of memory)"), "{killed_code} {killed}");
 }
 
+/// Nextcloud's `after_state_rewind` (through `HOOK_SH`) rescans only a Nextcloud that is set up:
+/// before its own setup finished, `occ files:scan` fails, so the hook says so and succeeds; set up,
+/// both scans run. A failing `occ status` still fails the hook.
+#[test]
+fn nextcloud_rescans_only_when_it_is_set_up() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("nextcloud-rewind");
+    let app = base.join("apps").join("nextcloud");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join(".env"), "A=1\n").unwrap();
+    let shim = base.join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    // docker-compose answers `occ status` with FAKE_STATUS (fails when FAKE_STATUS_FAIL is set).
+    std::fs::write(
+        shim.join("docker-compose"),
+        "#!/bin/bash\necho \"compose $*\" >> \"$FAKE_LOG\"\ncase \" $* \" in *\" status \"*) [ -z \"$FAKE_STATUS_FAIL\" ] || exit 1; echo \"$FAKE_STATUS\" ;; esac\n",
+    )
+    .unwrap();
+    let first = base.join("path-first.sh");
+    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
+    let hook = crate::catalog::get("nextcloud").unwrap().after_state_rewind.clone().unwrap();
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &hook);
+    let log = base.join("fake.log");
+    let go = |status: &str, fail: &str| {
+        let _ = std::fs::remove_file(&log);
+        let env = [
+            ("KONAK_APPS_DIR", slash(&base.join("apps"))),
+            ("BASH_ENV", slash(&first)),
+            ("FAKE_LOG", slash(&log)),
+            ("FAKE_STATUS", status.to_string()),
+            ("FAKE_STATUS_FAIL", fail.to_string()),
+        ];
+        let (code, out) = run(&bash, &base, crate::apps::HOOK_SH, &["nextcloud", &b64, "60"], &env, &[]);
+        (code, out, std::fs::read_to_string(&log).unwrap_or_default())
+    };
+    let fresh = go(r#"{"installed":false,"version":"35.0.3.1"}"#, "");
+    let set_up = go(r#"{"installed":true,"version":"35.0.3.1"}"#, "");
+    let broken = go("", "1");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(fresh.0, 0, "{}", fresh.1);
+    assert!(fresh.1.contains("not set up yet") && !fresh.2.contains("files:scan"), "{:?}", fresh);
+    assert_eq!(set_up.0, 0, "{}", set_up.1);
+    assert!(set_up.2.contains("occ files:scan --all") && set_up.2.contains("occ files:scan-app-data"), "{}", set_up.2);
+    assert_ne!(broken.0, 0, "{:?}", broken);
+    assert!(!broken.2.contains("files:scan"), "{}", broken.2);
+}
+
 /// An app folder that cannot be listed counts as data (fails closed), never as empty.
 #[test]
 fn an_unreadable_app_folder_is_not_taken_for_empty() {
