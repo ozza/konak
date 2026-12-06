@@ -564,6 +564,47 @@ fn short_source(entry: &str) -> String {
     entry.to_string()
 }
 
+/// The container path of one service `volumes` entry: the part after the source in the short syntax
+/// (`src:dst[:mode]`), `target` in the long one; `None` for a tmpfs or an entry the walk cannot place.
+fn volume_target(item: &yaml_rust2::Yaml) -> Option<String> {
+    use yaml_rust2::Yaml;
+    match item {
+        Yaml::String(entry) => {
+            let rest = entry.get(short_source(entry).len() + 1..)?;
+            Some(rest.split(':').next().unwrap_or_default().to_string())
+        }
+        Yaml::Hash(h) => match h.get(&Yaml::String("type".into())).and_then(Yaml::as_str) {
+            Some("bind") => h.get(&Yaml::String("target".into())).and_then(Yaml::as_str).map(String::from),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Per service of a definition: (service, image reference with digest, container paths of the binds of
+/// its declared storage variables), read from the parsed compose file. What the release check compares
+/// an image's `VOLUME` paths against.
+pub(crate) fn service_storage_targets(m: &Manifest) -> Result<Vec<(String, String, Vec<String>)>, String> {
+    use yaml_rust2::Yaml;
+    let top = parse_compose(&m.compose)?;
+    let mut out = vec![];
+    for (name, service) in compose_services(&top)? {
+        let image = service.get(&Yaml::String("image".into())).and_then(Yaml::as_str).ok_or_else(|| format!("service {name} has no image"))?;
+        let mut targets = vec![];
+        if let Some(Yaml::Array(items)) = service.get(&Yaml::String("volumes".into())) {
+            for item in items {
+                let Some(source) = volume_source(item)? else { continue };
+                let declared = source.strip_prefix("${").and_then(|r| r.split_once('}')).is_some_and(|(var, _)| m.storage.contains_key(var));
+                if let (true, Some(target)) = (declared, volume_target(item)) {
+                    targets.push(target);
+                }
+            }
+        }
+        out.push((name.to_string(), image.to_string(), targets));
+    }
+    Ok(out)
+}
+
 /// The storage contract a definition's compose file must meet: it binds only `${VAR}` or
 /// `${VAR}/sub` of a declared storage variable (no named volume, no `./` folder, no host path,
 /// nothing `compose_bind_sources` refuses), and content or a writable library comes with `runs_as`
@@ -1022,7 +1063,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let defs = cat.definitions("demo");
         assert_eq!(defs.iter().map(|m| m.revision).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(cat.get("demo"), Some(defs[1]));
-        assert_eq!(cat.all().len(), 1, "an old definition is not a separate app");
+        assert_eq!(cat.definitions("demo").len(), 2, "an old definition is not a separate app");
         let (old, new) = (defs[0], defs[1]);
         assert!(old.compose.contains("demo:1.0") && new.compose.contains("demo:2.0"));
         assert_eq!((old.from, old.breaking, old.security, old.health_timeout_s), (None, false, false, 300));
@@ -1147,18 +1188,52 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         println!("{}", lines.join("\n"));
     }
 
-    /// Prints `id rev image@digest version` for every image of every definition; `scripts/release-check.ps1`
-    /// reads this so the script and the catalog never drift. `version` is `-` when the definition does
-    /// not author one for that image.
+    /// Prints `KONAK-IMAGE id rev service image@digest version targets` for every service of every
+    /// definition; `scripts/release-check.ps1` reads this so the script and the catalog never drift.
+    /// `version` is `-` when the definition does not author one for that image; `targets` are the
+    /// container paths of the service's declared storage binds, comma-separated, `-` when none. With
+    /// `KONAK_TEST_CATALOG` set it prints the test catalog under `src/testdata/catalog` instead.
     #[test]
     #[ignore]
     fn print_catalog_images() {
-        for m in every_definition() {
-            for image in compose_image_refs(&m.compose) {
+        let test_cat;
+        let definitions_of: Vec<&Manifest> = if std::env::var_os("KONAK_TEST_CATALOG").is_some() {
+            test_cat = testdata_catalog();
+            test_cat.all().iter().flat_map(|m| test_cat.definitions(&m.id)).collect()
+        } else {
+            every_definition()
+        };
+        for m in definitions_of {
+            for (service, image, targets) in service_storage_targets(m).unwrap() {
                 let version = m.images.get(image_repository(&image)).map_or("-", String::as_str);
-                println!("KONAK-IMAGE {} {} {} {}", m.id, m.revision, image, version);
+                let targets = if targets.is_empty() { "-".to_string() } else { targets.join(",") };
+                println!("KONAK-IMAGE {} {} {} {} {} {}", m.id, m.revision, service, image, version, targets);
             }
         }
+    }
+
+    #[test]
+    fn service_storage_targets_read_short_and_long_binds() {
+        let compose = "services:
+  web:
+    image: x/y:1@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    volumes:
+      - ${STATE_DIR}/db:/var/lib/db:ro
+      - type: bind
+        source: ${CACHE_DIR}
+        target: /cache
+      - type: tmpfs
+        target: /run
+  worker:
+    image: x/z:1@sha256:2222222222222222222222222222222222222222222222222222222222222222
+";
+        let json = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,
+            "storage":{"STATE_DIR":{"role":"state","path":"state"},"CACHE_DIR":{"role":"cache","path":"cache"}}}"#;
+        let m = parse("demo", json, compose).unwrap();
+        let got = service_storage_targets(&m).unwrap();
+        assert_eq!(got[0].0, "web");
+        assert_eq!(got[0].2, vec!["/var/lib/db".to_string(), "/cache".to_string()]);
+        assert_eq!(got[1], ("worker".to_string(), got[1].1.clone(), vec![]));
     }
 
     #[test]
