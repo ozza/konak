@@ -54,6 +54,10 @@ These environment variables keep a dev run away from a real install:
 
 Port 80 and 443 on the LAN IP must be free. Stop any other web server that holds them first.
 
+### Script tests
+The tests of the distro scripts run under Git for Windows' bash (`KONAK_TEST_BASH` names another one)
+and skip when it is missing. Set `KONAK_REQUIRE_SCRIPT_TESTS=1` to make a missing bash fail them instead.
+
 ### Checking the local CA against Caddy
 `cargo test write_root_and_caddyfile -- --ignored` with `KONAK_CA_CHECK_DIR` set writes a root and a
 Caddyfile on 127.0.0.1:18080/18443 into that folder. Run `resources/bin/caddy.exe run --config <dir>/Caddyfile`,

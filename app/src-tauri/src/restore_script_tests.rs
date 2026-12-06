@@ -6,12 +6,15 @@ use super::*;
 use std::process::{Command, Stdio};
 
 /// Git for Windows' bash, never System32's bash.exe (that one is WSL); `None` when Git is not
-/// installed. `KONAK_TEST_BASH` overrides the path.
+/// installed, and the script tests then skip. `KONAK_TEST_BASH` overrides the path; with
+/// `KONAK_REQUIRE_SCRIPT_TESTS=1` a missing bash fails the test instead of skipping it.
 pub(crate) fn git_bash() -> Option<PathBuf> {
     let p = std::env::var_os("KONAK_TEST_BASH").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"));
     let low = p.to_string_lossy().to_lowercase();
     assert!(!low.contains("system32") && !low.contains("windowsapps"), "{low} is WSL's bash");
-    p.is_file().then_some(p)
+    let found = p.is_file();
+    assert!(found || std::env::var("KONAK_REQUIRE_SCRIPT_TESTS").as_deref() != Ok("1"), "KONAK_REQUIRE_SCRIPT_TESTS=1 and no bash at {low}");
+    found.then_some(p)
 }
 
 pub(crate) fn slash(p: &Path) -> String {

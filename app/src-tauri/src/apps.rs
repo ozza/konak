@@ -2049,9 +2049,6 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(done.is_empty());
     }
 
-    /// A start of an app listed in `rewind` brings it up with the health checks, then runs its
-    /// `after_state_rewind`; it is unlisted only when the hook worked (a failure is retried at the
-    /// next start, and the start goes on). An app not listed starts as usual.
     fn no_hook(_: &Manifest, _: &str) -> Result<String, String> {
         Ok(String::new())
     }
@@ -2085,6 +2082,9 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(left.is_empty());
     }
 
+    /// A start of an app listed in `rewind` brings it up with the health checks, then runs its
+    /// `after_state_rewind`; it is unlisted only when the hook worked (a failure is retried at the
+    /// next start, and the start goes on). An app not listed starts as usual.
     #[test]
     fn a_pending_rewind_runs_at_the_next_start() {
         let paths = crate::settings::tests::temp_paths("rewind-pending");
