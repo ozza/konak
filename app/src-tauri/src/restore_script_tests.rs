@@ -511,6 +511,7 @@ fn extract_stages_inside_the_store() {
     let apps = base.join("root").join("apps");
     // The app's subvolume, made by storage.sh app-create before the extract.
     std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    std::fs::write(base.join("subvols"), format!("{}/forgejo\n", slash(&apps))).unwrap();
     let tar = archive(&[M::Dir("forgejo"), M::File("forgejo/.env", b"A=1\n"), M::Dir("forgejo/forgejo"), M::File("forgejo/forgejo/a", b"data")]);
     let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &env, &tar);
     let btrfs = std::fs::read_to_string(base.join("btrfs.log")).unwrap_or_default();
@@ -522,6 +523,7 @@ fn extract_stages_inside_the_store() {
     let a = slash(&apps);
     assert_eq!(code, 0, "{text}");
     assert!(btrfs.contains(&format!("btrfs subvolume create {a}/.staging-forgejo/forgejo\n")), "{btrfs}");
+    assert!(btrfs.contains(&format!("btrfs subvolume delete {a}/forgejo\n")), "the app's empty subvolume makes way: {btrfs}");
     assert!(!btrfs.contains("restore-staging") && !mv.contains("restore-staging") && !outer, "{btrfs}{mv}");
     assert_eq!(mv, format!("mv -T {a}/.staging-forgejo/forgejo {a}/forgejo\n"), "one rename within apps/");
     assert_eq!(placed, [(".env".to_string(), "A=1\n".to_string()), ("forgejo/a".to_string(), "data".to_string())]);
