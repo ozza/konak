@@ -1138,6 +1138,9 @@ cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 find "$id" -xdev ! \( -type f -o -type d \) -printf '%P\n' </dev/null
 "#;
 
+/// The end of the note for an entry of an app's state that is neither a file nor a folder.
+pub(crate) const NOT_FILE_NOTE: &str = " (not a file or folder: left out)";
+
 /// At most this many left-out entries of one app are named in a backup's notes.
 const NOT_FILES_NAMED: usize = 20;
 
@@ -1685,7 +1688,7 @@ fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppS
     let id = z.id.as_str();
     let not_files = apps.not_files(id)?;
     for entry in not_files.iter().take(NOT_FILES_NAMED) {
-        w.skip(format!("apps/{id}/{entry} (not a file or folder: left out)"));
+        w.skip(format!("apps/{id}/{entry}{NOT_FILE_NOTE}"));
     }
     if not_files.len() > NOT_FILES_NAMED {
         w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));

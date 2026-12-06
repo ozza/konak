@@ -416,6 +416,16 @@ fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) ->
     }
 }
 
+/// Why the copy before an update failed. An app whose state holds a link, socket or fifo cannot be
+/// copied whole (a backup leaves those out, and its restore, the update's rollback, would bring the
+/// app back without them): `update_copy_not_files: <first such entry>`, so the panel says why.
+fn copy_error(f: &crate::backup::Failed) -> String {
+    match f.error.split("; ").find_map(|n| n.strip_suffix(crate::backup::NOT_FILE_NOTE)) {
+        Some(entry) => format!("update_copy_not_files: {entry}"),
+        None => format!("copy failed at {}: {}", f.step, f.error),
+    }
+}
+
 /// The install record before the update, written back when the record file holds another.
 fn put_back_record(paths: &Paths, id: &str, old: &serde_json::Value) {
     let Ok(old) = records::decode(old.clone()) else {
@@ -965,7 +975,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
             content: vec![],
             log_n: crate::backup_format::SCRYPT_LOG_N,
         };
-        crate::backup::write(self.0, &CopyHost, &crate::backup::DistroApps(self.0), &spec).map(|_| ()).map_err(|f| format!("copy failed at {}: {}", f.step, f.error))
+        crate::backup::write(self.0, &CopyHost, &crate::backup::DistroApps(self.0), &spec).map(|_| ()).map_err(|f| copy_error(&f))
     }
     fn render(&self, def: &Manifest, name: &str, claimed: bool) -> Result<(), String> {
         crate::apps::run_install(self.0, def, name, claimed, None, crate::services::render_ports(self.0)?, true)
@@ -1251,6 +1261,16 @@ mod tests {
         assert_eq!(r.unwrap_err().step, "pull");
         assert_eq!(t.calls(), s(&["pull 2", "pull 3"]), "nothing else touched");
         assert_eq!((rev, inflight), (Some(1), false));
+    }
+
+    /// A copy that left out an entry of the app's state that is not a file or folder fails with a
+    /// code and that entry; any other copy failure keeps its text.
+    #[test]
+    fn a_copy_without_every_entry_fails_with_a_code() {
+        let f = |error: &str| crate::backup::Failed { step: "app", app: Some("forgejo".into()), error: error.into() };
+        let notes = format!("apps/forgejo/data/current{n}; apps/forgejo/run/x.sock{n}", n = crate::backup::NOT_FILE_NOTE);
+        assert_eq!(copy_error(&f(&notes)), "update_copy_not_files: apps/forgejo/data/current");
+        assert_eq!(copy_error(&f("apps/forgejo (left out: busy)")), "copy failed at app: apps/forgejo (left out: busy)");
     }
 
     #[test]

@@ -209,6 +209,10 @@ export function errorText(error: unknown): ErrorText {
   // A code with the folder it is about: `storage_folder_missing: C:\...`.
   const m = /^(storage_folder_missing): (.+)$/s.exec(e);
   if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
+  // Any other code with what it is about after it (`update_copy_not_files: <entry>`): the text,
+  // and the rest for the details.
+  const c = /^([a-z][a-z0-9_]*): (.+)$/s.exec(e);
+  if (c && has(`errors.${c[1]}`)) return { message: t(`errors.${c[1]}`), details: c[2] };
   return { message: null, details: e };
 }
 

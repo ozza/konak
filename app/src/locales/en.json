@@ -131,6 +131,7 @@
     "update_no_install_key": "Konak cannot read its install key, which proves that an update copy is its own, so it changed nothing. The log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "update_no_path": "There is no update path from the version this app runs. It keeps running as it is.",
     "update_no_record": "Konak does not know yet how this app was set up, so it cannot update it. Restart Konak, then try again.",
+    "update_copy_not_files": "This app cannot be updated: its data holds a link or a special file that a copy cannot keep, so the update could not be undone if it failed. The app keeps running as it is.",
     "update_no_space": "There is not enough free disk space for this update. Konak needs room for a copy of the app. Free up space, then try again.",
     "update_not_in_catalog": "This app is no longer in Konak's catalog, so there is no update for it.",
     "update_not_installed": "This app is not installed.",
