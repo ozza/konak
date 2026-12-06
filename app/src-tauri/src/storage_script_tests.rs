@@ -1056,7 +1056,7 @@ fn ensure_runs_boot_again_when_it_mounted_the_store() {
     assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
     assert!(!first_log.contains("konak-boot"), "{first_log}");
     assert!(!mounted_log.contains("konak-boot"), "{mounted_log}");
-    assert!(remounted_log.contains("systemctl start konak-boot.service\n"), "{remounted_log}");
+    assert!(remounted_log.contains("systemctl start --no-block konak-boot.service\n"), "{remounted_log}");
 }
 
 /// A unit that stops while its folder stays mounted (umount failed: the folder is in use) is not

@@ -185,8 +185,10 @@ EOF
     systemctl enable --now "$unit" || echo "systemctl could not start $unit" >&2
     is_store || { echo "the state store did not mount at $apps" >&2; exit 1; }
     # The store did not mount at boot, so konak-boot.service failed with it and no app started.
+    # Queued, not waited for: it runs beside Konak's start, as at a normal boot (a slow or stuck
+    # container start never holds the storage lock or Konak's start).
     if [ -z "$was_mounted" ] && [ -f "$units/konak-boot.service" ]; then
-      systemctl start konak-boot.service || echo "konak-boot.service did not run" >&2
+      systemctl start --no-block konak-boot.service || echo "konak-boot.service could not be queued" >&2
     fi
     ;;
   app-create)
