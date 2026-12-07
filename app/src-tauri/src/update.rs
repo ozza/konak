@@ -1945,12 +1945,12 @@ mod tests {
     /// A kept update whose snapshot is gone (or cannot be listed) cannot be undone; nothing is touched.
     #[test]
     fn undo_without_its_snapshot_is_unavailable() {
-        for (what, t) in [("not listed", Fake::holding(&["update-1", "backup-5"])), ("listing failed", Fake { list_fails: true, ..Fake::new() })] {
+        for (what, t, code) in [("not listed", Fake::holding(&["update-1", "backup-5"]), "undo_unavailable"), ("listing failed", Fake { list_fails: true, ..Fake::new() }, "undo_check_failed")] {
             let (paths, unix) = updated(&format!("undo-gone-{}", what.replace(' ', "-")));
             let r = undo_go(&paths, &t, unix + 1);
             let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
             let _ = std::fs::remove_dir_all(&paths.home);
-            assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"), "{what}");
+            assert_eq!(r.unwrap_err(), fail("check", code), "{what}");
             assert!(t.calls().is_empty(), "{what}: nothing touched: {:?}", t.calls());
             assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight, "{what}");
             assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)), "{what}");
