@@ -369,7 +369,8 @@
       "keepalive": "Ortam uyanık kalıyor",
       "port80_owner": "80 numaralı port",
       "lan_adapter": "Doğru ağ bağdaştırıcısı",
-      "wsl_networking": "WSL ağ modu"
+      "wsl_networking": "WSL ağ modu",
+      "store": "Uygulama deposu"
     },
     "detail": {
       "recent_logs": "Son kayıtlar",
@@ -490,6 +491,11 @@
         "mirrored": "WSL yansıtılmış (mirrored) ağ modunu kullanıyor. Konak bu modda çalışır.",
         "fallback_reserved": "WSL bu bilgisayarda {range} portlarını ayırıyor, bu yüzden Konak'ın yedek portları {ports} kullanılamıyor.",
         "unknown": "Konak, WSL'in ağ modunu okuyamadı."
+      },
+      "store": {
+        "not_mounted": "Konak'ın uygulama deposu bağlı değil, bu yüzden hiçbir uygulama başlayamaz.",
+        "read_only": "Konak'ın uygulama deposu değişiklik kabul etmeyi bıraktı; bunun nedeni genellikle Konak'ı barındıran sürücüde yerin bitmesidir.",
+        "ok": "Uygulama deposu bağlı ve değişiklik kabul ediyor."
       }
     },
     "diag_fix": {
@@ -524,6 +530,10 @@
       "wsl_networking": {
         "fallback_reserved": "80 numaralı port boş olduğu sürece yapılacak bir şey yok. Başka bir program 80'i alırsa, Konak kullanmaya devam edebilsin diye portu boşaltın.",
         "unknown": "Tanılamayı yeniden çalıştırın. Sürerse Konak'ı yeniden başlatın."
+      },
+      "store": {
+        "not_mounted": "Konak'tan sistem tepsisi simgesiyle çıkın ve yeniden başlatın. Sorun sürerse panelin üstündeki bildirim nedenini söyler.",
+        "read_only": "Konak'ı barındıran sürücüde yer açın, sonra bilgisayarı yeniden başlatın."
       }
     },
     "mcp": {

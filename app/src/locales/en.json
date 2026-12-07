@@ -369,7 +369,8 @@
       "keepalive": "Environment stays awake",
       "port80_owner": "Port 80",
       "lan_adapter": "Right network adapter",
-      "wsl_networking": "WSL networking"
+      "wsl_networking": "WSL networking",
+      "store": "App storage"
     },
     "detail": {
       "recent_logs": "Recent logs",
@@ -490,6 +491,11 @@
         "mirrored": "WSL uses mirrored networking. Konak works in this mode.",
         "fallback_reserved": "WSL reserves ports {range} on this PC, so Konak's backup ports {ports} are not usable.",
         "unknown": "Konak could not read WSL's networking mode."
+      },
+      "store": {
+        "not_mounted": "Konak's app storage is not mounted, so no app can start.",
+        "read_only": "Konak's app storage stopped accepting changes, usually because the drive that holds Konak ran out of space.",
+        "ok": "The app storage is mounted and accepts changes."
       }
     },
     "diag_fix": {
@@ -524,6 +530,10 @@
       "wsl_networking": {
         "fallback_reserved": "Nothing to do while port 80 is free. If another program takes port 80, free it so Konak can keep using it.",
         "unknown": "Run the diagnostics again. If it stays, restart Konak."
+      },
+      "store": {
+        "not_mounted": "Quit Konak from the tray icon and start it again. If it stays, the notice at the top of the panel says why.",
+        "read_only": "Free up space on the drive that holds Konak, then restart the PC."
       }
     },
     "mcp": {

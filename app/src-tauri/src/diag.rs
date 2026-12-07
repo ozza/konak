@@ -712,6 +712,8 @@ pub struct Facts {
     pub forward: Option<String>,
     pub netavark: Option<String>,
     pub wsl_net: Option<String>,
+    /// Output of `STORE_SH`; `None` when the distro is not running.
+    pub store: Option<String>,
     /// The published ports of `netavark`, probed from Windows on 127.0.0.1.
     pub probes: Vec<PortProbe>,
     /// Whether port 80 on the LAN IP can be bound now; `None` without a LAN IP.
@@ -724,6 +726,9 @@ pub const WSLNET_SH: &str = "if command -v wslinfo >/dev/null 2>&1 && m=$(wslinf
 [ -e /sys/class/net/loopback0 ] && echo 'marker loopback0'\n\
 echo \"range $(cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null)\"\ntrue\n";
 
+/// The app store's mount: "<fstype> <options>" of what is mounted at the apps folder, or `none`.
+pub const STORE_SH: &str = "findmnt -n -o FSTYPE,OPTIONS --mountpoint /var/lib/konak/apps 2>/dev/null || echo none\n";
+
 pub fn gather(paths: &Paths) -> Facts {
     let distro = distro(paths);
     let heartbeat = heartbeat(paths);
@@ -731,9 +736,10 @@ pub fn gather(paths: &Paths) -> Facts {
     let net = net_facts(paths, lan_ip.as_deref());
     let keepalive_image = heartbeat.as_ref().and_then(|h| h.pids.keepalive).and_then(process_image);
     let (forward, netavark, wsl_net) = (in_distro(paths, &distro, FORWARD_SH), in_distro(paths, &distro, NETAVARK_SH), in_distro(paths, &distro, WSLNET_SH));
+    let store = in_distro(paths, &distro, STORE_SH);
     let probes = probe_ports(&netavark.as_deref().map(published_ports).unwrap_or_default());
     let port80_bindable = lan_ip.as_deref().map(|ip| crate::services::can_bind(ip, WebPorts::STANDARD.http));
-    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, probes, port80_bindable }
+    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, store, probes, port80_bindable }
 }
 
 pub fn forward_policy(f: &Facts) -> Check {
@@ -925,8 +931,24 @@ pub fn wsl_networking(f: &Facts) -> Check {
     }
 }
 
+/// Konak's app store: the btrfs file system mounted at the apps folder, writable. Every app's
+/// state lives there; without it no app starts, and btrfs turns it read-only after a write error
+/// (its file's disk running full).
+pub fn store(f: &Facts) -> Check {
+    let Some(out) = &f.store else { return check("store", "warn", not_running(&f.distro), "Start Konak from the tray so the distro runs, then diagnose again.").msg("distro_down", &[]) };
+    let line = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("none");
+    let (fstype, options) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    if fstype != "btrfs" {
+        return check("store", "fail", format!("/var/lib/konak/apps: {line}"), "Quit Konak from the tray icon and start it again; it mounts the app storage at its start and says why when it cannot.").msg("store.not_mounted", &[]);
+    }
+    if options.trim().split(',').any(|o| o == "ro") {
+        return check("store", "fail", format!("/var/lib/konak/apps: {line}"), "Free up space on the drive that holds Konak, then restart the PC.").msg("store.read_only", &[]);
+    }
+    check("store", "ok", format!("/var/lib/konak/apps: {line}"), "").msg("store.ok", &[])
+}
+
 pub fn diagnose(f: &Facts) -> Vec<Check> {
-    vec![forward_policy(f), stale_netavark(f), keepalive(f), port80(f), lan_adapter(f), wsl_networking(f)]
+    vec![forward_policy(f), stale_netavark(f), keepalive(f), port80(f), lan_adapter(f), wsl_networking(f), store(f)]
 }
 
 #[cfg(test)]
@@ -988,6 +1010,7 @@ mod tests {
             forward: Some("## nft\n\t\ttype filter hook forward priority filter; policy accept;\n".into()),
             netavark: Some("table present\ncontainer jellyfin\nport jellyfin 17101\n".into()),
             wsl_net: Some("mode nat\nrange 32768\t60999\n".into()),
+            store: Some("btrfs rw,noatime,discard=async\n".into()),
             probes: vec![probe("jellyfin", 17101, true)],
             port80_bindable: Some(false),
         }
@@ -1005,9 +1028,26 @@ mod tests {
     fn healthy_facts_pass_every_check() {
         let f = facts();
         let checks = diagnose(&f);
-        assert_eq!(checks.iter().map(|c| c.check).collect::<Vec<_>>(), ["forward_policy", "stale_netavark", "keepalive", "port80_owner", "lan_adapter", "wsl_networking"]);
+        assert_eq!(checks.iter().map(|c| c.check).collect::<Vec<_>>(), ["forward_policy", "stale_netavark", "keepalive", "port80_owner", "lan_adapter", "wsl_networking", "store"]);
         assert!(checks.iter().all(|c| c.status == "ok" && c.fix.is_empty()), "{checks:?}");
-        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.ok", "stale_netavark.ok", "keepalive.ok", "port80_owner.ok", "lan_adapter.ok", "wsl_networking.nat"]);
+        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.ok", "stale_netavark.ok", "keepalive.ok", "port80_owner.ok", "lan_adapter.ok", "wsl_networking.nat", "store.ok"]);
+    }
+
+    /// The app store (the btrfs file mounted at the apps folder) is checked: mounted, btrfs and
+    /// writable, each failure with its own code; without the distro, a warning.
+    #[test]
+    fn the_app_store_is_checked() {
+        let mut f = facts();
+        let mut code_of = |out: Option<&str>| {
+            f.store = out.map(String::from);
+            let c = store(&f);
+            (c.status, c.code)
+        };
+        assert_eq!(code_of(Some("btrfs rw,noatime,discard=async\n")), ("ok", "store.ok"));
+        assert_eq!(code_of(Some("none\n")), ("fail", "store.not_mounted"));
+        assert_eq!(code_of(Some("ext4 rw,relatime\n")), ("fail", "store.not_mounted"));
+        assert_eq!(code_of(Some("btrfs ro,noatime\n")), ("fail", "store.read_only"));
+        assert_eq!(code_of(None), ("warn", "distro_down"));
     }
 
     #[test]
@@ -1025,7 +1065,7 @@ mod tests {
         assert!(checks[0].evidence.contains("-P FORWARD DROP"));
         assert!(checks[3].evidence.contains("httpd.exe"));
         assert!(checks[1].fix.contains("podman network reload --all") && !checks[1].fix.contains("nft delete"));
-        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.drop", "stale_netavark.table_missing", "keepalive.not_running", "port80_owner.taken", "lan_adapter.virtual", "wsl_networking.nat"]);
+        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.drop", "stale_netavark.table_missing", "keepalive.not_running", "port80_owner.taken", "lan_adapter.virtual", "wsl_networking.nat", "store.ok"]);
         assert_eq!(checks[3].args["owner"], "httpd.exe (pid 4)");
         assert_eq!(checks[4].args["adapter"], "vEthernet (WSL)");
         let nic = |alias: &str, description: &str| Adapter { alias: alias.into(), description: description.into(), index: 1, category: "Private".into() };
@@ -1405,9 +1445,10 @@ mod tests {
         f.forward = None;
         f.netavark = None;
         f.wsl_net = None;
+        f.store = None;
         f.probes.clear();
         f.heartbeat.as_mut().unwrap().last_tick_unix = 900;
-        assert_eq!(statuses(&f), ["warn", "warn", "fail", "ok", "ok", "warn"]);
+        assert_eq!(statuses(&f), ["warn", "warn", "fail", "ok", "ok", "warn", "warn"]);
         assert_eq!(wsl_networking(&f).code, "distro_down");
         assert!(forward_policy(&f).evidence.starts_with("distro not running"));
         assert!(keepalive(&f).evidence.contains("100 s old"));
@@ -1417,7 +1458,7 @@ mod tests {
         f.lan_ip = Some("10.0.0.9".into());
         f.net.as_mut().unwrap().port80.clear();
         f.port80_bindable = Some(true);
-        assert_eq!(statuses(&f), ["ok", "ok", "warn", "warn", "ok", "ok"]);
+        assert_eq!(statuses(&f), ["ok", "ok", "warn", "warn", "ok", "ok", "ok"]);
 
         // Caddy keeps exiting: the port check says so.
         let mut f = facts();
