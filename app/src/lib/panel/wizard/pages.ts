@@ -19,7 +19,7 @@ export function pages(entry: Manifest): Page[] {
   return [
     { id: "intro", kind: "intro" },
     ...content.map((s): Page => ({ id: `folder:${s.var}`, kind: "folder", storage: s })),
-    ...librariesOf(entry).map((s): Page => ({ id: `library:${s.library}`, kind: "library", storage: s })),
+    ...librariesOf(entry).map((s): Page => ({ id: `library:${s.var}`, kind: "library", storage: s })),
     { id: "address", kind: "address" },
     ...(content.length ? [{ id: "backup", kind: "backup" } as Page] : []),
     { id: "summary", kind: "summary" },

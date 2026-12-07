@@ -29,14 +29,15 @@
   const app = $derived(appName(entry.id));
   // Every choice in the order of the pages.
   const rows = $derived(
-    list.flatMap((p): { label: string; value: string; mono?: boolean }[] => {
-      if (p.kind === "folder") return [{ label: t("panel.wizard.summary.folder", { app }), value: folders[p.storage.var] ?? "…", mono: true }];
+    list.flatMap((p): { key: string; label: string; value: string; mono?: boolean }[] => {
+      const key = p.id;
+      if (p.kind === "folder") return [{ key, label: t("panel.wizard.summary.folder", { app }), value: folders[p.storage.var] ?? "…", mono: true }];
       if (p.kind === "library") {
         const access = t(p.storage.access === "rw" ? "panel.wizard.summary.reads_writes" : "panel.wizard.summary.reads");
-        return [{ label: t("panel.wizard.summary.library", { folder: libraryName(p.storage.library) }), value: `${folders[p.storage.var] ?? "…"} (${access})`, mono: true }];
+        return [{ key, label: t("panel.wizard.summary.library", { folder: libraryName(p.storage.library) }), value: `${folders[p.storage.var] ?? "…"} (${access})`, mono: true }];
       }
-      if (p.kind === "address") return [{ label: t("panel.wizard.summary.address"), value: `${name}.local${portSuffix}`, mono: true }];
-      if (p.kind === "backup") return [{ label: t("panel.wizard.summary.backup"), value: t(backup ? "panel.wizard.summary.backup_yes" : "panel.wizard.summary.backup_no") }];
+      if (p.kind === "address") return [{ key, label: t("panel.wizard.summary.address"), value: `${name}.local${portSuffix}`, mono: true }];
+      if (p.kind === "backup") return [{ key, label: t("panel.wizard.summary.backup"), value: t(backup ? "panel.wizard.summary.backup_yes" : "panel.wizard.summary.backup_no") }];
       return [];
     }),
   );
@@ -45,7 +46,7 @@
 <p class="text-sm">{t("panel.wizard.summary.intro")}</p>
 
 <dl class="flex flex-col rounded-md border border-border bg-surface">
-  {#each rows as r (r.label)}
+  {#each rows as r (r.key)}
     <div class="flex flex-col gap-0.5 border-b border-border-soft px-3 py-2.5 last:border-0">
       <dt class="text-xs text-muted">{r.label}</dt>
       <dd class="text-[13px] break-all {r.mono ? 'font-mono' : ''}">{r.value}</dd>
