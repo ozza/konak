@@ -919,6 +919,54 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     assert_eq!(no_probe, 0, "{no_probe_text}");
 }
 
+/// A mount unit that storage.sh left pending (rewritten while the app ran) is mounted again before
+/// `up`, with the app's containers stopped first, so they never come back on the old mount. Another
+/// app's pending unit (`forgejo-x`) is left alone.
+#[test]
+fn install_remounts_pending_units_with_the_containers_stopped() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let base = temp("install-pending");
+    let stubs = base.join("stubs");
+    std::fs::create_dir_all(&stubs).unwrap();
+    let log = slash(&base.join("calls.log"));
+    for tool in ["docker-compose", "systemctl"] {
+        std::fs::write(stubs.join(tool), format!("#!/bin/bash\necho \"{tool} $*\" >> '{log}'\nexit 0\n")).unwrap();
+    }
+    for tool in ["podman", "curl", "flock"] {
+        std::fs::write(stubs.join(tool), "#!/bin/bash\nexit 0\n").unwrap();
+    }
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("apps").join("forgejo")).unwrap();
+    let pending = root.join("mounts-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(pending.join("konak-mount-forgejo-data.service"), "").unwrap();
+    std::fs::write(pending.join("konak-mount-forgejo-x-data.service"), "").unwrap();
+    let stub_dir = slash(&stubs);
+    let stub_dir = match stub_dir.split_once(":/") {
+        Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
+        None => stub_dir,
+    };
+    let install_sh = format!("PATH=\"{stub_dir}:$PATH\"\n{}", crate::apps::INSTALL_SH);
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&root.join("apps"))), ("KONAK_ROOT", slash(&root)), ("KONAK_RUN_DIR", slash(&base.join("run")))];
+    let (compose, dotenv) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
+    let args = ["forgejo", "17101", "/", compose.as_str(), dotenv.as_str(), "-", "-", "-", "up"];
+    let (code, text) = run(&bash, &base, &install_sh, &args, &env, &[]);
+    let calls = std::fs::read_to_string(base.join("calls.log")).unwrap_or_default();
+    let (ours_left, other_left) = (pending.join("konak-mount-forgejo-data.service").exists(), pending.join("konak-mount-forgejo-x-data.service").exists());
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    let calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls, ["docker-compose -f compose.yml -p forgejo stop", "systemctl try-restart konak-mount-forgejo-data.service", "docker-compose -f compose.yml -p forgejo up -d --quiet-pull --remove-orphans"]);
+    assert!(!ours_left, "the applied marker goes");
+    assert!(other_left, "another app's marker stays");
+}
+
 /// An empty app folder (the subvolume a failed removal left, or one `storage.sh app-create` just
 /// made) is no data: the restore needs no Replace for it. One that holds anything is data.
 #[test]
