@@ -78,13 +78,15 @@
       {#if host?.memory}
         <Meter label={t("panel.host.memory")} value={t("panel.host.of", { used: formatBytes(host.memory.used_bytes), total: formatBytes(host.memory.total_bytes) })} fraction={host.memory.used_bytes / host.memory.total_bytes} />
       {/if}
-      {#if host?.disk}
-        <Meter label={t("panel.host.disk")} value={t("panel.host.of", { used: formatBytes(host.disk.used_bytes), total: formatBytes(host.disk.total_bytes) })} fraction={host.disk.used_bytes / host.disk.total_bytes} />
-      {/if}
+      {#if host && !host.memory}<p class="text-[13px] text-muted">{t("panel.host.no_usage")}</p>{/if}
+      <!-- Real drives: the distro's disk is a file whose virtual size says nothing about the room left. -->
       {#if host?.data_drive}
-        <Meter label={t("panel.host.data_drive")} value={t("panel.host.free", { free: formatBytes(host.data_drive.free_bytes) })} fraction={1 - host.data_drive.free_bytes / host.data_drive.total_bytes} />
+        <Meter label={host.data_drive.letter ? t("panel.host.data_drive_letter", { letter: host.data_drive.letter }) : t("panel.host.data_drive")} value={t("panel.host.free_of", { free: formatBytes(host.data_drive.free_bytes), total: formatBytes(host.data_drive.total_bytes) })} fraction={1 - host.data_drive.free_bytes / host.data_drive.total_bytes} />
       {/if}
-      {#if host && !host.memory && !host.disk}<p class="text-[13px] text-muted">{t("panel.host.no_usage")}</p>{/if}
+      {#each host?.folder_drives ?? [] as d (d.letter)}
+        <Meter label={t("panel.host.folder_drive", { letter: d.letter ?? "" })} value={t("panel.host.free_of", { free: formatBytes(d.free_bytes), total: formatBytes(d.total_bytes) })} fraction={1 - d.free_bytes / d.total_bytes} />
+      {/each}
+      {#if host?.data_drive || host?.folder_drives.length}<p class="text-xs text-muted">{t("panel.host.drives_note")}</p>{/if}
     </div>
     <div class="card">
       <h2 class="label-caps">{t("panel.detail.network")}</h2>

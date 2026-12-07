@@ -63,14 +63,18 @@ export type CaInfo = { path: string; fingerprint: string };
 export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
+/** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */
+export type Drive = { letter: string | null; free_bytes: number; total_bytes: number };
 export type HostInfo = {
   /** The supervisor runs (fresh heartbeat with keepalive and Caddy up): diagnostics are meaningful. */
   ready?: boolean;
   distro: { name: string; running: boolean };
   /** Inside Konak's distro; null while it is not running. */
   memory: Usage | null;
-  disk: Usage | null;
-  data_drive: { free_bytes: number; total_bytes: number } | null;
+  /** Konak's drive, which holds the distro's disk: its real free room (not the disk's virtual size). */
+  data_drive: Drive | null;
+  /** Each other drive that holds a folder of an installed app. */
+  folder_drives: Drive[];
   network: { lan_ip: string | null; adapter: string | null; category: string | null; firewall_ok: boolean; konak_owns_port80: boolean };
 };
 /** `code` and `args` pick the panel's text from the locale files; `evidence` and `fix` are technical English. */

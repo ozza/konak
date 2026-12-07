@@ -642,13 +642,41 @@ pub fn supervisor_ready(hb: Option<&Heartbeat>, now: u64, distro_running: bool, 
     distro_running && keepalive && caddy_up
 }
 
+/// The drive letter of a Windows path (`C:`), upper case; `None` for a share or a relative path.
+fn drive_letter(p: &str) -> Option<String> {
+    let b = p.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| p[..2].to_ascii_uppercase())
+}
+
+/// The drives other than Konak's (`konak`, the folder that holds the distro's disk) that hold one
+/// of `folders`, once each, in letter order.
+fn folder_drives(konak: &Path, folders: &[String]) -> Vec<String> {
+    let own = drive_letter(&konak.to_string_lossy());
+    let mut letters: Vec<String> = folders.iter().filter_map(|f| drive_letter(f)).filter(|l| Some(l) != own.as_ref()).collect();
+    letters.sort();
+    letters.dedup();
+    letters
+}
+
+/// Free room on real drives, for This PC: Konak's drive (it holds the distro's disk, whose virtual
+/// size says nothing about the room left), then each other drive with a folder of an installed app.
+fn drives(paths: &Paths) -> (serde_json::Value, serde_json::Value) {
+    use serde_json::json;
+    let space = |dir: &Path, letter: Option<String>| disk_space_bytes(dir).map(|(free, total)| json!({"letter": letter, "free_bytes": free, "total_bytes": total}));
+    let konak = paths.distro_dir();
+    let folders: Vec<String> = crate::installer::State::load(paths).apps.iter().flat_map(|a| crate::apps::windows_folders(paths, &a.id)).map(|f| f.path).collect();
+    let others: Vec<serde_json::Value> = folder_drives(&konak, &folders).into_iter().filter_map(|l| space(Path::new(&format!("{l}\\")), Some(l))).collect();
+    (space(&konak, drive_letter(&konak.to_string_lossy())).unwrap_or(serde_json::Value::Null), json!(others))
+}
+
 /// The panel's "This PC" view. `category` is the network category Konak last read (the panel's
 /// `refresh_network`); when there is none, the LAN adapter's own category is used.
 pub fn host_info(paths: &Paths, category: Option<String>) -> serde_json::Value {
     use serde_json::json;
     let d = distro(paths);
-    let (mem, disk) = distro_usage(paths, &d);
+    let (mem, _) = distro_usage(paths, &d);
     let used_total = |u: Option<Usage>| u.map(|u| json!({"used_bytes": u.used_mb * MB, "total_bytes": u.total_mb * MB}));
+    let (konak_drive, folder_drives) = drives(paths);
     let net = network(paths).map_err(|e| crate::log(paths, &format!("host info: {e}"))).ok();
     let adapter = net.as_ref().and_then(|n| n.facts.adapter.as_ref());
     let category = category.filter(|c| !c.is_empty()).or_else(|| adapter.map(|a| a.category.clone()).filter(|c| !c.is_empty()));
@@ -658,8 +686,8 @@ pub fn host_info(paths: &Paths, category: Option<String>) -> serde_json::Value {
         "ready": ready,
         "distro": {"name": d.name, "running": d.running},
         "memory": used_total(mem),
-        "disk": used_total(disk),
-        "data_drive": disk_space_bytes(&paths.home).map(|(free, total)| json!({"free_bytes": free, "total_bytes": total})),
+        "data_drive": konak_drive,
+        "folder_drives": folder_drives,
         "network": {
             "lan_ip": net.as_ref().map_or_else(crate::services::lan_ip, |n| n.lan_ip.clone()),
             "adapter": adapter.map(|a| a.alias.clone()),
@@ -954,6 +982,20 @@ pub fn diagnose(f: &Facts) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This PC's disk numbers are real drives: Konak's (which holds the distro's disk; a VHDX's
+    /// virtual size says nothing about the room left), then each other drive an app's folder is on,
+    /// once, in letter order.
+    #[test]
+    fn the_folder_drives_are_the_other_drives_once() {
+        let folders = [r"D:\Cloud", r"c:\Users\Jane\Pictures", r"d:\Films", r"E:\Photos\x", r"\\server\share", "relative"].map(String::from);
+        assert_eq!(folder_drives(Path::new(r"C:\Users\Jane\AppData\Local\Konak"), &folders), ["D:", "E:"]);
+        let paths = crate::settings::tests::temp_paths("host-drives");
+        let (konak, others) = drives(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(konak["free_bytes"].as_u64().is_some_and(|f| f > 0) && konak["letter"].is_string(), "{konak}");
+        assert_eq!(others, serde_json::json!([]), "no app installed, no folder drive");
+    }
 
     #[test]
     fn finds_this_process_parent() {
