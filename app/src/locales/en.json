@@ -67,6 +67,7 @@
     "storage_read_only": "Konak's app storage stopped accepting changes, usually because the drive that holds Konak ran out of space. Free up space on that drive, then choose Try again. Konak then restarts only its own environment, not the PC. If there is no Try again button, quit Konak from the tray icon and start it again. Until then the apps cannot save anything.",
     "storage_folder_missing": "Konak could not open this app's folder {folder}. Check that the folder exists and its disk is connected, then try again.",
     "storage_folder_invalid": "Konak cannot use this app's folder {folder}: it is not a folder on a drive of this PC, so Konak cannot connect it to the app. Konak cannot change an app's folder yet.",
+    "storage_mounts_failed": "Konak could not connect this app's folders to it, so the app was not started. Try again. If it stays, the details below say what failed.",
     "storage_folder_moved": "This app's folder {folder} now leads to another place than when it was set up: a link or junction there was changed. Konak does not connect it, so the app never gets files it was not given. Put the folder back as it was, then try again.",
     "install_backup_choice_not_saved": "The app is installed, but Konak could not save your choice about backing up its files. Check it in the backup settings.",
     "install_folder_invalid": "Konak cannot use {folder} for this app. Choose a folder on a drive of this PC, such as D:\\Files.",

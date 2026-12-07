@@ -648,7 +648,7 @@ pub(crate) fn mounts_result(out: &shell::Out) -> Result<(), String> {
     }
     match out.text.lines().map(str::trim).find(|l| l.starts_with(FOLDER_MISSING)) {
         Some(line) if out.code == Some(5) => Err(line.to_string()),
-        _ => Err(format!("app storage mounts failed: {}", tail(&out.text, 5))),
+        _ => Err(format!("storage_mounts_failed: {}", tail(&out.text, 5))),
     }
 }
 
@@ -3776,7 +3776,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(mounts_result(&out(false, 5, "Job failed\nstorage_folder_missing: E:\\Gone\\files\n")), Err(r"storage_folder_missing: E:\Gone\files".to_string()));
         for (code, text) in [(5, "no marker"), (1, r"storage_folder_missing: E:\x")] {
             let e = mounts_result(&out(false, code, text)).unwrap_err();
-            assert!(e.starts_with("app storage mounts failed"), "{e}");
+            assert!(e.starts_with("storage_mounts_failed: ") && e.ends_with(text), "a code, the output in the details: {e}");
         }
     }
 }
