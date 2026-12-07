@@ -230,6 +230,23 @@ impl Drop for KeepAwake {
     }
 }
 
+/// At the window's start: the run markers (`RunMarker`, `InstallMarker`) that name another process
+/// are removed. Only the window process writes them, and only one window runs (single instance),
+/// so another pid is a Konak that ended mid-run, whose pid may now belong to another konak.exe
+/// (`--mcp`) that `running_elsewhere` would take for a running operation and wait for.
+pub fn clear_stale_markers(paths: &Paths) {
+    for file in [run_marker_file(paths), install_marker_file(paths)] {
+        let Ok(body) = std::fs::read(&file) else { continue };
+        let pid = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["pid"].as_u64());
+        if pid != Some(u64::from(std::process::id())) {
+            match std::fs::remove_file(&file) {
+                Ok(()) => crate::log(paths, &format!("removed a stale run marker {} (pid {pid:?})", file.display())),
+                Err(e) => crate::log(paths, &format!("cannot remove the stale run marker {}: {e}", file.display())),
+            }
+        }
+    }
+}
+
 /// The backup, restore, update or app install another live process of `exe` runs: its pid and op
 /// (`backup`, `restore`, `install`, ...).
 pub fn running_elsewhere(paths: &Paths, exe: &Path) -> Option<(u32, String)> {
@@ -3049,6 +3066,25 @@ pub(crate) mod tests {
         cleanup(&paths, &out);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// At the window's start, markers another process left go (its pid may now be a `--mcp`
+    /// konak.exe that `--stop` would wait for); this process's own stay.
+    #[test]
+    fn markers_of_another_process_are_cleared_at_start() {
+        let paths = crate::settings::tests::temp_paths("marker-stale");
+        let parent = crate::diag::parent_pid(std::process::id()).unwrap();
+        std::fs::write(run_marker_file(&paths), format!(r#"{{"pid":{parent},"op":"backup"}}"#)).unwrap();
+        std::fs::write(install_marker_file(&paths), format!(r#"{{"pid":{parent},"op":"install"}}"#)).unwrap();
+        clear_stale_markers(&paths);
+        let gone = !run_marker_file(&paths).exists() && !install_marker_file(&paths).exists();
+        let own = RunMarker::new(&paths, "recover");
+        clear_stale_markers(&paths);
+        let kept = run_marker_file(&paths).exists();
+        drop(own);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(gone, "another process's markers go");
+        assert!(kept, "this process's own marker stays");
     }
 
     #[test]

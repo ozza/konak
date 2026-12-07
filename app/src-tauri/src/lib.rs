@@ -1476,6 +1476,8 @@ pub fn run() {
                     });
                 }
             });
+            // Only this window process writes run markers: one another process left is stale.
+            backup::clear_stale_markers(&paths);
             // A damaged state.json is left alone: nothing starts, and the window shows the error.
             let mut state = State::try_load(&paths).unwrap_or_default();
 
