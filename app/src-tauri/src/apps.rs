@@ -241,7 +241,18 @@ for f in /var/lib/konak/boot-skipped/*; do if [ -f "$f" ]; then printf "%s\t%s\n
 type Ps = (HashMap<String, Vec<Container>>, HashMap<String, String>);
 
 fn podman_ps(paths: &Paths) -> Result<Ps, String> {
-    let out = shell::distro_script(&paths.distro, PS_SH, &[]);
+    podman_ps_with(paths, std::time::Duration::from_secs(2))
+}
+
+/// `podman_ps`, tried once more after `wait` when it fails: Podman's socket can refuse a
+/// connection for a moment while an install starts containers, which is no error of the list.
+fn podman_ps_with(paths: &Paths, wait: std::time::Duration) -> Result<Ps, String> {
+    let mut out = shell::distro_script(&paths.distro, PS_SH, &[]);
+    if !out.ok {
+        crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
+        std::thread::sleep(wait);
+        out = shell::distro_script(&paths.distro, PS_SH, &[]);
+    }
     if !out.ok {
         return Err(format!("podman ps failed: {}", tail(&out.text, 3)));
     }
@@ -3017,6 +3028,34 @@ pub(crate) mod tests {
         assert_eq!(failed_calls.last().map(String::as_str), Some("hook"));
         assert_eq!(stopped, Ok(None));
         assert_eq!(stopped_calls, ["down", "storage revert jellyfin update-1", "mounts", "render (record written)"], "not started, no hook: {stopped_calls:?}");
+    }
+
+    /// A listing that fails once (Podman's socket refusing a connection while an install starts
+    /// containers) is tried again before it counts as failed; two failures are the error.
+    #[test]
+    fn a_failed_podman_listing_is_tried_once_more() {
+        let paths = crate::settings::tests::temp_paths("ps-retry");
+        let tries = std::rc::Rc::new(std::cell::Cell::new(0));
+        let fails = std::rc::Rc::new(std::cell::Cell::new(1));
+        let (t, f) = (tries.clone(), fails.clone());
+        let fake = shell::fake::distro(move |script, _| {
+            assert_eq!(script, PS_SH);
+            t.set(t.get() + 1);
+            if t.get() <= f.get() {
+                return shell::Out { ok: false, code: Some(125), text: "Cannot connect to Podman: connection attempt failed".into() };
+            }
+            shell::Out { ok: true, code: Some(0), text: "[]\n## skipped\n".into() }
+        });
+        let once = podman_ps_with(&paths, std::time::Duration::ZERO).map(|_| ());
+        let once_tries = tries.replace(0);
+        fails.set(2);
+        let twice = podman_ps_with(&paths, std::time::Duration::ZERO).map(|_| ());
+        let twice_tries = tries.get();
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((once, once_tries), (Ok(()), 2));
+        assert!(twice.as_ref().is_err_and(|e| e.starts_with("podman ps failed: ")), "{twice:?}");
+        assert_eq!(twice_tries, 2, "tried once more, not more");
     }
 
     /// The snapshot wrappers call storage.sh with the id and name, and map exit 5 to the not-ready code.
