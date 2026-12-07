@@ -97,8 +97,8 @@
           {#if progress.detail}<details class="mt-1 text-xs"><summary class="cursor-pointer text-muted">{t("errors.details")}</summary><pre class="mt-1 font-mono break-all whitespace-pre-wrap">{progress.detail}</pre></details>{/if}{/if}
       </div>
       {#if running}
-        <div class="h-1.5 overflow-hidden rounded-full bg-border">
-          <div class="h-full rounded-full bg-accent {pct === null ? 'w-1/3 animate-pulse' : ''}" style:width={pct === null ? undefined : `${pct}%`}></div>
+        <div class="h-1.5 overflow-hidden rounded-full bg-border" role="progressbar" aria-label={stepText(progress.step)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}>
+          <div class="h-full rounded-full bg-accent {pct === null ? 'w-1/3 animate-pulse motion-reduce:animate-none' : ''}" style:width={pct === null ? undefined : `${pct}%`}></div>
         </div>
         <p class="text-xs text-muted">{t("panel.backup.apps_pause")}</p>
       {/if}

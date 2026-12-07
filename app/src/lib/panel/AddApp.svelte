@@ -153,7 +153,7 @@
         {:else if busy[pick.id] === "install"}
           <div role="status" class="flex flex-col gap-3">
             <p class="text-[13px]">{t("install.running")}</p>
-            <div class="h-1.5 overflow-hidden rounded-full bg-border"><div class="h-full w-1/3 animate-pulse rounded-full bg-accent"></div></div>
+            <div class="h-1.5 overflow-hidden rounded-full bg-border"><div class="h-full w-1/3 animate-pulse rounded-full motion-reduce:animate-none bg-accent"></div></div>
             <p class="text-xs text-muted">{t("panel.add.install_wait")}</p>
           </div>
         {:else}
