@@ -186,7 +186,7 @@ pub fn parse_stop(args: &[String]) -> Option<Option<PathBuf>> {
 pub fn run_stop(target: Option<PathBuf>) -> i32 {
     let exe = target.or_else(|| std::env::current_exe().ok()).unwrap_or_default();
     let paths = Paths::for_uninstall(exe.parent().unwrap_or(Path::new(".")).to_path_buf());
-    // An update must not cut a backup, restore or startup recovery in the middle: it waits, then
+    // An update must not cut a backup, restore, app install or update, or startup recovery in the middle: it waits, then
     // refuses (`hooks.nsh` aborts the installer on REFUSED_EXIT before any file is written).
     if let Err(e) = wait_for_backup(&paths, &exe, BACKUP_WAIT) {
         println!("Konak stop: refused: {e}");
@@ -458,15 +458,15 @@ fn purge_home(paths: &Paths, exe: &Path) -> Result<String, String> {
     }
 }
 
-/// How long an uninstall waits for a running backup or restore to end: what a user sits through
+/// How long an uninstall waits for a running backup, restore, app install or update to end: what a user sits through
 /// (the NSIS hook says so before it starts waiting).
 const BACKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 
-/// The exit code of an uninstall refused because a backup or restore still runs. `hooks.nsh`
+/// The exit code of an uninstall refused because a backup, restore, app install or update still runs. `hooks.nsh`
 /// aborts the uninstaller on it, so no file is deleted and the uninstall entry stays.
 pub const REFUSED_EXIT: i32 = 3;
 
-/// Waits until no backup or restore runs in the Konak being uninstalled; an error (and nothing
+/// Waits until no backup, restore, app install or update runs in the Konak being uninstalled; an error (and nothing
 /// changed) when one still runs after `max`.
 fn wait_for_backup(paths: &Paths, exe: &Path, max: std::time::Duration) -> Result<String, String> {
     let t0 = std::time::Instant::now();
@@ -480,7 +480,7 @@ fn wait_for_backup(paths: &Paths, exe: &Path, max: std::time::Duration) -> Resul
     }
 }
 
-/// Waits up to `max` for a backup or restore in the Konak being uninstalled; `Some(REFUSED_EXIT)`
+/// Waits up to `max` for a backup, restore, app install or update in the Konak being uninstalled; `Some(REFUSED_EXIT)`
 /// (and nothing changed) when one still runs: stopping Konak now would cut it in the middle.
 fn refuse_while_busy(paths: &Paths, exe: &Path, max: std::time::Duration, r: &mut Report) -> Option<i32> {
     let o = wait_for_backup(paths, exe, max);

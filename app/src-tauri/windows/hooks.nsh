@@ -20,13 +20,13 @@
       StrCpy $KonakWasRunning 1
     ${EndIf}
     Delete "$PLUGINSDIR\konak-stop.exe"
-    ; 3 (uninstall::REFUSED_EXIT): a backup, restore or startup recovery still runs; nothing was
+    ; 3 (uninstall::REFUSED_EXIT): a backup, restore, app install or update, or startup recovery still runs; nothing was
     ; written yet, so the old install stays whole.
     ${If} $R7 = 3
       ${If} $LANGUAGE = 1055 ; Turkish
-        StrCpy $R8 "Konak şu anda bir yedekleme, geri yükleme ya da başlangıç kurtarması yapıyor. Hiçbir şey değiştirilmedi.$\n$\nİşlem bitince kurulumu yeniden başlatın."
+        StrCpy $R8 "Konak şu anda bir yedekleme, geri yükleme, uygulama kurulumu, uygulama güncellemesi ya da başlangıç kurtarması yapıyor. Hiçbir şey değiştirilmedi.$\n$\nİşlem bitince kurulumu yeniden başlatın."
       ${Else}
-        StrCpy $R8 "Konak is running a backup, a restore or a startup recovery right now. Nothing was changed.$\n$\nStart the installation again once it is done."
+        StrCpy $R8 "Konak is busy with a backup, a restore, an app install, an app update or a startup recovery right now. Nothing was changed.$\n$\nStart the installation again once it is done."
       ${EndIf}
       MessageBox MB_OK|MB_ICONEXCLAMATION "$R8" /SD IDOK
       SetErrorLevel 3
@@ -54,9 +54,9 @@
     StrCpy $R9 ""
     ${If} $PassiveMode <> 1
       ${If} $LANGUAGE = 1055 ; Turkish
-        StrCpy $R8 "Konak'ın tüm verileri de silinsin mi?$\n$\nKurulu uygulamalar ve Konak içinde tuttukları her şey (ayarlar, parolalar, veritabanları) kalıcı olarak silinir. Hayır derseniz veriler kalır ve Konak yeniden kurulunca kaldığı yerden devam eder.$\n$\nKullanıcı klasörünüzdeki Konak klasöründe duran fotoğraflarınız, medya dosyalarınız ve uygulama klasörleri (Konak\Data) her iki durumda da silinmez."
+        StrCpy $R8 "Konak'ın tüm verileri de silinsin mi?$\n$\nKurulu uygulamalar ve Konak içinde tuttukları her şey (ayarlar, parolalar, veritabanları) kalıcı olarak silinir. Hayır derseniz veriler kalır ve Konak yeniden kurulunca kaldığı yerden devam eder.$\n$\nFotoğraflarınız, medya dosyalarınız ve uygulamalarınızın dosyalarını tutan klasörler, nerede olurlarsa olsunlar, her iki durumda da silinmez."
       ${Else}
-        StrCpy $R8 "Also delete all Konak data?$\n$\nInstalled apps and everything they keep inside Konak (settings, passwords, databases) are deleted for good. If you choose No, the data stays and Konak picks up where it left off when you install it again.$\n$\nYour photos, media and the apps' folders (Konak\Data), all in the Konak folder under your user profile, are kept either way."
+        StrCpy $R8 "Also delete all Konak data?$\n$\nInstalled apps and everything they keep inside Konak (settings, passwords, databases) are deleted for good. If you choose No, the data stays and Konak picks up where it left off when you install it again.$\n$\nYour photos, your media and the folders that hold your apps' files are kept either way, wherever they are."
       ${EndIf}
       ${If} ${Cmd} `MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$R8" /SD IDNO IDYES`
         StrCpy $R9 " --purge"
@@ -67,17 +67,17 @@
     ${If} ${Silent}
       StrCpy $R9 "$R9 --silent"
     ${EndIf}
-    DetailPrint "Konak cleanup: --uninstall$R9 (waits up to 3 minutes for a running backup or restore)"
+    DetailPrint "Konak cleanup: --uninstall$R9 (waits up to 3 minutes for a running backup, restore, app install or update)"
     ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --uninstall$R9' $R7
     DetailPrint "Konak cleanup finished with exit code $R7 (log in %TEMP%\konak-uninstall-*.log)"
-    ; 3 (uninstall::REFUSED_EXIT): a backup or restore still runs and nothing was changed. Stop
+    ; 3 (uninstall::REFUSED_EXIT): a backup, restore, app install or update still runs and nothing was changed. Stop
     ; here, before Tauri's section deletes any file, so Konak and its uninstall entry stay whole.
     ; Silent runs end with exit code 3.
     ${If} $R7 = 3
       ${If} $LANGUAGE = 1055 ; Turkish
-        StrCpy $R8 "Konak şu anda bir yedekleme veya geri yükleme yapıyor. Hiçbir şey kaldırılmadı.$\n$\nİşlem bitince (ya da yedeklemeyi Konak'ın Ayarlar sayfasından iptal edince) Konak'ı yeniden kaldırın."
+        StrCpy $R8 "Konak şu anda bir yedekleme, geri yükleme, uygulama kurulumu ya da uygulama güncellemesi yapıyor. Hiçbir şey kaldırılmadı.$\n$\nİşlem bitince Konak'ı yeniden kaldırın. Bir yedeklemeyi beklemek istemezseniz Konak'ta Ayarlar › Yedekler bölümünden iptal edebilirsiniz."
       ${Else}
-        StrCpy $R8 "Konak is running a backup or a restore right now. Nothing was removed.$\n$\nUninstall Konak again once it is done (or after cancelling the backup on Konak's Settings page)."
+        StrCpy $R8 "Konak is busy with a backup, a restore, an app install or an app update right now. Nothing was removed.$\n$\nUninstall Konak again once it is done. A backup you do not want to wait for can be cancelled in Konak, under Settings › Backups."
       ${EndIf}
       MessageBox MB_OK|MB_ICONEXCLAMATION "$R8" /SD IDOK
       SetErrorLevel 3
