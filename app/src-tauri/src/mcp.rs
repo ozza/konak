@@ -126,7 +126,7 @@ fn reply_result(what: Value, reply: pipe::Reply) -> Result<Value, String> {
 fn without_windows_paths(error: &str) -> String {
     static CODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|storage_folder_moved|install_folder_invalid|install_folder_conflict|install_folder_not_writable|install_folder_no_case): [^\r\n]*").unwrap());
+    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_moved|install_folder_conflict|install_folder_not_writable|install_folder_no_case): [^\r\n]*").unwrap());
     let s = code.replace_all(error, "$1");
     // A `\\?\C:\` path is a UNC-shaped one (server `?`), so the second form covers it.
     // A drive as WSL names it (`/mnt/c/...`) is a Windows folder too; `/mnt/konak/...` is not.

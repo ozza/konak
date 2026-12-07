@@ -453,53 +453,15 @@ pub fn remove(paths: &Paths, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// app -> content variable -> (Windows folder, the place it led to: `settings::norm`).
-type Places = BTreeMap<String, BTreeMap<String, (String, String)>>;
-
-/// Where each app's content folders led on this PC when they were chosen or first mounted. Never in
-/// a record or a backup: a place is this PC's.
-fn places_file(paths: &Paths) -> PathBuf {
-    paths.home.join("folder-places.json")
-}
-
-static PLACES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn load_places(paths: &Paths) -> Places {
-    std::fs::read(places_file(paths)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
-
-/// Notes where app `id`'s content `folders` lead now, replacing what was noted for them: a new
-/// install's folders, right after their checks (`apps::new_record`).
-pub fn note_places(paths: &Paths, id: &str, folders: &BTreeMap<String, String>) -> Result<(), String> {
-    let _lock = PLACES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut places = load_places(paths);
-    let app = places.entry(id.to_string()).or_default();
-    for (var, folder) in folders {
-        app.insert(var.clone(), (folder.clone(), crate::settings::norm(Path::new(folder))));
-    }
-    write_atomic(&places_file(paths), &serde_json::to_vec_pretty(&places).map_err(|e| e.to_string())?).map_err(|e| format!("cannot save folder-places.json: {e}"))
-}
-
-/// `storage_folder_moved: <folder>` when content `var` of app `id` is still `folder` but now leads
-/// somewhere else than noted (a junction or link swapped in, or changed, since it was checked): the
-/// app would get files it was never given. A folder with nothing noted, or noted as another folder
-/// (a record that changed it, a restore), is noted as it leads now.
-pub fn check_place(paths: &Paths, id: &str, var: &str, folder: &str) -> Result<(), String> {
-    let now = crate::settings::norm(Path::new(folder));
-    let _lock = PLACES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut places = load_places(paths);
-    match places.get(id).and_then(|a| a.get(var)) {
-        Some((noted, place)) if noted.eq_ignore_ascii_case(folder) => {
-            if *place == now {
-                Ok(())
-            } else {
-                Err(format!("storage_folder_moved: {folder}"))
-            }
-        }
-        _ => {
-            places.entry(id.to_string()).or_default().insert(var.to_string(), (folder.to_string(), now));
-            write_atomic(&places_file(paths), &serde_json::to_vec_pretty(&places).map_err(|e| e.to_string())?).map_err(|e| format!("cannot save folder-places.json: {e}"))
-        }
+/// An earlier build kept where each app's content folders led (`folder-places.json`) and refused a
+/// start once one led elsewhere; that could lock an app out for good. The file is deleted at
+/// Konak's start, with a log line.
+pub fn drop_places_file(paths: &Paths) {
+    let file = paths.home.join("folder-places.json");
+    match std::fs::remove_file(&file) {
+        Ok(()) => crate::log(paths, &format!("removed {}: content folders are no longer pinned to where they led", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::log(paths, &format!("cannot remove {}: {e}", file.display())),
     }
 }
 

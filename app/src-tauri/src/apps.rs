@@ -553,7 +553,9 @@ pub fn memory_allows(paths: &Paths, id: &str) -> Result<(), String> {
 
 /// The content folders of the new installs that run now, by app: their records are saved only once
 /// they are up, so `records::folder_conflict` cannot see them yet.
-static INSTALLING: std::sync::Mutex<BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(BTreeMap::new());
+/// Each folder is kept with the place it led to when it was checked (`settings::norm`), which the
+/// install's mount must still find (`checked_place`).
+static INSTALLING: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>> = std::sync::Mutex::new(BTreeMap::new());
 
 /// A running new install's hold on its content folders (`claim_folders`); released when dropped.
 pub(crate) struct FolderClaim(String);
@@ -574,13 +576,20 @@ pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, chosen: &BTreeMap<Strin
         return Err(format!("install_folder_conflict: {folder}"));
     }
     let overlap = |a: &str, b: &str| crate::settings::inside(std::path::Path::new(a), std::path::Path::new(b)) || crate::settings::inside(std::path::Path::new(b), std::path::Path::new(a));
-    let others = running.iter().filter(|(id, _)| **id != m.id).flat_map(|(_, f)| f);
+    let others = running.iter().filter(|(id, _)| **id != m.id).flat_map(|(_, f)| f.iter().map(|(folder, _)| folder));
     let theirs: Vec<&String> = others.collect();
     if let Some(folder) = rec.storage_paths.values().find(|f| theirs.iter().any(|o| overlap(f, o))) {
         return Err(format!("install_folder_conflict: {folder}"));
     }
-    running.insert(m.id.clone(), rec.storage_paths.values().cloned().collect());
+    running.insert(m.id.clone(), rec.storage_paths.values().map(|f| (f.clone(), crate::settings::norm(std::path::Path::new(f)))).collect());
     Ok(FolderClaim(m.id.clone()))
+}
+
+/// Where `folder` of app `id`'s running new install led when `claim_folders` checked it; `None`
+/// when no install of the app holds it.
+fn checked_place(id: &str, folder: &str) -> Option<String> {
+    let running = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+    running.get(id)?.iter().find(|(f, _)| f.eq_ignore_ascii_case(folder)).map(|(_, place)| place.clone())
 }
 
 /// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
@@ -596,8 +605,9 @@ pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, chosen: &BTreeMap<Strin
 /// are only rewritten, and the next start checks them. A folder Konak cannot mount is
 /// `install_folder_invalid: <folder>` for a new install's content folder in `new` (the user may
 /// choose another), else `storage_folder_invalid: <folder>` (a saved folder or a library: nothing to choose).
-/// A content folder that leads elsewhere than noted is `storage_folder_moved: <folder>`
-/// (`records::check_place`).
+/// A new install's content folder that leads elsewhere than when `claim_folders` checked it (a
+/// junction swapped in meanwhile) is `install_folder_moved: <folder>`, before anything is made or
+/// mounted. Once installed, a folder is never refused for where it leads.
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, new: &BTreeMap<String, String>, start: bool) -> Result<String, String> {
     let content = records::content_folders(paths, m, saved.unwrap_or(new));
     let mut spec = String::new();
@@ -617,10 +627,13 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             let chosen = saved.is_none() && matches!(s, Storage::Content { .. }) && new.contains_key(var);
             return Err(format!("{}: {folder}", if chosen { "install_folder_invalid" } else { "storage_folder_invalid" }));
         }
-        // A content folder that leads elsewhere than when it was chosen or first mounted (a junction
-        // swapped in since) is never mounted.
-        if matches!(s, Storage::Content { .. }) && (start || saved.is_none()) {
-            records::check_place(paths, &m.id, var, &folder)?;
+        // A new install mounts the folder its checks saw, not one a junction swapped in since.
+        if saved.is_none() && matches!(s, Storage::Content { .. }) && new.contains_key(var) {
+            if let Some(place) = checked_place(&m.id, &folder) {
+                if place != crate::settings::norm(std::path::Path::new(&folder)) {
+                    return Err(format!("install_folder_moved: {folder}"));
+                }
+            }
         }
         let missing = || format!("storage_folder_missing: {folder}");
         if make && (start || saved.is_none()) {
@@ -958,8 +971,6 @@ fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<
         Loaded::Missing => {
             let m = manifest(id)?.clone();
             let rec = new_record(paths, &m, chosen)?;
-            // Where the checked folders lead now: the mounts refuse them once they lead elsewhere.
-            records::note_places(paths, id, &rec.storage_paths)?;
             Ok((m, Some(rec)))
         }
     }
@@ -2423,30 +2434,47 @@ pub(crate) mod tests {
         assert_eq!(free, Ok(()));
     }
 
-    /// A junction swapped in at a chosen folder after its checks is never mounted: not at the
-    /// install, not at a later start. The folder as chosen mounts.
+    /// A junction swapped in at a new install's chosen folder between its checks and its mount is
+    /// refused before anything is made (`install_folder_moved`). An installed app is never refused
+    /// for where its folder leads: a later re-point of the junction mounts at start.
     #[test]
-    fn a_folder_swapped_for_a_junction_after_its_check_is_not_mounted() {
+    fn a_folder_swapped_for_a_junction_during_its_install_is_not_mounted() {
         let paths = crate::settings::tests::temp_paths("chosen-swapped");
         let base = outside("chosen-swapped");
         let (chosen, elsewhere) = (base.join("Cloud"), base.join("Secrets"));
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::create_dir_all(&paths.media).unwrap();
-        let m = with_all_roles();
+        // An id of its own: the claims are process-wide, and other tests install the catalog apps.
+        let mut m = with_all_roles();
+        m.id = "swapped-test".into();
         let choice = content_choice("NC_FILES", &chosen).content;
-        records::note_places(&paths, &m.id, &choice).unwrap();
+        let rec = new_record(&paths, &m, &choice).unwrap();
+        let claim = claim_folders(&paths, &m, &choice, &rec).unwrap();
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&chosen).arg(&elsewhere).output().unwrap();
         let at_install = mount_spec(&paths, &m, None, &choice, true);
+        drop(claim);
         let at_start = mount_spec(&paths, &m, Some(&choice), &BTreeMap::new(), true);
         let _ = std::fs::remove_dir(&chosen);
-        let plain = mount_spec(&paths, &m, None, &choice, true);
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(&base);
         assert!(made.status.success(), "{made:?}");
-        let moved = Err(format!("storage_folder_moved: {}", chosen.display()));
-        assert_eq!(at_install, moved);
-        assert_eq!(at_start, moved);
-        assert!(plain.is_ok(), "{plain:?}");
+        assert_eq!(at_install, Err(format!("install_folder_moved: {}", chosen.display())));
+        assert!(at_start.is_ok(), "a re-pointed junction is not refused at start: {at_start:?}");
+    }
+
+    /// The pinned places an earlier build kept are deleted at start, so no app stays locked out.
+    #[test]
+    fn an_old_folder_places_file_is_deleted() {
+        let paths = crate::settings::tests::temp_paths("places-dropped");
+        let file = paths.home.join("folder-places.json");
+        std::fs::write(&file, "{}").unwrap();
+        records::drop_places_file(&paths);
+        let gone = !file.exists();
+        records::drop_places_file(&paths);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(gone);
+        assert_eq!(log.matches("folder-places.json").count(), 1, "one log line, only when there was a file: {log}");
     }
 
     #[test]
