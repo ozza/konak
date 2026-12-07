@@ -89,14 +89,27 @@ pub struct Outcome {
 }
 
 /// Where an update failed; `reason` is a code (`update_no_space`, ...) or the technical text.
+/// `note` is a code told next to it: `REWIND_HOOK_FAILED` when the rollback itself worked but the
+/// app's check after it did not (`text` joins them for the panel and the MCP reply).
 #[derive(Debug, PartialEq)]
 pub struct Failed {
     pub step: &'static str,
     pub reason: String,
+    pub note: Option<&'static str>,
+}
+
+impl Failed {
+    /// `<reason>; <note>`, the form the panel reads (`errorText`); `redact` applies to the reason.
+    pub fn text(&self, redact: impl Fn(&str) -> String) -> String {
+        match self.note {
+            Some(n) => format!("{}; {n}", redact(&self.reason)),
+            None => redact(&self.reason),
+        }
+    }
 }
 
 fn fail(step: &'static str, reason: impl Into<String>) -> Failed {
-    Failed { step, reason: reason.into() }
+    Failed { step, reason: reason.into(), note: None }
 }
 
 /// Progress of a run, for the panel.
@@ -357,7 +370,7 @@ fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) ->
             failed
         }
         // A step of its own, so the panel can say the app is offline without a snapshot to come back from.
-        Err(e) => Failed { step: "restart_old", reason: format!("{} failed: {}; starting the old app failed: {e}", failed.step, failed.reason) },
+        Err(e) => fail("restart_old", format!("{} failed: {}; starting the old app failed: {e}", failed.step, failed.reason)),
     }
 }
 
@@ -419,14 +432,11 @@ fn roll_back(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, m: &Inf
                 t.drop_snapshot(id, s);
             }
             crate::log(paths, &format!("update {id}: rolled back to {:?}", m.from));
-            match note {
-                Some(n) => Failed { reason: format!("{}; {n}", failed.reason), ..failed },
-                None => failed,
-            }
+            Failed { note, ..failed }
         }
         Err(e) => {
             crate::log(paths, &format!("update {id}: ROLLBACK FAILED, the app may be broken; its route stays closed, the snapshot stays and the next start tries again: {e}"));
-            Failed { step: "rollback", reason: format!("{}: {}; rollback failed: {e}", failed.step, failed.reason) }
+            fail("rollback", format!("{}: {}; rollback failed: {e}", failed.step, failed.reason))
         }
     }
 }
@@ -1347,7 +1357,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = r.unwrap_err();
         assert_eq!(f.step, "render");
-        assert!(f.reason.starts_with("render 2 failed") && f.reason.ends_with(REWIND_HOOK_FAILED), "{f:?}");
+        assert!(f.reason.starts_with("render 2 failed") && !f.reason.contains(REWIND_HOOK_FAILED), "{f:?}");
+        assert_eq!(f.note, Some(REWIND_HOOK_FAILED));
+        assert_eq!(f.text(str::to_string), format!("{}; {REWIND_HOOK_FAILED}", f.reason), "the panel's form");
         assert_eq!(t.calls()[5..], s(&["rewind jellyfin update-T", "hook", "resume jellyfin", "drop jellyfin update-T"]));
         assert_eq!((rev, inflight), (Some(1), false));
         assert_eq!(listed, [ID], "the hook is tried again at the app's next start");

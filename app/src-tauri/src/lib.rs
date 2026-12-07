@@ -1107,12 +1107,12 @@ fn spawn_update_op(
                 // The app goes back to its copy, or is finished, as at the next start.
                 log(p, &format!("{op} {id2}: the run panicked"));
                 update::recover(p, &update::Quiet, &target);
-                Err(update::Failed { step: "recover", reason: "internal error".into() })
+                Err(update::Failed { step: "recover", reason: "internal error".into(), note: None })
             }
         };
         let (state, step, error) = match &result {
             Ok(()) => ("done", "done", None),
-            Err(f) => ("failed", f.step, Some(failure_redactor(p).apply(&f.reason))),
+            Err(f) => ("failed", f.step, Some(f.text(|r| failure_redactor(p).apply(r)))),
         };
         let _ = handle.emit("update-progress", UpdateProgress { id: id2.clone(), step: step.into(), state, error: error.clone() });
         // The same redacted text goes to `app-progress`, the log and the MCP reply.
