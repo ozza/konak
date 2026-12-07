@@ -269,7 +269,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={lastScheduled?.status === "failed" && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp

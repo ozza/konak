@@ -735,6 +735,7 @@
     },
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",
+      "backup_partial": "The last scheduled backup was saved without {count} of the items it should hold, such as a folder whose drive was not connected. Open the backup settings to see which.",
       "backup_open": "Backup settings"
     },
     "updates": {

@@ -124,7 +124,9 @@
 {#if backupFailure}
   <section class="flex flex-wrap items-start gap-4 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-4" aria-labelledby="backup-failed-title">
     <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-warn-icon text-warn-title"><Icon name="warn" size={18} /></span>
-    <p id="backup-failed-title" class="min-w-0 flex-[1_1_320px] text-[13px] text-warn-text">{t("panel.notice.backup_failed", { reason: backupReason })}</p>
+    <p id="backup-failed-title" class="min-w-0 flex-[1_1_320px] text-[13px] text-warn-text">
+      {backupFailure.status === "partial" ? t("panel.notice.backup_partial", { count: backupFailure.skipped }) : t("panel.notice.backup_failed", { reason: backupReason })}
+    </p>
     <button type="button" class="btn" onclick={onbackup}>{t("panel.notice.backup_open")}</button>
   </section>
 {/if}

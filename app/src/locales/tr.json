@@ -735,6 +735,7 @@
     },
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",
+      "backup_partial": "Son zamanlanmış yedekleme kaydedildi, ancak içermesi gereken öğelerden {count} tanesi eksik; örneğin sürücüsü bağlı olmayan bir klasör. Hangileri olduğunu görmek için yedekleme ayarlarını açın.",
       "backup_open": "Yedekleme ayarları"
     },
     "updates": {
