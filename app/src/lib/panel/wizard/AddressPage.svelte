@@ -58,10 +58,15 @@
 
 <section class="flex flex-col gap-1.5" aria-labelledby="{uid}-who">
   <h4 id="{uid}-who" class="label-caps">{t("panel.wizard.address.who_title")}</h4>
-  <ol class="flex list-decimal flex-col gap-1 pl-5 text-sm">
-    <li>{t("panel.wizard.address.who_first", { app })}</li>
-    <li>{t("panel.wizard.address.who_after", { app })}</li>
-  </ol>
+  {#if entry.claim_at_install}
+    <p class="text-sm">{t("panel.wizard.address.who_at_once", { app })}</p>
+  {:else}
+    <ol class="flex list-decimal flex-col gap-1 pl-5 text-sm">
+      <li>{t("panel.wizard.address.who_first", { app })}</li>
+      <li>{t("panel.wizard.address.who_after", { app })}</li>
+    </ol>
+  {/if}
+  <p class="text-[13px] text-text-2">{t("panel.wizard.address.who_private")}</p>
 </section>
 
 <p class="text-[13px] text-text-2">{t("panel.wizard.address.later")}</p>

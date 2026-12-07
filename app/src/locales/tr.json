@@ -877,7 +877,9 @@
         "free": "{url} kullanılabilir.",
         "who_title": "Kimler açabilir",
         "who_first": "Kurulumdan hemen sonra {app} uygulamasını yalnızca bu bilgisayar açabilir; böylece yönetici hesabını önce siz oluşturursunuz.",
-        "who_after": "Yönetici hesabı oluşturulunca ev ağınızdaki her cihaz {app} uygulamasını bu adresten açabilir: telefonlar, tabletler ve diğer bilgisayarlar.",
+        "who_after": "Yönetici hesabını oluşturup uygulamanın sayfasında \"Tamam, ağda erişime aç\" düğmesine tıkladığınızda ev ağınızdaki her cihaz {app} uygulamasını bu adresten açabilir: telefonlar, tabletler ve diğer bilgisayarlar.",
+        "who_at_once": "Kurulumdan hemen sonra ev ağınızdaki her cihaz {app} uygulamasını bu adresten açabilir: telefonlar, tabletler ve diğer bilgisayarlar. {app} ilk ziyaretçisine özel bir yetki vermez; bu yüzden önce bu bilgisayarda bir yönetici hesabı oluşturmanız gerekmez.",
+        "who_private": "Bu yalnızca Windows ev ağınızı Özel ağ olarak gördüğü sürece çalışır. Ağ Ortak olarak ayarlıysa Konak sizi uyarır.",
         "later": "Adı sonradan uygulamanın sayfasında değiştirebilirsiniz."
       },
       "backup": {

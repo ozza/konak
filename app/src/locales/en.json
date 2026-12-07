@@ -877,7 +877,9 @@
         "free": "{url} is free.",
         "who_title": "Who can open it",
         "who_first": "Right after the install, only this PC can open {app}, so that you create its admin account first.",
-        "who_after": "Once the admin account exists, every device on your home network can open {app} at this address: phones, tablets and other computers.",
+        "who_after": "Once you have created the admin account and clicked \"Done, make it available\" on the app's page, every device on your home network can open {app} at this address: phones, tablets and other computers.",
+        "who_at_once": "Right after the install, every device on your home network can open {app} at this address: phones, tablets and other computers. {app} gives its first visitor no special rights, so there is no admin account to create on this PC first.",
+        "who_private": "This works only while Windows treats your home network as Private. Konak warns you when it is set to Public.",
         "later": "You can rename it later on the app's page."
       },
       "backup": {

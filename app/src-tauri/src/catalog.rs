@@ -752,6 +752,8 @@ pub struct PanelApp {
     pub port: u16,
     pub https: bool,
     pub min_ram_mb: u32,
+    /// The install makes the app reachable on the LAN at once (`Manifest::claim_at_install`).
+    pub claim_at_install: bool,
     /// The app's content and library entries: the Windows folders it uses.
     pub storage: Vec<PanelStorage>,
 }
@@ -779,7 +781,7 @@ impl From<&Manifest> for PanelApp {
                 Storage::State { .. } | Storage::Cache { .. } => None,
             })
             .collect();
-        PanelApp { id: m.id.clone(), default_name: m.default_name.clone(), port: m.port, https: m.https, min_ram_mb: m.min_ram_mb, storage }
+        PanelApp { id: m.id.clone(), default_name: m.default_name.clone(), port: m.port, https: m.https, min_ram_mb: m.min_ram_mb, claim_at_install: m.claim_at_install, storage }
     }
 }
 
@@ -976,7 +978,7 @@ mod tests {
     }
 
     /// The panel gets the content and library entries only, as a list, and what the install wizard
-    /// needs besides (the RAM it asks for).
+    /// needs besides (the RAM it asks for, whether the install claims the app).
     #[test]
     fn the_panel_sees_content_and_library_entries() {
         let mut m = get("nextcloud").unwrap().clone();
@@ -984,11 +986,14 @@ mod tests {
         let json = serde_json::to_value(PanelApp::from(&m)).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "port": m.port, "https": false, "min_ram_mb": m.min_ram_mb, "storage": [
+            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "port": m.port, "https": false, "min_ram_mb": m.min_ram_mb, "claim_at_install": false, "storage": [
                 {"var": "MEDIA_DIR", "role": "library", "library": "media", "access": "ro"},
                 {"var": "NC_FILES", "role": "content"},
             ]})
         );
+        // An app claimed at install is on the LAN at once; the wizard says so.
+        let vault = serde_json::to_value(PanelApp::from(get("vaultwarden").unwrap())).unwrap();
+        assert_eq!(vault["claim_at_install"], true);
     }
 
     #[test]
