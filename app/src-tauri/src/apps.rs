@@ -3229,7 +3229,6 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(storage_lines(&m).lines().all(|l| l.split('\t').count() == 2), "no seed field without seeds");
     }
 
-    /// A new install's record keeps the content folder it was given (`<content root>\<default
     /// A chosen content folder, or a library, that leads into a WSL distro is refused before
     /// anything is written: a new install's folder with `install_folder_invalid`, a library (or a
     /// saved folder) at every mount with `storage_folder_invalid`.
@@ -3250,6 +3249,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(library, Err(format!("storage_folder_invalid: {}", paths.media.display())));
     }
 
+    /// A new install's record keeps the content folder it was given (`<content root>\<default
     /// name>`), so a rename or a moved content root never moves it; the mounts read it from there.
     #[test]
     fn storage_paths_saved_in_record() {
