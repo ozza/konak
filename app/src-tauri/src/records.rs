@@ -138,7 +138,8 @@ fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
 /// The first folder in `chosen` (content variable -> Windows folder picked for a new install of
 /// `m`) that another folder would share files with: the same folder, one inside it or one it is
 /// inside. The others are the app's other content folders (chosen or default), the libraries,
-/// Konak's home, the content folders of the other apps that are installed or removed with their
+/// Konak's home, the backup location (`settings::check_location` refuses it inside a content folder,
+/// and every backup run checks that again), the content folders of the other apps that are installed or removed with their
 /// data kept (their record), and every other catalog app's default folder `<data>\<default name>`
 /// (installed or not: its default install would land there). The content root itself, or a folder
 /// above it, is refused too; a folder of the app's own under it is not.
@@ -160,6 +161,7 @@ pub fn folder_conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, St
         .chain([paths.home.clone()])
         .chain(defaults)
         .map(|p| p.to_string_lossy().into_owned())
+        .chain(crate::settings::load(paths).backup.location)
         .chain(others.iter().flat_map(|id| crate::backup::content_folders(paths, id).into_values()))
         .collect();
     chosen

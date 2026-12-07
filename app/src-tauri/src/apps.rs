@@ -1848,10 +1848,17 @@ mod tests {
         other.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
         other.storage_paths = [("FILES".to_string(), base.join("Other").to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &other).unwrap();
+        // Backups go to `<base>\Store\Backups`: a content folder holding them breaks every backup run.
+        let location = base.join("Store").join("Backups");
+        std::fs::create_dir_all(&location).unwrap();
+        crate::settings::update(&paths, |s| s.backup.location = Some(location.to_string_lossy().into_owned())).unwrap();
         let m = with_all_roles();
         let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
         let conflict = |p: &std::path::Path| Err(format!("install_folder_conflict: {}", p.display()));
         let cases = [
+            (location.clone(), "the backup location"),
+            (base.join("Store"), "above the backup location"),
+            (location.join("x"), "inside the backup location"),
             (paths.media.join("Films"), "inside a library"),
             (base.clone(), "above a library"),
             (paths.home.join("files"), "inside Konak's home"),
@@ -1863,6 +1870,7 @@ mod tests {
         let fine = try_folder(&base.join("Cloud"));
         let relative = new_record(&paths, &m, &[("NC_FILES".to_string(), r"Cloud\files".to_string())].into_iter().collect()).map(|_| ());
         let not_content = new_record(&paths, &m, &content_choice("MEDIA_DIR", &base.join("Cloud")).content).map(|_| ());
+        let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&paths.home);
         for (got, want, why) in got {
             assert_eq!(got, want, "{why}");
