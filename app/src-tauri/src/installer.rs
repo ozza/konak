@@ -66,6 +66,26 @@ fn last_update_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<
     Ok(v.and_then(|v| serde_json::from_value::<LastUpdate>(v).ok()).filter(|l| !l.old_record.is_null() && crate::update::update_snapshot_unix(&l.snapshot).is_some()))
 }
 
+/// Logs each `last_update` of `text` that `last_update_or_none` dropped (in `parsed`), once per
+/// process: the file keeps it until the next save, and the state is read often.
+fn log_dropped_undo(paths: &Paths, text: &str, parsed: &State) {
+    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(text) else { return };
+    for a in raw["apps"].as_array().into_iter().flatten() {
+        let (id, last) = (a["id"].as_str().unwrap_or("?"), &a["last_update"]);
+        if last.is_null() || parsed.apps.iter().any(|p| p.id == id && p.last_update.is_some()) {
+            continue;
+        }
+        let what = last.get("snapshot").or_else(|| last.get("copy")).map_or_else(|| "no snapshot".to_string(), |v| v.to_string());
+        let key = format!("{id} {what}");
+        let mut logged = LOGGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !logged.contains(&key) {
+            crate::log(paths, &format!("state.json: the Undo of {id}'s last update is dropped: it names no update snapshot of this Konak ({what})"));
+            logged.push(key);
+        }
+    }
+}
+
 fn claimed_by_default() -> bool {
     true
 }
@@ -100,7 +120,7 @@ pub struct State {
     /// State files from before the port fallback were rendered for 80/443.
     pub rendered_ports: WebPorts,
     /// When the apps' snapshots were last listed for update snapshots that aged out
-    /// (`update::prune_snapshots`); listed again a day later.
+    /// (`update::prune_snapshots`); listed again a day later, also while Konak runs.
     pub snapshots_listed_unix: u64,
     pub done: bool,
 }
@@ -160,7 +180,10 @@ impl State {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
                 Err(e) => last = e.to_string(),
                 Ok(text) => match State::from_json(&text) {
-                    Ok(s) => return Ok(s),
+                    Ok(s) => {
+                        log_dropped_undo(paths, &text, &s);
+                        return Ok(s);
+                    }
                     Err(e) => last = e,
                 },
             }
@@ -643,6 +666,11 @@ fn retry_over_stray_files(cell: &std::sync::Mutex<Option<Result<(), String>>>) -
 
 fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::sync::MutexGuard<'_, Option<Result<(), String>>> {
     cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the last `ensure` succeeded; never runs one (the supervisor's daily prune asks).
+pub fn storage_known_ready() -> bool {
+    matches!(*lock_storage(&STORAGE), Some(Ok(())))
 }
 
 /// Whether app, backup, restore and update operations may run: only after `ensure` succeeded in

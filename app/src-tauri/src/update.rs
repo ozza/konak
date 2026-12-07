@@ -335,7 +335,9 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     t.resume_route(id);
     unmark(paths);
     crate::log(paths, &format!("update {id}: {:?} -> {} done; snapshot {snapshot} kept", old.revision, req.to));
-    prune_snapshots(paths, t, now());
+    if snapshots_to_prune(paths, now()) {
+        prune_snapshots(paths, t, now());
+    }
     host.step(id, "done");
     Ok(Outcome { id: id.to_string(), from: old.revision, to: req.to, snapshot })
 }
@@ -483,11 +485,24 @@ pub fn snapshots_to_prune(paths: &Paths, now: u64) -> bool {
     now.saturating_sub(state.snapshots_listed_unix) > DAY || state.apps.iter().any(|a| a.last_update.as_ref().is_some_and(|l| expired(l, now) && !named(&a.id, l)))
 }
 
-/// Run at start and after each update. Clears the `last_update` of updates older than `UNDO_DAYS`,
-/// then lists the snapshots of every app with state in the distro (installed, or removed with its
-/// data kept) and deletes each `update-<unix>` older than `UNDO_DAYS` that no `last_update` and no
-/// unfinished operation names. What an unfinished operation names stays, however old. Backup
-/// snapshots are not the update's.
+/// Whether the supervisor's tick should prune now (`snapshots_to_prune`), asked at most once an
+/// hour (`last_try`, the time of the last yes): a listing that keeps failing is retried hourly,
+/// not every tick. Konak stays up for weeks, and an expired snapshot keeps the app's old blocks.
+pub fn tick_prune_due(paths: &Paths, now: u64, last_try: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    if now.saturating_sub(last_try.load(Ordering::SeqCst)) < 60 * 60 || !snapshots_to_prune(paths, now) {
+        return false;
+    }
+    last_try.store(now, Ordering::SeqCst);
+    true
+}
+
+/// Run under the run guard: at start, once a day while Konak runs, and after an update when due.
+/// Clears the `last_update` of updates older than `UNDO_DAYS`, then lists the snapshots of every
+/// app with state in the distro (installed, or removed with its data kept, in the catalog or not)
+/// and deletes each `update-<unix>` older than `UNDO_DAYS`, or dated more than a day ahead, that no
+/// `last_update` and no unfinished operation names. What an unfinished operation names stays,
+/// however old. A backup snapshot is a leftover (no backup runs under the guard) and goes too.
 pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
     let pending = pending_snapshot(paths);
     let is_pending = |id: &str, name: &str| pending.as_ref().is_some_and(|(i, s)| i == id && s == name);
@@ -507,11 +522,7 @@ pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
         return;
     }
     // A removal that kept the data keeps the install record, and the state with its snapshots.
-    let installed = State::load(paths).apps.into_iter().map(|a| a.id);
-    let kept_data = crate::catalog::all().iter().map(|m| m.id.clone()).filter(|id| records::path(paths, id).is_ok_and(|p| p.is_file()));
-    let mut ids: Vec<String> = installed.chain(kept_data).collect();
-    ids.sort();
-    ids.dedup();
+    let ids: Vec<String> = records::apps_with_folders(paths).into_iter().filter(|id| crate::catalog::valid_label(id)).collect();
     let mut listed = true;
     for id in &ids {
         let names = match t.snapshots(id) {
@@ -523,7 +534,12 @@ pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
             }
         };
         for name in names {
-            let old = update_snapshot_unix(&name).is_some_and(|at| now.saturating_sub(at) > UNDO_DAYS * DAY);
+            if name.starts_with("backup-") {
+                crate::log(paths, &format!("update {id}: backup snapshot {name} was left by a backup run; deleted"));
+                t.drop_snapshot(id, &name);
+                continue;
+            }
+            let old = update_snapshot_unix(&name).is_some_and(|at| at > now + DAY || now.saturating_sub(at) > UNDO_DAYS * DAY);
             if old && !is_pending(id, &name) && !kept.iter().any(|(i, s)| i == id && *s == name) {
                 crate::log(paths, &format!("update {id}: snapshot {name} is older than {UNDO_DAYS} days; deleted"));
                 t.drop_snapshot(id, &name);
@@ -1987,7 +2003,8 @@ mod tests {
     }
 
     /// An expired update loses its `last_update` and its snapshot; a recent one and the one an
-    /// unfinished operation names stay, and a backup snapshot is never the update's to delete.
+    /// unfinished operation names stay. A backup snapshot is a leftover (the prune runs under the
+    /// run guard, so no backup runs): it goes too.
     #[test]
     fn prune_drops_snapshots_older_than_seven_days_and_keeps_a_pending_one() {
         let paths = konak("prune");
@@ -2018,7 +2035,43 @@ mod tests {
         assert!(st.apps[1].last_update.is_some(), "the recent one stays");
         assert!(st.apps[2].last_update.is_some(), "the pending one stays");
         assert!(st.apps[3].last_update.is_some(), "still within its window");
-        assert_eq!(t.dropped(), [format!("jellyfin {old}")], "a snapshot a last_update names stays");
+        assert_eq!(t.dropped(), [format!("jellyfin {old}"), "jellyfin backup-1".to_string()], "a snapshot a last_update names stays");
+    }
+
+    /// While Konak runs, the tick prunes once the listing is a day old, and asks again no sooner
+    /// than an hour after a yes (a listing that fails keeps it due).
+    #[test]
+    fn the_tick_prunes_daily_and_retries_hourly() {
+        let paths = konak("tick-prune");
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let now = 100 * DAY;
+        let first = tick_prune_due(&paths, now, &last);
+        let soon = tick_prune_due(&paths, now + 60, &last);
+        let hour = tick_prune_due(&paths, now + 3601, &last);
+        prune_snapshots(&paths, &Fake::new(), now + 3601);
+        let listed = tick_prune_due(&paths, now + 3 * 3600, &last);
+        let next_day = tick_prune_due(&paths, now + 3601 + DAY + 1, &last);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((first, soon, hour, listed, next_day), (true, false, true, false, true));
+    }
+
+    /// An `update-<unix>` dated more than a day ahead (a clock set back since) would never age out:
+    /// it goes. One a few hours ahead stays. Apps that left the catalog but kept their data (a
+    /// record file) are listed too.
+    #[test]
+    fn prune_drops_future_dated_snapshots_and_lists_apps_outside_the_catalog() {
+        let paths = konak("prune-future");
+        let now = 100 * DAY;
+        let (ahead, soon) = (format!("update-{}", now + 2 * DAY), format!("update-{}", now + 3600));
+        let mut gone = records::from_catalog(&chain()[0]);
+        gone.definition.id = "oldapp".into();
+        records::save(&paths, &gone).unwrap();
+        let old = format!("update-{}", now - UNDO_DAYS * DAY - 1);
+        let listed = [(ID, ahead.as_str()), (ID, soon.as_str()), ("oldapp", old.as_str())];
+        let t = Fake { listed: listed.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect(), ..Fake::new() };
+        prune_snapshots(&paths, &t, now);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.dropped(), [format!("jellyfin {ahead}"), format!("oldapp {old}")]);
     }
 
     /// A rollback that keeps failing at each start (phase `rendered`, no `last_update` names its
@@ -2043,7 +2096,7 @@ mod tests {
         let paths = konak("prune-orphans");
         let now = 100 * DAY;
         let (old, fresh, edge) = (format!("update-{}", now - UNDO_DAYS * DAY - 1), format!("update-{}", now - DAY), format!("update-{}", now - UNDO_DAYS * DAY));
-        let t = Fake::holding(&[&old, &fresh, &edge, "backup-1"]);
+        let t = Fake::holding(&[&old, &fresh, &edge]);
         let due = snapshots_to_prune(&paths, now);
         prune_snapshots(&paths, &t, now);
         let due_after = snapshots_to_prune(&paths, now);
@@ -2116,9 +2169,17 @@ mod tests {
             let app = State::try_load(&paths).unwrap().apps.remove(0);
             got.push((last, app.last_update.is_some() == loads, app.name));
         }
+        // What is dropped is logged, once per process: state.json is read often until its next save.
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.state_file()).unwrap()).unwrap();
+        v["apps"][0]["last_update"] = serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "backup-5", "old_record": rec});
+        std::fs::write(paths.state_file(), serde_json::to_vec(&v).unwrap()).unwrap();
+        State::try_load(&paths).unwrap();
         let t = Fake::new();
         prune_snapshots(&paths, &t, 100 * DAY);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(log.contains("the Undo of jellyfin's last update is dropped: it names no update snapshot of this Konak (\"x-123.konakbackup\")"), "{log}");
+        assert_eq!(log.matches("(\"backup-5\")").count(), 1, "{log}");
         for (last, ok, name) in got {
             assert!(ok, "{last}");
             assert_eq!(name, "films", "the rest of the entry loads: {last}");

@@ -1457,6 +1457,16 @@ pub fn run() {
                         backup::log_once_per_slot(&k.paths, &format!("scheduled backup not started: {e}"));
                     }
                 }
+                // Expired update snapshots and leftover backup snapshots, once a day while Konak
+                // runs, under the run guard (skipped while an operation holds it; asked again later).
+                static PRUNE_TRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if installer::storage_known_ready() && update::tick_prune_due(&k.paths, installer::now(), &PRUNE_TRY) {
+                    let (paths, sup) = (k.paths.clone(), k.sup.clone());
+                    std::thread::spawn(move || {
+                        let Ok(_guard) = backup::Guard::acquire("recover") else { return };
+                        update::prune_snapshots(&paths, &update::DistroUpdateTarget(&paths, sup.clone()), installer::now());
+                    });
+                }
             });
             // A damaged state.json is left alone: nothing starts, and the window shows the error.
             let mut state = State::try_load(&paths).unwrap_or_default();
