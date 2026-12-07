@@ -3552,7 +3552,7 @@ time="2026-11-24" level=warning msg="something""#;
         for ok in [r"C:\Users\u\Konak\Data\nextcloud", r"D:\Konak Data\it's 100%", r"C:\.hidden\a..b", r"E:\"] {
             assert!(windows_folder_ok(ok), "{ok}");
         }
-        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\.", r"C:\a/b", r"C:\a/../b", r"C:\a*", r"C:\a?b", r"C:\a<b", r"C:\a>b", r"C:\a|b", r"C:\a:b", r"C:\a\b::$INDEX_ALLOCATION"] {
+        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\.", r"C:\a/b", r"C:\a/../b", r"C:\a*", r"C:\a?b", r"C:\a<b", r"C:\a>b", r"C:\a|b", r"C:\a:b", r"C:\a\b::$INDEX_ALLOCATION", r"C:\Konak.", r"C:\a.\b", r"C:\a ", r"C:\a \b"] {
             assert!(!windows_folder_ok(bad), "{bad:?}");
         }
         let paths = crate::settings::tests::temp_paths("storage-paths-bad");

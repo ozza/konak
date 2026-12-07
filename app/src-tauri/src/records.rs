@@ -105,8 +105,9 @@ pub fn from_catalog(m: &Manifest) -> InstallRecord {
 
 /// An absolute drive path (`C:\...`) without double quotes, `/`, control characters, characters
 /// Windows refuses in a name (`* ? < > |`, `:` after the drive, as in an `::$INDEX_ALLOCATION`
-/// spelling) or `.` and `..` steps: the only user text that reaches a mount unit (storage.sh escapes
-/// it for systemd and checks it again).
+/// spelling) or `.` and `..` steps, and no step ending in `.` or a space (Windows drops those, so
+/// `C:\Konak.` is `C:\Konak` while the text differs): the only user text that reaches a mount unit
+/// (storage.sh escapes it for systemd and checks it again).
 pub fn windows_folder_ok(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() >= 3
@@ -115,7 +116,7 @@ pub fn windows_folder_ok(p: &str) -> bool {
         && b[2] == b'\\'
         && !p.chars().any(|c| matches!(c, '"' | '/' | '*' | '?' | '<' | '>' | '|') || c.is_control())
         && !p[3..].contains(':')
-        && !p[3..].split('\\').any(|s| s == "." || s == "..")
+        && !p[3..].split('\\').any(|s| s == "." || s == ".." || s.ends_with('.') || s.ends_with(' '))
 }
 
 /// The folder leads into a WSL distro (`settings::wsl_path`): itself, or the nearest folder on its

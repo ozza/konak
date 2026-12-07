@@ -69,10 +69,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// `outer` is `inner` or one of its parent folders.
+/// `same_path` as Windows resolves both (`settings::norm`): a junction, subst drive or short name
+/// is the folder it leads to.
+fn same_place(a: &Path, b: &Path) -> bool {
+    crate::settings::norm(a) == crate::settings::norm(b)
+}
+
+/// `outer` is `inner` or one of its parent folders, as Windows resolves both (`settings::inside`).
 fn contains(outer: &Path, inner: &Path) -> bool {
-    let (o, i) = (norm(outer), norm(inner));
-    i == o || i.starts_with(&format!("{o}\\"))
+    crate::settings::inside(inner, outer)
 }
 
 #[derive(Deserialize, Debug)]
@@ -386,17 +391,17 @@ fn remove_firewall_rules() -> Result<String, String> {
 /// that holds the visible Media/Photos folders, the user profile, AppData or Temp, never a parent
 /// of the install folder; and only the default home or a folder that has Konak's `state.json`.
 pub fn purge_guard(home: &Path, default_home: &Path, has_state: bool, install_dir: &Path, keep: &[PathBuf]) -> Result<(), String> {
-    let h = norm(home);
+    let h = crate::settings::norm(home);
     if !home.is_absolute() || !h.contains('\\') || h.ends_with(':') {
         return Err(format!("{} is not a safe folder to delete", home.display()));
     }
     if let Some(k) = keep.iter().find(|k| !k.as_os_str().is_empty() && contains(home, k)) {
         return Err(format!("{} contains {}, which must be kept", home.display(), k.display()));
     }
-    if !same_path(home, install_dir) && contains(home, install_dir) {
+    if !same_place(home, install_dir) && contains(home, install_dir) {
         return Err(format!("{} contains the install folder", home.display()));
     }
-    if !same_path(home, default_home) && !has_state {
+    if !same_place(home, default_home) && !has_state {
         return Err(format!("{} does not look like a Konak home (no state.json)", home.display()));
     }
     Ok(())
@@ -700,6 +705,20 @@ mod tests {
         // Never a parent of the install folder.
         let other_install = p(r"D:\Apps\Konak\bin");
         assert!(purge_guard(Path::new(r"D:\Apps\Konak"), &default, true, &other_install, &keep).is_err());
+    }
+
+    /// A kept folder spelled through a junction into the home (made or not yet) refuses the purge.
+    #[test]
+    fn purge_guard_sees_a_kept_folder_through_a_junction() {
+        let base = std::env::temp_dir().join(format!("konak-purge-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (home, j) = (base.join("home"), base.join("j"));
+        std::fs::create_dir_all(&home).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&j).arg(&home).output().unwrap();
+        let guard = purge_guard(&home, &home, true, Path::new(r"C:\Program Files\Konak"), &[j.join("cloud")]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "{made:?}");
+        assert!(guard.is_err(), "{guard:?}");
     }
 
     /// A purge never deletes a Windows folder an app uses: the libraries, the content root and every
