@@ -120,7 +120,7 @@ fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
 fn without_windows_paths(error: &str) -> String {
     static CODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_conflict): [^\r\n]*").unwrap());
+    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_conflict|install_folder_not_writable): [^\r\n]*").unwrap());
     let s = code.replace_all(error, "$1");
     // A `\\?\C:\` path is a UNC-shaped one (server `?`), so the second form covers it.
     let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*|\\\\[^\\\r\n"]+\\[^\r\n"]*"#).unwrap());
@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(without_windows_paths(r"storage_folder_missing: C:\Users\Jane Doe\Konak\Data\nextcloud"), "storage_folder_missing");
         // A folder Konak cannot mount or that overlaps another: the code alone, also for a UNC path
         // (which the drive-letter rule does not see).
-        for code in ["storage_folder_invalid", "install_folder_invalid", "install_folder_conflict"] {
+        for code in ["storage_folder_invalid", "install_folder_invalid", "install_folder_conflict", "install_folder_not_writable"] {
             assert_eq!(without_windows_paths(&format!(r"{code}: \\nas\Jane Doe\Konak\Data\nextcloud")), code);
             assert_eq!(without_windows_paths(&format!(r"{code}: C:\Users\Jane Doe\x'y")), code);
             // Also in the middle of a message, and the next line stays.

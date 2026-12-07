@@ -861,10 +861,67 @@ pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<Inst
         id,
         choices,
         &|state, name, exact| if exact { take_name(paths, id, name) } else { pick_name(paths, state, id, name) },
-        &|m, name, claimed, ports, folders| write_mounts(paths, m, true, folders).and_then(|()| render_app(paths, m, name, claimed, None, ports, true)),
+        // The mounts are started, then written in as the app's user, before the containers start.
+        &|m, name, claimed, ports, folders| {
+            write_mounts(paths, m, true, folders)?;
+            probe_mounts(paths, m, folders, &|script, args| shell::distro_script(&paths.distro, script, args))?;
+            render_app(paths, m, name, claimed, None, ports, true)
+        },
         &|script, args| shell::distro_script(&paths.distro, script, args),
         &|m, h| run_hook(paths, &m.id, h),
     )
+}
+
+/// Writes in each of app `$1`'s content mounts (`/mnt/konak/<id>/<var>`, vars `$4...`) as its user
+/// (uid `$2`, gid `$3`, no other group): a folder, and in it two files whose names differ only in case, which must
+/// stay two; all removed again. Exit 7 with `not writable: <var>` for the first that fails: the
+/// Windows-side check runs with Konak's rights, the mount writes with the distro user's, so a
+/// folder an elevated program made can pass the one and fail the other. KONAK_MNT only exists so
+/// the script can be tested outside the distro.
+pub(crate) const PROBE_SH: &str = r#"set -euo pipefail
+id="$1" uid="$2" gid="$3"
+shift 3
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+[[ "$uid" =~ ^[0-9]{1,9}$ && "$gid" =~ ^[0-9]{1,9}$ ]] || { echo "bad user: $uid:$gid" >&2; exit 2; }
+for v in "$@"; do [[ "$v" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "bad variable: $v" >&2; exit 2; }; done
+for v in "$@"; do
+  d="${KONAK_MNT:-/mnt/konak}/$id/$v"
+  # coreutils' chroot into / only to switch user: setpriv is not in every Debian.
+  if ! chroot --userspec="$uid:$gid" --groups="$gid" / bash -c '
+    set -eu
+    t=$(mktemp -d "$1/.konak-write-test-XXXXXX")
+    trap "rm -rf -- \"$t\"" EXIT
+    : > "$t/a"
+    : > "$t/A"
+    [ "$(ls -A -- "$t" | wc -l)" -eq 2 ] || { echo "a and A are one file in $1" >&2; exit 1; }
+  ' probe "$d" </dev/null 2>&1; then
+    echo "not writable: $v"
+    exit 7
+  fi
+done
+echo writable
+"#;
+
+/// Runs `PROBE_SH` for definition `m`'s content mounts as its `runs_as` user, once they are
+/// started and before its containers are: `install_folder_not_writable: <folder>` (`folders`, the
+/// new install's, else its record's or the default) when the app could not write in one.
+fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>, run: &Run) -> Result<(), String> {
+    let vars: Vec<String> = m.storage.iter().filter(|(_, s)| matches!(s, Storage::Content { .. })).map(|(v, _)| v.to_lowercase()).collect();
+    let Some((uid, gid)) = m.runs_as.filter(|_| !vars.is_empty()) else { return Ok(()) };
+    let (uid, gid) = (uid.to_string(), gid.to_string());
+    let mut args = vec![m.id.as_str(), uid.as_str(), gid.as_str()];
+    args.extend(vars.iter().map(String::as_str));
+    let out = run(PROBE_SH, &args);
+    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id, tail(&out.text, 3)));
+    if out.ok {
+        return Ok(());
+    }
+    let failed = out.text.lines().filter_map(|l| l.trim().strip_prefix("not writable: ")).next().filter(|_| out.code == Some(7));
+    let Some(var) = failed else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id, tail(&out.text, 4)))) };
+    let mut shown = records::local_storage_paths(paths, m);
+    shown.extend(folders.clone());
+    let folder = shown.into_iter().find(|(v, _)| v.to_lowercase() == var).map(|(_, f)| f).unwrap_or_else(|| var.to_string());
+    Err(format!("install_folder_not_writable: {folder}"))
 }
 
 /// Reserves `name` for app `id` when no other app or operation holds it (`reserve`) and no other
@@ -2158,6 +2215,36 @@ mod tests {
         assert!(unchanged.is_ok() && damaged.is_ok(), "{unchanged:?} {damaged:?}");
         assert!(!written, "nothing to change, nothing written");
         assert_eq!(left, b"{\"backup\": {\"location\": \"D:\\\\Backups\"", "the damaged file stays as it was");
+    }
+
+    /// Before the containers start, the install writes in each content folder as the app's user
+    /// (inside the distro, through its mount): a folder the app cannot write in (one an elevated
+    /// program made at C:\ root) stops the install with `install_folder_not_writable: <folder>`,
+    /// where the Windows-side check had said it was fine.
+    #[test]
+    fn a_content_folder_the_app_cannot_write_in_stops_the_install() {
+        let paths = set_up("probe-mounts");
+        let m = catalog::get("nextcloud").unwrap();
+        let chosen: BTreeMap<String, String> = [("NC_FILES".to_string(), r"C:\KonakTest".to_string())].into();
+        let calls = std::cell::RefCell::new(vec![]);
+        let answer = |ok: bool| {
+            let calls = &calls;
+            move |script: &str, args: &[&str]| {
+                calls.borrow_mut().push((script == PROBE_SH, args.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+                if ok { ran_ok() } else { shell::Out { ok: false, code: Some(7), text: "mkdir: Permission denied\nnot writable: nc_files\n".into() } }
+            }
+        };
+        let refused = probe_mounts(&paths, m, &chosen, &answer(false));
+        let fine = probe_mounts(&paths, m, &chosen, &answer(true));
+        let no_content = probe_mounts(&paths, catalog::get("vaultwarden").unwrap(), &BTreeMap::new(), &answer(false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused, Err(r"install_folder_not_writable: C:\KonakTest".to_string()));
+        assert_eq!(fine, Ok(()));
+        assert_eq!(no_content, Ok(()), "nothing to probe");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].0);
+        assert_eq!(calls[0].1, ["nextcloud", "33", "33", "nc_files"]);
     }
 
     #[test]

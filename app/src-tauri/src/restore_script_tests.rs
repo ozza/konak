@@ -1202,3 +1202,39 @@ fn restore_steps_refuse_a_read_only_store() {
     assert!(kept);
     assert_eq!(store_error(true, "exit Some(8): storage_read_only: the state store at /x is read-only"), Some("storage_read_only".into()));
 }
+
+/// `apps::PROBE_SH`: as the app's user (chroot --userspec), each content mount takes a folder and two files
+/// whose names differ only in case, and is left as it was; one that does not is named, exit 7.
+#[test]
+fn the_write_probe_runs_as_the_apps_user_in_each_content_mount() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("write-probe");
+    let mnt = base.join("mnt");
+    let good = mnt.join("nextcloud").join("nc_files");
+    std::fs::create_dir_all(&good).unwrap();
+    // A Linux mkdir in a drvfs mount with case=dir makes a case-sensitive folder; here NTFS's flag
+    // (inherited by the probe's folder) stands in for it.
+    crate::paths::set_case_sensitive(&good).unwrap();
+    std::fs::write(good.join("photo.jpg"), b"kept").unwrap();
+    let log = base.join("chroot.log");
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, format!("chroot() {{ echo \"chroot $*\" >> '{}'; shift 3; \"$@\"; }}\n", slash(&log))).unwrap();
+    let env = [("KONAK_MNT", slash(&mnt)), ("BASH_ENV", slash(&fakes))];
+    let (ok_code, ok_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files"], &env, &[]);
+    let left = names(&good);
+    // A mount point with nothing mounted where the app cannot write (here: not even there).
+    let (bad_code, bad_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files", "other"], &env, &[]);
+    let (bad_id, _) = run(&bash, &base, crate::apps::PROBE_SH, &["../x", "33", "33", "nc_files"], &env, &[]);
+    let (bad_var, _) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "../etc"], &env, &[]);
+    let chroot = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(ok_code, 0, "{ok_text}");
+    assert_eq!(left, ["photo.jpg"], "nothing left behind");
+    assert_eq!(bad_code, 7, "{bad_text}");
+    assert!(bad_text.lines().any(|l| l == "not writable: other"), "{bad_text}");
+    assert_eq!((bad_id, bad_var), (2, 2));
+    assert!(chroot.lines().next().is_some_and(|l| l.starts_with("chroot --userspec=33:33 --groups=33 / bash -c ")), "{chroot}");
+}
