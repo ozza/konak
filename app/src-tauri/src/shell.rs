@@ -14,11 +14,12 @@ use windows_sys::Win32::System::JobObjects::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A command that never opens a console window. `WSL_UTF8` makes wsl.exe print UTF-8 instead of UTF-16.
+/// `WSLENV` is cleared: no Windows variable is forwarded into Konak's distro, whose scripts run as root.
 pub fn hidden(program: &str) -> Command {
     #[cfg(test)]
     let program = fake::program(program);
     let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW).env("WSL_UTF8", "1");
+    cmd.creation_flags(CREATE_NO_WINDOW).env("WSL_UTF8", "1").env_remove("WSLENV");
     cmd
 }
 
@@ -373,6 +374,14 @@ pub fn tail(text: &str, lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows variables a user (or another program) listed in WSLENV would reach Konak's root
+    /// scripts in the distro (a PATH, an LD_PRELOAD): no command Konak starts forwards any.
+    #[test]
+    fn no_windows_variable_is_forwarded_into_the_distro() {
+        let cmd = hidden("wsl.exe");
+        assert!(cmd.get_envs().any(|(k, v)| k == "WSLENV" && v.is_none()), "WSLENV is cleared");
+    }
     use std::time::{Duration, Instant};
 
     #[test]
