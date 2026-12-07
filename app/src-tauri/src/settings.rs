@@ -144,6 +144,16 @@ pub fn load(paths: &Paths) -> Settings {
     s
 }
 
+/// `Err` when settings.json is there but cannot be read: a save then replaces the user's settings
+/// with the defaults `load` gives. A missing file is fine.
+pub fn readable(paths: &Paths) -> Result<(), String> {
+    match std::fs::read_to_string(file(paths)) {
+        Ok(text) => serde_json::from_str::<Settings>(&text).map(|_| ()).map_err(|e| format!("settings.json is unreadable: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot read settings.json: {e}")),
+    }
+}
+
 /// Lower-case, backslash-separated, without a trailing separator or a verbatim prefix.
 fn norm(p: &Path) -> String {
     let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());

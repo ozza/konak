@@ -1013,8 +1013,17 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
                 s.backup.include.content.retain(|c| c != id);
             }
         };
-        if let Err(e) = crate::settings::update(paths, include) {
-            crate::log(paths, &format!("install {id}: its backup choice for its content folders was not saved: {e}"));
+        // Written only when the choice changes them, and never over a file that cannot be read
+        // (saving would put the defaults in place of the user's settings).
+        let current = crate::settings::load(paths).backup.include;
+        let mut changed = crate::settings::Settings::default();
+        changed.backup.include = current.clone();
+        include(&mut changed);
+        let differs = |a: &[String], b: &[String]| a.iter().collect::<std::collections::BTreeSet<_>>() != b.iter().collect();
+        if differs(&changed.backup.include.content, &current.content) || differs(&changed.backup.include.apps, &current.apps) {
+            if let Err(e) = crate::settings::readable(paths).and_then(|()| crate::settings::update(paths, include).map(|_| ())) {
+                crate::log(paths, &format!("install {id}: its backup choice for its content folders was not saved: {e}"));
+            }
         }
     }
     if !repair && m.claim_at_install {
@@ -2129,6 +2138,26 @@ mod tests {
         };
         assert_eq!(run("chosen-backup-off", Some(false)), ["jellyfin"]);
         assert_eq!(run("chosen-backup-none", None), ["jellyfin", "nextcloud"]);
+    }
+
+    /// The install writes the settings only when its backup choice changes them, and never over a
+    /// settings file it cannot read: saving the defaults would lose the user's location, schedule
+    /// and selection, which could still be fixed by hand. The install itself succeeds.
+    #[test]
+    fn backup_content_writes_only_a_change_and_never_over_unreadable_settings() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let paths = set_up("chosen-backup-same");
+        let unchanged = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(false), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let written = paths.home.join("settings.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let paths = set_up("chosen-backup-damaged");
+        std::fs::write(paths.home.join("settings.json"), b"{\"backup\": {\"location\": \"D:\\\\Backups\"").unwrap();
+        let damaged = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(true), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let left = std::fs::read(paths.home.join("settings.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(unchanged.is_ok() && damaged.is_ok(), "{unchanged:?} {damaged:?}");
+        assert!(!written, "nothing to change, nothing written");
+        assert_eq!(left, b"{\"backup\": {\"location\": \"D:\\\\Backups\"", "the damaged file stays as it was");
     }
 
     #[test]
