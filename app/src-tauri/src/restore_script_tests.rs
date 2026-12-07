@@ -417,7 +417,8 @@ fn which_links_stay_inside_the_app_folder() {
 #[test]
 fn the_extract_rules_stay_in_the_script() {
     for rule in [
-        "tar -C \"$staging\" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -",
+        "members=$(tar -C \"$staging\" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpvf - | wc -l)",
+        "[ \"$members\" -gt 0 ] || { echo \"the archive holds nothing\" >&2; exit 4; }",
         "bad=$(not_app_entries \"$staging/$id\" | tr '\\0' '\\n')",
         "bad=$(find \"$staging/$id\" -type f -links +1 -printf '%i %n\\n' </dev/null | sort | uniq -c | awk '$1 != $3 { print $2; exit }')",
         "find \"$staging/$id\" -type f -perm /6000 -exec chmod ug-s {} + </dev/null",
@@ -554,6 +555,25 @@ fn extract_stages_inside_the_store() {
     assert_eq!(mv, format!("mv -T {a}/.staging-forgejo/forgejo {a}/forgejo\n"), "one rename within apps/");
     assert_eq!(placed, [(".env".to_string(), "A=1\n".to_string()), ("forgejo/a".to_string(), "data".to_string())]);
     assert_eq!(left, ["forgejo"], "no staging folder is left");
+}
+
+/// An archive without a single member (cut off, or written by something else) is refused: the
+/// staging subvolume alone would pass for an empty app folder.
+#[test]
+fn an_archive_without_members_is_refused() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("extract-empty");
+    let apps = base.join("root").join("apps");
+    std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &archive(&[]));
+    let left = (names(&apps), names(&apps.join("forgejo")));
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("the archive holds nothing"), "{text}");
+    assert_eq!(left, (vec!["forgejo".to_string()], vec![]), "the staging folder is gone, the app's subvolume untouched");
 }
 
 /// A refused extract deletes its staging subvolume, and the app's empty subvolume stays as it was.

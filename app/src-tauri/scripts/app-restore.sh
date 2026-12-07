@@ -148,7 +148,9 @@ case "$cmd" in
     # once, and a later member through it lands in the folder it names, inside as well. Only user.* xattrs (and POSIX ACLs) come back:
     # trusted.* and security.* (file capabilities) are not taken from a backup file. The top folder
     # (the staging subvolume) keeps its own owner, mode and ACLs, as the app's subvolume had them.
-    tar -C "$staging" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -
+    # Members are counted (-v names each): an archive without any would pass for an empty folder.
+    members=$(tar -C "$staging" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpvf - | wc -l)
+    [ "$members" -gt 0 ] || { echo "the archive holds nothing" >&2; exit 4; }
     top=("$staging"/* "$staging"/.[!.]* "$staging"/..?*)
     if [ "${#top[@]}" != 1 ] || [ "${top[0]}" != "$staging/$id" ] || [ -L "${top[0]}" ] || [ ! -d "${top[0]}" ]; then
       echo "the archive does not hold just the folder $id/" >&2
