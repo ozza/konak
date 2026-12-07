@@ -61,7 +61,7 @@
 {#if installing}
   <div role="status" class="flex flex-col gap-2">
     <p class="text-[13px] font-medium">{t("install.running")}</p>
-    <div class="h-1.5 overflow-hidden rounded-full bg-border"><div class="h-full w-1/3 animate-pulse rounded-full bg-accent"></div></div>
+    <div class="h-1.5 overflow-hidden rounded-full bg-border"><div class="h-full w-1/3 animate-pulse rounded-full motion-reduce:animate-none bg-accent"></div></div>
     <p class="text-xs text-muted">{t("panel.wizard.summary.installing")}</p>
   </div>
 {:else}
