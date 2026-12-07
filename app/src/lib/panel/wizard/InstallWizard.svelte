@@ -21,6 +21,7 @@
     entry,
     apps,
     host,
+    hostFailed,
     portSuffix,
     busy,
     failure,
@@ -31,6 +32,8 @@
     entry: Manifest;
     apps: AppInfo[];
     host: HostInfo | null;
+    /** `host_info` failed before it ever answered. */
+    hostFailed: boolean;
     portSuffix: string;
     busy: Op | undefined;
     failure: Failure | undefined;
@@ -194,7 +197,7 @@
       <h3 id="{uid}-heading" tabindex="-1" class="text-base font-semibold outline-none">{title()}</h3>
     </div>
     {#if page.kind === "intro"}
-      <IntroPage {entry} {host} />
+      <IntroPage {entry} {host} {hostFailed} />
     {:else if page.kind === "folder"}
       {@const v = page.storage.var}
       <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />

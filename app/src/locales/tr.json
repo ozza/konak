@@ -64,7 +64,7 @@
     "storage_failed": "Konak uygulama depolamasını hazırlayamadı, bu yüzden hiçbir uygulama başlatılmadı. Tekrar deneyin. Sorun sürerse Konak'ın verilerinin bulunduğu sürücüde yer açın, ardından Bu bilgisayar sayfasında tanılamayı çalıştırın.",
     "storage_stray_files": "Konak'ın uygulama depolaması bağlanamadı ve onun yerine dosyalar yazıldı. Tekrar deneyin: Konak depolamasını bu dosyaların üzerine bağlar (dosyalar silinmez, yalnızca gizlenir ve Konak'ın günlüğünde listelenir). Sorun sürerse Bu bilgisayar sayfasında tanılamayı çalıştırın.",
     "storage_not_ready": "Konak uygulama deposunu hâlâ hazırlıyor. Biraz bekleyip yeniden deneyin. Hazırlık başarısız olduysa panelin üstündeki bildirim nedenini söyler.",
-    "storage_read_only": "Konak'ın uygulama deposu artık değişiklik kabul etmiyor; bunun nedeni genellikle Konak'ın bulunduğu sürücüde yerin bitmesidir. O sürücüde yer açın, sonra Tekrar dene'yi seçin. Konak bilgisayarı değil, yalnızca kendi ortamını yeniden başlatır. Tekrar dene düğmesi yoksa Konak'tan simge tepsisinden çıkıp onu yeniden başlatın. O zamana kadar uygulamalar hiçbir şey kaydedemez.",
+    "storage_read_only": "Konak'ın uygulama deposu artık değişiklik kabul etmiyor; bunun nedeni genellikle Konak'ın bulunduğu sürücüde yerin bitmesidir. O sürücüde yer açın, sonra Tekrar dene'yi seçin. Konak bilgisayarı değil, yalnızca kendi ortamını yeniden başlatır. Tekrar dene düğmesi yoksa Konak'ı simge tepsisinden kapatıp yeniden açın. O zamana kadar uygulamalar hiçbir şey kaydedemez.",
     "storage_folder_missing": "Konak bu uygulamanın {folder} klasörünü açamadı. Klasörün var olduğunu ve diskinin bağlı olduğunu kontrol edip yeniden deneyin.",
     "storage_folder_invalid": "Konak bu uygulamanın {folder} klasörünü kullanamıyor: bu bilgisayardaki bir sürücüde bulunan bir klasör değil, bu yüzden Konak onu uygulamaya bağlayamıyor. Konak bir uygulamanın klasörünü henüz değiştiremiyor.",
     "storage_mounts_failed": "Konak bu uygulamanın klasörlerini ona bağlayamadı, bu yüzden uygulama başlatılmadı. Yeniden deneyin. Sorun sürerse aşağıdaki ayrıntılar neyin başarısız olduğunu söyler.",
@@ -221,6 +221,7 @@
     },
     "failed": {
       "install": "Kurulum başarısız oldu. Konak uygulamayı durdurdu ve bu kurulumun hazırladıklarını geri aldı, yeniden deneyebilirsiniz. Uygulamanın önceki kurulumundan saklanan veriler ve klasörlerinizdeki dosyalar olduğu gibi kalır.",
+      "repair": "Onarım başarısız oldu. Konak hiçbir şeyi silmedi: uygulamanın ayarları, verileri ve dosyaları olduğu gibi duruyor.",
       "remove": "Kaldırma başarısız oldu.",
       "rename": "Ad değiştirme başarısız oldu.",
       "restart": "Yeniden başlatma başarısız oldu.",
@@ -441,9 +442,12 @@
       "name_later": "Kurulduktan sonra adını değiştirebilirsiniz.",
       "before": "Kurmadan önce",
       "req_memory": "Bellek: {amount} gerekir",
-      "req_memory_unknown": "Konak'ın ortamı çalışmıyor, boş bellek bilinmiyor.",
-      "req_memory_ok": "Konak'ın ortamında {total} bellek var.",
-      "req_memory_low": "Konak'ın ortamında yalnızca {total} bellek var: bu uygulama için çok az, bu yüzden bu bilgisayara kurulamaz.",
+      "req_memory_unknown": "Konak'ın uygulamaları çalıştıran bölümü şu anda çalışmadığı için uygulamaların ne kadar bellek kullanabileceği kontrol edilemiyor.",
+      "req_memory_ok": "Konak'taki uygulamalar bu bilgisayarın belleğinden {total} kullanabilir.",
+      "req_memory_low": "Bu bilgisayarda yalnızca {total} bellek var: bu uygulama için çok az, bu yüzden buraya kurulamaz.",
+      "req_memory_wsl_short": "Bu bilgisayarda yeterince bellek var, ancak WSL Konak'taki uygulamaların bunun yalnızca {total} kadarını kullanmasına izin veriyor; bu yüzden uygulama yavaş çalışabilir. Yine de kurabilirsiniz.",
+      "req_memory_checking": "Bellek kontrol ediliyor…",
+      "req_memory_unread": "Konak bu bilgisayarın belleğini az önce okuyamadı.",
       "req_network": "Ağ Özel olarak ayarlı",
       "req_network_ok": "Evdeki diğer cihazlar uygulamaya erişebilecek.",
       "req_network_public": "Bu ağ Ortak olarak ayarlı, evdeki diğer cihazlar henüz erişemez.",
@@ -512,7 +516,7 @@
         "ok": "Uygulama deposu bağlı ve değişiklik kabul ediyor."
       },
       "disk_space": {
-        "low": "Konak'ı barındıran sürücüde yalnızca {free} GB boş yer var. Dolduğunda her uygulamanın depolaması salt okunur olur.",
+        "low": "Konak'ı barındıran sürücüde yalnızca {free} GB boş yer var. Dolduğunda hiçbir uygulama bir şey kaydedemez.",
         "ok": "Konak'ı barındıran sürücüde {free} GB boş yer var.",
         "unknown": "Konak, sürücüsündeki boş alanı okuyamadı."
       }
@@ -639,6 +643,7 @@
       "include": "Neler yedeklenecek",
       "include_all": "Tüm kurulu uygulamalar",
       "include_some": "Yalnızca şu uygulamalar",
+      "include_last_app": "Burada en az bir uygulama işaretli kalmalı. Tüm uygulamaları yedeklemek için Tüm kurulu uygulamalar'ı seçin.",
       "include_photos": "Fotoğraflar klasörü",
       "include_photos_hint": "Konak'ın ortak Fotoğraflar klasörü.",
       "include_media": "Medya klasörü",
@@ -663,7 +668,8 @@
       "include_files_hint": "Yedeklere dahil her uygulamanın ayarları ve veritabanları her zaman yedeklenir. Dosyalarınız yalnızca burada işaretlerseniz yedeklenir.",
       "include_libraries": "Ortak klasörler",
       "include_content": "Her uygulamanın dosyaları",
-      "include_content_hint": "Bir uygulamada tuttuğunuz, onun kendi klasöründeki dosyalar."
+      "include_content_hint": "Bir uygulamada tuttuğunuz, onun kendi klasöründeki dosyalar.",
+      "content_left_out": "{apps} içinde tuttuğunuz dosyalar yedeklerinizde yok. Yedeklemek için işaretleyin."
     },
     "backup": {
       "now": "Şimdi yedekle",
@@ -799,7 +805,7 @@
         "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
         "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
         "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
-        "stuck": "{app} çevrimdışı: Konak son güncellemesini kendi başına tamamlayamıyor ya da geri alamıyor, çünkü bunun için gereken bir şey eksik. Konak yeniden denemez. Uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin."
+        "stuck": "{app} çevrimdışı: Konak son güncellemesini kendi başına tamamlayamıyor ya da geri alamıyor, çünkü bunun için gereken bir şey eksik. Bu çözülene kadar hiçbir uygulama güncellenemez ve hiçbir güncelleme geri alınamaz. Konak'ın daha yeni bir sürümü güncellemeyi tamamlayabilir; varsa önce onu kurun. Yoksa uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin."
       },
       "run": {
         "update": {
@@ -842,7 +848,7 @@
         "title": "{app} güncellemesi geri alınsın mı?",
         "body": "{app}, güncellemeden hemen önceki hâline, revizyon {from} sürümüne döner.",
         "warning": "Uygulamanın ayarları ve veritabanları güncellemeden önceki hâline döner; bunlarda güncellemeden bu yana yapılan değişiklikler kaybolur. Dosya klasörleri (Fotoğraflar ve Medya gibi) ile uygulamanın Windows klasörleri geri sarılmaz.",
-        "stopped": "Uygulama şu an durdurulmuş ve geri almadan sonra da durdurulmuş kalır.",
+        "stopped": "Uygulama şu an durdurulmuş durumda; geri almadan sonra da öyle kalır.",
         "cancel": "Vazgeç",
         "confirm": "Güncellemeyi geri al"
       },
@@ -867,7 +873,8 @@
         "memory_ok": "{app} en az {need} bellek ister. Konak'taki uygulamalar bu bilgisayarın belleğinden {total} kullanabilir, bu yeterli.",
         "memory_low": "{app} en az {need} bellek istiyor, ancak bu bilgisayarda yalnızca {total} var. Daha azıyla uygulama açılmaz ya da kullanırken durur. Kurulu uygulamalarınız bundan etkilenmez.",
         "memory_wsl_short": "{app} en az {need} bellek istiyor. Bu bilgisayarda yeterince var, ancak WSL Konak'taki uygulamaların bunun yalnızca {total} kadarını kullanmasına izin veriyor; bu yüzden uygulama yavaş çalışabilir ya da kullanırken durabilir. Yine de kurabilirsiniz. Uygulamalara daha fazla bellek vermek için WSL Ayarları uygulamasından bellek sınırını yükseltin.",
-        "memory_unknown": "{app} en az {need} bellek ister. Konak'ın uygulamaları çalıştıran bölümü şu anda çalışmadığı için Konak bu bilgisayarın belleğini kontrol edemiyor. Yine de devam edebilirsiniz.",
+        "memory_unknown": "{app} en az {need} bellek ister. Konak'ın uygulamaları çalıştıran bölümü şu anda çalışmadığı için uygulamaların ne kadar bellek kullanabileceği kontrol edilemiyor. Yine de devam edebilirsiniz.",
+        "memory_unread": "{app} en az {need} bellek ister. Konak bu bilgisayarın belleğini az önce okuyamadı, bu yüzden bunun yeterli olup olmadığını söyleyemiyor. Yine de devam edebilirsiniz.",
         "memory_checking": "Konak'taki uygulamaların bu bilgisayarın belleğinden ne kadarını kullanabileceği kontrol ediliyor…",
         "refused": "{app} bu bilgisayara kurulamaz",
         "setup_title": "Sonraki adımlarda neler ayarlanır",
@@ -899,7 +906,9 @@
         "kept_title": "Önceki dosyalarınızın olduğu klasör",
         "kept_what": "{app} kaldırılırken ayarları ve verileri saklandı, dosyalarınız da bu klasörde kaldı. {app} yeniden kurulduğunda aynı klasörü kullanır; böylece her şeyi bıraktığınız gibi bulursunuz.",
         "kept_fixed": "Bu klasör şimdi değiştirilemez. {app} uygulamasını başka bir klasörde sıfırdan başlatmak isterseniz: önce kurun, sonra uygulamanın sayfasında \"Uygulamanın verilerini de sil\" seçeneğiyle kaldırın (bu klasördeki dosyalar silinmez), ardından yeniden kurup yeni klasörü seçin. Bu klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
-        "kept_missing": "Bu klasör artık yerinde değil, bu yüzden Konak {app} uygulamasını henüz yeniden kuramıyor. Klasörü bu konuma geri getirin, örneğin diskini yeniden bağlayın; sonra Yeniden kontrol et düğmesine tıklayın.",
+        "kept_missing": "Bu klasör artık yerinde değil, bu yüzden Konak {app} uygulamasını henüz yeniden kuramıyor. Klasörü bu konuma geri getirin, örneğin diskini yeniden bağlayın; sonra Yeniden kontrol et düğmesine tıklayın. Dosyalar tamamen kaybolduysa bunun yerine bu konumda boş bir klasör oluşturabilirsiniz: {app} o zaman ayarları ve verileriyle açılır, ancak klasördeki dosyalar olmadan.",
+        "kept_conflict": "Bu klasör artık kullanılan bir klasörle çakışıyor: Medya ya da Fotoğraflar klasörü, Konak'ın kendi klasörü, Konak'ın yedeklerinin kaydedildiği klasör veya başka bir uygulamanın klasörü. {app} uygulamasının önceki dosyalarının olduğu klasör değiştirilemez, bu yüzden çakışma sürdükçe {app} yeniden kurulamaz. Mümkünse diğer klasörü başka bir yere taşıyın, sonra Yeniden kontrol et düğmesine tıklayın.",
+        "kept_conflict_backup": "Bu klasör, Konak'ın yedeklerini kaydettiği klasörle çakışıyor. {app} uygulamasının önceki dosyalarının olduğu klasör değiştirilemez, bu yüzden yedeklerin taşınması gerekir: bu pencereyi kapatın, Ayarlar › Yedekler bölümünden başka bir yedek klasörü seçin, sonra kurulumu yeniden başlatın.",
         "recheck": "Yeniden kontrol et"
       },
       "library": {

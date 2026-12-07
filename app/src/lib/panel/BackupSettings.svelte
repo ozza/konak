@@ -2,7 +2,7 @@
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { t } from "$lib/i18n";
   import { invoke } from "@tauri-apps/api/core";
-  import { appName, contentApps, folderUsers, folderWriters, formatBytes, LIBRARIES, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings, type UserFileSizes } from "./api";
+  import { appName, appsAfterToggle, contentApps, contentLeftOut, folderUsers, folderWriters, formatBytes, LIBRARIES, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings, type UserFileSizes } from "./api";
   import BackupPassword from "./BackupPassword.svelte";
   import BackupRun from "./BackupRun.svelte";
 
@@ -37,6 +37,8 @@
   let leftOut = $derived(LIBRARIES.filter((l) => !b.include.libraries.includes(l)).map((l) => [l, folderWriters(l, inBackup, catalog)] as const).filter(([, w]) => w.length));
   // Only apps in the backup: an app's files go in with the app.
   let withContent = $derived(contentApps(inBackup, catalog));
+  // Those whose own files are not ticked: their files are not in the backups.
+  let contentOut = $derived(contentLeftOut(withContent, b.include.content));
   // What each user-file choice would add now; measured once per visit (large folders take a moment).
   let sizes = $state<UserFileSizes | null>(null);
   $effect(() => {
@@ -64,17 +66,17 @@
 
   const clearLocation = async () => (folderError = await update(() => ({ location: null })));
 
-  // An empty list means "all apps", so the last chosen app cannot be unticked here: the user picks
-  // "All installed apps" for that instead.
+  // An empty list means "all apps", so the last chosen app cannot be unticked here: it stays ticked,
+  // and a hint says to pick "All installed apps" instead.
+  let lastAppHint = $state(false);
   async function toggleApp(appId: string, input: HTMLInputElement) {
     const on = input.checked;
-    if (!on && b.include.apps.length === 1 && b.include.apps[0] === appId) {
+    lastAppHint = appsAfterToggle(b.include.apps, appId, on) === null;
+    if (lastAppHint) {
       input.checked = true;
       return;
     }
-    includeError = await update((x) => ({
-      include: { ...x.include, apps: on ? [...new Set([...x.include.apps, appId])] : x.include.apps.filter((a) => a !== appId) },
-    }));
+    includeError = await update((x) => ({ include: { ...x.include, apps: appsAfterToggle(x.include.apps, appId, on) ?? x.include.apps } }));
     if (includeError) input.checked = b.include.apps.includes(appId);
   }
 
@@ -87,8 +89,10 @@
     if (includeError) input.checked = b.include[list].includes(key);
   }
 
-  const setAllApps = async (all: boolean) =>
-    (includeError = await update((x) => ({ include: { ...x.include, apps: all ? [] : apps.map((a) => a.id) } })));
+  async function setAllApps(all: boolean) {
+    lastAppHint = false;
+    includeError = await update((x) => ({ include: { ...x.include, apps: all ? [] : apps.map((a) => a.id) } }));
+  }
 
   // Whole numbers 1–100 only; anything else puts the stored value back in the field.
   async function setKeep(input: HTMLInputElement) {
@@ -212,6 +216,7 @@
           </label>
         {/each}
       </div>
+      {#if lastAppHint}<p class="ml-7 text-xs text-warn-text" role="status">{t("panel.settings.include_last_app")}</p>{/if}
     {/if}
   </fieldset>
 
@@ -237,6 +242,9 @@
           {appName(a)}<span class="text-xs text-muted">{sizeOf(sizes?.content[a])}</span>
         </label>
       {/each}
+      {#if contentOut.length}
+        <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.settings.content_left_out", { apps: contentOut.map(appName).join(", ") })}</p>
+      {/if}
     {/if}
     {#if includeError}<p class="text-xs text-error" role="alert">{includeError}</p>{/if}
   </fieldset>

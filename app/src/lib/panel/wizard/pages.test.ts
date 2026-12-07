@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { setLanguage } from "$lib/i18n";
-import type { AppInfo, Manifest, Settings } from "../api";
-import { backupContent, backupCoverage, backupMode, memoryFits, pages } from "./pages";
+import { has, setLanguage } from "$lib/i18n";
+import type { AppInfo, HostInfo, Manifest, Settings } from "../api";
+import { backupContent, backupCoverage, backupMode, folderProblemKey, memoryFits, memoryStatus, pages } from "./pages";
 
 const GiB = 1024 ** 3;
 const entry = (storage: Manifest["storage"], min_ram_mb = 2048): Manifest => ({
@@ -78,5 +78,44 @@ describe("backupContent (what Install sends as backup_content)", () => {
   it("leaves the choice as it is (null) without settings or without a backup page", () => {
     expect(backupContent(null, withBackupPage, true)).toBeNull();
     expect(backupContent(backup({}), withoutBackupPage, false)).toBeNull();
+  });
+});
+
+describe("memoryStatus (wizard page 1 and the catalog card)", () => {
+  const e = entry([], 4096);
+  const host = (pc: number | null, wsl: number | null) => ({ pc_memory_bytes: pc, memory: wsl === null ? null : { used_bytes: 0, total_bytes: wsl } }) as unknown as HostInfo;
+  it("is checking only until host_info answers or fails", () => {
+    expect(memoryStatus(e, null, false)).toBe("checking");
+    expect(memoryStatus(e, null, true)).toBe("unread");
+  });
+  it("follows memoryFits once host_info answered", () => {
+    expect(memoryStatus(e, host(2 * GiB, null), false)).toBe("low");
+    expect(memoryStatus(e, host(16 * GiB, 2 * GiB), false)).toBe("wsl_short");
+    expect(memoryStatus(e, host(16 * GiB, 8 * GiB), false)).toBe("fits");
+    expect(memoryStatus(e, host(16 * GiB, null), false)).toBe("unknown");
+  });
+});
+
+describe("folderProblemKey (the folder page's text for a check's problem)", () => {
+  it("a chosen folder gets the error's own text", () => {
+    expect(folderProblemKey("folder_conflict", false)).toBe("errors.folder_conflict");
+    expect(folderProblemKey("folder_conflict_backup", false)).toBe("errors.folder_conflict_backup");
+  });
+  it("a kept folder, which cannot be changed, gets a text that does not ask for another folder", () => {
+    expect(folderProblemKey("folder_conflict", true)).toBe("panel.wizard.folder.kept_conflict");
+    expect(folderProblemKey("folder_conflict_backup", true)).toBe("panel.wizard.folder.kept_conflict_backup");
+    expect(folderProblemKey("folder_not_writable", true)).toBe("errors.folder_not_writable");
+  });
+});
+
+describe("texts the folder page and memory lines pick by name", () => {
+  it("exist for every memory status, on page 1 and on the catalog card", () => {
+    for (const s of ["checking", "unread", "unknown", "ok", "wsl_short", "low"]) {
+      expect(has(`panel.wizard.intro.memory_${s}`), s).toBe(true);
+      expect(has(`panel.add.req_memory_${s}`), s).toBe(true);
+    }
+  });
+  it("exist for a kept folder's clashes", () => {
+    for (const p of ["folder_conflict", "folder_conflict_backup"]) expect(has(folderProblemKey(p, true)), p).toBe(true);
   });
 });

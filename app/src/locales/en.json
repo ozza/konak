@@ -221,6 +221,7 @@
     },
     "failed": {
       "install": "Install failed. Konak stopped the app and took back what this install had set up, so you can try again. Data kept from an earlier install of the app, and the files in your folders, are left as they were.",
+      "repair": "Repair failed. Konak deleted nothing: the app's settings, data and files are as they were.",
       "remove": "Removing failed.",
       "rename": "Renaming failed.",
       "restart": "Restart failed.",
@@ -441,9 +442,12 @@
       "name_later": "You can rename it after it is installed.",
       "before": "Before you install",
       "req_memory": "Memory: needs {amount}",
-      "req_memory_unknown": "Konak's environment is not running, so free memory is unknown.",
-      "req_memory_ok": "Konak's environment has {total} of memory.",
-      "req_memory_low": "Konak's environment has only {total} of memory: too little for this app, so it cannot be installed on this PC.",
+      "req_memory_unknown": "Konak cannot check right now how much memory its apps can use, because the part of Konak that runs them is not running.",
+      "req_memory_ok": "The apps in Konak can use {total} of this PC's memory.",
+      "req_memory_low": "This PC has only {total} of memory: too little for this app, so it cannot be installed here.",
+      "req_memory_wsl_short": "This PC has enough, but WSL lets the apps in Konak use only {total} of it, so the app may be slow. You can still install it.",
+      "req_memory_checking": "Checking memory…",
+      "req_memory_unread": "Konak could not read this PC's memory just now.",
       "req_network": "Network is Private",
       "req_network_ok": "Other devices at home will be able to reach it.",
       "req_network_public": "This network is Public, so other devices at home cannot reach it yet.",
@@ -512,7 +516,7 @@
         "ok": "The app storage is mounted and accepts changes."
       },
       "disk_space": {
-        "low": "Only {free} GB is free on the drive that holds Konak. When it is full, every app's storage turns read-only.",
+        "low": "Only {free} GB is free on the drive that holds Konak. When it is full, no app can save anything.",
         "ok": "{free} GB is free on the drive that holds Konak.",
         "unknown": "Konak could not read the free space of its drive."
       }
@@ -639,6 +643,7 @@
       "include": "What to back up",
       "include_all": "All installed apps",
       "include_some": "Only these apps",
+      "include_last_app": "At least one app has to stay ticked here. To back up every app, choose All installed apps.",
       "include_photos": "Photos folder",
       "include_photos_hint": "Konak's shared Photos folder.",
       "include_media": "Media folder",
@@ -663,7 +668,8 @@
       "include_files_hint": "For each app in the backups, its settings and databases are always included. Your files are backed up only if you tick them here.",
       "include_libraries": "Shared folders",
       "include_content": "Files of each app",
-      "include_content_hint": "The files you keep in an app, in its own folder."
+      "include_content_hint": "The files you keep in an app, in its own folder.",
+      "content_left_out": "The files you keep in {apps} are not in your backups. Tick them to back them up."
     },
     "backup": {
       "now": "Back up now",
@@ -799,7 +805,7 @@
         "update": "{app} is offline after a failed update. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
         "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
         "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
-        "stuck": "{app} is offline: Konak cannot finish or roll back its last update by itself, because something it needs for that is missing. Konak does not try again. Remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup."
+        "stuck": "{app} is offline: Konak cannot finish or roll back its last update by itself, because something it needs for that is missing. Until this is solved, no app can be updated, and no update can be undone. A newer version of Konak may be able to finish the update, so if one is available, install it first. Otherwise remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup."
       },
       "run": {
         "update": {
@@ -867,7 +873,8 @@
         "memory_ok": "{app} needs at least {need} of memory. The apps in Konak can use {total} of this PC's memory, so that is enough.",
         "memory_low": "{app} needs at least {need} of memory, but this PC has only {total}. With less, the app would not start, or would stop while you use it. The apps you have already installed are not affected.",
         "memory_wsl_short": "{app} needs at least {need} of memory. This PC has enough, but WSL lets the apps in Konak use only {total} of it, so the app may be slow or stop while you use it. You can still install it. To give the apps more, raise the memory limit in the WSL Settings app.",
-        "memory_unknown": "{app} needs at least {need} of memory. Konak cannot check this PC's memory right now, because the part of Konak that runs the apps is not running. You can still go on.",
+        "memory_unknown": "{app} needs at least {need} of memory. Konak cannot check right now how much memory its apps can use, because the part of Konak that runs them is not running. You can still go on.",
+        "memory_unread": "{app} needs at least {need} of memory. Konak could not read this PC's memory just now, so it cannot say whether that is enough. You can still go on.",
         "memory_checking": "Checking how much of this PC's memory the apps in Konak can use…",
         "refused": "{app} cannot be installed on this PC",
         "setup_title": "What the next steps set up",
@@ -899,7 +906,9 @@
         "kept_title": "Folder with your earlier files",
         "kept_what": "When {app} was removed, its settings and data were kept, and your files stayed in this folder. Installing {app} again uses this same folder, so you find everything as you left it.",
         "kept_fixed": "This folder cannot be changed now. If you want {app} to start afresh in another folder: install it, remove it on its page with \"Also delete the app's data\" (the files in this folder are kept), then install it again and choose the new folder. Do not move or rename this folder, or {app} will not start.",
-        "kept_missing": "This folder is not there any more, so Konak cannot install {app} again yet. Put the folder back in this place, for example by connecting its disk again, then click Check again.",
+        "kept_missing": "This folder is not there any more, so Konak cannot install {app} again yet. Put the folder back in this place, for example by connecting its disk again, then click Check again. If its files are lost for good, you can instead create an empty folder in this place: {app} then starts with its settings and data, but without the files that were in the folder.",
+        "kept_conflict": "This folder now overlaps a folder that is already in use: the Media or Photos folder, Konak's own folder, the folder Konak's backups go to, or another app's folder. The folder with {app}'s earlier files cannot be changed, so {app} cannot be installed again while they overlap. If you can, move the other folder elsewhere, then click Check again.",
+        "kept_conflict_backup": "This folder overlaps the folder where Konak saves its backups. The folder with {app}'s earlier files cannot be changed, so the backups have to move: close this window, choose another backup folder in Settings › Backups, then start the install again.",
         "recheck": "Check again"
       },
       "library": {

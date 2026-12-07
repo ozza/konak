@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -98,8 +98,15 @@
     stats = Object.fromEntries(s.map((x) => [x.id, x]));
   }
 
+  /** `host_info` failed before it ever answered: the wizard then stops saying it is checking memory. */
+  let hostFailed = $state(false);
   async function refreshHost() {
-    host = await invoke<HostInfo>("host_info").catch(() => host);
+    try {
+      host = await invoke<HostInfo>("host_info");
+      hostFailed = false;
+    } catch {
+      hostFailed = true;
+    }
   }
 
   /** After a repair: a supervisor tick (10 s) plus Caddy's start. */
@@ -146,6 +153,9 @@
     }
   }
 
+  /** Apps whose running install is a repair (they were installed when it started). */
+  const repairs = new Set<string>();
+
   let mainEl = $state<HTMLElement>();
   /** The app the install wizard installs: its page opens once the install is done. */
   let wizardInstall: string | null = null;
@@ -191,6 +201,11 @@
     const onVisible = () => visible() && (refresh(), refreshHost());
     document.addEventListener("visibilitychange", onVisible);
     const unlisten = listen<AppProgress>("app-progress", ({ payload: p }) => {
+      // An install of an app that is installed already is a repair; a failed one is told as such.
+      if (p.state === "running" && p.op === "install") {
+        if (apps?.some((a) => a.id === p.id)) repairs.add(p.id);
+        else repairs.delete(p.id);
+      }
       busy = patch(busy, p.id, p.state === "running" ? p.op : null);
       // An update or Undo is followed from the steps the app's chain takes (also when an AI agent
       // started it); its failure comes from `update-progress`, whose text is redacted.
@@ -201,7 +216,7 @@
       const run = isUpdateOp(p.op) ? runs[p.id] : undefined;
       // A run whose last `update-progress` event did not arrive ends here.
       if (run?.state === "running" && p.state !== "running") runs = patch(runs, p.id, p.state === "done" ? null : { ...run, state: "failed", failed: [...(run.failed ?? []), run.at] });
-      if (p.state === "failed" && !(run && run.state !== "running")) failed = patch(failed, p.id, { op: p.op, ...errorText(p.error) });
+      if (p.state === "failed" && !(run && run.state !== "running")) failed = patch(failed, p.id, { op: failureOp(p.op, repairs.has(p.id)), ...errorText(p.error) });
       if (p.op === "install" && p.state !== "running" && p.id === wizardInstall) {
         wizardInstall = null;
         // The wizard is on the Add app page; leaving it closes the wizard.
@@ -285,6 +300,7 @@
           {busy}
           {failed}
           {host}
+          {hostFailed}
           {networkCategory}
           portSuffix={portSuffix(webPorts)}
           focus={addFocus}

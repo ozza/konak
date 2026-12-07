@@ -1,6 +1,6 @@
 // The install wizard's pages, derived from a catalog entry, and its texts with per-app overrides.
 import { has, t } from "$lib/i18n";
-import type { AppInfo, Manifest, Settings, Storage } from "../api";
+import type { AppInfo, HostInfo, Manifest, Settings, Storage } from "../api";
 
 export type Page =
   | { id: "intro"; kind: "intro" }
@@ -43,6 +43,20 @@ export function memoryFits(entry: Manifest, pcBytes: number | null, wslBytes: nu
   if (pcBytes !== null && pcBytes < need) return "low";
   if (wslBytes === null) return null;
   return wslBytes < need ? "wsl_short" : "fits";
+}
+
+/** The folder page's text for a check's problem. A kept folder cannot be changed, so a clash gets a
+ *  text that does not ask for another folder. */
+export function folderProblemKey(problem: string, kept: boolean): string {
+  return kept && (problem === "folder_conflict" || problem === "folder_conflict_backup") ? `panel.wizard.folder.kept_${problem.slice("folder_".length)}` : `errors.${problem}`;
+}
+
+/** What page 1 and the catalog card say about memory: "checking" until `host_info` first answers,
+ *  "unread" when it failed before that, "unknown" while Konak's environment does not report its share
+ *  (and the PC itself is not short), else `memoryFits`. */
+export function memoryStatus(entry: Manifest, host: HostInfo | null, hostFailed: boolean): "checking" | "unread" | "unknown" | "fits" | "wsl_short" | "low" {
+  if (!host) return hostFailed ? "unread" : "checking";
+  return memoryFits(entry, host.pc_memory_bytes ?? null, host.memory?.total_bytes ?? null) ?? "unknown";
 }
 
 /** What Konak's backups do today: not set up, every app, or only the apps the user picked; null while unknown. */

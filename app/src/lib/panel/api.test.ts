@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { contentApps, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { appsAfterToggle, contentApps, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -56,5 +56,31 @@ describe("folderWriters, folderUsers, contentApps", () => {
   });
   it("contentApps: apps with a content folder of their own", () => {
     expect(contentApps(["writer", "reader"], catalog)).toEqual(["writer"]);
+  });
+});
+
+describe("appsAfterToggle (Settings > Backups, Only these apps)", () => {
+  it("ticks and unticks an app", () => {
+    expect(appsAfterToggle(["a"], "b", true)).toEqual(["a", "b"]);
+    expect(appsAfterToggle(["a", "b"], "a", false)).toEqual(["b"]);
+    expect(appsAfterToggle(["a"], "a", true)).toEqual(["a"]);
+  });
+  it("refuses to untick the last chosen app (an empty list means every app)", () => {
+    expect(appsAfterToggle(["a"], "a", false)).toBeNull();
+  });
+});
+
+describe("contentLeftOut (Settings > Backups)", () => {
+  it("the apps in the backups whose own files are not ticked", () => {
+    expect(contentLeftOut(["a", "b", "c"], ["b"])).toEqual(["a", "c"]);
+    expect(contentLeftOut(["a"], ["a"])).toEqual([]);
+  });
+});
+
+describe("failureOp", () => {
+  it("a failed install of an app that was already installed is a failed repair", () => {
+    expect(failureOp("install", true)).toBe("repair");
+    expect(failureOp("install", false)).toBe("install");
+    expect(failureOp("start", true)).toBe("start");
   });
 });
