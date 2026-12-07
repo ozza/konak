@@ -1333,6 +1333,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
         if let Err(e) = &started {
             log(&paths, &format!("app storage: {e}; services not started"));
         }
+        // An earlier Konak's update copies (a Windows folder): after the recovery, which may name one.
+        update::remove_phase_b_copies(&paths);
         // Under the run guard, so an update (or a restore) started in the first seconds never has
         // its committed record overwritten by these. Without a recovery the guard is taken only
         // now, and only when they have something to do (a cheap look at the files, no distro call),

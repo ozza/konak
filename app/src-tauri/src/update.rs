@@ -617,6 +617,26 @@ pub fn recover(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget) -> Op
     recover_with(paths, host, t, &|id, rev| crate::catalog::definition(id, rev).cloned())
 }
 
+/// An earlier Konak (phase B) kept a full copy of an app's folder before each update in
+/// `<home>\update-copies`; nothing uses them now (their Undo is dropped on load,
+/// `installer::last_update_or_none`), and each can be as large as a whole database. Deleted at
+/// start with a log line, unless an unfinished update of that Konak still names a copy there (its
+/// recovery's log names it for a person to look at).
+pub fn remove_phase_b_copies(paths: &Paths) {
+    let dir = paths.home.join("update-copies");
+    if !dir.exists() {
+        return;
+    }
+    let named = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v["copy"].is_string());
+    if named {
+        return crate::log(paths, &format!("update: {} is kept: an unfinished update of an earlier Konak names a copy in it", dir.display()));
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => crate::log(paths, &format!("update: deleted {}, the update copies of an earlier Konak", dir.display())),
+        Err(e) => crate::log(paths, &format!("update: the update copies of an earlier Konak in {} were not deleted: {e}", dir.display())),
+    }
+}
+
 /// The app an unfinished update left behind, if any (what `recover` works on).
 pub fn inflight_app(paths: &Paths) -> Option<String> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
@@ -2104,6 +2124,28 @@ mod tests {
             assert!(log.contains("NAMES NO SNAPSHOT") && log.contains("update-copies"), "{phase}: {log}");
             assert_ne!(refused.err().map(|f| f.reason).as_deref(), Some("update_unfinished"), "{phase}");
         }
+    }
+
+    /// An earlier Konak's (phase B) `update-copies` folder is deleted at start with a log line; it
+    /// is kept while an unfinished update of that Konak names a copy in it.
+    #[test]
+    fn phase_b_copies_are_deleted_unless_an_unfinished_update_names_one() {
+        let paths = konak("phase-b-copies");
+        let copies = paths.home.join("update-copies");
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::write(copies.join("jellyfin-7.konakbackup"), b"x").unwrap();
+        let body = serde_json::json!({"id": ID, "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "copy": copies.join("jellyfin-7.konakbackup"), "old_record": null});
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&body).unwrap()).unwrap();
+        remove_phase_b_copies(&paths);
+        let kept = copies.join("jellyfin-7.konakbackup").is_file();
+        std::fs::remove_file(inflight_file(&paths)).unwrap();
+        remove_phase_b_copies(&paths);
+        let gone = !copies.exists();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(kept, "an unfinished update names it");
+        assert!(gone);
+        assert!(log.contains("update-copies"), "{log}");
     }
 
     /// Phase B's record of an update stopped after its copy or render (no snapshot): the app's
