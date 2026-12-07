@@ -1199,7 +1199,8 @@ fn snapshot_refuses_bad_names() {
     let (base, env, _) = store_with_app(&bash, "snap-bad");
     let mut codes = vec![];
     for sub in ["snapshot", "revert", "snapshot-delete"] {
-        for name in ["../x", "update-", "foo-1", "update-1/x", "update-1x", ""] {
+        // `x/update-1` and `../update-1` end like a good name: only the `^` anchor refuses them.
+        for name in ["../x", "update-", "foo-1", "update-1/x", "update-1x", "x/update-1", "../update-1", ""] {
             codes.push(store(&bash, &base, &env, &[sub, "a", name]).0);
         }
     }
@@ -1236,6 +1237,31 @@ fn revert_swaps_and_keeps_the_snapshot() {
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/a@")), 0, "{log}");
 }
 
+/// A copy an earlier failed revert left (`a.revert-new`, not cleared since: `ensure` clears it only
+/// at start) goes first, so a retry in the same session works.
+#[test]
+fn revert_clears_a_leftover_copy_first() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "snap-revert-leftover");
+    let dir = base.join("root").join("apps").join("a");
+    std::fs::write(dir.join("f"), "old").unwrap();
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-100"]).0, 0);
+    std::fs::write(dir.join("f"), "new").unwrap();
+    let leftover = base.join("root").join("apps").join("a.revert-new");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("f"), "half").unwrap();
+    let (code, text) = store(&bash, &base, &env, &["revert", "a", "update-100"]);
+    let content = std::fs::read_to_string(dir.join("f")).unwrap_or_default();
+    let left = leftover.exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(content, "old", "the snapshot's content, not the leftover's");
+    assert!(!left);
+}
+
 #[test]
 fn revert_without_the_snapshot_touches_nothing() {
     let Some(bash) = git_bash() else {
@@ -1262,6 +1288,10 @@ fn two_kinds_of_snapshots_coexist() {
     let (base, env, _) = store_with_app(&bash, "snap-kinds");
     assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
     assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "backup-2"]).0, 0);
+    // Names that are not snapshots of Konak's are never listed.
+    for stray in ["a@foo", "a@update-1x", "a@backup-"] {
+        std::fs::create_dir_all(base.join("root").join("apps").join(stray)).unwrap();
+    }
     let (_, both) = store(&bash, &base, &env, &["snapshots", "a"]);
     let (d, dt) = store(&bash, &base, &env, &["snapshot-delete", "a", "backup-2"]);
     let (d2, _) = store(&bash, &base, &env, &["snapshot-delete", "a", "backup-2"]);
