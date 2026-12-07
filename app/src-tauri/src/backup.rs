@@ -8,7 +8,8 @@
 //! Consistency, "the safe way" of the plan: apps are archived one at a time, each stopped
 //! (`docker-compose stop`) only while a read-only snapshot of its state is taken, then started
 //! again if it was running; its folder streams out of the distro from the snapshot, which is then
-//! deleted. Every database is thus copied at rest. User files are plain Windows
+//! deleted. An app with named volumes (only an older install record has them; they are not in the
+//! snapshot) is archived whole while it is stopped. Every database is thus copied at rest. User files are plain Windows
 //! files, copied after the apps' parts while the apps run, so an app's database never refers to a
 //! file the archive misses. An app that cannot be stopped or is busy for too long is left out with
 //! a note, and the run goes on (status `partial`).
@@ -1649,14 +1650,27 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         // Stopped only while its snapshot is taken; its state is then read from the snapshot while
         // it runs again, and the snapshot goes whatever the read did (a Konak that ends first leaves
         // it to `storage.sh ensure`, which removes it at the next start).
+        // Named volumes (only an older install record has them) are not in the snapshot: an app
+        // with any is archived whole while it is stopped, as before snapshots.
         let mut snapshot = None;
-        let stopped = with_stopped(apps, id, || apps.snapshot(id).map(|name| snapshot = Some(name)));
+        let mut read_stopped = None;
+        let stopped = with_stopped(apps, id, || {
+            let name = apps.snapshot(id)?;
+            if !z.volumes.is_empty() {
+                read_stopped = Some(archive_app(apps, ctx, &mut w, z, &name, created));
+            }
+            snapshot = Some(name);
+            Ok(())
+        });
         let _ = std::fs::remove_file(inflight_file(paths));
         let mut archived = false;
         let result = match snapshot {
             None => stopped,
             Some(name) => {
-                let read = archive_app(apps, ctx, &mut w, z, &name, created);
+                let read = match read_stopped {
+                    Some(r) => r,
+                    None => archive_app(apps, ctx, &mut w, z, &name, created),
+                };
                 if let Err(e) = apps.drop_snapshot(id, &name) {
                     crate::log(paths, &format!("backup: snapshot {name} of {id} not deleted, tried again at the end of the run: {}", redact(&e)));
                     undropped.push((id.to_string(), name.clone()));
@@ -2500,13 +2514,16 @@ pub(crate) mod tests {
         assert_eq!(
             *apps.calls.borrow(),
             [
-                "running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "read volume nextcloud_db", "drop nextcloud@backup-1",
+                "running nextcloud", "stop nextcloud", "snapshot nextcloud", "read folder nextcloud@backup-1", "read volume nextcloud_db", "start nextcloud", "drop nextcloud@backup-1",
                 "running jellyfin", "stop jellyfin", "snapshot jellyfin", "start jellyfin", "read folder jellyfin@backup-1", "drop jellyfin@backup-1"
             ],
-            "each app stopped for its snapshot only, then read from the snapshot"
+            "each app stopped for its snapshot only, then read from the snapshot; one with named volumes is read while stopped"
         );
+        // The app runs again while it is read: no inflight marker. One with named volumes is read
+        // while stopped, under its marker (a Konak that ends then starts it again at the next start).
         for (what, marker) in seen.borrow().iter() {
-            assert_eq!(*marker, None, "the app runs again while it is read: no inflight marker ({what})");
+            let want = what.contains("nextcloud").then(|| "nextcloud".to_string());
+            assert_eq!(*marker, want, "{what}");
         }
         assert_eq!(left_inflight, None);
         assert!(settings_entry.contains("\"password_set\": false"), "{settings_entry}");
@@ -2659,6 +2676,25 @@ pub(crate) mod tests {
         assert!(!out.contains("live-only"), "read from the snapshot: {out}");
         assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
         assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
+    }
+
+    /// An app from an older install record with named volumes (a database volume) has them
+    /// exported while it is stopped, as before snapshots: a live export could copy a database
+    /// mid-write. An app without volumes runs again as soon as its snapshot is taken.
+    #[test]
+    fn named_volumes_are_exported_while_the_app_is_stopped() {
+        let (paths, out) = konak_with_apps("run-volumes-stopped", &["nextcloud", "forgejo"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &["db"]), size("forgejo", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        cleanup(&paths, &out);
+        let calls = apps.calls.borrow().clone();
+        let at = |c: &str| calls.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c} in {calls:?}"));
+        assert!(at("read volume nextcloud_db") < at("start nextcloud"), "{calls:?}");
+        assert!(at("start forgejo") < at("read folder forgejo@backup-1"), "{calls:?}");
     }
 
     /// A backup snapshot whose drop fails (busy for a moment) is tried again at the end of the run,
@@ -3030,7 +3066,8 @@ pub(crate) mod tests {
         assert_eq!((history[0].status.as_str(), history[0].error.as_deref()), ("cancelled", Some(CANCELLED)));
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!((last.state, last.error.as_deref()), ("cancelled", Some(CANCELLED)));
-        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "drop nextcloud@backup-1"], "started again, the snapshot dropped");
+        // With a named volume, the app is read while it is stopped.
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "read folder nextcloud@backup-1", "start nextcloud", "drop nextcloud@backup-1"], "started again, the snapshot dropped");
     }
 
     #[test]
