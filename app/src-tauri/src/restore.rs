@@ -390,9 +390,16 @@ pub trait Target {
 pub struct DistroTarget<'a>(pub &'a Paths);
 
 /// app-restore.sh's exit 8 with its marker: the state store is not mounted (the distro restarted
-/// under Konak, or the store failed to mount), which the panel words as `storage_not_ready`.
+/// under Konak, or the store failed to mount), which the panel words as `storage_not_ready`, or it
+/// is mounted read-only (`storage_read_only`).
 fn store_error(exit_8: bool, text: &str) -> Option<String> {
-    (exit_8 && text.contains("the state store is not mounted")).then(|| "storage_not_ready".to_string())
+    if !exit_8 {
+        return None;
+    }
+    if text.contains("storage_read_only: ") {
+        return Some("storage_read_only".to_string());
+    }
+    text.contains("the state store is not mounted").then(|| "storage_not_ready".to_string())
 }
 
 impl DistroTarget<'_> {

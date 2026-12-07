@@ -109,7 +109,8 @@ fn restore_env(base: &Path) -> Vec<(&'static str, String)> {
     std::fs::create_dir_all(&shim).unwrap();
     std::fs::write(shim.join("flock"), "#!/bin/sh\nexit 0\n").unwrap();
     // The state store is mounted at the apps folder (and only there) unless FAKE_NO_STORE is set.
-    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
+    // FAKE_RO: the store is mounted read-only.
+    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *OPTIONS*\"--mountpoint $KONAK_ROOT/apps\") if [ -n \"$FAKE_RO\" ]; then echo ro,noatime; else echo rw,noatime; fi ;; *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
     // btrfs: a subvolume is a folder listed in `<base>/subvols`; every call is logged to
     // `<base>/btrfs.log`.
     std::fs::write(
@@ -1172,4 +1173,32 @@ fn the_rewind_down_script_ends_a_running_step_first() {
     assert_eq!(code, 0, "{text}");
     assert!(ended, "the leftover step still runs");
     assert_eq!(flock, "flock -n 8\nflock -w 120 8\n");
+}
+
+/// A read-only store is refused like a missing one (exit 8), with its own marker: nothing is moved,
+/// set aside or deleted on it.
+#[test]
+fn restore_steps_refuse_a_read_only_store() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("restore-ro");
+    let mut env = restore_env(&base);
+    env.push(("FAKE_RO", "1".into()));
+    let apps = base.join("root").join("apps");
+    std::fs::create_dir_all(apps.join("forgejo.before-restore")).unwrap();
+    let mut answers = vec![];
+    for args in [&["commit", "forgejo"][..], &["aside", "forgejo"], &["rollback", "forgejo", "1"]] {
+        let (code, text) = run(&bash, &base, RESTORE_SH, args, &env, &[]);
+        answers.push((args.join(" "), code, text));
+    }
+    let kept = apps.join("forgejo.before-restore").is_dir();
+    let _ = std::fs::remove_dir_all(&base);
+    for (args, code, text) in answers {
+        assert_eq!(code, 8, "{args}: {text}");
+        assert!(text.contains("storage_read_only"), "{args}: {text}");
+    }
+    assert!(kept);
+    assert_eq!(store_error(true, "exit Some(8): storage_read_only: the state store at /x is read-only"), Some("storage_read_only".into()));
 }

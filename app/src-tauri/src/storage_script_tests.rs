@@ -36,7 +36,8 @@ exit 0
         "podman",
         "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nexit 0\n",
     ),
-    ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\nesac\n"),
+    // FAKE_RO: the store is mounted read-only (btrfs after a write error).
+    ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\n  *OPTIONS*) if [ -n \"${FAKE_RO:-}\" ]; then echo ro,noatime,discard=async; else echo rw,noatime,discard=async; fi ;;\nesac\n"),
     // FAKE_LOOPS_AFTER: more loop devices printed after the store's, many lines (a reader that
     // quits at the first match would cut losetup off with SIGPIPE).
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
@@ -1373,4 +1374,29 @@ fn ensure_removes_a_leftover_staging_subvolume() {
     assert_eq!(after_ensure, (false, false, true), "the app's own subvolume stays");
     assert_eq!(dcode, 0, "{dtext}");
     assert!(!after_delete);
+}
+
+/// A store that btrfs turned read-only (a write error such as a full disk) is refused with
+/// `storage_read_only` (exit 9): by ensure, so Konak's start reports it instead of opening the
+/// gate, and by every command that writes into it. Nothing is changed in it.
+#[test]
+fn a_read_only_store_is_refused() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env, _) = store_with_app(&bash, "store-ro");
+    env.push(("FAKE_RO", "1".into()));
+    let mut answers = vec![];
+    for args in [&["ensure"][..], &["app-create", "b"], &["app-delete", "a"], &["snapshot", "a", "update-1"], &["revert", "a", "update-1"], &["snapshot-delete", "a", "update-1"]] {
+        let (code, text) = store(&bash, &base, &env, args);
+        answers.push((args.join(" "), code, text.lines().any(|l| l.starts_with("storage_read_only: "))));
+    }
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    for (args, code, marked) in answers {
+        assert_eq!((code, marked), (9, true), "{args}");
+    }
+    assert_eq!(count(&log, "btrfs subvolume"), 0, "{log}");
+    assert_eq!(crate::installer::storage_result(&crate::shell::Out { ok: false, code: Some(9), text: "storage_read_only: the state store is read-only\n".into() }), Err("storage_read_only".into()));
 }

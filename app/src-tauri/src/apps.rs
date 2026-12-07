@@ -1334,12 +1334,13 @@ pub(crate) fn snapshot_name(kind: &str, unix: u64) -> String {
     format!("{kind}-{unix}")
 }
 
-/// storage.sh's answer to a snapshot command: exit 5 is the store not mounted, any other failure
-/// is the script's own message.
+/// storage.sh's answer to a snapshot command: exit 5 is the store not mounted, exit 9 (with its
+/// line) the store mounted read-only, any other failure is the script's own message.
 fn snapshot_result(what: &str, out: &shell::Out) -> Result<(), String> {
     match out.code {
         _ if out.ok => Ok(()),
         Some(5) => Err("storage_not_ready".into()),
+        Some(9) if out.text.contains("storage_read_only: ") => Err("storage_read_only".into()),
         _ => Err(format!("{what} failed: {}", tail(&out.text, 3))),
     }
 }
@@ -1370,7 +1371,15 @@ pub(crate) fn snapshots(paths: &Paths, id: &str) -> Result<Vec<String>, String> 
         out.read_to_string(&mut text).map_err(|e| e.to_string())?;
         Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
     })
-    .map_err(|e| if e.starts_with("exit Some(5)") { "storage_not_ready".to_string() } else { format!("snapshots of {id} failed: {e}") })
+    .map_err(|e| {
+        if e.starts_with("exit Some(5)") {
+            "storage_not_ready".to_string()
+        } else if e.starts_with("exit Some(9)") && e.contains("storage_read_only: ") {
+            "storage_read_only".to_string()
+        } else {
+            format!("snapshots of {id} failed: {e}")
+        }
+    })
 }
 
 /// Runs the docker-compose command `args` that starts app `id`'s containers (`up`, `start`,

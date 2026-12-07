@@ -669,13 +669,14 @@ fn storage_gate(last: &Option<Result<(), String>>) -> Result<(), String> {
 
 /// storage.sh's exit 3 is a distro an older Konak set up (app folders, no store image), which this
 /// Konak refuses to run on; exit 4 is files written under the store's mountpoint while it was not
-/// mounted. Each needs its marker line too: bash itself exits 2 on a syntax error, and a command
-/// could exit 3 or 4 on its own.
+/// mounted; exit 9 is the store mounted read-only (btrfs after a write error). Each needs its marker
+/// line too: bash itself exits 2 on a syntax error, and a command could exit 3, 4 or 9 on its own.
 pub fn storage_result(out: &shell::Out) -> Result<(), String> {
     match out.code {
         _ if out.ok => Ok(()),
         Some(3) if out.text.contains("legacy layout") => Err("storage_legacy_layout".into()),
         Some(4) if out.text.contains("stray files") => Err("storage_stray_files".into()),
+        Some(9) if out.text.contains("storage_read_only: ") => Err("storage_read_only".into()),
         _ => Err(format!("app storage setup failed: {}", tail(&out.text, 5))),
     }
 }

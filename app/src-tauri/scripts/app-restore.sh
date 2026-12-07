@@ -26,7 +26,7 @@
 #                                    (Konak cut its stream) and waits until it has ended
 # aside, extract, rollback and commit refuse (exit 8) while Konak's state store is not mounted at
 # the apps folder: they would move, write or delete app data on the bare mountpoint, where the
-# store hides it.
+# store hides it; and while it is mounted read-only (a "storage_read_only: ..." line).
 # Every command but extract and import keeps stdin closed; those two read the data from it, holding
 # the app's lock (app-lock.sh, put before this script) meanwhile. rollback and stop end such a step,
 # or a render app-install.sh still runs, and wait for the lock first, so a step whose wsl.exe was
@@ -62,8 +62,13 @@ drop_staging() {
 }
 
 # Konak's state store (storage.sh) is the btrfs filesystem mounted at the apps folder.
+# A store btrfs turned read-only (after a write error) is refused the same way, with its own code.
 store_mounted() {
   [ "$(findmnt -n -o FSTYPE --mountpoint "$apps" 2>/dev/null </dev/null)" = btrfs ] || { echo "the state store is not mounted at $apps" >&2; exit 8; }
+  if findmnt -n -o OPTIONS --mountpoint "$apps" 2>/dev/null </dev/null | tr , '\n' | grep -qxF ro; then
+    echo "storage_read_only: the state store at $apps is read-only" >&2
+    exit 8
+  fi
 }
 
 remove_containers() {

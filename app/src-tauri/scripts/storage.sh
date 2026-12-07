@@ -14,6 +14,8 @@
 #                   (<id>.before-restore, <id>.before-restore-volumes and its half-made .new), a
 #                   leftover <id>.revert-new, a restore's leftover staging folder (.staging-<id>)
 #                   and its cache folder
+#   (ensure, app-create, app-delete and the snapshot commands refuse a store mounted read-only with
+#   exit 9 and a "storage_read_only: ..." line)
 #   snapshot <id> <name>   a read-only snapshot of the app's subvolume at <id>@<name>; <name> is
 #                   update-<unix> or backup-<unix>. Exit 2 on a bad id or name, 5 when the store is
 #                   not mounted, 6 when the app has no subvolume or the snapshot exists.
@@ -64,6 +66,15 @@ is_store() {
   loops=$(losetup -n -O NAME -j "$img" 2>/dev/null) || return 1
   [ -n "$src" ] && grep -qxF -- "$src" <<< "$loops"
 }
+# A mounted store that btrfs turned read-only (it stops writing after an error, such as its file's
+# disk running full) is refused with exit 9 and a coded line: nothing could be written to it, and
+# every app's state stays read-only until the distro restarts.
+need_writable() {
+  if findmnt -n -o OPTIONS --mountpoint "$apps" 2>/dev/null | tr , '\n' | grep -qxF ro; then
+    echo "storage_read_only: the state store at $apps is read-only" >&2
+    exit 9
+  fi
+}
 app_id() {
   [[ "${1:-}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: ${1:-}" >&2; exit 2; }
   echo "$1"
@@ -93,6 +104,7 @@ snap_name() {
 # The store is mounted and the storage lock is held (taken once per run).
 snap_lock() {
   is_store || { echo "the state store is not mounted at $apps" >&2; exit 5; }
+  need_writable
   exec 9> "$root/.storage.lock"
   flock 9
 }
@@ -207,6 +219,7 @@ EOF
     # A failed start is reported below, with the one exit code that means "not mounted".
     systemctl enable --now "$unit" || echo "systemctl could not start $unit" >&2
     is_store || { echo "the state store did not mount at $apps" >&2; exit 1; }
+    need_writable
     # The store did not mount at boot, so konak-boot.service failed with it and no app started.
     # Queued, not waited for: it runs beside Konak's start, as at a normal boot (a slow or stuck
     # container start never holds the storage lock or Konak's start).
@@ -233,6 +246,7 @@ EOF
   app-create)
     id=$(app_id "${2:-}")
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
+    need_writable
     made=existed
     if ! btrfs subvolume show "$apps/$id" >/dev/null 2>&1; then
       [ ! -e "$apps/$id" ] || { echo "$apps/$id exists and is not a subvolume" >&2; exit 1; }
@@ -249,6 +263,7 @@ EOF
   app-delete)
     id=$(app_id "${2:-}")
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
+    need_writable
     for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.before-restore-volumes.new" "$apps/$id.revert-new"; do
       # A link at that name is removed itself, never followed.
       if [ -L "$s" ]; then rm -f -- "$s"; continue; fi
