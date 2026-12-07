@@ -640,11 +640,26 @@ impl Drop for PendingEnsure {
 /// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
 /// later start. Idempotent. The result opens or closes `storage_ready`. `retry` is the panel's
 /// Retry: the store is then mounted over stray files (hidden, not deleted), whose names are logged.
+/// After a read-only store, the Retry first stops Konak's own distro (as setup does), never another
+/// distro or the WSL VM: btrfs keeps the store read-only until it is mounted again.
 pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
-    let r = ensure_run(paths, retry);
-    *lock_storage(&STORAGE) = Some(r.clone());
+    let terminate = || {
+        let out = shell::run("wsl.exe", &["--terminate", &paths.distro]);
+        crate::log(paths, &format!("storage: the store was read-only; Konak's distro is stopped before the retry: {}", tail(&out.text, 2)));
+    };
+    let r = ensure_in(&STORAGE, retry, terminate, || ensure_run(paths, retry));
     // After the result is in place: the gate reads this flag first, then the result.
     STARTUP_ENSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    r
+}
+
+/// `storage_ensure` over `cell` (the last result), with the distro's stop and the ensure passed in.
+fn ensure_in(cell: &std::sync::Mutex<Option<Result<(), String>>>, retry: bool, terminate: impl FnOnce(), ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if retry && matches!(&*lock_storage(cell), Some(Err(e)) if e == "storage_read_only") {
+        terminate();
+    }
+    let r = ensure();
+    *lock_storage(cell) = Some(r.clone());
     r
 }
 
@@ -834,6 +849,29 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    /// The panel's Retry after the store turned read-only stops Konak's own distro first (btrfs
+    /// keeps a store read-only until it is mounted again), then runs ensure; no other Retry or
+    /// first try stops anything.
+    #[test]
+    fn a_retry_after_a_read_only_store_restarts_only_konaks_distro_first() {
+        let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
+        let order = |last: Option<Result<(), String>>, retry: bool| {
+            let steps = std::cell::RefCell::new(vec![]);
+            let c = cell(last);
+            let r = ensure_in(&c, retry, || steps.borrow_mut().push("terminate"), || {
+                steps.borrow_mut().push("ensure");
+                Ok(())
+            });
+            assert_eq!(r, Ok(()));
+            assert_eq!(*lock_storage(&c), Some(Ok(())));
+            steps.into_inner()
+        };
+        assert_eq!(order(Some(Err("storage_read_only".into())), true), ["terminate", "ensure"]);
+        assert_eq!(order(Some(Err("storage_read_only".into())), false), ["ensure"]);
+        assert_eq!(order(Some(Err("storage_stray_files".into())), true), ["ensure"]);
+        assert_eq!(order(None, true), ["ensure"]);
+    }
+
     /// The setup page's Retry mounts over stray files only after an ensure found them.
     #[test]
     fn setup_retries_the_store_over_stray_files_only_after_they_were_found() {

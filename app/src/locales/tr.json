@@ -64,7 +64,7 @@
     "storage_failed": "Konak uygulama depolamasını hazırlayamadı, bu yüzden hiçbir uygulama başlatılmadı. Tekrar deneyin. Sorun sürerse Konak'ın verilerinin bulunduğu sürücüde yer açın, ardından Bu bilgisayar sayfasında tanılamayı çalıştırın.",
     "storage_stray_files": "Konak'ın uygulama depolaması bağlanamadı ve onun yerine dosyalar yazıldı. Tekrar deneyin: Konak depolamasını bu dosyaların üzerine bağlar (dosyalar silinmez, yalnızca gizlenir ve Konak'ın günlüğünde listelenir). Sorun sürerse Bu bilgisayar sayfasında tanılamayı çalıştırın.",
     "storage_not_ready": "Konak uygulama deposunu hâlâ hazırlıyor. Biraz bekleyip yeniden deneyin. Hazırlık başarısız olduysa panelin üstündeki bildirim nedenini söyler.",
-    "storage_read_only": "Konak'ın uygulama deposu artık değişiklik kabul etmiyor; bunun nedeni genellikle Konak'ın bulunduğu sürücüde yerin bitmesidir. O sürücüde yer açın, sonra bilgisayarı yeniden başlatın. O zamana kadar uygulamalar hiçbir şey kaydedemez.",
+    "storage_read_only": "Konak'ın uygulama deposu artık değişiklik kabul etmiyor; bunun nedeni genellikle Konak'ın bulunduğu sürücüde yerin bitmesidir. O sürücüde yer açın, sonra Tekrar dene'yi seçin. Konak bilgisayarı değil, yalnızca kendi ortamını yeniden başlatır. Tekrar dene düğmesi yoksa Konak'tan simge tepsisinden çıkıp onu yeniden başlatın. O zamana kadar uygulamalar hiçbir şey kaydedemez.",
     "storage_folder_missing": "Konak bu uygulamanın {folder} klasörünü açamadı. Klasörün var olduğunu ve diskinin bağlı olduğunu kontrol edip yeniden deneyin.",
     "storage_folder_invalid": "Konak bu uygulamanın {folder} klasörünü kullanamıyor: bu bilgisayardaki bir sürücüde bulunan bir klasör değil, bu yüzden Konak onu uygulamaya bağlayamıyor. Konak bir uygulamanın klasörünü henüz değiştiremiyor.",
     "storage_folder_moved": "Bu uygulamanın {folder} klasörü artık kurulduğu zamankinden başka bir yere çıkıyor: oradaki bir bağlantı ya da bağlantı noktası (junction) değiştirilmiş. Uygulama kendisine verilmeyen dosyalara erişmesin diye Konak onu bağlamıyor. Klasörü eski hâline getirip yeniden deneyin.",
@@ -549,7 +549,7 @@
       },
       "store": {
         "not_mounted": "Konak'tan sistem tepsisi simgesiyle çıkın ve yeniden başlatın. Sorun sürerse panelin üstündeki bildirim nedenini söyler.",
-        "read_only": "Konak'ı barındıran sürücüde yer açın, sonra bilgisayarı yeniden başlatın."
+        "read_only": "Konak'ı barındıran sürücüde yer açın, sonra Konak'tan simge tepsisinden çıkıp onu yeniden başlatın ve panelin üstündeki bildirimde Tekrar dene'yi seçin."
       },
       "disk_space": {
         "low": "Konak'ı barındıran sürücüde yer açın; örneğin Geri Dönüşüm Kutusu'nu boşaltın ya da büyük dosyaları başka bir sürücüye taşıyın.",
