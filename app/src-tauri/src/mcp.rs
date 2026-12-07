@@ -88,10 +88,11 @@ fn update_request(args: UpdateArgs) -> Request {
 }
 
 /// Every installed app's update state (`updates::pending_apps`).
-fn pending_updates(paths: &Paths, state: &dyn Fn(&str) -> Option<u64>) -> Value {
+/// Never measures an app's state (that runs a command in the distro, which would start it).
+fn pending_updates(paths: &Paths) -> Value {
     json!({
-        "apps": crate::updates::pending_apps(paths, &|_| false, state),
-        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is the free room the update needs on the disk that holds Konak's Linux system, with the app's current data counted (null when there is no update or it could not be measured). offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: the app's snapshot is kept; no_snapshot: none was taken); Konak tries again at its next start.",
+        "apps": crate::updates::pending_apps(paths, &|_| false, &|| false, &|_| None),
+        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is the least free room the update needs on the disk that holds Konak's Linux system (null when there is no update); the update also needs room for the app's current data, which it measures when it runs. offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: the app's snapshot is kept; no_snapshot: none was taken); Konak tries again at its next start.",
     })
 }
 
@@ -361,7 +362,7 @@ impl Server {
 
     #[tool(description = "Pending app updates: for each installed app, its update state (up to date, the steps to the newest revision with their breaking and security flags, or why there is no update), its last update (Undo is in the Konak window only, within 7 days), a revision the person skipped, and an estimate (downtime upper bound in seconds, free room kept for downloading the new images, in bytes). Read-only; never starts the distro.")]
     async fn pending_updates(&self) -> Result<String, String> {
-        self.run(|p, _| Ok(pending_updates(p, &|id| crate::update::state_bytes(p, id).ok()))).await
+        self.run(|p, _| Ok(pending_updates(p))).await
     }
 
     /// Sends a write request to the Konak window and waits for the person's answer and the result.
@@ -686,7 +687,7 @@ mod tests {
         // An Undo of jellyfin that did not finish: offline, with its snapshot kept.
         let inflight = json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "undoing", "snapshot": "update-1", "old_record": null});
         std::fs::write(home.join("update-inflight.json"), inflight.to_string()).unwrap();
-        let v = pending_updates(&paths, &|id| (id == "forgejo").then_some(3 << 30));
+        let v = pending_updates(&paths);
         let _ = std::fs::remove_dir_all(&home);
         let step = json!({"from": null, "to": newest.revision, "breaking": true, "security": newest.security});
         assert_eq!(
@@ -696,7 +697,7 @@ mod tests {
                 "pending": {"kind": "unknown_version", "steps": [step]},
                 "last_update": null,
                 "skipped_revision": 7,
-                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::disk_needed(3 << 30)},
+                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::disk_needed(0)},
                 "offline": false,
                 "offline_cause": null,
             })

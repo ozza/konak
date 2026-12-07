@@ -1057,7 +1057,8 @@ fn held_reason(op: Option<&str>) -> &'static str {
 async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, String> {
     let sup = app.state::<Konak>().sup.clone();
     blocking(app, move |p| {
-        updates::pending_apps(p, &|id| sup.route_paused(id), &|id| update::state_bytes(p, id).ok())
+        // The state is measured only in a running distro (`wsl -l --running` never starts it).
+        updates::pending_apps(p, &|id| sup.route_paused(id), &|| diag::distro(p).running, &|id| update::state_bytes(p, id).ok())
     })
     .await
 }

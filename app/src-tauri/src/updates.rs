@@ -99,8 +99,9 @@ pub struct Estimate {
     pub downtime_s: Option<u64>,
     /// The free room the update needs before its pull (`update::disk_needed`): the new images, the
     /// app's state size (its new revision may rewrite all of it while the snapshot keeps the old
-    /// data) and a margin, as the update's own check counts them. None when the state's size could
-    /// not be read.
+    /// data) and a margin, as the update's own check counts them. Without the state size (the
+    /// distro is stopped, or the size could not be read) it is the least room, images and margin;
+    /// the update itself measures the state. None when there is nothing to update.
     pub disk_bytes: Option<u64>,
 }
 
@@ -131,8 +132,10 @@ pub struct PendingApp {
 /// `pending` with each app's Undo and skip state and the estimate of its whole chain.
 /// `paused` says whether an app's route is paused in this process (the MCP server has no supervisor
 /// and passes `|_| false`; the operation record still marks the app offline there). `state_size` gives
-/// an app's state size (`update::state_bytes`), asked only for an app with an update.
-pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool, state_size: &dyn Fn(&str) -> Option<u64>) -> Vec<PendingApp> {
+/// an app's state size (`update::state_bytes`), asked only for an app with an update and only when
+/// `running` says the distro already runs (asked once): measuring starts a stopped distro.
+pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool, running: &dyn Fn() -> bool, state_size: &dyn Fn(&str) -> Option<u64>) -> Vec<PendingApp> {
+    let is_running = std::cell::OnceCell::new();
     let state = State::load(paths);
     let inflight = crate::update::inflight_offline(paths);
     let verdicts = pending(paths);
@@ -145,7 +148,7 @@ pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool, state_size: &d
         .map(|(id, pending)| {
             let app = state.apps.iter().find(|a| a.id == id);
             let estimate = match steps_of(&pending) {
-                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: state_size(&id).map(crate::update::disk_needed) },
+                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: Some(crate::update::disk_needed(if *is_running.get_or_init(running) { state_size(&id).unwrap_or(0) } else { 0 })) },
                 None => Estimate { downtime_s: None, disk_bytes: None },
             };
             let offline_cause = inflight.as_ref().filter(|(i, _)| *i == id).map(|(_, c)| *c);
@@ -188,6 +191,34 @@ mod tests {
         m.breaking = breaking;
         m.security = security;
         m
+    }
+
+    /// The app's state is measured only in a running distro: a stopped one is never asked (the
+    /// measure would start it), and the estimate is then the least room, without the state.
+    #[test]
+    fn pending_apps_measures_the_state_only_in_a_running_distro() {
+        let paths = crate::settings::tests::temp_paths("pending-measure");
+        let mut s = crate::installer::State::default();
+        s.done = true;
+        s.apps.push(crate::installer::InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let newest = catalog::get("forgejo").unwrap();
+        crate::records::save(&paths, &crate::records::InstallRecord { revision: None, ..crate::records::from_catalog(newest) }).unwrap();
+        let asked = std::cell::RefCell::new(vec![]);
+        let measure = |id: &str| {
+            asked.borrow_mut().push(id.to_string());
+            Some(3 << 30)
+        };
+        let checked = std::cell::Cell::new(0);
+        let stopped = pending_apps(&paths, &|_| false, &|| { checked.set(checked.get() + 1); false }, &measure);
+        let asked_stopped = asked.borrow().len();
+        let running = pending_apps(&paths, &|_| false, &|| true, &measure);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(asked_stopped, 0, "no distro call while it is stopped");
+        assert_eq!(checked.get(), 1, "the running check is made once");
+        assert_eq!(stopped[0].estimate.disk_bytes, Some(crate::update::disk_needed(0)));
+        assert_eq!(*asked.borrow(), ["forgejo"]);
+        assert_eq!(running[0].estimate.disk_bytes, Some(crate::update::disk_needed(3 << 30)));
     }
 
     fn run(installed: Option<u32>, defs: &[Manifest]) -> Pending {
