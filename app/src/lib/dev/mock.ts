@@ -15,7 +15,7 @@
 // ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import type { AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
+import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
 
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";
@@ -66,10 +66,12 @@ const checks = () => [
   { check: "lan_adapter", status: "ok", evidence: "LAN IP 192.168.1.20 on Ethernet (Intel Ethernet)", fix: "", code: "lan_adapter.ok", args: { ip: "192.168.1.20", adapter: "Ethernet" } },
 ];
 
-/** An app's Windows folders as `apps::windows_folders` lists them: content folders, then libraries. */
-function folderPaths(m: Manifest, name: string): string[] {
+/** An app's Windows folders as `apps::windows_folders` lists them: content folders, then libraries (a shared one once). */
+function folderPaths(m: Manifest, name: string): AppFolder[] {
   const library: Record<string, string> = { media: "C:\\Users\\you\\Konak\\Media", photos: "C:\\Users\\you\\Konak\\Photos" };
-  return [...m.storage.filter((s) => s.role === "content").map(() => `${DATA}${name}`), ...m.storage.filter((s) => s.role === "library").map((s) => library[s.library!])];
+  const content = m.storage.filter((s) => s.role === "content").map((s): AppFolder => ({ var: s.var, role: "content", library: null, access: null, path: `${DATA}${name}` }));
+  const libs = m.storage.filter((s) => s.role === "library").map((s): AppFolder => ({ var: s.var, role: "library", library: s.library!, access: s.access ?? "ro", path: library[s.library!] }));
+  return [...content, ...libs];
 }
 
 function info(id: string, name: string, status: AppInfo["status"], claimed = true): AppInfo {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { t, locale } from "$lib/i18n";
-  import { appName, errorText, formatBytes, type AppInfo, type AppStats, type Failure, type Manifest, type Op, type PendingApp, type UpdateRun } from "./api";
+  import { appName, errorText, formatBytes, type AppInfo, type AppStats, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import AppFiles from "./AppFiles.svelte";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
@@ -17,7 +17,6 @@
   let {
     app,
     apps,
-    catalog,
     stats,
     busy,
     failed,
@@ -34,7 +33,6 @@
   }: {
     app: AppInfo;
     apps: AppInfo[];
-    catalog: Manifest[];
     stats: AppStats | undefined;
     busy: Op | undefined;
     failed: Failure | undefined;
@@ -154,7 +152,7 @@
     </div>
   </div>
 
-  <AppFiles {app} entry={catalog.find((m) => m.id === app.id)} {onsettings} />
+  <AppFiles {app} {onsettings} />
 
   {#if app.stopped}
     <!-- Stop removes the containers (data stays), so there is nothing to list or log. -->

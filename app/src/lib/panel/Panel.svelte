@@ -299,7 +299,6 @@
         <AppDetail
           app={current}
           {apps}
-          {catalog}
           stats={stats[current.id]}
           busy={busy[current.id]}
           failed={failed[current.id]}

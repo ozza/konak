@@ -463,7 +463,7 @@ mod tests {
             stopped: false,
             status: "running",
             containers: vec![],
-            folders: vec![r"C:\Users\someone\Konak\Data\cloud".into()],
+            folders: vec![apps::AppFolder { var: "NC_FILES".into(), role: "content", library: None, access: None, path: r"C:\Users\someone\Konak\Data\cloud".into() }],
             blocked: Some(r"storage_folder_missing: C:\Users\someone\Konak\Data\cloud".into()),
         };
         let v = apps_json(vec![app]);

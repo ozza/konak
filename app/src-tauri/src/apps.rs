@@ -41,6 +41,19 @@ pub struct Container {
     pub health: Option<String>,
 }
 
+/// One Windows folder an installed app uses, described by its entry in the installed definition.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct AppFolder {
+    /// The storage variable of the entry (a folder two entries share appears once, under the first).
+    pub var: String,
+    /// `content` or `library`.
+    pub role: &'static str,
+    /// The Konak library (`photos`, `media`) for a library entry.
+    pub library: Option<String>,
+    pub access: Option<catalog::Access>,
+    pub path: String,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct AppInfo {
     pub id: String,
@@ -61,7 +74,7 @@ pub struct AppInfo {
     pub status: &'static str,
     pub containers: Vec<Container>,
     /// The Windows folders the app uses (`windows_folders`), which no removal deletes.
-    pub folders: Vec<String>,
+    pub folders: Vec<AppFolder>,
     /// Why konak-boot did not start the app at the distro's last boot (`storage_folder_missing:
     /// <folder>`), while none of its containers runs; cleared once its mounts start.
     pub blocked: Option<String>,
@@ -291,8 +304,9 @@ fn blocked(a: &InstalledApp, status: &str, skipped: &HashMap<String, String>) ->
 }
 
 /// The Windows folders app `id` uses: its content folders (from its record, else this PC's
-/// defaults), then the libraries it mounts. Konak never deletes them, whatever the removal mode.
-pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<String> {
+/// defaults), then the libraries it mounts, each in variable order. A folder two entries share is
+/// listed once, under the first. Konak never deletes them, whatever the removal mode.
+pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<AppFolder> {
     let (m, saved) = match records::load(paths, id) {
         Ok(Loaded::Known(r)) => (r.definition, r.storage_paths),
         _ => match catalog::get(id) {
@@ -300,14 +314,16 @@ pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<String> {
             None => return vec![],
         },
     };
-    let content = records::content_folders(paths, &m, &saved);
-    let libraries = m.storage.values().filter_map(|s| match s {
-        Storage::Library { library, .. } => paths.library(library).map(|p| p.to_string_lossy().into_owned()),
+    let content = records::content_folders(paths, &m, &saved).into_iter().map(|(var, path)| AppFolder { var, role: "content", library: None, access: None, path });
+    let libraries = m.storage.iter().filter_map(|(var, s)| match s {
+        Storage::Library { library, access, .. } => paths
+            .library(library)
+            .map(|p| AppFolder { var: var.clone(), role: "library", library: Some(library.clone()), access: Some(*access), path: p.to_string_lossy().into_owned() }),
         _ => None,
     });
-    let mut folders: Vec<String> = vec![];
-    for f in content.into_values().chain(libraries) {
-        if !folders.contains(&f) {
+    let mut folders: Vec<AppFolder> = vec![];
+    for f in content.chain(libraries) {
+        if !folders.iter().any(|g| g.path == f.path) {
             folders.push(f);
         }
     }
@@ -1575,7 +1591,7 @@ mod tests {
     }
 
     /// The Windows folders an app uses, which a removal (any mode) keeps: its content folders from
-    /// the record and the libraries it mounts.
+    /// the record and the libraries it mounts, each described by its own entry.
     #[test]
     fn windows_folders_come_from_the_record_and_libraries() {
         let paths = crate::settings::tests::temp_paths("windows-folders");
@@ -1586,8 +1602,42 @@ mod tests {
         let got = windows_folders(&paths, "nextcloud");
         let none = windows_folders(&paths, "no-such-app");
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(got, [r"E:\Cloud".to_string(), paths.media.to_string_lossy().into_owned()]);
+        let content = AppFolder { var: "NC_FILES".into(), role: "content", library: None, access: None, path: r"E:\Cloud".into() };
+        let media = AppFolder { var: "MEDIA_DIR".into(), role: "library", library: Some("media".into()), access: Some(catalog::Access::Ro), path: paths.media.to_string_lossy().into_owned() };
+        assert_eq!(got, [content, media]);
         assert!(none.is_empty());
+    }
+
+    /// Two content variables and two libraries, a library mounted by two variables and a content
+    /// folder that is a library's folder: content first, each in variable order, each path once, each
+    /// entry's own role and access (the panel pairs nothing by position).
+    #[test]
+    fn windows_folders_list_each_entry_once_in_variable_order() {
+        use catalog::{Access, Storage};
+        let paths = crate::settings::tests::temp_paths("windows-folders-many");
+        let mut m = catalog::get("nextcloud").unwrap().clone();
+        let lib = |library: &str, access| Storage::Library { library: library.into(), access, owner: 1000, mode: "0750".into() };
+        m.storage = [
+            ("B_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
+            ("A_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
+            ("Z_PHOTOS", lib("photos", Access::Rw)),
+            ("M_MEDIA", lib("media", Access::Ro)),
+            ("N_MEDIA", lib("media", Access::Rw)),
+            ("STATE_DIR", Storage::State { path: "state".into() }),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let mut rec = crate::records::from_catalog(&m);
+        // B_FILES is the Media folder itself: both Media entries then repeat it.
+        rec.storage_paths = [("B_FILES".to_string(), paths.media.to_string_lossy().into_owned())].into_iter().collect();
+        crate::records::save(&paths, &rec).unwrap();
+        let got = windows_folders(&paths, "nextcloud");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let seen: Vec<(&str, &str, Option<&str>)> = got.iter().map(|f| (f.var.as_str(), f.role, f.library.as_deref())).collect();
+        assert_eq!(seen, [("A_FILES", "content", None), ("B_FILES", "content", None), ("Z_PHOTOS", "library", Some("photos"))]);
+        assert_eq!(got[2].access, Some(Access::Rw));
+        assert_eq!(got[2].path, paths.library("photos").unwrap().to_string_lossy());
     }
 
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;

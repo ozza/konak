@@ -2,6 +2,8 @@
 import { t, has } from "$lib/i18n";
 
 export type AppStatus = "running" | "starting" | "unhealthy" | "stopped" | "missing" | "unknown";
+/** One Windows folder of an installed app (`apps::AppFolder`); a folder two entries share is listed once. */
+export type AppFolder = { var: string; role: "content" | "library"; library: string | null; access: "ro" | "rw" | null; path: string };
 export type AppInfo = {
   id: string;
   name: string;
@@ -17,8 +19,8 @@ export type AppInfo = {
   stopped: boolean;
   status: AppStatus;
   containers: { name: string; state: string; health: string | null }[];
-  /** The Windows folders the app uses (content folders, then libraries); no removal deletes them. */
-  folders: string[];
+  /** The Windows folders the app uses (content folders, then libraries), each with its own catalog entry's role; no removal deletes them. */
+  folders: AppFolder[];
   /** Why the distro's last boot did not start the app (`storage_folder_missing: <folder>`), while it is not running. */
   blocked: string | null;
 };

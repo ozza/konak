@@ -45,21 +45,6 @@ export function backupMode(settings: Settings["backup"] | null): "none" | "all" 
   return !settings ? null : !settings.location || !settings.password_set ? "none" : settings.include.apps.length === 0 ? "all" : "some";
 }
 
-/** One Windows folder an installed app uses, matched to its catalog entry. */
-export type AppFolder = { storage: Storage; path: string };
-
-/** `AppInfo.folders` (content folders sorted by variable, then libraries, a shared one once) matched to the
- *  catalog entry's storage, as `apps::windows_folders` orders them. */
-export function appFolders(entry: Manifest, folders: string[]): AppFolder[] {
-  const byVar = (a: Storage, b: Storage) => (a.var < b.var ? -1 : a.var > b.var ? 1 : 0);
-  const content = contentOf(entry).sort(byVar);
-  const seen = new Set<string>();
-  const libraries = librariesOf(entry)
-    .sort(byVar)
-    .filter((s) => !seen.has(s.library ?? "") && !!seen.add(s.library ?? ""));
-  return [...content, ...libraries].flatMap((storage, i) => (i < folders.length ? [{ storage, path: folders[i] }] : []));
-}
-
 /** Whether the app's files and its settings and databases are in the backups. */
 export function backupCoverage(settings: Settings["backup"] | null, app: AppInfo): { app: boolean; files: boolean } | null {
   const mode = backupMode(settings);

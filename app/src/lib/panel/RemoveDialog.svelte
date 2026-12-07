@@ -32,7 +32,7 @@
     <div class="text-sm">
       <p>{t("panel.remove.folders")}</p>
       <ul class="mt-1 list-disc pl-5 font-mono text-[13px] break-all">
-        {#each app.folders as folder (folder)}<li>{folder}</li>{/each}
+        {#each app.folders as folder (folder.path)}<li>{folder.path}</li>{/each}
       </ul>
     </div>
   {/if}
