@@ -387,7 +387,23 @@
       "col_state": "State",
       "col_health": "Health",
       "stopped_note": "The app is stopped. Its settings and data are kept, and Start brings it back. Other devices cannot reach it while it is stopped.",
-      "reach_none": "Nobody, while it is stopped"
+      "reach_none": "Nobody, while it is stopped",
+      "files": {
+        "title": "Files and backups",
+        "open": "Show in File Explorer",
+        "open_failed": "File Explorer could not open this folder. Check that it still exists.",
+        "content_fixed": "Konak cannot change this folder yet. Do not move or rename it, or {app} would not start.",
+        "backups": "Backups",
+        "backup_unknown": "Konak could not read the backup settings.",
+        "backup_none": "Konak's backups are not set up yet, so nothing is backed up.",
+        "backup_app_out": "{app} is not in Konak's backups.",
+        "backup_app_only": "{app}'s settings and databases are in Konak's backups.",
+        "backup_all": "{app}'s settings, databases and files are in Konak's backups.",
+        "backup_no_files": "{app}'s settings and databases are in Konak's backups. Its files are not.",
+        "backup_where": "You change this, and the shared folders in backups, in",
+        "backup_link": "Settings › Backups",
+        "address_where": "You change the address with Rename, at the top of this page."
+      }
     },
     "add": {
       "title": "Add an app",

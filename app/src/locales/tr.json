@@ -387,7 +387,23 @@
       "col_state": "Durum",
       "col_health": "Sağlık",
       "stopped_note": "Uygulama durduruldu. Ayarları ve verileri saklanıyor, Başlat ile geri gelir. Durduğu sürece diğer cihazlar ona erişemez.",
-      "reach_none": "Durduğu sürece hiç kimse"
+      "reach_none": "Durduğu sürece hiç kimse",
+      "files": {
+        "title": "Dosyalar ve yedekler",
+        "open": "Dosya Gezgini'nde göster",
+        "open_failed": "Dosya Gezgini bu klasörü açamadı. Klasörün hâlâ yerinde olduğundan emin olun.",
+        "content_fixed": "Konak bu klasörü henüz değiştiremiyor. Klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
+        "backups": "Yedekler",
+        "backup_unknown": "Konak yedek ayarlarını okuyamadı.",
+        "backup_none": "Konak'un yedekleri henüz kurulmadı, bu yüzden hiçbir şey yedeklenmiyor.",
+        "backup_app_out": "{app}, Konak'un yedeklerinde değil.",
+        "backup_app_only": "{app} uygulamasının ayarları ve veritabanları Konak'un yedeklerinde.",
+        "backup_all": "{app} uygulamasının ayarları, veritabanları ve dosyaları Konak'un yedeklerinde.",
+        "backup_no_files": "{app} uygulamasının ayarları ve veritabanları Konak'un yedeklerinde, dosyaları ise değil.",
+        "backup_where": "Bunu ve ortak klasörlerin yedeklenmesini şuradan değiştirirsiniz:",
+        "backup_link": "Ayarlar › Yedekler",
+        "address_where": "Adresi, bu sayfanın üstündeki Adını değiştir düğmesiyle değiştirirsiniz."
+      }
     },
     "add": {
       "title": "Uygulama ekle",

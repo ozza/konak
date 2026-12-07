@@ -299,6 +299,7 @@
         <AppDetail
           app={current}
           {apps}
+          {catalog}
           stats={stats[current.id]}
           busy={busy[current.id]}
           failed={failed[current.id]}
@@ -314,6 +315,7 @@
           run={runs[current.id]}
           onupdate={(args) => runUpdate(current.id, "update", args)}
           onundo={() => runUpdate(current.id, "undo")}
+          onsettings={() => select("settings")}
         />
       {:else}
         <p class="text-sm text-muted" role="status">{t("panel.loading")}</p>

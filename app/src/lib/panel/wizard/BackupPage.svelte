@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "$lib/i18n";
   import { appName, formatBytes, type Manifest, type Settings } from "../api";
+  import { backupMode } from "./pages";
 
   // Only the app's own content folders are offered here, unticked; Konak's shared folders are
   // chosen in Settings > Backups. The page says what Konak's backups do today: none set up, every
@@ -21,7 +22,7 @@
 
   const uid = $props.id();
   const app = $derived(appName(entry.id));
-  const backups = $derived(!settings ? null : !settings.location || !settings.password_set ? "none" : settings.include.apps.length === 0 ? "all" : "some");
+  const backups = $derived(backupMode(settings));
   const counting = $derived(sizes.some((s) => s === undefined));
   const size = $derived(sizes.reduce<number>((sum, s) => sum + (s ?? 0), 0));
 </script>

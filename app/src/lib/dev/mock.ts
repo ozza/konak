@@ -12,7 +12,7 @@
 // suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
 // suggested name is taken on the LAN; any name "taken" is too), ?installfail (the install fails). A folder
 // picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
-// ?nobackup: backups not set up. ?lang=tr or ?lang=en sets the language.
+// ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
@@ -25,7 +25,7 @@ const catalog: Manifest[] = [
   { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
   { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
   { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256, storage: [] },
-  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, storage: [{ var: "NC_FILES", role: "content" }] },
+  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
   { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024, storage: [] },
 ];
 
@@ -66,11 +66,17 @@ const checks = () => [
   { check: "lan_adapter", status: "ok", evidence: "LAN IP 192.168.1.20 on Ethernet (Intel Ethernet)", fix: "", code: "lan_adapter.ok", args: { ip: "192.168.1.20", adapter: "Ethernet" } },
 ];
 
+/** An app's Windows folders as `apps::windows_folders` lists them: content folders, then libraries. */
+function folderPaths(m: Manifest, name: string): string[] {
+  const library: Record<string, string> = { media: "C:\\Users\\you\\Konak\\Media", photos: "C:\\Users\\you\\Konak\\Photos" };
+  return [...m.storage.filter((s) => s.role === "content").map(() => `${DATA}${name}`), ...m.storage.filter((s) => s.role === "library").map((s) => library[s.library!])];
+}
+
 function info(id: string, name: string, status: AppInfo["status"], claimed = true): AppInfo {
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
   const local_url = `http://127.0.0.1:${m.port}`;
-  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: [`C:\\Users\\you\\Konak\\Data\\${name}`, "C:\\Users\\you\\Konak\\Media"], blocked: null };
+  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null };
 }
 
 let apps: AppInfo[] = q.has("empty")
@@ -163,7 +169,7 @@ let settings = {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",
     schedule: { kind: "daily", time: "03:00", weekday: 1 },
     keep: 7,
-    include: { apps: q.has("someapps") ? ["jellyfin"] : ([] as string[]), libraries: [] as string[], content: [] as string[] },
+    include: { apps: q.has("someapps") ? ["jellyfin"] : ([] as string[]), libraries: [] as string[], content: q.has("contentbackup") ? ["nextcloud"] : ([] as string[]) },
     password_set: !q.has("nobackup"),
   },
 };
@@ -393,6 +399,9 @@ export function installMock() {
             apps = apps.map((x) => (x.id === a.id ? info(x.id, a.name, x.status, x.claimed) : x));
             return null;
           });
+        case "plugin:opener|reveal_item_in_dir":
+          console.info("[mock] reveal", a.paths);
+          return null;
         case "plugin:opener|open_url":
           console.info("[mock] open", a.url);
           return null;
