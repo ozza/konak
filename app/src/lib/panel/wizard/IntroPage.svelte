@@ -11,7 +11,9 @@
   const total = $derived(host?.memory?.total_bytes ?? null);
   const fits = $derived(memoryFits(entry, total));
   const memoryText = $derived(
-    fits === null
+    host === null
+      ? t("panel.wizard.intro.memory_checking")
+      : fits === null
       ? t("panel.wizard.intro.memory_unknown", { app, need })
       : t(fits ? "panel.wizard.intro.memory_ok" : "panel.wizard.intro.memory_low", { app, need, total: formatBytes(total ?? 0) }),
   );

@@ -821,9 +821,10 @@
       },
       "intro": {
         "memory_title": "Memory",
-        "memory_ok": "{app} needs at least {need} of memory. Konak's environment on this PC has {total}, so that is enough.",
-        "memory_low": "{app} needs at least {need} of memory, but Konak's environment on this PC has only {total}. With less, the app would not start, or would stop while you use it. The apps you have already installed are not affected.",
-        "memory_unknown": "{app} needs at least {need} of memory. Konak's environment is not running right now, so Konak cannot check this PC's memory. You can still go on.",
+        "memory_ok": "{app} needs at least {need} of memory. The apps in Konak can use {total} of this PC's memory, so that is enough.",
+        "memory_low": "{app} needs at least {need} of memory, but the apps in Konak can use only {total} of this PC's memory. With less, the app would not start, or would stop while you use it. The apps you have already installed are not affected.",
+        "memory_unknown": "{app} needs at least {need} of memory. Konak cannot check this PC's memory right now, because the part of Konak that runs the apps is not running. You can still go on.",
+        "memory_checking": "Checking how much of this PC's memory the apps in Konak can use…",
         "refused": "{app} cannot be installed on this PC",
         "setup_title": "What the next steps set up",
         "setup_address": "An address on your home network, such as {name}.local, where you open {app} in a web browser.",
@@ -845,7 +846,7 @@
         "free": "Free space on this drive: {free} of {total}.",
         "exists": "This folder already exists. Konak uses it as it is.",
         "made": "This folder does not exist yet. Konak creates it when you install.",
-        "holds_files": "This folder already holds files. {app} will see them and can change them, so choose an empty folder unless these files are meant for {app}. Konak itself never deletes or empties the folder.",
+        "holds_files": "This folder already holds files. {app} can read and change them, so choose an empty folder unless these files are meant for {app}. Konak itself never deletes or empties the folder.",
         "later": "Choose with care: Konak cannot change this folder after the install yet. Do not move or rename it, or {app} will not start.",
         "size": "Files in it now: {size}.",
         "size_counting": "Counting the size of the files in it… You can go on meanwhile.",
@@ -907,7 +908,7 @@
         "backup": "Files in backups",
         "backup_yes": "Included",
         "backup_no": "Not included",
-        "after": "When you click the install button, Konak downloads {app} and starts it. Large apps can take several minutes. If this window is still open then, the app's page opens.",
+        "after": "When you click the install button, Konak downloads {app} and starts it. Large apps can take several minutes. If you are still on the Add an app page then, the app's page opens.",
         "installing": "Large apps can take several minutes to download. You can close this window; the install goes on and its progress shows on the Add an app page."
       }
     }
