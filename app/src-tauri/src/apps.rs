@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-const INSTALL_SH: &str = include_str!("../scripts/app-install.sh");
+pub(crate) const INSTALL_SH: &str = concat!(include_str!("../scripts/app-lock.sh"), include_str!("../scripts/app-install.sh"));
 pub(crate) const REMOVE_SH: &str = include_str!("../scripts/app-remove.sh");
 pub const MAX_LOG_LINES: u32 = 1000;
 

@@ -6,7 +6,7 @@
 //! app-delete's symlink rule is not exercised here.
 
 use super::*;
-use crate::restore::script_tests::{git_bash, no_time_zone, run, slash, temp};
+use crate::restore::script_tests::{git_bash, install_fakes, run, slash, temp};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -660,10 +660,10 @@ fn install_writes_storage_paths_to_env() {
         eprintln!("Git for Windows' bash not found: skipped");
         return;
     };
-    let install_sh = include_str!("../scripts/app-install.sh");
+    let install_sh = crate::apps::INSTALL_SH;
     let base = temp("install-storage");
     let (apps, cache) = (base.join("apps"), base.join("cache"));
-    let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache)), no_time_zone(&base)];
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("KONAK_CACHE_DIR", slash(&cache)), install_fakes(&base)];
     let storage = "STATE_DIR\t/var/lib/konak/apps/nextcloud/state\nTHUMBS\t/var/lib/konak/cache/nextcloud/thumbs/x\nNC_FILES\t/mnt/konak/nextcloud/nc_files\n";
     let args = ["nextcloud", "17103", "/", &b64("services: {}"), &b64("KONAK_HOST=nc.local"), "-", &b64(storage), "-", "render"];
     // The app folder is the subvolume storage.sh app-create makes; the script never makes it.
@@ -720,14 +720,14 @@ fn install_seeds_cache_files_only_when_missing() {
         eprintln!("Git for Windows' bash not found: skipped");
         return;
     };
-    let install_sh = include_str!("../scripts/app-install.sh");
+    let install_sh = crate::apps::INSTALL_SH;
     let base = temp("install-seed");
     let (apps, cache) = (base.join("apps"), base.join("cache"));
     std::fs::create_dir_all(apps.join("immich")).unwrap();
     std::fs::create_dir_all(cache.join("immich")).unwrap();
-    // A fake ln (in no_time_zone's shim folder, first on PATH) logs the temp file it links from and
+    // A fake ln (in install_fakes's shim folder, first on PATH) logs the temp file it links from and
     // fails with FAKE_LN_FAIL set; otherwise it hands over to the real one.
-    let tz = no_time_zone(&base);
+    let tz = install_fakes(&base);
     let ln_log = base.join("ln.log");
     let fake_ln = r#"#!/bin/bash
 echo "${@: -2:1}" >> "$FAKE_LN_LOG"
@@ -806,7 +806,7 @@ fn install_writes_the_time_zone_to_env() {
         eprintln!("Git for Windows' bash not found: skipped");
         return;
     };
-    let install_sh = include_str!("../scripts/app-install.sh");
+    let install_sh = crate::apps::INSTALL_SH;
     let base = temp("install-tz");
     let (apps, shim) = (base.join("apps"), base.join("shim"));
     std::fs::create_dir_all(apps.join("forgejo")).unwrap();
@@ -814,7 +814,11 @@ fn install_writes_the_time_zone_to_env() {
     // Git's bash.exe puts /usr/bin before the inherited PATH; BASH_ENV puts the fakes first.
     let first = base.join("path-first.sh");
     std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&first))];
+    std::fs::write(shim.join("flock"), "#!/bin/bash
+exit 0
+").unwrap();
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&first)), ("KONAK_RUN_DIR", slash(&base.join("run")))];
     let args = ["forgejo", "17105", "/", &b64("services: {}"), &b64("KONAK_HOST=git.local"), "-", "-", "-", "render"];
     let tz = |timedatectl: &str, readlink: &str| -> (i32, String) {
         std::fs::write(shim.join("timedatectl"), format!("#!/bin/bash\n[ \"$*\" = 'show -p Timezone --value' ] || exit 9\n{timedatectl}\n")).unwrap();

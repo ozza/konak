@@ -21,17 +21,20 @@ pub(crate) fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// A `BASH_ENV` entry that puts fakes of timedatectl and readlink first on PATH, both knowing no
-/// time zone, so app-install.sh writes `KONAK_TZ=UTC` whatever the host has. (Git's bash.exe puts
-/// /usr/bin before the inherited PATH, so PATH is set inside each bash.)
-pub(crate) fn no_time_zone(base: &Path) -> (&'static str, String) {
+/// A `BASH_ENV` entry for app-install.sh: fakes of timedatectl and readlink first on PATH, both
+/// knowing no time zone, so it writes `KONAK_TZ=UTC` whatever the host has, and a `flock` that
+/// always gets the app's lock (Git's bash has none), with the lock files in `<base>/run`. (Git's
+/// bash.exe puts /usr/bin before the inherited PATH, so PATH is set inside each bash.)
+pub(crate) fn install_fakes(base: &Path) -> (&'static str, String) {
     let shim = base.join("tz-shim");
     std::fs::create_dir_all(&shim).unwrap();
     for tool in ["timedatectl", "readlink"] {
         std::fs::write(shim.join(tool), "#!/bin/bash\nexit 1\n").unwrap();
     }
+    std::fs::write(shim.join("flock"), "#!/bin/bash\nexit 0\n").unwrap();
+    std::fs::create_dir_all(base.join("run")).unwrap();
     let first = base.join("tz-first.sh");
-    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
+    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\nexport KONAK_RUN_DIR='{}'\n", slash(&shim), slash(&base.join("run")))).unwrap();
     ("BASH_ENV", slash(&first))
 }
 
@@ -620,7 +623,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     };
     use base64::Engine;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-    let install_sh = include_str!("../scripts/app-install.sh");
+    let install_sh = crate::apps::INSTALL_SH;
     let base = temp("install-links");
     let apps_dir = base.join("apps");
     let dir = apps_dir.join("forgejo");
@@ -633,7 +636,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     std::fs::hard_link(&victim, dir.join("compose.yml")).unwrap();
     std::fs::hard_link(&victim_env, dir.join(".env")).unwrap();
     std::fs::write(dir.join(".env.new"), b"left over").unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), no_time_zone(&base)];
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), install_fakes(&base)];
     let (compose_b64, env_b64) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
     let args = ["forgejo", "17101", "/", &compose_b64, &env_b64, "FORGEJO_SECRET_KEY", "-", "-", "render"];
     let (code, text) = run(&bash, &base, install_sh, &args, &env, &[]);
@@ -817,11 +820,11 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     };
     use base64::Engine;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-    let install_sh = include_str!("../scripts/app-install.sh");
+    let install_sh = crate::apps::INSTALL_SH;
     let base = temp("install-probe");
     let stubs = base.join("stubs");
     std::fs::create_dir_all(&stubs).unwrap();
-    for tool in ["docker-compose", "podman", "curl"] {
+    for tool in ["docker-compose", "podman", "curl", "flock"] {
         std::fs::write(stubs.join(tool), "#!/bin/bash\nexit 0\n").unwrap();
     }
     let apps_dir = base.join("apps");
@@ -836,7 +839,8 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     let install_sh = format!("PATH=\"{stub_dir}:$PATH\"
 {install_sh}");
     let install_sh = install_sh.as_str();
-    let env = [("KONAK_APPS_DIR", slash(&apps_dir))];
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_RUN_DIR", slash(&base.join("run")))];
     let (compose, dotenv) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
     let common = ["forgejo", "17101", "/", compose.as_str(), dotenv.as_str(), "-", "-", "-", "up"];
     let with = |timeout: &str, probe: &str| -> (i32, String) {
@@ -1053,6 +1057,7 @@ fn the_rewind_down_script_works_without_the_app_folder() {
         format!(
             "docker-compose() {{ echo \"compose $(basename \"$PWD\") $*\" >> '{l}'; }}
 podman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then echo c1; fi; }}
+flock() {{ :; }}
 ",
             l = slash(&log)
         ),
@@ -1060,7 +1065,8 @@ podman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then echo 
     .unwrap();
     let apps = base.join("apps");
     std::fs::create_dir_all(&apps).unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&fakes))];
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&fakes)), ("KONAK_RUN_DIR", slash(&base.join("run")))];
     let calls = || {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&log);
@@ -1086,4 +1092,84 @@ podman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then echo 
     assert_eq!(here_calls[0], "compose jellyfin -f compose.yml -p jellyfin down --remove-orphans -t 60");
     assert_eq!(here_calls[1..], sweep);
     assert_eq!(bad_code, 2);
+}
+
+/// A shim folder (put first on PATH) with a `flock` that logs its arguments to `<base>/flock.log`
+/// and, with `-n`, says the lock is taken (a leftover step holds it); a wait (`-w`) gets it.
+fn busy_flock(base: &Path) -> String {
+    let shim = base.join("flock-shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    std::fs::write(shim.join("flock"), format!("#!/bin/bash\necho \"flock $*\" >> '{}'\n[ \"$1\" != -n ]\n", slash(&base.join("flock.log")))).unwrap();
+    format!("{};{}", shim.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// app-install.sh holds the app's lock (the one a restore's extract and import hold) from before
+/// it writes anything until it ends, with its pid beside it: a rewind or a rollback at the next
+/// start can then end a render that outlived Konak.
+#[test]
+fn an_install_holds_the_apps_lock() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let base = temp("install-lock");
+    let (apps_dir, run_dir) = (base.join("apps"), base.join("run"));
+    std::fs::create_dir_all(apps_dir.join("forgejo")).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_RUN_DIR", slash(&run_dir)), ("PATH", busy_flock(&base))];
+    let args = ["forgejo", "17101", "/", &b64("services: {}"), &b64("KONAK_HOST=git.local"), "-", "-", "-", "render"];
+    let (code, text) = run(&bash, &base, crate::apps::INSTALL_SH, &args, &env, &[]);
+    let flock = std::fs::read_to_string(base.join("flock.log")).unwrap_or_default();
+    let pid = std::fs::read_to_string(run_dir.join("konak-app-forgejo.pid")).unwrap_or_default();
+    let lock = run_dir.join("konak-app-forgejo.lock").is_file();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(flock, "flock -w 600 9\n");
+    assert!(lock && !pid.trim().is_empty() && pid.trim().chars().all(|c| c.is_ascii_digit()), "{pid:?}");
+}
+
+/// The rewind's DOWN_SH ends a step that still holds the app's lock (a render whose wsl.exe was
+/// killed with Konak) before it removes the containers, so nothing starts the new revision on the
+/// state the revert puts back.
+#[test]
+fn the_rewind_down_script_ends_a_running_step_first() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("rewind-stop");
+    let (apps_dir, run_dir) = (base.join("apps"), base.join("run"));
+    std::fs::create_dir_all(&apps_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, "docker-compose() { :; }\npodman() { :; }\n").unwrap();
+    // The leftover render: holds the lock file as its fd 9 and wrote its pid, as hold_lock does.
+    let lockf = format!("{}/konak-app-jellyfin.lock", slash(&run_dir));
+    let holder_sh = base.join("holder.sh");
+    std::fs::write(&holder_sh, format!("exec 9>'{lockf}'\necho $$ > '{}/konak-app-jellyfin.pid'\nsleep 60\necho done\n", slash(&run_dir))).unwrap();
+    let mut holder = Command::new(&bash).arg(slash(&holder_sh)).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let started = std::time::Instant::now();
+    while !run_dir.join("konak-app-jellyfin.pid").is_file() && started.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_RUN_DIR", slash(&run_dir)), ("PATH", busy_flock(&base)), ("BASH_ENV", slash(&fakes))];
+    let (code, text) = run(&bash, &base, crate::update::DOWN_SH, &["jellyfin"], &env, &[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ended = loop {
+        if holder.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = holder.kill();
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let flock = std::fs::read_to_string(base.join("flock.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(ended, "the leftover step still runs");
+    assert_eq!(flock, "flock -n 8\nflock -w 120 8\n");
 }

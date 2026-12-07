@@ -765,11 +765,16 @@ const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib/konak <
 /// `remove_containers` does: `down --remove-orphans` from its compose file when there is one (so a
 /// service only the new revision has goes too), then whatever still carries the project label. It
 /// never needs the app folder: Konak may have ended inside storage.sh revert, between its delete
-/// and its rename, and only the revert that follows puts the folder back. KONAK_APPS_DIR only
-/// exists so the script can be tested outside the distro.
-pub(crate) const DOWN_SH: &str = r#"set -euo pipefail
+/// and its rename, and only the revert that follows puts the folder back. A render of the app that
+/// outlived Konak's wsl.exe (it holds the app's lock, app-lock.sh) is ended first, and the lock is
+/// held while the containers go. KONAK_APPS_DIR only exists so the script can be tested outside the
+/// distro.
+pub(crate) const DOWN_SH: &str = concat!(
+    include_str!("../scripts/app-lock.sh"),
+    r#"set -euo pipefail
 id="$1"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+stop_running
 dir="${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id"
 export DOCKER_HOST=unix:///run/podman/podman.sock
 unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
@@ -781,7 +786,8 @@ fi
 for c in $(podman ps -aq --filter "$label" </dev/null); do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
 for n in $(podman network ls -q --filter "$label" </dev/null); do podman network rm -f "$n" </dev/null >/dev/null; done
 echo down
-"#;
+"#
+);
 
 const IMAGES_SH: &str = r#"set -euo pipefail
 for ref in "$@"; do

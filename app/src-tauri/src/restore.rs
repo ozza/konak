@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// app-restore.sh after entry-rule.sh, the rule its extract shares with the backup.
-const RESTORE_SH: &str = concat!(include_str!("../scripts/entry-rule.sh"), include_str!("../scripts/app-restore.sh"));
+const RESTORE_SH: &str = concat!(include_str!("../scripts/entry-rule.sh"), include_str!("../scripts/app-lock.sh"), include_str!("../scripts/app-restore.sh"));
 /// Bytes free on the distro's disk (the VHDX's ext4, which holds /var/lib/konak).
 const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib </dev/null | tail -n 1\n";
 /// Room kept free on the distro's disk beyond what a restore brings: the running apps' databases
