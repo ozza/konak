@@ -400,6 +400,20 @@ pub fn lan_ip() -> Option<String> {
     (!ip.is_unspecified() && !ip.is_loopback()).then(|| ip.to_string())
 }
 
+/// Starts the process that keeps the distro running, and logs whether it started.
+fn start_keepalive(paths: &Paths) -> Option<Child> {
+    match shell::spawn_hidden("wsl.exe", &["-d", &paths.distro, "-u", "root", "--", "sleep", "infinity"], None) {
+        Ok(c) => {
+            crate::log(paths, "supervisor: keepalive (re)started");
+            Some(c)
+        }
+        Err(e) => {
+            crate::log(paths, &format!("supervisor: keepalive did not start: {e}"));
+            None
+        }
+    }
+}
+
 impl Supervisor {
     pub fn new(paths: Paths) -> Arc<Self> {
         Arc::new(Supervisor {
@@ -664,8 +678,7 @@ impl Supervisor {
         let log_dir = self.paths.log_dir();
 
         if !alive(&mut p.keepalive) {
-            p.keepalive = shell::spawn_hidden("wsl.exe", &["-d", &self.paths.distro, "-u", "root", "--", "sleep", "infinity"], None).ok();
-            crate::log(&self.paths, "supervisor: keepalive (re)started");
+            p.keepalive = start_keepalive(&self.paths);
         }
 
         // A state.json that cannot be read keeps the running config rather than dropping every app.
@@ -777,6 +790,18 @@ mod tests {
 
     fn route(name: &str, port: u16, https: bool) -> Route {
         Route { id: name.into(), name: name.into(), port, https }
+    }
+
+    #[test]
+    fn a_keepalive_that_cannot_start_is_logged_as_such() {
+        let paths = crate::settings::tests::temp_paths("keepalive-log");
+        // Unit tests never start wsl.exe (shell::fake), so the spawn fails here.
+        let child = start_keepalive(&paths);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(child.is_none());
+        assert!(log.contains("supervisor: keepalive did not start: "), "{log}");
+        assert!(!log.contains("(re)started"), "{log}");
     }
 
     #[test]
