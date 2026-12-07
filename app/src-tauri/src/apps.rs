@@ -1056,7 +1056,10 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
     }
     // A new install's content folders, and those of them this install is about to make.
     let folders = new_record.as_ref().map(|r| r.storage_paths.clone()).unwrap_or_default();
-    let absent: Vec<&String> = folders.values().filter(|f| !std::path::Path::new(f).exists()).collect();
+    // Each missing content folder and the missing folders above it, deepest first.
+    let mut absent: Vec<std::path::PathBuf> = folders.values().flat_map(|f| std::path::Path::new(f).ancestors().take_while(|a| !a.exists()).map(std::path::Path::to_path_buf).collect::<Vec<_>>()).collect();
+    absent.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    absent.dedup();
     let rendered = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => start_with_pending_rewind(paths, a, &|m| render(m, &name, claimed, render_ports(paths)?, &folders), hook)
             .and_then(|pending| if pending { Ok(()) } else { render(m, &name, claimed, render_ports(paths)?, &folders) }),
@@ -1076,9 +1079,10 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
                 Ok(()) => {
                     crate::log(paths, &format!("install of {id} failed; {}", if fresh { "what it made is removed" } else { "containers removed, kept data stays" }));
                     // Only an empty one goes (`remove_dir` refuses any other): files put there stay.
+                    // Deepest first, so a parent it made is empty once its child went.
                     for f in &absent {
                         if std::fs::remove_dir(f).is_ok() {
-                            crate::log(paths, &format!("install of {id} failed; the empty folder it made is removed: {f}"));
+                            crate::log(paths, &format!("install of {id} failed; the empty folder it made is removed: {}", f.display()));
                         }
                     }
                 }
@@ -2367,12 +2371,16 @@ mod tests {
         let install = |folder: &std::path::Path, file: bool| install_with(&paths, "nextcloud", &content_choice("NC_FILES", folder), &take(&paths, "nextcloud"), &failing_with(file), &created, &no_hook);
         let (empty, used, existing) = (base.join("Empty"), base.join("Used"), base.join("Existing"));
         std::fs::create_dir_all(&existing).unwrap();
-        let results = [install(&empty, false), install(&used, true), install(&existing, false)];
+        // Folders made above the chosen one go too, while empty; the parent that was there stays.
+        let deep = base.join("New").join("Deeper").join("Files");
+        let results = [install(&empty, false), install(&used, true), install(&existing, false), install(&deep, false)];
         let left = (empty.exists(), used.join("photo.jpg").is_file(), existing.is_dir());
+        let parents = (base.join("New").exists(), base.is_dir());
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(&base);
         assert!(results.iter().all(Result::is_err), "{results:?}");
         assert_eq!(left, (false, true, true), "only the empty folder it made goes; files and a folder that was there stay");
+        assert_eq!(parents, (false, true), "the empty parents it made go");
     }
 
     #[test]
