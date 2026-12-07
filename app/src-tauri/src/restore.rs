@@ -2236,6 +2236,10 @@ mod tests {
         snapshots: HashMap<String, Vec<String>>,
         /// `snapshots <id>` and `snapshot-delete <id> <name>`, in order.
         snapshot_calls: RefCell<Vec<String>>,
+        /// `snapshots` fails.
+        fail_snapshots: bool,
+        /// `snapshot_delete` fails.
+        fail_snapshot_delete: bool,
     }
 
     struct FakeSink {
@@ -2373,10 +2377,16 @@ mod tests {
         }
         fn snapshots(&self, id: &str) -> Result<Vec<String>, String> {
             self.snapshot_calls.borrow_mut().push(format!("snapshots {id}"));
+            if self.fail_snapshots {
+                return Err("the state store is not mounted".into());
+            }
             Ok(self.snapshots.get(id).cloned().unwrap_or_default())
         }
         fn snapshot_delete(&self, id: &str, name: &str) -> Result<(), String> {
             self.snapshot_calls.borrow_mut().push(format!("snapshot-delete {id} {name}"));
+            if self.fail_snapshot_delete {
+                return Err("snapshot delete failed".into());
+            }
             Ok(())
         }
     }
@@ -3292,6 +3302,31 @@ mod tests {
         assert_eq!(after.apps[0].last_update, None);
         assert_eq!(replace_calls, ["snapshots vaultwarden", "snapshot-delete vaultwarden update-5"]);
         assert!(fresh_calls.is_empty(), "{fresh_calls:?}");
+    }
+
+    /// Ending the replaced app's Undo is upkeep: a snapshot listing or delete that fails is logged,
+    /// and the restore still commits (the app restored, its `last_update` cleared, no marker left).
+    #[test]
+    fn a_failed_snapshot_cleanup_is_logged_and_the_restore_still_commits() {
+        for (tag, list_fails) in [("list", true), ("delete", false)] {
+            let (paths, file) = setup(&format!("undo-ends-fail-{tag}"), &[("vaultwarden", "vault-f", false)]);
+            let mut st = State::load(&paths);
+            st.apps[0].last_update = Some(crate::installer::LastUpdate { from: Some(1), to: 2, unix: 5, snapshot: "update-5".into(), old_record: serde_json::json!({"id": "vaultwarden"}) });
+            st.save(&paths);
+            write_backup(&file, &[app("vaultwarden", "vault-f", false, &[])], None, &[]);
+            let snapshots = HashMap::from([("vaultwarden".to_string(), vec!["update-5".to_string()])]);
+            let target = FakeTarget { snapshots, fail_snapshots: list_fails, fail_snapshot_delete: !list_fails, ..Default::default() };
+            let summary = restore(&paths, &FakeHost::default(), &target, &Request { replace: vec!["vaultwarden".into()], ..request(&file, &["vaultwarden"], false, false) }).unwrap();
+            let after = State::load(&paths);
+            let marker = inflight_file(&paths).exists();
+            let logged = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(summary.failed.is_empty(), "{tag}: {summary:?}");
+            assert_eq!(after.apps[0].last_update, None, "{tag}");
+            assert!(!marker, "{tag}: committed, no marker left");
+            let line = if list_fails { "restore vaultwarden: its update snapshots were not listed: the state store is not mounted" } else { "restore vaultwarden: update snapshot update-5 was not deleted: snapshot delete failed" };
+            assert!(logged.contains(line), "{tag}: {logged}");
+        }
     }
 
     #[test]
