@@ -1322,7 +1322,11 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 r => log(&paths, &format!("leftover processes: {r:?}")),
             },
             // App folders must be on the btrfs store before any app, backup or update touches them.
-            || installer::storage_ensure(&paths, retry),
+            // The distro's config first: one an older Konak set up still mounts every drive.
+            || {
+                installer::refresh_base_config(&paths);
+                installer::storage_ensure(&paths, retry)
+            },
             || {
                 // Without Konak's firewall rules (a reinstall that kept the data, a moved install),
                 // Caddy and mDNS wait for Repair instead of triggering Windows' firewall prompt.
@@ -1683,6 +1687,16 @@ mod tests {
 ").unwrap()];
             assert!(body.contains("installer::storage_ready(&app.state::<Konak>().paths)?"), "{f} does not check the storage");
         }
+    }
+
+    /// Every start brings the distro's config up to date (automount off) before the store is
+    /// checked, also on an install an older Konak set up.
+    #[test]
+    fn the_distro_config_is_refreshed_at_every_start() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let (refresh, ensure) = (body.find("installer::refresh_base_config(&paths);"), body.find("installer::storage_ensure(&paths, retry)"));
+        assert!(refresh.is_some() && refresh < ensure, "{refresh:?} {ensure:?}");
     }
 
     /// The apps konak-boot skipped are read before the supervisor's first tick, so a tray-only

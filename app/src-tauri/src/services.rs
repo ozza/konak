@@ -406,7 +406,7 @@ pub fn lan_ip() -> Option<String> {
 /// Starts the process that keeps the distro running, and logs whether it started. A failure is
 /// logged once per streak (`failing` says one is under way), not at every tick.
 fn start_keepalive(paths: &Paths, failing: &mut bool) -> Option<Child> {
-    match shell::spawn_hidden("wsl.exe", &["-d", &paths.distro, "-u", "root", "--", "sleep", "infinity"], None) {
+    match shell::spawn_hidden("wsl.exe", &shell::distro_args(&paths.distro, &["--", "sleep", "infinity"]), None) {
         Ok(c) => {
             *failing = false;
             crate::log(paths, "supervisor: keepalive (re)started");

@@ -628,6 +628,18 @@ pub fn storage_ensure_pending() -> PendingEnsure {
     PendingEnsure(())
 }
 
+/// base.sh again at Konak's start, so a distro an older Konak set up gets the current config (it
+/// takes effect at the distro's next restart). base.sh writes only a config that differs; a
+/// failure is only logged.
+pub fn refresh_base_config(paths: &Paths) {
+    let out = shell::distro_script(&paths.distro, BASE_SH, &[]);
+    if !out.ok {
+        crate::log(paths, &format!("distro config not refreshed: {}", tail(&out.text, 3)));
+    } else if out.text.lines().any(|l| l.trim() == "wsl.conf written") {
+        crate::log(paths, "distro config updated (/etc/wsl.conf); it takes effect at the distro's next restart");
+    }
+}
+
 /// Clears the startup-ensure flag when dropped (`storage_ensure_pending`).
 pub struct PendingEnsure(());
 
@@ -801,7 +813,7 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             }
             // Only Konak's own distro is restarted; other distros and the WSL VM are untouched.
             shell::run("wsl.exe", &["--terminate", distro]);
-            let out = shell::run("wsl.exe", &["-d", distro, "-u", "root", "--", "systemctl", "is-system-running", "--wait"]);
+            let out = shell::run("wsl.exe", &shell::distro_args(distro, &["--", "systemctl", "is-system-running", "--wait"]));
             let st = out.text.trim().to_string();
             if !(st.contains("running") || st.contains("degraded")) {
                 return Err(format!("systemd did not start: {st}"));
@@ -862,6 +874,17 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    /// The distro mounts no Windows drive by itself: nothing in Konak needs `/mnt/<drive>` (the
+    /// app folders are its own drvfs units, data goes through wsl.exe's pipes), so an escape into
+    /// the distro does not get the whole C: drive. Interop stays off and systemd on.
+    #[test]
+    fn the_distro_config_turns_automount_off() {
+        for line in ["[boot]", "systemd=true", "[interop]", "enabled=false", "appendWindowsPath=false", "[automount]"] {
+            assert!(BASE_SH.contains(line), "{line}");
+        }
+        assert!(BASE_SH.contains(r"[automount]\nenabled=false\n"), "{BASE_SH}");
+    }
+
     /// The panel's Retry after the store turned read-only stops Konak's own distro first (btrfs
     /// keeps a store read-only until it is mounted again), then runs ensure; no other Retry or
     /// first try stops anything.
