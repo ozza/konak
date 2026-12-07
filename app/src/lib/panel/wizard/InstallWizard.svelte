@@ -54,6 +54,8 @@
   let folders = $state<Record<string, string>>({});
   let checks = $state<Record<string, Checked>>({});
   let loadError = $state<ErrorText | null>(null);
+  /** Konak answered where the folders are (or failed to). */
+  let loaded = $state(false);
   /** The backup settings, for what the backup page says; null until read (or when they cannot be).
    *  While null, Install leaves the app's backup choice as it is (it sends `backup_content: null`). */
   let backupSettings = $state<Settings["backup"] | null>(null);
@@ -87,6 +89,7 @@
     } catch (e) {
       loadError = errorText(e);
     }
+    loaded = true;
     folders = { ...defaults };
     if (page.kind === "folder") checkFolder(page.storage.var);
   });
@@ -197,7 +200,7 @@
       {@const v = page.storage.var}
       <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
     {:else if page.kind === "library"}
-      <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} />
+      <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} {loaded} {loadError} />
     {:else if page.kind === "address"}
       <AddressPage {entry} bind:name result={nameResult} {portSuffix} oncheck={checkName} />
     {:else if page.kind === "backup"}
