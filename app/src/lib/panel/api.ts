@@ -23,6 +23,8 @@ export type AppInfo = {
   folders: AppFolder[];
   /** Why the distro's last boot did not start the app (`storage_folder_missing: <folder>`), while it is not running. */
   blocked: string | null;
+  /** The app's own check after Konak put its saved state back has not passed yet (it failed, or the app was stopped); it runs again when the app is started (Stop, then Start). */
+  rewind_pending: boolean;
 };
 /** A content or library entry of a catalog app (`catalog::PanelStorage`): a Windows folder it uses. */
 export type Storage = { var: string; role: "content" | "library"; library?: string; access?: "ro" | "rw" };

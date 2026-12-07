@@ -78,6 +78,9 @@ pub struct AppInfo {
     /// Why konak-boot did not start the app at the distro's last boot (`storage_folder_missing:
     /// <folder>`), while none of its containers runs; cleared once its mounts start.
     pub blocked: Option<String>,
+    /// Its `after_state_rewind` (the app's own check after its state was put back) has not passed
+    /// yet: it failed, or the app was stopped. It runs again when the app is started (`start`).
+    pub rewind_pending: bool,
 }
 
 /// The fields of `podman ps -a --format json` that Konak reads.
@@ -297,6 +300,7 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 containers: containers.unwrap_or_default(),
                 folders: windows_folders(paths, &a.id),
                 blocked: blocked(a, status, &skipped),
+                rewind_pending: state.rewind.contains(&a.id),
             })
         })
         .collect()
@@ -3443,6 +3447,22 @@ time="2026-11-24" level=warning msg="something""#;
     /// Mounts written and started (`mounts-write ... start`: a rename, claim, update or restore
     /// that brings the app up) clear a boot skip, as `mounts-start` does: its route comes back at
     /// once, not only at the next app listing. Written without starting, the skip stays.
+    /// An app whose `after_state_rewind` is still pending (it failed, or the app was stopped) is
+    /// listed with `rewind_pending`, so the panel can say so; the others are not.
+    #[test]
+    fn the_list_names_an_app_whose_rewind_hook_is_pending() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("list-rewind-pending");
+        let mut s = state_with(&[("jellyfin", "films"), ("forgejo", "git")]);
+        s.rewind = vec!["jellyfin".into()];
+        s.save(&paths);
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]\n## skipped\n".into() });
+        let listed: Vec<(String, bool)> = list(&paths).into_iter().map(|a| (a.id, a.rewind_pending)).collect();
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(listed, [("jellyfin".to_string(), true), ("forgejo".to_string(), false)]);
+    }
+
     /// Held by the tests that change the process-wide boot-skip list.
     pub(crate) static BOOT_SKIP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
