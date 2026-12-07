@@ -837,6 +837,20 @@ fn take_name(paths: &Paths, id: &str, name: &str) -> Result<(String, Reservation
     Ok((name.to_string(), r))
 }
 
+/// The install wizard's check of a name for a new app: the local checks against every installed
+/// app (`validate_name`), the names other operations hold, then the LAN (`name_free_on_lan`).
+/// Nothing is reserved; the install takes the name again (`take_name`).
+pub fn check_name(paths: &Paths, name: &str) -> Result<(), String> {
+    validate_name(&State::try_load(paths)?, "", name)?;
+    if reserved_by_other(&RESERVED.lock().unwrap_or_else(|e| e.into_inner()), "", name) {
+        return Err("name_in_use".into());
+    }
+    if !name_free_on_lan(paths, name)? {
+        return Err("name_taken_on_lan".into());
+    }
+    Ok(())
+}
+
 /// Reserves a name: with `exact`, that one (`take_name`), else the first free one from a base
 /// (`pick_name`); both ask the LAN.
 type PickName<'a> = dyn Fn(&State, &str, bool) -> Result<(String, Reservation), String> + 'a;
@@ -1999,6 +2013,19 @@ mod tests {
         for bad in ["", "Movies", "-a", "a-", "a.b", "a b", &"x".repeat(64)] {
             assert_eq!(validate_name(&s, "jellyfin", bad).unwrap_err(), "invalid_name", "{bad}");
         }
+    }
+
+    #[test]
+    fn check_name_refuses_an_installed_apps_name() {
+        let paths = crate::settings::tests::temp_paths("check-name");
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        let taken = check_name(&paths, "movies");
+        let invalid = check_name(&paths, "Movies");
+        let reserved = check_name(&paths, HOME_NAME);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(taken.unwrap_err(), "name_in_use");
+        assert_eq!(invalid.unwrap_err(), "invalid_name");
+        assert_eq!(reserved.unwrap_err(), "name_reserved");
     }
 
     #[test]

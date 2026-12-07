@@ -5,6 +5,7 @@ pub mod ca;
 pub mod catalog;
 pub mod confirm;
 pub mod diag;
+pub mod folder_check;
 pub mod installer;
 pub mod mcp;
 pub mod paths;
@@ -518,6 +519,18 @@ fn rename_app(app: AppHandle, id: String, name: String) -> Result<(), String> {
     apps::validate_name(&State::load(&app.state::<Konak>().paths), &id, &name)?;
     let id2 = id.clone();
     spawn_op(app, id, "rename", move |p| apps::rename(p, &id2, &name))
+}
+
+/// The install wizard's check of a folder chosen for content entry `var` of app `id`.
+#[tauri::command]
+async fn check_folder(app: AppHandle, id: String, var: String, path: String) -> Result<folder_check::FolderCheck, String> {
+    blocking(app, move |p| folder_check::check(p, &id, &var, &path)).await?
+}
+
+/// The install wizard's check of a `.local` name for a new app (it asks the LAN).
+#[tauri::command]
+async fn check_name(app: AppHandle, name: String) -> Result<(), String> {
+    blocking(app, move |p| apps::check_name(p, &name)).await?
 }
 
 /// The user has created the admin account on this PC: publish the app's `.local` name.
@@ -1525,6 +1538,8 @@ pub fn run() {
             list_apps,
             app_stats,
             install_app,
+            check_folder,
+            check_name,
             remove_app,
             rename_app,
             claim_app,
