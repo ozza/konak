@@ -112,19 +112,18 @@ fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
 }
 
 /// An operation's error as an MCP client gets it: no Windows folder (its path holds the user name,
-/// and MCP output may reach a cloud model). `storage_folder_missing: <folder>` is the code alone; a
-/// folder Konak cannot mount names only its storage variable; any other `X:\...` is cut from the
-/// drive letter to the end of its line (a path may hold spaces, so nothing after it is kept).
+/// and MCP output may reach a cloud model). An error about one folder (`storage_folder_missing`,
+/// `storage_folder_invalid`, `install_folder_invalid`, `install_folder_conflict`, then `: <folder>`)
+/// is the code alone, whatever the folder looks like (a UNC path too); any other `X:\...` is cut
+/// from the drive letter to the end of its line (a path may hold spaces, so nothing after it is kept).
 fn without_windows_paths(error: &str) -> String {
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static UNUSABLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    if error.starts_with(apps::FOLDER_MISSING.trim_end_matches(' ')) {
-        return "storage_folder_missing".into();
+    const FOLDER_CODES: [&str; 4] = ["storage_folder_missing", "storage_folder_invalid", "install_folder_invalid", "install_folder_conflict"];
+    if let Some(code) = FOLDER_CODES.iter().find(|c| error.starts_with(&format!("{c}:"))) {
+        return (*code).into();
     }
-    let unusable = UNUSABLE.get_or_init(|| regex::Regex::new(r"storage ([A-Z][A-Z0-9_]*): .* is not a folder Konak can mount").unwrap());
-    let s = unusable.replace_all(error, "storage $1: the folder is not a folder Konak can mount");
     let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*"#).unwrap());
-    path.replace_all(&s, "[folder]").into_owned()
+    path.replace_all(error, "[folder]").into_owned()
 }
 
 pub fn log_lines(lines: Option<u32>) -> u32 {
@@ -423,10 +422,12 @@ mod tests {
     #[test]
     fn operation_errors_carry_no_windows_folders() {
         assert_eq!(without_windows_paths(r"storage_folder_missing: C:\Users\Jane Doe\Konak\Data\nextcloud"), "storage_folder_missing");
-        assert_eq!(
-            without_windows_paths(r"storage NC_FILES: C:\Users\Jane Doe\x'y is not a folder Konak can mount (a drive path without quotes or . and .. steps)"),
-            "storage NC_FILES: the folder is not a folder Konak can mount (a drive path without quotes or . and .. steps)"
-        );
+        // A folder Konak cannot mount or that overlaps another: the code alone, also for a UNC path
+        // (which the drive-letter rule does not see).
+        for code in ["storage_folder_invalid", "install_folder_invalid", "install_folder_conflict"] {
+            assert_eq!(without_windows_paths(&format!(r"{code}: \\nas\Jane Doe\Konak\Data\nextcloud")), code);
+            assert_eq!(without_windows_paths(&format!(r"{code}: C:\Users\Jane Doe\x'y")), code);
+        }
         let other = without_windows_paths("install of jellyfin failed: cannot open D:\\Media Files\\x\nnext line stays");
         assert_eq!(other, "install of jellyfin failed: cannot open [folder]\nnext line stays");
         assert_eq!(without_windows_paths("start of jellyfin failed: exit 1 at 10:30"), "start of jellyfin failed: exit 1 at 10:30");
