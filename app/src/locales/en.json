@@ -147,6 +147,7 @@
     "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
     "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app (its data is kept) and restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "restore_unfinished": "A restore of this app did not finish and its earlier data is not back yet. Restart Konak to put it back, then try again. If this message stays, the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "remove_update_unfinished": "An update of this app did not finish, so its data cannot be kept as it is now. Restart Konak to try putting the app back as it was before the update, or remove it and delete its data.",
     "update_up_to_date": "This app is already up to date.",
     "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."

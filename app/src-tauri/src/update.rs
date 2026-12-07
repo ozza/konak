@@ -1828,6 +1828,21 @@ mod tests {
         assert_eq!(t.dropped(), [format!("jellyfin {old}")], "a snapshot a last_update names stays");
     }
 
+    /// A rollback that keeps failing at each start (phase `rendered`, no `last_update` names its
+    /// snapshot) for more than `UNDO_DAYS`: its snapshot is the only way back and is never pruned.
+    #[test]
+    fn prune_keeps_the_snapshot_of_a_rollback_still_pending_after_seven_days() {
+        let paths = konak("prune-pending");
+        let now = 100 * DAY;
+        let pending = format!("update-{}", now - 2 * UNDO_DAYS * DAY);
+        let m = Inflight { id: ID.into(), from: Some(1), to: 2, steps_done: vec![], phase: "rendered".into(), snapshot: Some(pending.clone()), old_record: serde_json::Value::Null };
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+        let t = Fake { listed: vec![(ID.to_string(), pending.clone())], ..Fake::new() };
+        prune_snapshots(&paths, &t, now);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(t.dropped().is_empty(), "{:?}", t.dropped());
+    }
+
     /// Snapshots no `last_update` names (a crash before their drop, a removed app's): an
     /// `update-<unix>` older than `UNDO_DAYS` goes by its name, a fresh one stays.
     #[test]

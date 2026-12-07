@@ -1043,7 +1043,8 @@ fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
 
 /// Removes the app's containers (`remove_steps`); `delete_data` also deletes its data in the distro.
 /// Windows folders (content and libraries) are never deleted. An update or Undo of the app that did not finish is cancelled
-/// once it is removed (`update::cancel_for_removal`): the way out when its recovery keeps failing.
+/// once it is removed with its data (`update::cancel_for_removal`): the way out when its recovery
+/// keeps failing. Keeping the data is refused meanwhile (`remove_update_unfinished`).
 /// The caller resumes its route.
 pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> {
     remove_with(paths, id, delete_data, &|script, args| shell::distro_script(&paths.distro, script, args))
@@ -1082,6 +1083,12 @@ fn run_remove_steps(paths: &Paths, id: &str, delete_data: bool, run: &Run, what:
 pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run) -> Result<(), String> {
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
+    }
+    // An update or Undo of the app did not finish: its state may be half migrated (or missing, when
+    // Konak ended inside the revert) and its only good copy is the snapshot the cancel would leave
+    // to the prune. The way out is the rollback at the next start, or a removal with the data.
+    if !delete_data && crate::update::inflight_app(paths).as_deref() == Some(id) {
+        return Err("remove_update_unfinished".into());
     }
     run_remove_steps(paths, id, delete_data, run, "remove")?;
     update_state(paths, |s| {
@@ -1705,8 +1712,9 @@ mod tests {
     }
 
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;
-    /// other apps are not affected. Removing the app cancels the unfinished update once the removal
-    /// worked (a failed removal leaves it); then the app installs again.
+    /// other apps are not affected. A removal that keeps the data is refused; removing it with its
+    /// data cancels the unfinished update once the removal worked (a failed removal leaves it); then
+    /// the app installs again.
     #[test]
     fn install_refuses_an_app_an_unfinished_update_names_and_remove_cancels_it() {
         let paths = crate::settings::tests::temp_paths("unfinished-update");
@@ -1725,15 +1733,26 @@ mod tests {
         let repaired = install("jellyfin");
         let other = install("forgejo");
         let ran_before_remove = ran.get();
-        let failed_remove = remove_with(&paths, "jellyfin", false, &|_, _| shell::Out { ok: false, code: Some(1), text: "no".into() });
+        // "Keep data" would keep the half-migrated state (or none, when Konak ended inside the
+        // revert) under the old record, and the prune would later delete the only good copy.
+        let kept_ran = std::cell::Cell::new(0);
+        let keep = remove_with(&paths, "jellyfin", false, &|_, _| {
+            kept_ran.set(kept_ran.get() + 1);
+            ran_ok()
+        });
+        let left_after_keep = inflight.is_file();
+        let still_installed = State::load(&paths).apps.iter().any(|a| a.id == "jellyfin");
+        let failed_remove = remove_with(&paths, "jellyfin", true, &|_, _| shell::Out { ok: false, code: Some(1), text: "no".into() });
         let left_after_failure = inflight.is_file();
-        let removed = remove_with(&paths, "jellyfin", false, &|_, _| ran_ok());
+        let removed = remove_with(&paths, "jellyfin", true, &|_, _| ran_ok());
         let left = inflight.is_file();
         let reinstalled = install("jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(repaired.unwrap_err(), "update_unfinished");
         assert!(other.is_ok(), "{other:?}");
         assert_eq!(ran_before_remove, 1, "only the other app's install ran");
+        assert_eq!(keep.unwrap_err(), "remove_update_unfinished");
+        assert!(left_after_keep && still_installed && kept_ran.get() == 0, "a refused removal runs and cancels nothing");
         assert!(failed_remove.is_err() && left_after_failure, "a failed removal cancels nothing");
         assert_eq!(removed, Ok(()));
         assert!(!left, "the update is cancelled");
