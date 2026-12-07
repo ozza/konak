@@ -1,9 +1,10 @@
-# One lock per app, put before the scripts that use it (app-install.sh, app-restore.sh and the
-# update's rewind DOWN_SH). A step whose wsl.exe was killed with Konak can still run in the distro:
-# every step that writes into the app's folder or starts its containers (app-install.sh,
-# app-restore.sh extract and import) holds the lock until it ends (hold_lock), and a step that
-# swaps or rolls back the app's state ends such a leftover first (stop_running). Needs $id, checked
-# by the script. KONAK_RUN_DIR only exists so the scripts can be tested outside the distro.
+# One lock per app, put before the scripts that use it (app-install.sh, app-restore.sh, the update's
+# rewind DOWN_SH, and storage.sh, whose ensure leaves a staging folder an extract still holds). A
+# step whose wsl.exe was killed with Konak can still run in the distro: every step that writes
+# into the app's folder or starts its containers (app-install.sh, app-restore.sh extract and
+# import) holds the lock until it ends (hold_lock), and a step that swaps or rolls back the app's
+# state ends such a leftover first (stop_running). Needs $id, checked by the script.
+# KONAK_RUN_DIR only exists so the scripts can be tested outside the distro.
 lock_files() {
   lockf=${KONAK_RUN_DIR:-/run}/konak-app-$id.lock pidf=${KONAK_RUN_DIR:-/run}/konak-app-$id.pid
 }

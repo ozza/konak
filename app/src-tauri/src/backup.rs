@@ -8,7 +8,8 @@
 //! Consistency, "the safe way" of the plan: apps are archived one at a time, each stopped
 //! (`docker-compose stop`) only while a read-only snapshot of its state is taken, then started
 //! again if it was running; its folder streams out of the distro from the snapshot, which is then
-//! deleted. Every database is thus copied at rest. User files are plain Windows
+//! deleted. An app with named volumes (only an older install record has them; they are not in the
+//! snapshot) is archived whole while it is stopped. Every database is thus copied at rest. User files are plain Windows
 //! files, copied after the apps' parts while the apps run, so an app's database never refers to a
 //! file the archive misses. An app that cannot be stopped or is busy for too long is left out with
 //! a note, and the run goes on (status `partial`).
@@ -75,6 +76,12 @@ pub fn running() -> bool {
 
 /// The op of the run in progress (set with the guard), for the panel and the tray's Quit.
 static CURRENT_OP: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why "Back up now" cannot start while the run guard is held: `backup_housekeeping` while Konak's
+/// own upkeep holds it (start-up recovery, the daily snapshot prune), else `backup_running`.
+pub fn busy_code() -> String {
+    if running_op().as_deref() == Some("recover") { "backup_housekeeping" } else { "backup_running" }.into()
+}
 
 /// What holds the run guard: `backup`, `restore`, or `recover` (the startup recovery of an
 /// unfinished run); `None` when nothing runs.
@@ -1226,9 +1233,12 @@ app_entries "$id@$snap" | tar --numeric-owner --xattrs --xattrs-include='*' --ac
 );
 
 /// The entries of the app's snapshot `$2` that `FOLDER_SH` leaves out, each path inside the folder
-/// ended by a NUL (a name may hold a newline: `split_not_files`).
+/// ended by a NUL (a name may hold a newline: `split_not_files`). Then the subvolumes a container
+/// made inside the app's live subvolume (subvol.sh), each marked with `NESTED_MARK`: the snapshot
+/// holds an empty folder in their place. A listing that fails names none.
 pub(crate) const NOT_FILES_SH: &str = concat!(
     include_str!("../scripts/entry-rule.sh"),
+    include_str!("../scripts/subvol.sh"),
     r#"set -euo pipefail
 id="$1" snap="$2"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
@@ -1236,8 +1246,15 @@ id="$1" snap="$2"
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id@$snap" ] || { echo "no snapshot $snap of $id" >&2; exit 3; }
 not_app_entries "$id@$snap"
+{ nested_subvols "${KONAK_ROOT:-/var/lib/konak}/apps" "$id" || true; } | while IFS= read -r -d '' p; do printf '\001%s\0' "${p#"$id"/}"; done
 "#
 );
+
+/// Marks an entry of `NOT_FILES_SH` that is a subvolume inside the app's folder.
+pub(crate) const NESTED_MARK: char = '\u{1}';
+
+/// The end of the note for a subvolume inside an app's folder.
+pub(crate) const NESTED_NOTE: &str = " (a separate btrfs volume made inside the app's folder: its files are left out)";
 
 /// The end of the note for an entry of an app's state that entry-rule.sh leaves out.
 pub(crate) const NOT_FILE_NOTE: &str = " (a link that leaves the folder, or not a file or folder: left out)";
@@ -1306,7 +1323,7 @@ fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>
 /// The quick checks `backup_now` answers at once.
 pub fn precheck(paths: &Paths) -> Result<(), String> {
     if running() {
-        return Err("backup_running".into());
+        return Err(busy_code());
     }
     if !State::try_load(paths)?.done {
         return Err("backup_not_set_up".into());
@@ -1592,6 +1609,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     let mut absent: Vec<String> = vec![];
     let redactor = std::cell::OnceCell::new();
     let redact = |t: &str| redactor.get_or_init(|| apps.redactor()).apply(t);
+    // Snapshots whose drop failed: tried once more after the apps, then by the daily prune
+    // (`update::prune_snapshots`) or at the next start (`storage.sh ensure`).
+    let mut undropped: Vec<(String, String)> = vec![];
     'apps: for z in &sizes {
         let id = z.id.as_str();
         let app_fail = |e: String| Failed { step: "app", app: Some(id.to_string()), error: e };
@@ -1636,16 +1656,30 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         // Stopped only while its snapshot is taken; its state is then read from the snapshot while
         // it runs again, and the snapshot goes whatever the read did (a Konak that ends first leaves
         // it to `storage.sh ensure`, which removes it at the next start).
+        // Named volumes (only an older install record has them) are not in the snapshot: an app
+        // with any is archived whole while it is stopped, as before snapshots.
         let mut snapshot = None;
-        let stopped = with_stopped(apps, id, || apps.snapshot(id).map(|name| snapshot = Some(name)));
+        let mut read_stopped = None;
+        let stopped = with_stopped(apps, id, || {
+            let name = apps.snapshot(id)?;
+            if !z.volumes.is_empty() {
+                read_stopped = Some(archive_app(apps, ctx, &mut w, z, &name, created));
+            }
+            snapshot = Some(name);
+            Ok(())
+        });
         let _ = std::fs::remove_file(inflight_file(paths));
         let mut archived = false;
         let result = match snapshot {
             None => stopped,
             Some(name) => {
-                let read = archive_app(apps, ctx, &mut w, z, &name, created);
+                let read = match read_stopped {
+                    Some(r) => r,
+                    None => archive_app(apps, ctx, &mut w, z, &name, created),
+                };
                 if let Err(e) = apps.drop_snapshot(id, &name) {
-                    crate::log(paths, &format!("backup: snapshot {name} of {id} not deleted, removed at the next start: {}", redact(&e)));
+                    crate::log(paths, &format!("backup: snapshot {name} of {id} not deleted, tried again at the end of the run: {}", redact(&e)));
+                    undropped.push((id.to_string(), name.clone()));
                 }
                 archived = read.is_ok();
                 match (read, stopped) {
@@ -1672,6 +1706,13 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             // the file stays whole without it.
             Err(e) if w.bytes() == before && !is_write_error(&e) => left_out(&mut w, &e),
             Err(e) => return Err(app_fail(e)),
+        }
+    }
+
+    for (id, name) in &undropped {
+        match apps.drop_snapshot(id, name) {
+            Ok(()) => crate::log(paths, &format!("backup: snapshot {name} of {id} deleted on the second try")),
+            Err(e) => crate::log(paths, &format!("backup: snapshot {name} of {id} still not deleted, removed by the daily prune or at the next start: {}", redact(&e))),
         }
     }
 
@@ -1829,7 +1870,10 @@ fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppS
     let id = z.id.as_str();
     let not_files = apps.not_files(id, snapshot)?;
     for entry in not_files.iter().take(NOT_FILES_NAMED) {
-        w.skip(format!("apps/{id}/{entry}{NOT_FILE_NOTE}"));
+        match entry.strip_prefix(NESTED_MARK) {
+            Some(nested) => w.skip(format!("apps/{id}/{nested}{NESTED_NOTE}")),
+            None => w.skip(format!("apps/{id}/{entry}{NOT_FILE_NOTE}")),
+        }
     }
     if not_files.len() > NOT_FILES_NAMED {
         w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));
@@ -1892,6 +1936,8 @@ pub(crate) mod tests {
         fail_read: bool,
         /// `snapshot` fails (as storage.sh's exit 5 maps it).
         fail_snapshot: bool,
+        /// How many `drop_snapshot` calls fail first.
+        drop_fails: std::cell::Cell<u32>,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -1900,7 +1946,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false, drop_fails: std::cell::Cell::new(0) }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -1933,6 +1979,11 @@ pub(crate) mod tests {
         }
         fn drop_snapshot(&self, id: &str, name: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("drop {id}@{name}"));
+            let fails = self.drop_fails.get();
+            if fails > 0 {
+                self.drop_fails.set(fails - 1);
+                return Err("Could not destroy subvolume: Device or resource busy".into());
+            }
             Ok(())
         }
         fn not_files(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
@@ -2469,13 +2520,16 @@ pub(crate) mod tests {
         assert_eq!(
             *apps.calls.borrow(),
             [
-                "running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "read volume nextcloud_db", "drop nextcloud@backup-1",
+                "running nextcloud", "stop nextcloud", "snapshot nextcloud", "read folder nextcloud@backup-1", "read volume nextcloud_db", "start nextcloud", "drop nextcloud@backup-1",
                 "running jellyfin", "stop jellyfin", "snapshot jellyfin", "start jellyfin", "read folder jellyfin@backup-1", "drop jellyfin@backup-1"
             ],
-            "each app stopped for its snapshot only, then read from the snapshot"
+            "each app stopped for its snapshot only, then read from the snapshot; one with named volumes is read while stopped"
         );
+        // The app runs again while it is read: no inflight marker. One with named volumes is read
+        // while stopped, under its marker (a Konak that ends then starts it again at the next start).
         for (what, marker) in seen.borrow().iter() {
-            assert_eq!(*marker, None, "the app runs again while it is read: no inflight marker ({what})");
+            let want = what.contains("nextcloud").then(|| "nextcloud".to_string());
+            assert_eq!(*marker, want, "{what}");
         }
         assert_eq!(left_inflight, None);
         assert!(settings_entry.contains("\"password_set\": false"), "{settings_entry}");
@@ -2628,6 +2682,105 @@ pub(crate) mod tests {
         assert!(!out.contains("live-only"), "read from the snapshot: {out}");
         assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
         assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
+    }
+
+    /// "Back up now" while Konak's upkeep holds the guard says so, not that a backup runs: its
+    /// first check (`precheck`, which `start_backup` runs before taking the guard) names it.
+    #[test]
+    fn a_busy_guard_names_housekeeping_apart() {
+        let paths = crate::settings::tests::temp_paths("busy-upkeep");
+        let take = |op: &str| loop {
+            if let Ok(g) = Guard::acquire(op) {
+                break g;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let g = take("recover");
+        let upkeep = precheck(&paths);
+        drop(g);
+        let g = take("update");
+        let other = precheck(&paths);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "backup_running"));
+    }
+
+    /// An app from an older install record with named volumes (a database volume) has them
+    /// exported while it is stopped, as before snapshots: a live export could copy a database
+    /// mid-write. An app without volumes runs again as soon as its snapshot is taken.
+    #[test]
+    fn named_volumes_are_exported_while_the_app_is_stopped() {
+        let (paths, out) = konak_with_apps("run-volumes-stopped", &["nextcloud", "forgejo"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &["db"]), size("forgejo", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        cleanup(&paths, &out);
+        let calls = apps.calls.borrow().clone();
+        let at = |c: &str| calls.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c} in {calls:?}"));
+        assert!(at("read volume nextcloud_db") < at("start nextcloud"), "{calls:?}");
+        assert!(at("start forgejo") < at("read folder forgejo@backup-1"), "{calls:?}");
+    }
+
+    /// A backup snapshot whose drop fails (busy for a moment) is tried again at the end of the run,
+    /// instead of keeping the app's old blocks until Konak's next start.
+    #[test]
+    fn a_snapshot_whose_drop_failed_is_dropped_at_the_end_of_the_run() {
+        let (paths, out) = konak_with_apps("run-drop-retry", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.drop_fails.set(1);
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        cleanup(&paths, &out);
+        let drops = apps.calls.borrow().iter().filter(|c| c.starts_with("drop ")).count();
+        assert_eq!(drops, 2, "{:?}", apps.calls.borrow());
+        assert!(log.contains("snapshot backup-1 of nextcloud deleted on the second try"), "{log}");
+    }
+
+    /// A subvolume a container made inside the app's folder is an empty folder in the snapshot, so
+    /// its files cannot be in the backup: `NOT_FILES_SH` names each (marked, deepest first, only
+    /// those inside this app's subvolume), and the backup notes it as left out.
+    #[test]
+    fn nested_subvolumes_are_noted_as_left_out() {
+        if let Some(bash) = crate::restore::script_tests::git_bash() {
+            use crate::restore::script_tests::{run, slash, temp};
+            let base = temp("nested-noted");
+            let root = base.join("root");
+            std::fs::create_dir_all(root.join("apps").join("nextcloud@backup-1").join("data").join("sub")).unwrap();
+            for rel in ["nextcloud/data/sub/deep", "forgejo/x"] {
+                std::fs::create_dir_all(root.join("apps").join(rel)).unwrap();
+            }
+            let apps = slash(&root.join("apps"));
+            // The app's subvolume holds data/sub, which holds data/sub/deep (subvol.sh's walk:
+            // inode 256 folders); a path outside the app that the walk named is never taken.
+            let fake = format!(
+                "btrfs() {{ case \"$1 $2 ${{@: -1}}\" in\n  'subvolume show {apps}/nextcloud'|'subvolume show {apps}/nextcloud/data/sub'|'subvolume show {apps}/nextcloud/data/sub/deep'|'subvolume show {apps}/forgejo/x') return 0 ;;\n  *) return 1 ;;\n  esac; }}\nfind() {{ case \" $* \" in *' -inum 256 '*) ;; *) command find \"$@\"; return ;; esac\n  case \"$1\" in\n  {apps}/nextcloud) printf '%s\\0' {apps}/nextcloud/data/sub {apps}/forgejo/x ;;\n  {apps}/nextcloud/data/sub) printf '%s\\0' {apps}/nextcloud/data/sub/deep ;;\n  esac; }}\n"
+            );
+            std::fs::write(base.join("fake.sh"), fake).unwrap();
+            let env = [("KONAK_ROOT", slash(&root)), ("BASH_ENV", slash(&base.join("fake.sh")))];
+            let (code, out) = run(&bash, &base, NOT_FILES_SH, &["nextcloud", "backup-1"], &env, b"");
+            let _ = std::fs::remove_dir_all(&base);
+            assert_eq!(code, 0, "{out}");
+            assert_eq!(split_not_files(out.as_bytes()), [format!("{NESTED_MARK}data/sub/deep"), format!("{NESTED_MARK}data/sub")]);
+        }
+        let (paths, out) = konak_with_apps("run-nested", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.not_files = vec![format!("{NESTED_MARK}data/sub"), "run/db.sock".into()];
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, [format!("apps/nextcloud/data/sub{NESTED_NOTE}"), format!("apps/nextcloud/run/db.sock{NOT_FILE_NOTE}")]);
     }
 
     /// Content (per app) and libraries are in a backup only when ticked; they come after every app's
@@ -2940,7 +3093,8 @@ pub(crate) mod tests {
         assert_eq!((history[0].status.as_str(), history[0].error.as_deref()), ("cancelled", Some(CANCELLED)));
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!((last.state, last.error.as_deref()), ("cancelled", Some(CANCELLED)));
-        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "start nextcloud", "read folder nextcloud@backup-1", "drop nextcloud@backup-1"], "started again, the snapshot dropped");
+        // With a named volume, the app is read while it is stopped.
+        assert_eq!(*apps.calls.borrow(), ["running nextcloud", "stop nextcloud", "snapshot nextcloud", "read folder nextcloud@backup-1", "start nextcloud", "drop nextcloud@backup-1"], "started again, the snapshot dropped");
     }
 
     #[test]

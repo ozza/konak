@@ -104,6 +104,7 @@
     "password_current_required": "Şu anki parolayı girin.",
     "password_current_wrong": "Şu anki parola yanlış.",
     "backup_running": "Zaten bir yedekleme sürüyor.",
+    "backup_housekeeping": "Konak şu an uygulamaların kaydedilmiş hâllerini düzenliyor. Biraz sonra yeniden deneyin.",
     "backup_not_set_up": "Konak'ın kurulumu henüz bitmedi. Önce kurulumu tamamlayın, sonra yeniden deneyin.",
     "backup_no_location": "Önce bir yedek klasörü seçin.",
     "backup_no_password": "Önce bir yedek parolası belirleyin.",
@@ -150,10 +151,11 @@
     "update_not_in_catalog": "Bu uygulama artık Konak'ın kataloğunda değil, bu yüzden bir güncellemesi yok.",
     "update_not_installed": "Bu uygulama kurulu değil.",
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
-    "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "restore_unfinished": "Bu uygulamanın bir geri yüklemesi bitmedi ve önceki verileri henüz yerine konmadı. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak önceki verileri o zaman yerine koyar. Sonra yeniden deneyin. Bu ileti bundan sonra da çıkarsa uygulamayı kaldırın, verilerinin silinmesini seçin ve Konak'ı yeniden başlatın (uygulama hâlâ görünüyorsa bir kez daha kaldırın). Sonra uygulamayı bir yedekten geri yükleyebilirsiniz.",
     "remove_update_unfinished": "Bu uygulamanın bir güncellemesi bitmedi, bu yüzden verileri şu anki hâliyle saklanamaz. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak uygulamayı güncellemeden önceki hâline döndürmeyi bir kez daha dener. Ya da uygulamayı kaldırın ve verilerinin silinmesini seçin.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
+    "undo_check_failed": "Konak bu uygulamanın kaydedilen hâlini şu an denetleyemedi. Hiçbir şey değiştirilmedi. Biraz sonra yeniden deneyin.",
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
   },
@@ -214,7 +216,7 @@
       "undo": "Güncelleme geri alınıyor…"
     },
     "failed": {
-      "install": "Kurulum başarısız oldu. Konak uygulamayı durdurdu ve verilerini sakladı, yeniden deneyebilirsiniz.",
+      "install": "Kurulum başarısız oldu. Konak uygulamayı durdurdu ve bu kurulumun hazırladıklarını geri aldı, yeniden deneyebilirsiniz. Uygulamanın önceki kurulumundan saklanan veriler ve klasörlerinizdeki dosyalar olduğu gibi kalır.",
       "remove": "Kaldırma başarısız oldu.",
       "rename": "Ad değiştirme başarısız oldu.",
       "restart": "Yeniden başlatma başarısız oldu.",
@@ -336,7 +338,6 @@
       "title": "Bu bilgisayar",
       "subtitle": "Windows 11 · WSL 2 · Konak'ın Podman içeren kendi Linux ortamı",
       "memory": "Bellek",
-      "disk": "Disk",
       "problems": "{n} kontrol ilgi bekliyor",
       "all_ok": "Tüm kontroller geçti",
       "actions": "Bu bilgisayar için işlemler",
@@ -350,6 +351,10 @@
       "of": "{used} / {total}",
       "free": "{free} boş",
       "data_drive": "Konak'ın sürücüsü",
+      "data_drive_letter": "Konak'ın sürücüsü ({letter})",
+      "folder_drive": "{letter} sürücüsü (uygulama klasörleri)",
+      "free_of": "{free} boş, toplam {total}",
+      "drives_note": "Sürücülerin kendi boş alanı. Konak içinde boşalan alan (örneğin bir uygulama kaldırılınca) Konak'ın sürücüsüne geri dönmeyebilir.",
       "no_usage": "Kullanım, motor çalışırken görünür.",
       "profile": "Profil",
       "adapter": "Bağdaştırıcı",
@@ -397,6 +402,8 @@
       "col_name": "Ad",
       "col_state": "Durum",
       "col_health": "Sağlık",
+      "rewind_pending": "Konak bu uygulamanın kaydedilmiş ayarlarını ve veritabanlarını geri koydu, ancak uygulamanın bundan sonraki kendi denetimi henüz geçilmedi. Denetimi yeniden çalıştırmak için uygulamayı durdurup yeniden başlatın. Uygulama çalışmazsa günlüklerine bakın.",
+      "rewind_pending_stopped": "Konak bu uygulamanın kaydedilmiş ayarlarını ve veritabanlarını geri koydu. Uygulamanın bundan sonraki kendi denetimi, uygulamayı başlattığınızda çalışır.",
       "stopped_note": "Uygulama durduruldu. Ayarları ve verileri saklanıyor, Başlat ile geri gelir. Durduğu sürece diğer cihazlar ona erişemez.",
       "reach_none": "Durduğu sürece hiç kimse",
       "files": {
@@ -773,9 +780,10 @@
       "record_newer": "Bu uygulama daha yeni bir Konak ile kuruldu, bu yüzden bu sürüm onu güncellemez. Uygulama çalışmaya devam eder; güncellemelerini almak için Konak'ı güncelleyin.",
       "not_in_catalog": "Artık güncellenmiyor: bu uygulama artık Konak'ın kataloğunda değil. Çalışmaya devam eder; başlatma, durdurma, yedekleme ve kaldırma çalışır.",
       "offline": {
-        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin."
+        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
+        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
+        "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
+        "stuck": "{app} çevrimdışı: Konak son güncellemesini kendi başına tamamlayamıyor ya da geri alamıyor, çünkü bunun için gereken bir şey eksik. Konak yeniden denemez. Uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin."
       },
       "run": {
         "update": {
@@ -865,6 +873,7 @@
         "free": "Bu sürücüdeki boş alan: {free} / {total}.",
         "exists": "Bu klasör zaten var. Konak onu olduğu gibi kullanır.",
         "made": "Bu klasör henüz yok. Kurulum sırasında Konak oluşturur.",
+        "cloud_synced": "Bu klasör, OneDrive gibi bir bulut uygulamasının eşitlediği bir klasörün içinde. {app} bu klasörü kullanabilir, ancak bulut uygulaması {app} uygulamasının buraya kaydettiği her dosyayı karşıya yükleyebilir ve yalnızca çevrimiçi tuttuğu bir dosya {app} için açılmayabilir. Eşitlenen klasörlerin dışında bir klasör daha güvenlidir.",
         "holds_files": "Bu klasörde zaten dosyalar var. {app} bunları okuyabilir ve değiştirebilir; bu dosyalar {app} için değilse boş bir klasör seçin. Konak'ın kendisi klasörü asla silmez ya da boşaltmaz.",
         "later": "Dikkatli seçin: Konak bu klasörü kurulumdan sonra henüz değiştiremiyor. Klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
         "size": "İçindeki dosyalar şu anda: {size}.",
@@ -883,6 +892,7 @@
         },
         "what_ro": "{app}, Konak'ın {folder} klasöründeki dosyaları okur ve size gösterir. Onları değiştirmez ya da silmez.",
         "what_rw": "{app}, Konak'ın {folder} klasörüne dosya kaydeder ve içindeki dosyaları değiştirebilir.",
+        "unknown": "Konak bu klasörün nerede olduğunu şu an bulamadı. Yeniden denemek için bu pencereyi kapatıp yeniden açın.",
         "where": "Nerede",
         "access_ro": "{app} bu klasörü yalnızca okuyabilir.",
         "access_rw": "{app} bu klasörü okuyabilir ve değiştirebilir.",

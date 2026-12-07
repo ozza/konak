@@ -115,6 +115,13 @@
   {#if app.blocked && !busy && !failed}
     <p class="rounded-md border border-error-border bg-error-bg p-3 text-sm" role="status">{errorText(app.blocked).message ?? app.blocked}</p>
   {/if}
+  <!-- The app's own check after its saved state was put back has not passed: a start runs it again. -->
+  {#if app.rewind_pending && !busy}
+    <p class="flex items-start gap-2 rounded-md bg-warn/15 p-3 text-sm" role="status">
+      <span class="mt-0.5 shrink-0 text-warn"><Icon name="warn" /></span>
+      <span>{t(stopped ? "panel.detail.rewind_pending_stopped" : "panel.detail.rewind_pending")}</span>
+    </p>
+  {/if}
   {#if failed && !(run && (failed.op === "update" || failed.op === "undo"))}
     <FailureNote failure={failed} {ondismiss} />
   {/if}

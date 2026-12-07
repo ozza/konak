@@ -112,10 +112,31 @@ fn restore_env(base: &Path) -> Vec<(&'static str, String)> {
     // FAKE_RO: the store is mounted read-only.
     std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *OPTIONS*\"--mountpoint $KONAK_ROOT/apps\") if [ -n \"$FAKE_RO\" ]; then echo ro,noatime; else echo rw,noatime; fi ;; *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
     // btrfs: a subvolume is a folder listed in `<base>/subvols`; every call is logged to
-    // `<base>/btrfs.log`.
+    // `<base>/btrfs.log`. `list -o` names the subvolumes right inside one (as paths in the store),
+    // and `delete` refuses one that holds another, as btrfs does.
     std::fs::write(
         shim.join("btrfs"),
-        "#!/bin/bash\nb=\"$KONAK_ROOT/..\"\necho \"btrfs $*\" >> \"$b/btrfs.log\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$b/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$b/subvols\" 2>/dev/null ;;\n  'subvolume delete') rm -rf \"$3\" ;;\n  *) exit 1 ;;\nesac\n",
+        r#"#!/bin/bash
+b="$KONAK_ROOT/.."
+echo "btrfs $*" >> "$b/btrfs.log"
+case "$1 $2" in
+  'subvolume create') mkdir "$3" && echo "$3" >> "$b/subvols" ;;
+  'subvolume show') grep -qxF "$3" "$b/subvols" 2>/dev/null ;;
+  'subvolume list')
+    p="${@: -1}"
+    while IFS= read -r q; do
+      [[ "$q" == "$p"/* ]] || continue
+      mid=0
+      while IFS= read -r o; do if [[ "$o" == "$p"/* && "$q" == "$o"/* ]]; then mid=1; fi; done < "$b/subvols"
+      [ $mid = 1 ] || echo "ID 300 gen 9 top level 256 path ${q#"$KONAK_ROOT/apps/"}"
+    done < "$b/subvols" 2>/dev/null ;;
+  'subvolume delete')
+    while IFS= read -r q; do [[ "$q" != "$3"/* ]] || { echo "ERROR: Could not destroy subvolume: Directory not empty" >&2; exit 1; }; done < "$b/subvols" 2>/dev/null
+    rm -rf "$3"
+    grep -vxF "$3" "$b/subvols" > "$b/s.tmp" 2>/dev/null; /usr/bin/mv "$b/s.tmp" "$b/subvols" ;;
+  *) exit 1 ;;
+esac
+"#,
     )
     .unwrap();
     std::fs::create_dir_all(base.join("run")).unwrap();
@@ -396,7 +417,8 @@ fn which_links_stay_inside_the_app_folder() {
 #[test]
 fn the_extract_rules_stay_in_the_script() {
     for rule in [
-        "tar -C \"$staging\" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -",
+        "members=$(tar -C \"$staging\" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpvf - | wc -l)",
+        "[ \"$members\" -gt 0 ] || { echo \"the archive holds nothing\" >&2; exit 4; }",
         "bad=$(not_app_entries \"$staging/$id\" | tr '\\0' '\\n')",
         "bad=$(find \"$staging/$id\" -type f -links +1 -printf '%i %n\\n' </dev/null | sort | uniq -c | awk '$1 != $3 { print $2; exit }')",
         "find \"$staging/$id\" -type f -perm /6000 -exec chmod ug-s {} + </dev/null",
@@ -533,6 +555,25 @@ fn extract_stages_inside_the_store() {
     assert_eq!(mv, format!("mv -T {a}/.staging-forgejo/forgejo {a}/forgejo\n"), "one rename within apps/");
     assert_eq!(placed, [(".env".to_string(), "A=1\n".to_string()), ("forgejo/a".to_string(), "data".to_string())]);
     assert_eq!(left, ["forgejo"], "no staging folder is left");
+}
+
+/// An archive without a single member (cut off, or written by something else) is refused: the
+/// staging subvolume alone would pass for an empty app folder.
+#[test]
+fn an_archive_without_members_is_refused() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("extract-empty");
+    let apps = base.join("root").join("apps");
+    std::fs::create_dir_all(apps.join("forgejo")).unwrap();
+    let (code, text) = run(&bash, &base, RESTORE_SH, &["extract", "forgejo", "forgejo"], &restore_env(&base), &archive(&[]));
+    let left = (names(&apps), names(&apps.join("forgejo")));
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("the archive holds nothing"), "{text}");
+    assert_eq!(left, (vec!["forgejo".to_string()], vec![]), "the staging folder is gone, the app's subvolume untouched");
 }
 
 /// A refused extract deletes its staging subvolume, and the app's empty subvolume stays as it was.
@@ -1003,6 +1044,40 @@ fn an_unreadable_app_folder_is_not_taken_for_empty() {
     assert!(code != 0 && out.contains("cannot read"), "{code} {out}");
 }
 
+/// The app's old subvolume a restore set aside may hold a subvolume its containers made: commit
+/// deletes that one first (btrfs refuses its parent otherwise), and a rollback without an old app
+/// does the same with the restored folder.
+#[test]
+fn commit_and_rollback_delete_nested_subvolumes_first() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("nested-commit");
+    let mut env = fake_env(&base, "-");
+    // The storage tests' `find` (subvol.sh's walk), first on PATH, reading `<base>/subvols`.
+    std::fs::write(base.join("shim").join("find"), format!("#!/bin/bash\n{}", crate::installer::storage_script_tests::FAKE_FIND)).unwrap();
+    std::fs::write(base.join("bash_env"), format!("export PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&base.join("shim")))).unwrap();
+    env.extend([("BASH_ENV", slash(&base.join("bash_env"))), ("FAKE_STATE", slash(&base))]);
+    let apps = base.join("root").join("apps");
+    let a = slash(&apps);
+    for rel in ["forgejo.before-restore/data/x", "nextcloud/data/y"] {
+        std::fs::create_dir_all(apps.join(rel)).unwrap();
+        std::fs::write(apps.join(rel).join("f"), "x").unwrap();
+    }
+    std::fs::write(base.join("subvols"), format!("{a}/forgejo.before-restore\n{a}/forgejo.before-restore/data/x\n{a}/nextcloud\n{a}/nextcloud/data/y\n")).unwrap();
+    let commit = run(&bash, &base, RESTORE_SH, &["commit", "forgejo"], &env, &[]);
+    let rollback = run(&bash, &base, RESTORE_SH, &["rollback", "nextcloud", "0"], &env, &[]);
+    let left = names(&apps);
+    let log = std::fs::read_to_string(base.join("btrfs.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(commit.0, 0, "{}", commit.1);
+    assert_eq!(rollback.0, 0, "{}", rollback.1);
+    assert!(left.is_empty(), "{left:?}");
+    let deletes: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).collect();
+    assert_eq!(deletes, [format!("{a}/forgejo.before-restore/data/x"), format!("{a}/forgejo.before-restore"), format!("{a}/nextcloud/data/y"), format!("{a}/nextcloud")], "{log}");
+}
+
 /// While the state store is not mounted at the apps folder, aside, extract, rollback and commit refuse
 /// (exit 8) and move nothing: they would write app data on the bare mountpoint, which the store
 /// hides once it mounts.
@@ -1039,6 +1114,98 @@ fn aside_extract_and_rollback_refuse_without_the_store() {
     assert_eq!(left.1, s(&[(".env", "A=1")]));
     assert_eq!(left.2, s(&[("nextcloud_db/pg.txt", "old db")]));
     assert!(left.3.is_empty(), "nothing extracted");
+}
+
+/// A `podman ps -aq` that fails is an error of the rewind's DOWN_SH and of app-restore.sh's
+/// `remove_containers` (aside, rollback), never an empty list: the state would be swapped under
+/// containers that may still run.
+#[test]
+fn a_failing_container_listing_stops_the_down_steps() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("ps-fails");
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, "docker-compose() { :; }\npodman() { if [ \"$1 $2\" = 'ps -aq' ]; then echo 'cannot connect to Podman' >&2; return 125; fi; }\nflock() { :; }\n").unwrap();
+    let apps = base.join("root").join("apps");
+    std::fs::create_dir_all(apps.join("jellyfin")).unwrap();
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let mut env = restore_env(&base);
+    env.extend([("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&fakes))]);
+    let down = run(&bash, &base, crate::update::DOWN_SH, &["jellyfin"], &env, &[]);
+    let aside = run(&bash, &base, RESTORE_SH, &["aside", "jellyfin"], &env, &[]);
+    let left = names(&apps);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(down.0 != 0 && !down.1.contains("down\n"), "{down:?}");
+    assert!(aside.0 != 0, "{aside:?}");
+    assert_eq!(left, ["jellyfin"], "nothing set aside");
+}
+
+/// app-remove.sh without the app's compose file removes whatever carries the project label, and a
+/// listing that fails stops the removal: the app's folder is deleted next, and a container still
+/// running with a bind mount into it could race that delete (subvol.sh).
+#[test]
+fn app_remove_without_a_compose_file_removes_the_containers_by_label() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("remove-by-label");
+    let log = base.join("calls.log");
+    let fakes = |fail: bool| format!(
+        "docker-compose() {{ echo \"compose $*\" >> '{l}'; }}\npodman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then {ps}; fi; }}\n",
+        l = slash(&log),
+        ps = if fail { "return 125" } else { "echo c1" }
+    );
+    std::fs::create_dir_all(base.join("root").join("apps")).unwrap();
+    let run_with = |fail: bool| {
+        std::fs::write(base.join("fakes.sh"), fakes(fail)).unwrap();
+        let env = [("KONAK_ROOT", slash(&base.join("root"))), ("BASH_ENV", slash(&base.join("fakes.sh")))];
+        let r = run(&bash, &base, crate::apps::REMOVE_SH, &["jellyfin", "--delete-data"], &env, &[]);
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        (r, calls)
+    };
+    let ((code, text), calls) = run_with(false);
+    let ((fcode, _), fcalls) = run_with(true);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(calls.contains("podman ps -aq --filter label=com.docker.compose.project=jellyfin\n") && calls.contains("podman rm -f -t 60 c1\n"), "{calls}");
+    assert!(calls.contains("compose -p jellyfin down --remove-orphans --volumes"), "{calls}");
+    assert_ne!(fcode, 0, "{fcalls}");
+}
+
+/// app-remove.sh with the app's compose file (under KONAK_ROOT) runs `down` there with that file:
+/// volumes go only with --delete-data, and nothing is removed by label.
+#[test]
+fn app_remove_with_a_compose_file_takes_the_app_down_in_its_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("remove-compose");
+    let log = base.join("calls.log");
+    std::fs::write(
+        base.join("fakes.sh"),
+        format!("docker-compose() {{ echo \"compose $(basename \"$PWD\") $*\" >> '{l}'; }}\npodman() {{ echo \"podman $*\" >> '{l}'; }}\n", l = slash(&log)),
+    )
+    .unwrap();
+    let app = base.join("root").join("apps").join("jellyfin");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("compose.yml"), "services: {}\n").unwrap();
+    let env = [("KONAK_ROOT", slash(&base.join("root"))), ("BASH_ENV", slash(&base.join("fakes.sh")))];
+    let mut results = vec![];
+    for args in [&["jellyfin"][..], &["jellyfin", "--delete-data"][..]] {
+        let r = run(&bash, &base, crate::apps::REMOVE_SH, args, &env, &[]);
+        results.push((r, std::fs::read_to_string(&log).unwrap_or_default()));
+        let _ = std::fs::remove_file(&log);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    let [((keep_code, keep_text), keep), ((del_code, del_text), del)] = [results.remove(0), results.remove(0)];
+    assert_eq!((keep_code, del_code), (0, 0), "{keep_text} {del_text}");
+    assert_eq!(keep, "compose jellyfin -f compose.yml -p jellyfin down --remove-orphans\n");
+    assert_eq!(del, "compose jellyfin -f compose.yml -p jellyfin down --remove-orphans --volumes\n");
 }
 
 /// `update::DOWN_SH` (the first step of an update's rewind): with the app folder gone (Konak ended

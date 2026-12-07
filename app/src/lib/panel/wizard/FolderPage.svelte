@@ -83,6 +83,12 @@
       {:else if !kept}
         <p class="text-text-2">{result.exists ? t("panel.wizard.folder.exists") : t("panel.wizard.folder.made")}</p>
       {/if}
+      {#if result.cloud_synced}
+        <p class="flex items-start gap-2 rounded-md bg-warn/15 px-2.5 py-2 text-text">
+          <span class="mt-0.5 shrink-0 text-warn"><Icon name="warn" /></span>
+          <span>{t("panel.wizard.folder.cloud_synced", { app })}</span>
+        </p>
+      {/if}
       {#if kept && result.holds_files}
         {#if check?.size === undefined}
           <p class="text-muted">{t("panel.wizard.folder.size_counting")}</p>

@@ -78,6 +78,9 @@ pub struct AppInfo {
     /// Why konak-boot did not start the app at the distro's last boot (`storage_folder_missing:
     /// <folder>`), while none of its containers runs; cleared once its mounts start.
     pub blocked: Option<String>,
+    /// Its `after_state_rewind` (the app's own check after its state was put back) has not passed
+    /// yet: it failed, or the app was stopped. It runs again when the app is started (`start`).
+    pub rewind_pending: bool,
 }
 
 /// The fields of `podman ps -a --format json` that Konak reads.
@@ -266,6 +269,10 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let ports = active_ports(paths);
     let ps = podman_ps(paths).map_err(|e| crate::log(paths, &e)).ok();
     let skipped = ps.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+    // Only from a listing that worked: a failed one says nothing about the skips.
+    if ps.is_some() {
+        note_boot_skipped(&skipped.keys().cloned().collect::<Vec<_>>());
+    }
     let ps = ps.map(|p| p.0);
     state
         .apps
@@ -293,6 +300,7 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 containers: containers.unwrap_or_default(),
                 folders: windows_folders(paths, &a.id),
                 blocked: blocked(a, status, &skipped),
+                rewind_pending: state.rewind.contains(&a.id),
             })
         })
         .collect()
@@ -472,7 +480,9 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
 /// (`install_folder_invalid: <folder>`) that shares no files with another folder
 /// (`install_folder_conflict: <folder>`, `records::folder_conflict`).
 pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
-    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || records::leads_into_wsl(folder)) {
+    // Not a drive root, and not a file or a path below one (the nearest existing step is a folder).
+    let no_folder = |f: &str| f.trim_end_matches('\\').len() == 2 || std::path::Path::new(f).ancestors().find(|a| a.exists()).is_some_and(|a| !a.is_dir());
+    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
         return Err(format!("install_folder_invalid: {folder}"));
     }
     if let Some(folder) = records::folder_conflict(paths, m, chosen) {
@@ -571,7 +581,8 @@ fn write_mounts(paths: &Paths, m: &Manifest, start: bool, new: &BTreeMap<String,
     }
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
     crate::log(paths, &format!("mounts of {}: {}", m.id, tail(&out.text, 2)));
-    mounts_result(&out)
+    // Started mounts clear a boot skip, as `mounts_start` does (storage.sh drops its reason file).
+    mounts_result(&out).inspect(|()| if start { clear_boot_skipped(&m.id) })
 }
 
 /// Rewrites app `id`'s mount units from its install record on disk (its definition and saved
@@ -677,14 +688,20 @@ fn start_with_pending_rewind(paths: &Paths, a: &InstalledApp, up: &dyn Fn(&Manif
     if !State::load(paths).rewind.contains(&a.id) {
         return Ok(false);
     }
-    let id = a.id.as_str();
-    let m = definition(paths, id)?;
+    let m = definition(paths, &a.id)?;
     up(&m)?;
+    run_pending_rewind(paths, &m, hook)?;
+    Ok(true)
+}
+
+/// The listed `after_state_rewind` of app `m`, which is up: unlisted once it worked (or when the
+/// definition has none); a failure is logged and stays listed for the next start.
+fn run_pending_rewind(paths: &Paths, m: &Manifest, hook: &dyn Fn(&Manifest, &str) -> Result<String, String>) -> Result<(), String> {
+    let id = m.id.as_str();
     let Some(h) = m.after_state_rewind.as_deref() else {
-        update_state(paths, |s| s.rewind.retain(|r| r != id))?;
-        return Ok(true);
+        return update_state(paths, |s| s.rewind.retain(|r| r != id));
     };
-    match hook(&m, h) {
+    match hook(m, h) {
         Ok(out) => {
             crate::log(paths, &format!("start {id}: pending after_state_rewind done: {}", tail(&out, 3)));
             if let Err(e) = update_state(paths, |s| s.rewind.retain(|r| r != id)) {
@@ -694,7 +711,7 @@ fn start_with_pending_rewind(paths: &Paths, a: &InstalledApp, up: &dyn Fn(&Manif
         // `hook` gives redacted text (`run_hook`).
         Err(e) => crate::log(paths, &format!("start {id}: pending after_state_rewind failed, tried again at the next start: {e}")),
     }
-    Ok(true)
+    Ok(())
 }
 
 /// How long the published port may take to answer from Windows once the app itself answered.
@@ -1048,12 +1065,18 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
     }
     // A new install's content folders, and those of them this install is about to make.
     let folders = new_record.as_ref().map(|r| r.storage_paths.clone()).unwrap_or_default();
-    let absent: Vec<&String> = folders.values().filter(|f| !std::path::Path::new(f).exists()).collect();
+    // Each missing content folder and the missing folders above it, deepest first.
+    let mut absent: Vec<std::path::PathBuf> = folders.values().flat_map(|f| std::path::Path::new(f).ancestors().take_while(|a| !a.exists()).map(std::path::Path::to_path_buf).collect::<Vec<_>>()).collect();
+    absent.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    absent.dedup();
     let rendered = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => start_with_pending_rewind(paths, a, &|m| render(m, &name, claimed, render_ports(paths)?, &folders), hook)
             .and_then(|pending| if pending { Ok(()) } else { render(m, &name, claimed, render_ports(paths)?, &folders) }),
         // Freeze the definition once the app is up, before it is listed as installed.
-        None => render(m, &name, claimed, render_ports(paths)?, &folders).and_then(|()| new_record.as_ref().map_or(Ok(()), |rec| records::save(paths, rec))),
+        // A reinstall over kept data runs the hook a removal kept for it, once the app is up.
+        None => render(m, &name, claimed, render_ports(paths)?, &folders)
+            .and_then(|()| new_record.as_ref().map_or(Ok(()), |rec| records::save(paths, rec)))
+            .and_then(|()| if State::load(paths).rewind.iter().any(|r| r == id) { run_pending_rewind(paths, m, hook) } else { Ok(()) }),
     };
     if let Err(e) = rendered {
         if !repair {
@@ -1065,9 +1088,10 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
                 Ok(()) => {
                     crate::log(paths, &format!("install of {id} failed; {}", if fresh { "what it made is removed" } else { "containers removed, kept data stays" }));
                     // Only an empty one goes (`remove_dir` refuses any other): files put there stay.
+                    // Deepest first, so a parent it made is empty once its child went.
                     for f in &absent {
                         if std::fs::remove_dir(f).is_ok() {
-                            crate::log(paths, &format!("install of {id} failed; the empty folder it made is removed: {f}"));
+                            crate::log(paths, &format!("install of {id} failed; the empty folder it made is removed: {}", f.display()));
                         }
                     }
                 }
@@ -1096,7 +1120,8 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
         };
     })?;
     let app = result.ok_or_else(|| "not_installed".to_string())?;
-    if let Some(on) = choices.backup_content {
+    // A repair never applies it: the choice is the wizard's, for a new install.
+    if let Some(on) = choices.backup_content.filter(|_| !repair) {
         // The app is installed now: a settings file that cannot be saved does not undo that.
         // Under the save lock: a panel save meanwhile is never undone (the lists are deduplicated).
         // Content is backed up only with its app: a selection of apps (empty = all) gets this one too.
@@ -1204,7 +1229,10 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
     update_state(paths, |s| {
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
-        s.rewind.retain(|r| r != id);
+        // A pending `after_state_rewind` belongs to the data: kept with it for the reinstall.
+        if delete_data {
+            s.rewind.retain(|r| r != id);
+        }
     })?;
     crate::update::cancel_for_removal(paths, id);
     // "Keep data" keeps the record too: the kept data belongs to that definition, and a reinstall
@@ -1435,8 +1463,25 @@ pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
 
 /// Starts app `id`'s mount units (`storage.sh mounts-start`), so its containers never start on
 /// empty mount points: `storage_folder_missing: <folder>` when a Windows folder is missing.
+/// Its mounts up, konak-boot's reason for skipping the app is void (storage.sh removes it too).
 pub(crate) fn mounts_start(paths: &Paths, id: &str) -> Result<(), String> {
-    mounts_result(&shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]))
+    mounts_result(&shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id])).inspect(|()| clear_boot_skipped(id))
+}
+
+/// The apps konak-boot skipped at the distro's last boot, as `list` last read them: the supervisor
+/// leaves their routes out (nothing answers there) until their mounts start.
+static BOOT_SKIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn note_boot_skipped(ids: &[String]) {
+    *BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ids.to_vec();
+}
+
+pub(crate) fn clear_boot_skipped(id: &str) {
+    BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|s| s != id);
+}
+
+pub(crate) fn boot_skipped(id: &str) -> bool {
+    BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|s| s == id)
 }
 
 /// The name of a snapshot of an app's state: `<kind>-<unix>` (`update` or `backup`).
@@ -1476,19 +1521,16 @@ pub(crate) fn snapshot_delete(paths: &Paths, id: &str, name: &str) -> Result<(),
 
 /// The names of app `id`'s snapshots, sorted.
 pub(crate) fn snapshots(paths: &Paths, id: &str) -> Result<Vec<String>, String> {
-    shell::distro_read(&paths.distro, crate::installer::STORAGE_SH, &["snapshots", id], |out| {
+    shell::distro_read_coded(&paths.distro, crate::installer::STORAGE_SH, &["snapshots", id], |out| {
         let mut text = String::new();
         out.read_to_string(&mut text).map_err(|e| e.to_string())?;
         Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
     })
-    .map_err(|e| {
-        if e.starts_with("exit Some(5)") {
-            "storage_not_ready".to_string()
-        } else if e.starts_with("exit Some(9)") && e.contains("storage_read_only: ") {
-            "storage_read_only".to_string()
-        } else {
-            format!("snapshots of {id} failed: {e}")
-        }
+    // As `snapshot_result`: by the exit code, with exit 9's line.
+    .map_err(|(code, e)| match code {
+        Some(5) => "storage_not_ready".to_string(),
+        Some(9) if e.contains("storage_read_only: ") => "storage_read_only".to_string(),
+        _ => format!("snapshots of {id} failed: {e}"),
     })
 }
 
@@ -1584,7 +1626,7 @@ pub fn last_lines(text: &str, n: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn state_with(apps: &[(&str, &str)]) -> State {
@@ -2065,6 +2107,12 @@ mod tests {
         let fine = try_folder(&base.join("Cloud"));
         let relative = new_record(&paths, &m, &[("NC_FILES".to_string(), r"Cloud\files".to_string())].into_iter().collect()).map(|_| ());
         let not_content = new_record(&paths, &m, &content_choice("MEDIA_DIR", &base.join("Cloud")).content).map(|_| ());
+        // A drive root, and a path at or below a file, are no folder for an app (the wizard's
+        // check refuses both; the install refuses them too).
+        let root = new_record(&paths, &m, &[("NC_FILES".to_string(), r"C:\".to_string())].into_iter().collect()).map(|_| ());
+        std::fs::write(base.join("a-file"), "x").unwrap();
+        let file = try_folder(&base.join("a-file"));
+        let below_file = try_folder(&base.join("a-file").join("sub"));
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&paths.home);
         for (got, want, why) in got {
@@ -2073,6 +2121,9 @@ mod tests {
         assert_eq!(fine, Ok(()));
         assert_eq!(relative, Err(r"install_folder_invalid: Cloud\files".to_string()));
         assert_eq!(not_content, Err(format!("install_folder_invalid: {}", base.join("Cloud").display())));
+        assert_eq!(root, Err(r"install_folder_invalid: C:\".to_string()));
+        assert_eq!(file, Err(format!("install_folder_invalid: {}", base.join("a-file").display())));
+        assert_eq!(below_file, Err(format!("install_folder_invalid: {}", base.join("a-file").join("sub").display())));
     }
 
     /// The content root itself, a folder above it, and another catalog app's default folder (or a
@@ -2219,6 +2270,20 @@ mod tests {
         assert_eq!(content, ["nextcloud"]);
     }
 
+    /// A repair (the app is installed) never applies a backup choice: the wizard is for new installs,
+    /// and the user's settings for an installed app are changed in Settings only.
+    #[test]
+    fn a_repair_leaves_the_backup_choice_alone() {
+        let paths = set_up("repair-backup");
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        install_with(&paths, "nextcloud", &InstallChoices::default(), &take(&paths, "nextcloud"), &ok, &created, &no_hook).unwrap();
+        let repaired = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(true), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let content = crate::settings::load(&paths).backup.include.content;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(repaired.is_ok(), "{repaired:?}");
+        assert!(content.is_empty(), "{content:?}");
+    }
+
     /// The wizard's box starts ticked when the app's files are already in backups (a removal leaves
     /// the setting): unticked, they go out again, so the summary's "Not included" is true. No choice
     /// (MCP, the startup re-render) leaves the setting as it is.
@@ -2256,6 +2321,30 @@ mod tests {
         assert!(unchanged.is_ok() && damaged.is_ok(), "{unchanged:?} {damaged:?}");
         assert!(!written, "nothing to change, nothing written");
         assert_eq!(left, b"{\"backup\": {\"location\": \"D:\\\\Backups\"", "the damaged file stays as it was");
+    }
+
+    /// A backup choice whose save fails (the settings file cannot be written) does not undo or fail
+    /// an install that succeeded: the app is installed, and the choice can be made in Settings.
+    #[test]
+    fn a_failed_settings_save_after_the_install_still_succeeds() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let paths = set_up("chosen-backup-unwritable");
+        crate::settings::update(&paths, |s| s.backup.include.content = vec!["jellyfin".into()]).unwrap();
+        let file = paths.home.join("settings.json");
+        let before = std::fs::read(&file).unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms.clone()).unwrap();
+        let done = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(true), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let after = std::fs::read(&file).unwrap();
+        let listed = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&file, perms);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(listed, ["nextcloud"]);
+        assert_eq!(after, before, "the save failed, so the file is as it was");
     }
 
     /// Before the containers start, the install writes in each content folder as the app's user
@@ -2329,12 +2418,16 @@ mod tests {
         let install = |folder: &std::path::Path, file: bool| install_with(&paths, "nextcloud", &content_choice("NC_FILES", folder), &take(&paths, "nextcloud"), &failing_with(file), &created, &no_hook);
         let (empty, used, existing) = (base.join("Empty"), base.join("Used"), base.join("Existing"));
         std::fs::create_dir_all(&existing).unwrap();
-        let results = [install(&empty, false), install(&used, true), install(&existing, false)];
+        // Folders made above the chosen one go too, while empty; the parent that was there stays.
+        let deep = base.join("New").join("Deeper").join("Files");
+        let results = [install(&empty, false), install(&used, true), install(&existing, false), install(&deep, false)];
         let left = (empty.exists(), used.join("photo.jpg").is_file(), existing.is_dir());
+        let parents = (base.join("New").exists(), base.is_dir());
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(&base);
         assert!(results.iter().all(Result::is_err), "{results:?}");
         assert_eq!(left, (false, true, true), "only the empty folder it made goes; files and a folder that was there stay");
+        assert_eq!(parents, (false, true), "the empty parents it made go");
     }
 
     #[test]
@@ -2696,6 +2789,32 @@ mod tests {
         assert!(snapshot_result("x", &down(6, "exists")).unwrap_err().contains("exists"));
     }
 
+    /// The snapshot listing maps storage.sh's exit code: 5 is the store not mounted, 9 with its
+    /// line the store read-only. What the output says never stands in for the code.
+    #[test]
+    fn the_snapshot_listing_maps_the_exit_code() {
+        let paths = crate::settings::tests::temp_paths("snapshots-exit");
+        let listed = |code: i32, text: &'static str| {
+            let _fake = shell::fake::distro(move |_, _| shell::Out { ok: code == 0, code: Some(code), text: text.into() });
+            snapshots(&paths, "jellyfin")
+        };
+        let got = [
+            listed(0, "update-1
+backup-2
+"),
+            listed(5, "store not mounted"),
+            listed(9, "storage_read_only: /var/lib/konak"),
+            listed(1, "exit Some(5): looks like 5"),
+            listed(9, "something else"),
+        ];
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got[0], Ok(vec!["update-1".to_string(), "backup-2".to_string()]));
+        assert_eq!(got[1], Err("storage_not_ready".to_string()));
+        assert_eq!(got[2], Err("storage_read_only".to_string()));
+        assert!(got[3].as_ref().unwrap_err().starts_with("snapshots of jellyfin failed"), "{:?}", got[3]);
+        assert!(got[4].as_ref().unwrap_err().starts_with("snapshots of jellyfin failed"), "{:?}", got[4]);
+    }
+
     /// Every path that starts an app's containers starts its mount units first (an app konak-boot
     /// skipped for a missing folder has exited containers that `restart`, `start` or `up` would
     /// start on empty mount points); a missing folder stops it before any container starts.
@@ -3041,6 +3160,42 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(left.is_empty());
     }
 
+    /// A "keep data" removal keeps a pending `after_state_rewind` with the data it belongs to, and
+    /// the reinstall over that data runs it once the app is up. A removal with the data drops it.
+    #[test]
+    fn a_kept_data_reinstall_runs_a_pending_rewind() {
+        let paths = crate::settings::tests::temp_paths("reinstall-rewind");
+        let mut s = state_with(&[("forgejo", "git")]);
+        s.done = true;
+        s.rewind = vec!["forgejo".into()];
+        s.save(&paths);
+        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        rec.definition.after_state_rewind = Some("rescan".into());
+        crate::records::save(&paths, &rec).unwrap();
+        remove_with(&paths, "forgejo", false, &|_, _| ran_ok()).unwrap();
+        let kept = State::load(&paths).rewind;
+        let calls = std::cell::RefCell::new(vec![]);
+        let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
+            calls.borrow_mut().push(format!("up {}", m.id));
+            Ok(())
+        };
+        let hook = |m: &Manifest, h: &str| -> Result<String, String> {
+            calls.borrow_mut().push(format!("hook {} {h}", m.id));
+            Ok("done".into())
+        };
+        let r = install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &render, &|_, _| ran_ok(), &hook);
+        let left = State::load(&paths).rewind;
+        update_state(&paths, |s| s.rewind = vec!["forgejo".into()]).unwrap();
+        remove_with(&paths, "forgejo", true, &|_, _| ran_ok()).unwrap();
+        let deleted = State::load(&paths).rewind;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(kept, ["forgejo"], "kept with the data");
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert!(left.is_empty());
+        assert!(deleted.is_empty(), "dropped with the data");
+    }
+
     /// A start of an app listed in `rewind` brings it up with the health checks, then runs its
     /// `after_state_rewind`; it is unlisted only when the hook worked (a failure is retried at the
     /// next start, and the start goes on). An app not listed starts as usual.
@@ -3336,6 +3491,48 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(started, Ok(()));
     }
 
+    /// Mounts written and started (`mounts-write ... start`: a rename, claim, update or restore
+    /// that brings the app up) clear a boot skip, as `mounts-start` does: its route comes back at
+    /// once, not only at the next app listing. Written without starting, the skip stays.
+    /// An app whose `after_state_rewind` is still pending (it failed, or the app was stopped) is
+    /// listed with `rewind_pending`, so the panel can say so; the others are not.
+    #[test]
+    fn the_list_names_an_app_whose_rewind_hook_is_pending() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("list-rewind-pending");
+        let mut s = state_with(&[("jellyfin", "films"), ("forgejo", "git")]);
+        s.rewind = vec!["jellyfin".into()];
+        s.save(&paths);
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]\n## skipped\n".into() });
+        let listed: Vec<(String, bool)> = list(&paths).into_iter().map(|a| (a.id, a.rewind_pending)).collect();
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(listed, [("jellyfin".to_string(), true), ("forgejo".to_string(), false)]);
+    }
+
+    /// Held by the tests that change the process-wide boot-skip list.
+    pub(crate) static BOOT_SKIP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mounts_started_by_a_write_clear_a_boot_skip() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("mounts-write-skip");
+        let mut m = catalog::get("jellyfin").unwrap().clone();
+        m.id = "skip-write-test".into();
+        let fake = shell::fake::distro(|_, _| ran_ok());
+        BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(m.id.clone());
+        let written = write_mounts(&paths, &m, false, &BTreeMap::new());
+        let after_write = boot_skipped(&m.id);
+        let started = write_mounts(&paths, &m, true, &BTreeMap::new());
+        let after_start = boot_skipped(&m.id);
+        drop(fake);
+        clear_boot_skipped(&m.id);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((written, started), (Ok(()), Ok(())));
+        assert!(after_write, "units written without starting them leave the skip");
+        assert!(!after_start, "units started clear the skip");
+    }
+
     /// With more than one content entry, each gets its own folder under the app's default one.
     #[test]
     fn two_content_entries_get_their_own_folders() {
@@ -3355,7 +3552,7 @@ time="2026-11-24" level=warning msg="something""#;
         for ok in [r"C:\Users\u\Konak\Data\nextcloud", r"D:\Konak Data\it's 100%", r"C:\.hidden\a..b", r"E:\"] {
             assert!(windows_folder_ok(ok), "{ok}");
         }
-        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\.", r"C:\a/b", r"C:\a/../b"] {
+        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\.", r"C:\a/b", r"C:\a/../b", r"C:\a*", r"C:\a?b", r"C:\a<b", r"C:\a>b", r"C:\a|b", r"C:\a:b", r"C:\a\b::$INDEX_ALLOCATION"] {
             assert!(!windows_folder_ok(bad), "{bad:?}");
         }
         let paths = crate::settings::tests::temp_paths("storage-paths-bad");

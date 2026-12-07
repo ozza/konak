@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// app-restore.sh after entry-rule.sh, the rule its extract shares with the backup.
-const RESTORE_SH: &str = concat!(include_str!("../scripts/entry-rule.sh"), include_str!("../scripts/app-lock.sh"), include_str!("../scripts/app-restore.sh"));
+const RESTORE_SH: &str = concat!(include_str!("../scripts/entry-rule.sh"), include_str!("../scripts/app-lock.sh"), include_str!("../scripts/subvol.sh"), include_str!("../scripts/app-restore.sh"));
 /// Bytes free on the distro's disk (the VHDX's ext4, which holds /var/lib/konak).
 const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib </dev/null | tail -n 1\n";
 /// Room kept free on the distro's disk beyond what a restore brings: the running apps' databases
@@ -179,9 +179,16 @@ pub struct FilesMissing {
 /// `Summary::files_missing` for an app at its folder step (before its mounts and start): each
 /// content folder of its record here and each library it writes to that got no file in this run
 /// (`summary.content`, `summary.libraries`: user files are restored before the app's turn) and
-/// holds no regular file at any depth here (folders only, or missing, count as empty).
+/// holds no regular file at any depth here (folders only, or missing, count as empty; a folder
+/// that cannot be read whole is not named).
 fn files_missing(paths: &Paths, def: &AppDef, record: &InstallRecord, summary: &Summary) -> Vec<FilesMissing> {
-    let empty = |p: &Path| !holds_a_file(p);
+    let empty = |p: &Path| match holds_a_file(p) {
+        Some(holds) => !holds,
+        None => {
+            crate::log(paths, &format!("restore {}: could not read all of {}, so it is not named as empty", def.id, p.display()));
+            false
+        }
+    };
     let mut out = vec![];
     for (var, s) in &def.storage {
         let folder = match s {
@@ -196,15 +203,29 @@ fn files_missing(paths: &Paths, def: &AppDef, record: &InstallRecord, summary: &
     out
 }
 
-/// Whether `dir` holds a regular file at any depth; links are not followed, and what cannot be
-/// read counts as holding nothing.
-fn holds_a_file(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    entries.flatten().any(|e| match e.file_type() {
-        Ok(t) if t.is_file() => true,
-        Ok(t) if t.is_dir() => holds_a_file(&e.path()),
-        _ => false,
-    })
+/// Whether `dir` holds a regular file at any depth: `Some(false)` when it is missing or holds
+/// folders only, `None` when that cannot be told (a folder or entry that cannot be read, or a link
+/// or junction, which is not followed).
+fn holds_a_file(dir: &Path) -> Option<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let mut unsure = false;
+    for e in entries {
+        let found = match e.and_then(|e| e.file_type().map(|t| (e, t))) {
+            Ok((_, t)) if t.is_file() => Some(true),
+            Ok((e, t)) if t.is_dir() => holds_a_file(&e.path()),
+            _ => None,
+        };
+        match found {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => unsure = true,
+        }
+    }
+    (!unsure).then_some(false)
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -2687,6 +2708,29 @@ mod tests {
         assert_eq!(here, [("nextcloud".to_string(), nc)], "the Photos folder holds files here");
         let (chosen, _, nc) = run("missing-chosen", false, true);
         assert_eq!(chosen, [("nextcloud".to_string(), nc)], "the Photos library was restored");
+    }
+
+    /// A folder is empty only when Konak could read all of it: a link or junction inside (not
+    /// followed) or a folder that cannot be read is "could not tell" (`None`), never named as empty.
+    /// A missing folder, or one with folders only, is empty.
+    #[test]
+    fn a_folder_that_cannot_be_read_whole_is_not_called_empty() {
+        let base = std::env::temp_dir().join(format!("konak-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("photo.jpg"), b"x").unwrap();
+        let (folders, file, linked) = (base.join("folders"), base.join("file"), base.join("linked"));
+        std::fs::create_dir_all(folders.join("a").join("b")).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        std::fs::write(file.join("x"), b"x").unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(linked.join("photos")).arg(&elsewhere).stdout(std::process::Stdio::null()).status().unwrap();
+        let got = [holds_a_file(&base.join("missing")), holds_a_file(&folders), holds_a_file(&file), holds_a_file(&linked)];
+        let _ = std::fs::remove_dir(linked.join("photos"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.success(), "junction");
+        assert_eq!(got, [Some(false), Some(false), Some(true), None]);
     }
 
     /// An app that fails its health checks because its files are missing is named with the empty

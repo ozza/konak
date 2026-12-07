@@ -13,6 +13,8 @@ pub struct FolderCheck {
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub problem: Option<String>,
+    /// Inside a folder a cloud app syncs (`sync_roots`): allowed, the wizard warns.
+    pub cloud_synced: bool,
 }
 
 /// Checks `path` as the folder of content entry `var` of catalog app `id`, in this order: a drive
@@ -58,7 +60,26 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
         free_bytes,
         total_bytes,
         problem: problem.map(str::to_string),
+        cloud_synced: in_sync_root(path, &sync_roots()),
     })
+}
+
+/// Folders a cloud app syncs: OneDrive's (its own variables, personal and work), and the usual
+/// folders of other sync apps in the user's profile.
+fn sync_roots() -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(std::env::var_os).map(Into::into).collect();
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        roots.extend(["Dropbox", "iCloudDrive", "Google Drive", "My Drive", "Box"].iter().map(|n| Path::new(&profile).join(n)));
+    }
+    roots
+}
+
+/// Whether `path` is one of `roots` or lies inside one (Windows paths: case and a trailing `\`
+/// do not count; a root shorter than a folder on a drive is ignored).
+fn in_sync_root(path: &str, roots: &[std::path::PathBuf]) -> bool {
+    let norm = |p: &str| p.trim_end_matches('\\').to_lowercase();
+    let path = norm(path);
+    roots.iter().map(|r| norm(&r.to_string_lossy())).filter(|r| r.len() > 3).any(|r| path == r || path.starts_with(&format!("{r}\\")))
 }
 
 /// Bytes of the files in the content folder `path` (what including it in backups costs now), `None`
@@ -80,17 +101,39 @@ fn probe(paths: &Paths, dir: &Path) -> Option<&'static str> {
 /// `probe`, with how the test folder is made passed in (so a folder that keeps no case is tested
 /// on the dev PC's NTFS).
 fn probe_with(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Result<()>) -> Option<&'static str> {
-    let mut random = [0u8; 8];
-    let _ = getrandom::fill(&mut random);
+    probe_random(paths, dir, make, &|b| getrandom::fill(b).map_err(|e| e.to_string()))
+}
+
+/// `probe_with`, with the source of random bytes passed in. The folder and the file in it get random
+/// names, and the file is made only if it is new: a folder swapped for a junction meanwhile never
+/// gets an existing file truncated or deleted. Without random bytes nothing is made. A plain folder
+/// a killed probe left (`.konak-check-*`) is removed first.
+fn probe_random(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Result<()>, fill: &dyn Fn(&mut [u8]) -> Result<(), String>) -> Option<&'static str> {
+    let mut random = [0u8; 16];
+    if let Err(e) = fill(&mut random) {
+        crate::log(paths, &format!("folder check: no random bytes for the probe: {e}"));
+        return Some("folder_not_writable");
+    }
+    // Only an empty leftover is removed (remove_dir never deletes what a folder holds, and on a
+    // junction removes only the link): deleting files in one could follow a junction swapped in.
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = name.strip_prefix(".konak-check-").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours && std::fs::remove_dir(e.path()).is_err() {
+            crate::log(paths, &format!("folder check: {} left by an earlier check is not empty; left as it is", e.path().display()));
+        }
+    }
     let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let test = dir.join(format!(".konak-check-{hex}"));
+    let (folder, file) = hex.split_at(16);
+    let test = dir.join(format!(".konak-check-{folder}"));
+    let name = format!("k{file}");
     let _ = crate::paths::take_case_flag_failure();
-    let made = make(&test).and_then(|()| std::fs::write(test.join("a"), ""));
+    let made = make(&test).and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(test.join(&name)).map(|_| ()));
     if let Some(why) = crate::paths::take_case_flag_failure() {
         crate::log(paths, &format!("folder check: {} cannot be made case-sensitive: {why}", dir.display()));
     }
-    let case_sensitive = !test.join("A").exists();
-    let _ = std::fs::remove_file(test.join("a"));
+    let case_sensitive = !test.join(name.to_uppercase()).exists();
+    let _ = std::fs::remove_file(test.join(&name));
     let _ = std::fs::remove_dir(&test);
     verdict(&made, case_sensitive)
 }
@@ -250,6 +293,39 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    /// An empty probe folder a killed check left (`.konak-check-<16 hex>`) is removed by the next
+    /// probe of that folder. One that holds something stays (its files are never deleted: the
+    /// folder could be a junction swapped in); a junction of that name loses only the link, never a
+    /// file of the folder it leads to. Any other name stays. Without random bytes the probe fails instead of using a guessable name.
+    #[test]
+    fn the_probe_clears_empty_leftovers_and_needs_random_names() {
+        let paths = crate::settings::tests::temp_paths("fc-leftover");
+        let base = temp("leftover");
+        let elsewhere = temp("leftover-target");
+        std::fs::write(elsewhere.join("precious"), "x").unwrap();
+        std::fs::create_dir_all(base.join(".konak-check-0000000000000000")).unwrap();
+        std::fs::create_dir_all(base.join(".konak-check-1111111111111111")).unwrap();
+        std::fs::write(base.join(".konak-check-1111111111111111").join("a"), "").unwrap();
+        std::fs::create_dir_all(base.join(".konak-check-other")).unwrap();
+        let junction = base.join(".konak-check-2222222222222222");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&elsewhere).stdout(std::process::Stdio::null()).status().unwrap();
+        let ok = probe(&paths, &base);
+        let left = entries(&base);
+        let target = entries(&elsewhere);
+        let no_random = probe_random(&paths, &base, &|t| crate::paths::create_dirs_case_sensitive(t, t), &|_| Err("no entropy".into()));
+        let after = entries(&base);
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(made.success(), "junction");
+        assert_eq!(ok, None);
+        assert_eq!(left, [".konak-check-1111111111111111".to_string(), ".konak-check-other".to_string()]);
+        assert_eq!(target, ["precious".to_string()], "nothing deleted through the junction");
+        assert_eq!(no_random, Some("folder_not_writable"));
+        assert_eq!(after, left, "nothing made");
+    }
+
     #[test]
     fn the_probe_leaves_nothing_behind() {
         let paths = crate::settings::tests::temp_paths("fc-probe");
@@ -273,6 +349,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(inside.problem.as_deref(), Some("folder_conflict"));
         assert_eq!(home.problem.as_deref(), Some("folder_conflict"));
+    }
+
+    /// A folder a cloud app syncs (OneDrive and the like) is allowed but flagged, so the wizard
+    /// can warn: the sync app may upload every file, or keep files only online.
+    #[test]
+    fn a_folder_inside_a_sync_root_is_flagged() {
+        let roots = [PathBuf::from(r"C:\Users\Jane\OneDrive"), PathBuf::from(r"C:\Users\Jane\OneDrive - Contoso\"), PathBuf::from("")];
+        let flagged = |p: &str| in_sync_root(p, &roots);
+        assert!(flagged(r"C:\Users\Jane\OneDrive") && flagged(r"c:\users\jane\onedrive\Konak\Cloud\"));
+        assert!(flagged(r"C:\Users\Jane\OneDrive - Contoso\Files"));
+        assert!(!flagged(r"C:\Users\Jane\OneDriveOld\Files") && !flagged(r"C:\Users\Jane\Documents\Cloud") && !flagged(r"D:\Cloud"));
+        let paths = crate::settings::tests::temp_paths("fc-sync");
+        let base = temp("sync");
+        let got = run(&paths, &base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!got.cloud_synced, "a temp folder is not synced");
     }
 
     #[test]

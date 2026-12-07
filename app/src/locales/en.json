@@ -104,6 +104,7 @@
     "password_current_required": "Enter the current password.",
     "password_current_wrong": "The current password is wrong.",
     "backup_running": "A backup is already running.",
+    "backup_housekeeping": "Konak is tidying up its saved app states just now. Try again in a moment.",
     "backup_not_set_up": "Konak's setup has not finished yet. Finish it first, then try again.",
     "backup_no_location": "Choose a backup folder first.",
     "backup_no_password": "Set a backup password first.",
@@ -150,10 +151,11 @@
     "update_not_in_catalog": "This app is no longer in Konak's catalog, so there is no update for it.",
     "update_not_installed": "This app is not installed.",
     "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
-    "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app (its data is kept) and restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "restore_unfinished": "A restore of this app did not finish, and its earlier data is not back in place yet. Quit Konak from the tray icon and open it again: Konak then puts the earlier data back. Then try again. If this message comes back after that, remove the app and choose to delete its data, then restart Konak (if the app still shows, remove it once more). You can then restore it from a backup.",
     "remove_update_unfinished": "An update of this app did not finish, so its data cannot be kept in its current state. Quit Konak from the tray icon and open it again: Konak then tries once more to put the app back as it was before the update. Or remove the app and choose to delete its data.",
     "update_up_to_date": "This app is already up to date.",
+    "undo_check_failed": "Konak could not check the saved state of this app just now. Nothing was changed. Try again in a moment.",
     "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."
   },
@@ -214,7 +216,7 @@
       "undo": "Undoing the update…"
     },
     "failed": {
-      "install": "Install failed. Konak stopped the app and kept its data, so you can try again.",
+      "install": "Install failed. Konak stopped the app and took back what this install had set up, so you can try again. Data kept from an earlier install of the app, and the files in your folders, are left as they were.",
       "remove": "Removing failed.",
       "rename": "Renaming failed.",
       "restart": "Restart failed.",
@@ -336,7 +338,6 @@
       "title": "This PC",
       "subtitle": "Windows 11 · WSL 2 · Konak's own Linux environment with Podman",
       "memory": "Memory",
-      "disk": "Disk",
       "problems": "{n} checks need attention",
       "all_ok": "All checks passed",
       "actions": "Actions for this PC",
@@ -350,6 +351,10 @@
       "of": "{used} of {total}",
       "free": "{free} free",
       "data_drive": "Konak's drive",
+      "data_drive_letter": "Konak's drive ({letter})",
+      "folder_drive": "Drive {letter} (app folders)",
+      "free_of": "{free} free of {total}",
+      "drives_note": "Free space on the drives themselves. Space freed inside Konak, such as by removing an app, may not come back to Konak's drive.",
       "no_usage": "Usage shows while the engine is running.",
       "profile": "Profile",
       "adapter": "Adapter",
@@ -397,6 +402,8 @@
       "col_name": "Name",
       "col_state": "State",
       "col_health": "Health",
+      "rewind_pending": "Konak put this app's saved settings and databases back, but the app's own check after that has not passed yet. To run the check again, stop the app and start it. If the app does not work, look at its logs.",
+      "rewind_pending_stopped": "Konak put this app's saved settings and databases back. The app's own check after that runs when you start it.",
       "stopped_note": "The app is stopped. Its settings and data are kept, and Start brings it back. Other devices cannot reach it while it is stopped.",
       "reach_none": "Nobody, while it is stopped",
       "files": {
@@ -773,9 +780,10 @@
       "record_newer": "This app was set up by a newer Konak, so this one does not update it. The app keeps running; update Konak to get its updates.",
       "not_in_catalog": "No longer updated: this app is not in Konak's catalog any more. It keeps running, and start, stop, backup and remove still work.",
       "offline": {
-        "update": "{app} is offline after a failed update. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup."
+        "update": "{app} is offline after a failed update. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
+        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
+        "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
+        "stuck": "{app} is offline: Konak cannot finish or roll back its last update by itself, because something it needs for that is missing. Konak does not try again. Remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup."
       },
       "run": {
         "update": {
@@ -865,6 +873,7 @@
         "free": "Free space on this drive: {free} of {total}.",
         "exists": "This folder already exists. Konak uses it as it is.",
         "made": "This folder does not exist yet. Konak creates it when you install.",
+        "cloud_synced": "This folder is inside a folder that a cloud app such as OneDrive keeps in sync. {app} can use it, but the cloud app may upload every file {app} saves here, and a file it keeps only online may not open for {app}. A folder outside the synced folders is safer.",
         "holds_files": "This folder already holds files. {app} can read and change them, so choose an empty folder unless these files are meant for {app}. Konak itself never deletes or empties the folder.",
         "later": "Choose with care: Konak cannot change this folder after the install yet. Do not move or rename it, or {app} will not start.",
         "size": "Files in it now: {size}.",
@@ -883,6 +892,7 @@
         },
         "what_ro": "{app} reads the files in Konak's {folder} folder and shows them to you. It does not change or delete them.",
         "what_rw": "{app} saves files into Konak's {folder} folder and can change the files in it.",
+        "unknown": "Konak could not find where this folder is just now. Close this window and open it again to retry.",
         "where": "Where it is",
         "access_ro": "{app} can only read this folder.",
         "access_rw": "{app} can read and change this folder.",

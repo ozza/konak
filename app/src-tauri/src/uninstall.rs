@@ -769,11 +769,14 @@ mod tests {
         assert_eq!(kill(live.id()), Ok(true));
         let _ = live.wait();
         // One that has exited (as the job object leaves Konak's children): already gone, not an error.
+        // Its handle stays open until the kill: Windows reuses no pid while a handle to it is open,
+        // so the kill never meets (and stops) another process that got the pid meanwhile.
         let mut done = shell::hidden("cmd.exe").args(["/c", "exit 0"]).spawn().unwrap();
         let pid = done.id();
         done.wait().unwrap();
+        let gone = kill(pid);
         drop(done);
-        assert_eq!(kill(pid), Ok(false));
+        assert_eq!(gone, Ok(false));
     }
 
     #[test]

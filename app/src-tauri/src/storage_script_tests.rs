@@ -11,9 +11,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// A `find` whose `-inum 256` walk (subvol.sh) names the subvolumes listed in `$FAKE_STATE/subvols`
+/// right inside the folder it is given, whatever they are (a test lists a link there to check the
+/// script's own guards); every other find is the real one.
+pub(crate) const FAKE_FIND: &str = r#"case " $* " in *" -inum 256 "*) ;; *) exec /usr/bin/find "$@" ;; esac
+d=$1
+while IFS= read -r q; do
+  [[ "$q" == "$d"/* ]] || continue
+  mid=0
+  while IFS= read -r o; do if [[ "$o" == "$d"/* && "$q" == "$o"/* ]]; then mid=1; fi; done < "$FAKE_STATE/subvols"
+  if [ $mid = 0 ]; then printf '%s\0' "$q"; fi
+done < "$FAKE_STATE/subvols"
+"#;
+
 const FAKES: &[(&str, &str)] = &[
     ("modprobe", "echo \"modprobe $*\" >> \"$FAKE_LOG\"\n"),
-    ("flock", "exit 0\n"),
+    // FAKE_LOCK_BUSY: a lock asked for without waiting (`-n`) is held by another step.
+    ("flock", "[ \"$1\" = -n ] && [ -n \"${FAKE_LOCK_BUSY:-}\" ] && exit 1\nexit 0\n"),
     ("truncate", "echo \"truncate $*\" >> \"$FAKE_LOG\"\n: > \"${@: -1}\"\n"),
     ("mkfs.btrfs", "echo \"mkfs.btrfs $*\" >> \"$FAKE_LOG\"\n[ -f \"${@: -1}\" ]\n"),
     // `start` fails for the units named in FAKE_FAIL_UNITS (a missing Windows folder); `is-active`
@@ -43,8 +57,11 @@ exit 0
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
     (
         "btrfs",
-        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
+        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; while IFS= read -r q; do [[ \"$q\" != \"$3\"/* ]] || { echo \"ERROR: Could not destroy subvolume: Directory not empty\" >&2; exit 1; }; done < \"$FAKE_STATE/subvols\"; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
     ),
+    // `find <dir> ... -inum 256`: the subvolumes right inside <dir> (a subvolume's top folder is
+    // inode 256 and -xdev stops there), NUL-ended; any other find is the real one.
+    ("find", FAKE_FIND),
     // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
     // Logs, then moves for real; a moved subvolume is renamed in the fake's list too.
@@ -74,6 +91,7 @@ fn setup(bash: &Path, tag: &str) -> (PathBuf, Vec<(&'static str, String)>) {
         ("KONAK_ETC", slash(&base.join("etc"))),
         ("FAKE_LOG", slash(&base.join("fake.log"))),
         ("FAKE_STATE", slash(&base.join("fake"))),
+        ("KONAK_RUN_DIR", slash(&base)),
         ("PATH", path),
     ];
     let names: Vec<&str> = FAKES.iter().map(|(n, _)| *n).collect();
@@ -560,6 +578,30 @@ fn same_folder_two_owners() {
     assert_eq!(two_after, two);
     assert!(log.contains("systemctl disable --now konak-mount-app-files.service\n"), "{log}");
     assert!(!log.contains("disable --now konak-mount-app-two-files.service"), "{log}");
+}
+
+/// A oneshot mount unit stays active after its folder was unmounted underneath it (a drvfs mount
+/// that went away): mounts-start finds the folder not mounted and restarts that unit, and leaves
+/// one whose folder is mounted alone.
+#[test]
+fn mounts_start_restarts_an_active_unit_whose_folder_is_not_mounted() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-stale");
+    let spec = b64("FILES\t33\t0770\trw\tE:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n");
+    assert_eq!(run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &spec], &env, &[]).0, 0);
+    env.push(("FAKE_ACTIVE", "konak-mount-app-files.service konak-mount-app-media.service".to_string()));
+    env.push(("FAKE_MOUNTED", "/mnt/konak/app/media".to_string()));
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (code, text) = run(&bash, &base, STORAGE_SH, &["mounts-start", "app"], &env, &[]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(log.contains("systemctl restart konak-mount-app-files.service"), "{log}");
+    assert!(!log.contains("systemctl restart konak-mount-app-media.service"), "{log}");
+    assert!(text.contains("konak-mount-app-files.service was active, but /mnt/konak/app/files is not mounted; restarted"), "{text}");
 }
 
 /// A missing Windows folder fails its own unit: the app's install or start is refused with the
@@ -1404,6 +1446,128 @@ fn ensure_removes_a_leftover_staging_subvolume() {
     assert_eq!(after_ensure, (false, false, true), "the app's own subvolume stays");
     assert_eq!(dcode, 0, "{dtext}");
     assert!(!after_delete);
+}
+
+/// Adds subvolumes (paths inside the store) to the fakes: a folder each, listed as a subvolume.
+fn nested(base: &Path, rels: &[&str]) {
+    let apps = base.join("root").join("apps");
+    let subvols = base.join("fake").join("subvols");
+    let mut list = std::fs::read_to_string(&subvols).unwrap_or_default();
+    for rel in rels {
+        std::fs::create_dir_all(apps.join(rel)).unwrap();
+        std::fs::write(apps.join(rel).join("f"), "x").unwrap();
+        list.push_str(&format!("{}/{rel}\n", slash(&apps)));
+    }
+    std::fs::write(&subvols, list).unwrap();
+}
+
+/// The container names its subvolumes and owns its folder: a name holding " path " and a link
+/// (a junction here) to another app's subvolume never lead a delete outside the app. Its own
+/// nested subvolume goes; the other app's stays whole. (A name holding a newline cannot be made on
+/// NTFS; nested_subvols never reads names from a listing, and passes paths NUL-ended.)
+#[test]
+fn nested_subvolume_names_and_links_never_lead_outside_the_app() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "nested-hostile");
+    assert_eq!(store(&bash, &base, &env, &["app-create", "ab"]).0, 0);
+    nested(&base, &["a/data/x path ab", "ab/data/z"]);
+    let root = base.join("root").join("apps");
+    let link = root.join("a").join("data").join("link");
+    let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(root.join("ab")).stdout(Stdio::null()).status().unwrap();
+    assert!(made.success(), "junction");
+    // As if the walk and `subvolume show` named the link: the script's own checks must drop it.
+    let subvols = base.join("fake").join("subvols");
+    let list = std::fs::read_to_string(&subvols).unwrap() + &format!("{apps}/a/data/link\n");
+    std::fs::write(&subvols, list).unwrap();
+    // (The fake still lists the link as a subvolume inside `a`, so it refuses to delete `a` itself;
+    // what counts here is that nothing outside `a` is deleted.)
+    let (_, text) = store(&bash, &base, &env, &["app-delete", "a"]);
+    let log = log(&base);
+    let other = root.join("ab").join("data").join("z").join("f").is_file();
+    let _ = std::fs::remove_dir(&link);
+    let _ = std::fs::remove_dir_all(&base);
+    let deletes: Vec<String> = log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).map(|p| p.replace(&format!("{apps}/"), "")).collect();
+    assert!(deletes.iter().all(|d| d == "a" || d.starts_with("a/")), "{log}");
+    assert!(deletes.iter().any(|d| d == "a/data/x path ab"), "{log}");
+    assert!(!deletes.iter().any(|d| d.contains("link") || d.starts_with("ab")), "{log}");
+    assert!(other, "the other app's files stay: {text}");
+}
+
+/// A container can make a btrfs subvolume inside its folder (no capability is needed), and btrfs
+/// never deletes a subvolume that holds one: app-delete and revert delete the nested ones first,
+/// deepest first. Only those inside the app's subvolume: another app's stay.
+#[test]
+fn app_delete_and_revert_delete_nested_subvolumes_first() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "nested");
+    assert_eq!(store(&bash, &base, &env, &["app-create", "ab"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    nested(&base, &["a/data/x", "a/data/x/y", "ab/data/z"]);
+    let (rcode, rtext) = store(&bash, &base, &env, &["revert", "a", "update-1"]);
+    let rlog = log(&base);
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    nested(&base, &["a/data/x"]);
+    let (dcode, dtext) = store(&bash, &base, &env, &["app-delete", "a"]);
+    let dlog = log(&base);
+    let (gone, other) = (!base.join("root").join("apps").join("a").exists(), base.join("root").join("apps").join("ab").join("data").join("z").join("f").is_file());
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(rcode, 0, "{rtext}");
+    let deletes = |log: &str| log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).map(|p| p.replace(&format!("{apps}/"), "")).collect::<Vec<_>>();
+    assert_eq!(deletes(&rlog), ["a/data/x/y", "a/data/x", "a"], "{rlog}");
+    assert_eq!(dcode, 0, "{dtext}");
+    assert_eq!(deletes(&dlog), ["a/data/x", "a", "a@update-1"], "{dlog}");
+    assert!(gone && other);
+}
+
+/// A staging folder whose extract still runs (an orphaned `app-restore.sh extract` holds the app's
+/// lock, app-lock.sh) is left to it: deleting it could make its rename into place fail half-way.
+/// It goes at a later start, once the lock is free.
+#[test]
+fn ensure_leaves_a_staging_folder_whose_extract_still_runs() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env, _) = store_with_app(&bash, "staging-busy");
+    let root = base.join("root").join("apps");
+    std::fs::create_dir_all(root.join(".staging-a").join("a")).unwrap();
+    env.push(("FAKE_LOCK_BUSY", "1".into()));
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let kept = root.join(".staging-a").join("a").exists();
+    env.pop();
+    let (code2, text2) = store(&bash, &base, &env, &["ensure"]);
+    let gone = !root.join(".staging-a").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((code, code2), (0, 0), "{text}\n{text2}");
+    assert!(kept && text.contains("kept restore staging, its restore still runs: .staging-a"), "{text}");
+    assert!(gone && text2.contains("removed stale restore staging: .staging-a"), "{text2}");
+}
+
+/// An earlier Konak staged restores in `<root>/restore-staging`, outside the store: ensure removes
+/// what it left, with a line for Konak's log.
+#[test]
+fn ensure_removes_the_old_restore_staging_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "staging-old");
+    let old = base.join("root").join("restore-staging");
+    std::fs::create_dir_all(old.join("a").join("data")).unwrap();
+    std::fs::write(old.join("a").join("data").join("f"), "x").unwrap();
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let gone = !old.exists();
+    let (code2, text2) = store(&bash, &base, &env, &["ensure"]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((code, code2), (0, 0), "{text}");
+    assert!(gone && text.contains("removed the restore staging folder of an earlier Konak"), "{text}");
+    assert!(!text2.contains("restore staging"), "once: {text2}");
 }
 
 /// A store that btrfs turned read-only (a write error such as a full disk) is refused with

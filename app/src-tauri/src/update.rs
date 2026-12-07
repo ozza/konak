@@ -89,14 +89,27 @@ pub struct Outcome {
 }
 
 /// Where an update failed; `reason` is a code (`update_no_space`, ...) or the technical text.
+/// `note` is a code told next to it: `REWIND_HOOK_FAILED` when the rollback itself worked but the
+/// app's check after it did not (`text` joins them for the panel and the MCP reply).
 #[derive(Debug, PartialEq)]
 pub struct Failed {
     pub step: &'static str,
     pub reason: String,
+    pub note: Option<&'static str>,
+}
+
+impl Failed {
+    /// `<reason>; <note>`, the form the panel reads (`errorText`); `redact` applies to the reason.
+    pub fn text(&self, redact: impl Fn(&str) -> String) -> String {
+        match self.note {
+            Some(n) => format!("{}; {n}", redact(&self.reason)),
+            None => redact(&self.reason),
+        }
+    }
 }
 
 fn fail(step: &'static str, reason: impl Into<String>) -> Failed {
-    Failed { step, reason: reason.into() }
+    Failed { step, reason: reason.into(), note: None }
 }
 
 /// Progress of a run, for the panel.
@@ -158,7 +171,8 @@ struct Inflight {
     from: Option<u32>,
     to: u32,
     steps_done: Vec<u32>,
-    /// `pulled` | `stopped` | `snapshotted` | `rendered` | `commit`.
+    /// `pulled` | `stopped` | `snapshotted` | `rendered` | `commit`; `undoing` | `undone` for an
+    /// Undo; `snapshot_gone` once a rollback or Undo found its snapshot missing (`SNAPSHOT_GONE`).
     phase: String,
     /// The name of the pre-update snapshot, once it exists.
     snapshot: Option<String>,
@@ -174,11 +188,14 @@ fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
     settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(m).expect("the record serializes")).map_err(|e| format!("cannot record the update in progress: {e}"))
 }
 
-fn unmark(paths: &Paths) {
-    if let Err(e) = std::fs::remove_file(inflight_file(paths)) {
-        if e.kind() != std::io::ErrorKind::NotFound {
+/// Removes the operation record; false (logged) when it is still there.
+fn unmark(paths: &Paths) -> bool {
+    match std::fs::remove_file(inflight_file(paths)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             crate::log(paths, &format!("update: cannot remove {}: {e}", inflight_file(paths).display()));
+            false
         }
+        _ => true,
     }
 }
 
@@ -334,7 +351,9 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     t.resume_route(id);
     unmark(paths);
     crate::log(paths, &format!("update {id}: {:?} -> {} done; snapshot {snapshot} kept", old.revision, req.to));
-    prune_snapshots(paths, t, now());
+    if snapshots_to_prune(paths, now()) {
+        prune_snapshots(paths, t, now());
+    }
     host.step(id, "done");
     Ok(Outcome { id: id.to_string(), from: old.revision, to: req.to, snapshot })
 }
@@ -351,7 +370,7 @@ fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) ->
             failed
         }
         // A step of its own, so the panel can say the app is offline without a snapshot to come back from.
-        Err(e) => Failed { step: "restart_old", reason: format!("{} failed: {}; starting the old app failed: {e}", failed.step, failed.reason) },
+        Err(e) => fail("restart_old", format!("{} failed: {}; starting the old app failed: {e}", failed.step, failed.reason)),
     }
 }
 
@@ -405,21 +424,19 @@ fn roll_back(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, m: &Inf
     crate::log(paths, &format!("update {id} failed at {}: {}; rewinding to the snapshot", failed.step, failed.reason));
     match rewind_to(paths, t, m, app) {
         Ok(note) => {
-            unmark(paths);
+            let unmarked = unmark(paths);
             t.resume_route(id);
-            // Only a committed update keeps its snapshot (for Undo).
-            if let Some(s) = &m.snapshot {
+            // Only a committed update keeps its snapshot (for Undo). While the record stays, so
+            // does its snapshot: the next start rewinds again instead of finding it gone.
+            if let Some(s) = m.snapshot.as_ref().filter(|_| unmarked) {
                 t.drop_snapshot(id, s);
             }
             crate::log(paths, &format!("update {id}: rolled back to {:?}", m.from));
-            match note {
-                Some(n) => Failed { reason: format!("{}; {n}", failed.reason), ..failed },
-                None => failed,
-            }
+            Failed { note, ..failed }
         }
         Err(e) => {
             crate::log(paths, &format!("update {id}: ROLLBACK FAILED, the app may be broken; its route stays closed, the snapshot stays and the next start tries again: {e}"));
-            Failed { step: "rollback", reason: format!("{}: {}; rollback failed: {e}", failed.step, failed.reason) }
+            fail("rollback", format!("{}: {}; rollback failed: {e}", failed.step, failed.reason))
         }
     }
 }
@@ -482,11 +499,24 @@ pub fn snapshots_to_prune(paths: &Paths, now: u64) -> bool {
     now.saturating_sub(state.snapshots_listed_unix) > DAY || state.apps.iter().any(|a| a.last_update.as_ref().is_some_and(|l| expired(l, now) && !named(&a.id, l)))
 }
 
-/// Run at start and after each update. Clears the `last_update` of updates older than `UNDO_DAYS`,
-/// then lists the snapshots of every app with state in the distro (installed, or removed with its
-/// data kept) and deletes each `update-<unix>` older than `UNDO_DAYS` that no `last_update` and no
-/// unfinished operation names. What an unfinished operation names stays, however old. Backup
-/// snapshots are not the update's.
+/// Whether the supervisor's tick should prune now (`snapshots_to_prune`), asked at most once an
+/// hour (`last_try`, the time of the last yes): a listing that keeps failing is retried hourly,
+/// not every tick. Konak stays up for weeks, and an expired snapshot keeps the app's old blocks.
+pub fn tick_prune_due(paths: &Paths, now: u64, last_try: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    if now.saturating_sub(last_try.load(Ordering::SeqCst)) < 60 * 60 || !snapshots_to_prune(paths, now) {
+        return false;
+    }
+    last_try.store(now, Ordering::SeqCst);
+    true
+}
+
+/// Run under the run guard: at start, once a day while Konak runs, and after an update when due.
+/// Clears the `last_update` of updates older than `UNDO_DAYS`, then lists the snapshots of every
+/// app with state in the distro (installed, or removed with its data kept, in the catalog or not)
+/// and deletes each `update-<unix>` older than `UNDO_DAYS`, or dated more than a day ahead, that no
+/// `last_update` and no unfinished operation names. What an unfinished operation names stays,
+/// however old. A backup snapshot is a leftover (no backup runs under the guard) and goes too.
 pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
     let pending = pending_snapshot(paths);
     let is_pending = |id: &str, name: &str| pending.as_ref().is_some_and(|(i, s)| i == id && s == name);
@@ -506,11 +536,7 @@ pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
         return;
     }
     // A removal that kept the data keeps the install record, and the state with its snapshots.
-    let installed = State::load(paths).apps.into_iter().map(|a| a.id);
-    let kept_data = crate::catalog::all().iter().map(|m| m.id.clone()).filter(|id| records::path(paths, id).is_ok_and(|p| p.is_file()));
-    let mut ids: Vec<String> = installed.chain(kept_data).collect();
-    ids.sort();
-    ids.dedup();
+    let ids: Vec<String> = records::apps_with_folders(paths).into_iter().filter(|id| crate::catalog::valid_label(id)).collect();
     let mut listed = true;
     for id in &ids {
         let names = match t.snapshots(id) {
@@ -522,7 +548,12 @@ pub fn prune_snapshots(paths: &Paths, t: &dyn UpdateTarget, now: u64) {
             }
         };
         for name in names {
-            let old = update_snapshot_unix(&name).is_some_and(|at| now.saturating_sub(at) > UNDO_DAYS * DAY);
+            if name.starts_with("backup-") {
+                crate::log(paths, &format!("update {id}: backup snapshot {name} was left by a backup run; deleted"));
+                t.drop_snapshot(id, &name);
+                continue;
+            }
+            let old = update_snapshot_unix(&name).is_some_and(|at| at > now + DAY || now.saturating_sub(at) > UNDO_DAYS * DAY);
             if old && !is_pending(id, &name) && !kept.iter().any(|(i, s)| i == id && *s == name) {
                 crate::log(paths, &format!("update {id}: snapshot {name} is older than {UNDO_DAYS} days; deleted"));
                 t.drop_snapshot(id, &name);
@@ -600,7 +631,11 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
     match t.snapshots(id) {
         Ok(names) if names.contains(&last.snapshot) => {}
         Ok(_) => return Err(refuse(format!("snapshot {} is not in the distro", last.snapshot))),
-        Err(e) => return Err(refuse(format!("the snapshots could not be listed: {e}"))),
+        // Most likely passing (the distro busy): its own code, so the panel says to try again.
+        Err(e) => {
+            crate::log(paths, &format!("undo {id}: the snapshots could not be listed: {e}"));
+            return Err(fail("check", "undo_check_failed"));
+        }
     }
     let old = records::decode(last.old_record.clone()).map_err(|e| refuse(format!("the record from before the update is unreadable: {e}")))?;
     match t.images_present(&old.definition) {
@@ -678,16 +713,29 @@ pub enum Offline {
     Undo,
     /// The old app did not start again before any snapshot was taken (or the record is unreadable).
     NoSnapshot,
+    /// Konak cannot finish or roll back the update by itself: the snapshot a rollback or Undo needs is
+    /// gone, or the definition of the revision it committed to is not in this catalog. Only a
+    /// removal with the data deleted (and a restore) or, for a missing definition, a newer Konak ends it.
+    Stuck,
 }
+
+/// The phase a rollback or Undo is left at when the snapshot it needs is gone: never retried.
+const SNAPSHOT_GONE: &str = "snapshot_gone";
 
 /// The app an unfinished update or Undo left with its route closed, and why. A record at its commit
 /// is not one: every step passed and the route was resumed (or is at the next start).
 pub fn inflight_offline(paths: &Paths) -> Option<(String, Offline)> {
+    inflight_offline_with(paths, &|id, rev| crate::catalog::definition(id, rev).is_some())
+}
+
+fn inflight_offline_with(paths: &Paths, known: &dyn Fn(&str, u32) -> bool) -> Option<(String, Offline)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
         return inflight_app(paths).map(|id| (id, Offline::NoSnapshot));
     };
     let cause = match (m.phase.as_str(), &m.snapshot) {
+        (SNAPSHOT_GONE, _) => Offline::Stuck,
+        ("commit", _) if !known(&m.id, m.to) => Offline::Stuck,
         ("commit", _) => return None,
         ("undoing" | "undone", _) => Offline::Undo,
         (_, Some(_)) => Offline::Update,
@@ -711,7 +759,31 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
     host.step(&id, "recover");
     // A record of an earlier Konak (phase B) names the copy it took instead of a snapshot.
     let copy = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["copy"].as_str().map(String::from)).unwrap_or_else(|| "none".into());
+    // A rollback or Undo whose snapshot is gone can never rewind: its containers are not taken down
+    // at every start for a revert that fails. A listing that fails says nothing; the rewind is tried.
+    let needs_snapshot = matches!(m.phase.as_str(), "snapshotted" | "rendered" | "undoing");
+    if let (true, Some(snapshot)) = (needs_snapshot, &m.snapshot) {
+        if t.snapshots(&id).is_ok_and(|names| !names.contains(snapshot)) {
+            t.pause_route(&id);
+            crate::log(paths, &format!("update {id}: THE SNAPSHOT {snapshot} THAT THE UNFINISHED {} NEEDS IS GONE; the app stays offline and is not tried again. Remove it with its data deleted, then restore it from a backup", if m.phase == "undoing" { "UNDO" } else { "UPDATE" }));
+            if let Err(e) = mark(paths, &Inflight { phase: SNAPSHOT_GONE.into(), ..m.clone() }) {
+                crate::log(paths, &format!("update {id}: the missing snapshot could not be recorded: {e}"));
+            }
+            return Some(id);
+        }
+    }
     match (m.phase.as_str(), &m.snapshot) {
+        (SNAPSHOT_GONE, _) => {
+            t.pause_route(&id);
+            crate::log(paths, &format!("update {id}: offline: the snapshot its unfinished update or Undo needs is gone; remove the app with its data deleted, then restore it from a backup"));
+        }
+        // Every step passed but this catalog lacks the revision the app's state was migrated to:
+        // saving no record would leave the old revision's record on the new state. The app stays
+        // offline with the operation record kept, which a Konak with that revision finishes.
+        ("commit", _) if def_of(&id, m.to).is_none() => {
+            t.pause_route(&id);
+            crate::log(paths, &format!("update {id}: AN UPDATE HAD REACHED ITS COMMIT, BUT REVISION {} IS NOT IN THIS CATALOG; the app stays offline until a Konak that has it starts, or it is removed with its data deleted", m.to));
+        }
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
             let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| {
@@ -736,8 +808,8 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 Err(e) => crate::log(paths, &format!("update {id}: the record of revision {} could not be saved at start: {e}", m.to)),
             }
             t.resume_route(&id);
-            // A save that failed is tried again at the next start; a missing definition never comes back.
-            if saved.is_ok() || def_of(&id, m.to).is_none() {
+            // A save that failed is tried again at the next start.
+            if saved.is_ok() {
                 unmark(paths);
             }
         }
@@ -768,9 +840,12 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
             t.pause_route(&id);
             match app_of(paths, &id).and_then(|app| rewind_to(paths, t, &m, &app)) {
                 Ok(_) => {
-                    unmark(paths);
+                    let unmarked = unmark(paths);
                     t.resume_route(&id);
-                    t.drop_snapshot(&id, snapshot);
+                    // While the record stays, so does its snapshot (see `roll_back`).
+                    if unmarked {
+                        t.drop_snapshot(&id, snapshot);
+                    }
                     crate::log(paths, &format!("update {id}: an unfinished update was rewound to {snapshot}"));
                 }
                 Err(e) => crate::log(paths, &format!("update {id}: ROLLBACK OF AN UNFINISHED UPDATE FAILED; its route stays closed and the next start tries again: {e}")),
@@ -835,7 +910,9 @@ if [ -f "$dir/compose.yml" ]; then
   # Up to a minute per container for a clean database shutdown; what it leaves, the label finds.
   (cd "$dir" && docker-compose -f compose.yml -p "$id" down --remove-orphans -t 60 </dev/null) || echo "compose down of $id failed; removing its containers by label" >&2
 fi
-for c in $(podman ps -aq --filter "$label" </dev/null); do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
+# A listing that fails is an error (set -e), never an empty list.
+cs=$(podman ps -aq --filter "$label" </dev/null)
+for c in $cs; do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
 for n in $(podman network ls -q --filter "$label" </dev/null); do podman network rm -f "$n" </dev/null >/dev/null; done
 echo down
 "#
@@ -894,6 +971,8 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         crate::apps::revert(self.0, id, name)?;
         // The record first: the render writes the mounts from its definition and `storage_paths`.
         put_back_record(self.0, old)?;
+        // `post_rename` runs here on every rewind, even with the name unchanged: the state put back
+        // may hold the address from before a later rename, and the hook is safe to run again.
         crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up)?;
         // A stopped app's hook waits for its start (`rewind_to` lists it).
         let Some(hook) = old.definition.after_state_rewind.as_deref().filter(|_| up) else { return Ok(None) };
@@ -1278,7 +1357,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = r.unwrap_err();
         assert_eq!(f.step, "render");
-        assert!(f.reason.starts_with("render 2 failed") && f.reason.ends_with(REWIND_HOOK_FAILED), "{f:?}");
+        assert!(f.reason.starts_with("render 2 failed") && !f.reason.contains(REWIND_HOOK_FAILED), "{f:?}");
+        assert_eq!(f.note, Some(REWIND_HOOK_FAILED));
+        assert_eq!(f.text(str::to_string), format!("{}; {REWIND_HOOK_FAILED}", f.reason), "the panel's form");
         assert_eq!(t.calls()[5..], s(&["rewind jellyfin update-T", "hook", "resume jellyfin", "drop jellyfin update-T"]));
         assert_eq!((rev, inflight), (Some(1), false));
         assert_eq!(listed, [ID], "the hook is tried again at the app's next start");
@@ -1567,19 +1648,79 @@ mod tests {
         settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(&m).unwrap()).unwrap();
     }
 
-    /// A record at its commit is not offline (every step passed); before it, an update with a
-    /// snapshot, one without, and an Undo each tell their own cause.
+    /// A record at its commit is not offline (every step passed) while its revision is in the
+    /// catalog; before it, an update with a snapshot, one without, and an Undo each tell their own
+    /// cause; a commit without its revision and a rewind whose snapshot is gone are stuck.
     #[test]
     fn inflight_offline_tells_each_phase() {
         let paths = konak("offline-phases");
+        let defs = chain();
+        let known = |_: &str, rev: u32| defs.iter().any(|d| d.revision == rev);
         let mut got = vec![];
-        for (phase, snapshot) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false)] {
+        for (phase, snapshot) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false), (SNAPSHOT_GONE, true)] {
             mark_phase(&paths, phase, snapshot);
-            got.push(inflight_offline(&paths));
+            got.push(inflight_offline_with(&paths, &known));
         }
+        mark_phase(&paths, "commit", true);
+        let unknown = inflight_offline_with(&paths, &|_, _| false);
         let _ = std::fs::remove_dir_all(&paths.home);
         let off = |c| Some((ID.to_string(), c));
-        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoSnapshot), off(Offline::Undo), off(Offline::Undo)]);
+        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoSnapshot), off(Offline::Undo), off(Offline::Undo), off(Offline::Stuck)]);
+        assert_eq!(unknown, off(Offline::Stuck));
+    }
+
+    /// Konak ended at the commit and this catalog lacks the revision the state was migrated to:
+    /// the old record is never left on the new state as if nothing happened. The operation record
+    /// stays, the route stays closed, and a Konak that has the revision finishes the commit.
+    #[test]
+    fn a_commit_without_its_definition_keeps_the_record_and_the_route_closed() {
+        let paths = konak("commit-no-def");
+        mark_phase(&paths, "commit", true);
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let (kept, rev, offline) = (inflight_file(&paths).exists(), revision(&paths), inflight_offline_with(&paths, &|_, _| false));
+        let defs = chain();
+        let t2 = Fake::new();
+        recover_with(&paths, &Quiet, &t2, &|_, rev| defs.iter().find(|d| d.revision == rev).cloned());
+        let (left, rev2) = (inflight_file(&paths).exists(), revision(&paths));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.calls(), s(&["pause jellyfin"]));
+        assert!(kept, "the operation record stays");
+        assert_eq!(rev, Some(1), "the record is not touched");
+        assert_eq!(offline, Some((ID.to_string(), Offline::Stuck)));
+        assert_eq!(t2.calls(), s(&["resume jellyfin"]));
+        assert_eq!((left, rev2), (false, Some(3)));
+    }
+
+    /// A rollback or Undo whose snapshot is gone (deleted outside Konak) is never tried: no
+    /// containers are taken down for a revert that must fail, at this start or any later one. The
+    /// route stays closed with its own cause. A listing that fails proves nothing: the rewind runs.
+    #[test]
+    fn a_rewind_whose_snapshot_is_gone_is_never_tried() {
+        for phase in ["snapshotted", "rendered", "undoing"] {
+            let paths = konak(&format!("gone-{phase}"));
+            mark_phase(&paths, phase, true);
+            let t = Fake::holding(&["update-2"]);
+            let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
+            let saved = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok());
+            let offline = inflight_offline(&paths);
+            let t2 = Fake::new();
+            recover_with(&paths, &Quiet, &t2, &|_, _| None);
+            let left = inflight_file(&paths).exists();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(got.as_deref(), Some(ID), "{phase}");
+            assert_eq!(t.calls(), s(&["pause jellyfin"]), "{phase}: no rewind");
+            assert_eq!(saved.map(|m| m.phase).as_deref(), Some(SNAPSHOT_GONE), "{phase}");
+            assert_eq!(offline, Some((ID.to_string(), Offline::Stuck)), "{phase}");
+            assert_eq!(t2.calls(), s(&["pause jellyfin"]), "{phase}: not tried at a later start either");
+            assert!(left, "{phase}: a removal with the data deleted clears it");
+        }
+        let paths = konak("gone-unlisted");
+        mark_phase(&paths, "rendered", true);
+        let t = Fake { list_fails: true, ..Fake::new() };
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.calls(), s(&["pause jellyfin", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]));
     }
 
     /// At start, a commit whose record cannot be saved keeps its operation record (the next start
@@ -1616,7 +1757,7 @@ mod tests {
             mark_phase(&paths, phase, true);
             // The record file may already hold a newer revision.
             records::save(&paths, &records::from_catalog(&chain()[2])).unwrap();
-            let t = Fake::new();
+            let t = Fake::holding(&["update-1"]);
             let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
             let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
             let _ = std::fs::remove_dir_all(&paths.home);
@@ -1626,6 +1767,25 @@ mod tests {
             assert_eq!(rev, Some(1), "{phase}");
             assert!(!left, "{phase}: the operation record is gone");
         }
+    }
+
+    /// A rollback that worked but whose operation record cannot be removed (held open by another
+    /// program) keeps the snapshot: the next start then finds it and rewinds again, instead of
+    /// taking a healthy app for one whose snapshot is gone ("stuck").
+    #[test]
+    fn a_record_that_cannot_be_removed_keeps_the_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let paths = konak("unmark-fails");
+        mark_phase(&paths, "rendered", true);
+        // Readable, but not deletable while this handle is open (FILE_SHARE_READ only).
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(inflight_file(&paths)).unwrap();
+        let t = Fake::holding(&["update-1"]);
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let kept = inflight_file(&paths).exists();
+        drop(held);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(kept);
+        assert!(t.dropped().is_empty(), "{:?}", t.dropped());
     }
 
     /// Before the snapshot the app's data was never changed: its old containers start again, no rewind.
@@ -1668,7 +1828,7 @@ mod tests {
     fn a_failed_rollback_at_start_keeps_the_record_and_keeps_the_route_closed() {
         let paths = konak("recover-fail");
         mark_phase(&paths, "rendered", true);
-        let t = Fake::failing(&["rewind"]);
+        let t = Fake { fail: s(&["rewind"]), ..Fake::holding(&["update-1"]) };
         let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
         let left = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -1717,6 +1877,19 @@ mod tests {
 
     fn old_record() -> InstallRecord {
         records::from_catalog(&chain()[0])
+    }
+
+    /// A listing of the snapshots that fails (the distro busy for a moment) is not "Undo is gone
+    /// for good": its own code, which the panel words as "try again", and nothing is dropped.
+    #[test]
+    fn a_failed_snapshot_listing_in_undo_is_retryable() {
+        let (paths, unix) = updated("undo-list-fails");
+        let t = Fake { list_fails: true, ..Fake::new() };
+        let r = undo_go(&paths, &t, unix + 1);
+        let app = app_state(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail("check", "undo_check_failed"));
+        assert!(app.last_update.is_some(), "the Undo is still offered");
     }
 
     fn undo_go(paths: &Paths, t: &Fake, now: u64) -> Result<(), Failed> {
@@ -1812,12 +1985,12 @@ mod tests {
     /// A kept update whose snapshot is gone (or cannot be listed) cannot be undone; nothing is touched.
     #[test]
     fn undo_without_its_snapshot_is_unavailable() {
-        for (what, t) in [("not listed", Fake::holding(&["update-1", "backup-5"])), ("listing failed", Fake { list_fails: true, ..Fake::new() })] {
+        for (what, t, code) in [("not listed", Fake::holding(&["update-1", "backup-5"]), "undo_unavailable"), ("listing failed", Fake { list_fails: true, ..Fake::new() }, "undo_check_failed")] {
             let (paths, unix) = updated(&format!("undo-gone-{}", what.replace(' ', "-")));
             let r = undo_go(&paths, &t, unix + 1);
             let (app, rec, inflight) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
             let _ = std::fs::remove_dir_all(&paths.home);
-            assert_eq!(r.unwrap_err(), fail("check", "undo_unavailable"), "{what}");
+            assert_eq!(r.unwrap_err(), fail("check", code), "{what}");
             assert!(t.calls().is_empty(), "{what}: nothing touched: {:?}", t.calls());
             assert!(app.last_update.is_some() && app.skipped_revision.is_none() && !inflight, "{what}");
             assert!(matches!(rec, Loaded::Known(r) if r.revision == Some(3)), "{what}");
@@ -1887,7 +2060,8 @@ mod tests {
     }
 
     /// An expired update loses its `last_update` and its snapshot; a recent one and the one an
-    /// unfinished operation names stay, and a backup snapshot is never the update's to delete.
+    /// unfinished operation names stay. A backup snapshot is a leftover (the prune runs under the
+    /// run guard, so no backup runs): it goes too.
     #[test]
     fn prune_drops_snapshots_older_than_seven_days_and_keeps_a_pending_one() {
         let paths = konak("prune");
@@ -1918,7 +2092,43 @@ mod tests {
         assert!(st.apps[1].last_update.is_some(), "the recent one stays");
         assert!(st.apps[2].last_update.is_some(), "the pending one stays");
         assert!(st.apps[3].last_update.is_some(), "still within its window");
-        assert_eq!(t.dropped(), [format!("jellyfin {old}")], "a snapshot a last_update names stays");
+        assert_eq!(t.dropped(), [format!("jellyfin {old}"), "jellyfin backup-1".to_string()], "a snapshot a last_update names stays");
+    }
+
+    /// While Konak runs, the tick prunes once the listing is a day old, and asks again no sooner
+    /// than an hour after a yes (a listing that fails keeps it due).
+    #[test]
+    fn the_tick_prunes_daily_and_retries_hourly() {
+        let paths = konak("tick-prune");
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let now = 100 * DAY;
+        let first = tick_prune_due(&paths, now, &last);
+        let soon = tick_prune_due(&paths, now + 60, &last);
+        let hour = tick_prune_due(&paths, now + 3601, &last);
+        prune_snapshots(&paths, &Fake::new(), now + 3601);
+        let listed = tick_prune_due(&paths, now + 3 * 3600, &last);
+        let next_day = tick_prune_due(&paths, now + 3601 + DAY + 1, &last);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((first, soon, hour, listed, next_day), (true, false, true, false, true));
+    }
+
+    /// An `update-<unix>` dated more than a day ahead (a clock set back since) would never age out:
+    /// it goes. One a few hours ahead stays. Apps that left the catalog but kept their data (a
+    /// record file) are listed too.
+    #[test]
+    fn prune_drops_future_dated_snapshots_and_lists_apps_outside_the_catalog() {
+        let paths = konak("prune-future");
+        let now = 100 * DAY;
+        let (ahead, soon) = (format!("update-{}", now + 2 * DAY), format!("update-{}", now + 3600));
+        let mut gone = records::from_catalog(&chain()[0]);
+        gone.definition.id = "oldapp".into();
+        records::save(&paths, &gone).unwrap();
+        let old = format!("update-{}", now - UNDO_DAYS * DAY - 1);
+        let listed = [(ID, ahead.as_str()), (ID, soon.as_str()), ("oldapp", old.as_str())];
+        let t = Fake { listed: listed.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect(), ..Fake::new() };
+        prune_snapshots(&paths, &t, now);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.dropped(), [format!("jellyfin {ahead}"), format!("oldapp {old}")]);
     }
 
     /// A rollback that keeps failing at each start (phase `rendered`, no `last_update` names its
@@ -1943,7 +2153,7 @@ mod tests {
         let paths = konak("prune-orphans");
         let now = 100 * DAY;
         let (old, fresh, edge) = (format!("update-{}", now - UNDO_DAYS * DAY - 1), format!("update-{}", now - DAY), format!("update-{}", now - UNDO_DAYS * DAY));
-        let t = Fake::holding(&[&old, &fresh, &edge, "backup-1"]);
+        let t = Fake::holding(&[&old, &fresh, &edge]);
         let due = snapshots_to_prune(&paths, now);
         prune_snapshots(&paths, &t, now);
         let due_after = snapshots_to_prune(&paths, now);
@@ -2016,9 +2226,17 @@ mod tests {
             let app = State::try_load(&paths).unwrap().apps.remove(0);
             got.push((last, app.last_update.is_some() == loads, app.name));
         }
+        // What is dropped is logged, once per process: state.json is read often until its next save.
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.state_file()).unwrap()).unwrap();
+        v["apps"][0]["last_update"] = serde_json::json!({"from": 1, "to": 2, "unix": 5, "snapshot": "backup-5", "old_record": rec});
+        std::fs::write(paths.state_file(), serde_json::to_vec(&v).unwrap()).unwrap();
+        State::try_load(&paths).unwrap();
         let t = Fake::new();
         prune_snapshots(&paths, &t, 100 * DAY);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(log.contains("the Undo of jellyfin's last update is dropped: it names no update snapshot of this Konak (\"x-123.konakbackup\")"), "{log}");
+        assert_eq!(log.matches("(\"backup-5\")").count(), 1, "{log}");
         for (last, ok, name) in got {
             assert!(ok, "{last}");
             assert_eq!(name, "films", "the rest of the entry loads: {last}");
@@ -2048,7 +2266,7 @@ mod tests {
         let (paths, _) = updated("undo-crash");
         let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: Some(kept(&paths)), old_record: serde_json::to_value(old_record()).unwrap() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
-        let t = Fake::new();
+        let t = Fake::holding(&[&kept(&paths)]);
         let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
         let (app, rec, left) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
         assert_eq!(got.as_deref(), Some(ID));
@@ -2096,11 +2314,11 @@ mod tests {
         let late = unix + UNDO_DAYS * DAY + 10;
         let lister = Fake::holding(&[&snapshot]);
         prune_snapshots(&paths, &lister, late);
-        let t2 = Fake::failing(&["rewind"]);
+        let t2 = Fake { fail: s(&["rewind"]), ..Fake::holding(&[&snapshot]) };
         recover_with(&paths, &Quiet, &t2, &|_, _| None);
         prune_snapshots(&paths, &lister, late + 2 * DAY);
         let (app, left) = (app_state(&paths), inflight_file(&paths).exists());
-        let t3 = Fake::new();
+        let t3 = Fake::holding(&[&snapshot]);
         recover_with(&paths, &Quiet, &t3, &|_, _| None);
         let done = (inflight_file(&paths).exists(), app_state(&paths).skipped_revision);
         let _ = std::fs::remove_dir_all(&paths.home);

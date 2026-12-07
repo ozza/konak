@@ -77,8 +77,10 @@ remove_containers() {
     (cd "$dir" && docker-compose -f compose.yml -p "$id" down --remove-orphans -t 60 </dev/null)
   fi
   # Whatever is left without a compose file (an extract that failed before it was in place).
-  local c n
-  for c in $(podman ps -aq --filter "$label" </dev/null); do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
+  # A listing that fails is an error (set -e), never an empty list.
+  local c n cs
+  cs=$(podman ps -aq --filter "$label" </dev/null)
+  for c in $cs; do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
   for n in $(podman network ls -q --filter "$label" </dev/null); do podman network rm -f "$n" </dev/null >/dev/null; done
 }
 
@@ -146,7 +148,9 @@ case "$cmd" in
     # once, and a later member through it lands in the folder it names, inside as well. Only user.* xattrs (and POSIX ACLs) come back:
     # trusted.* and security.* (file capabilities) are not taken from a backup file. The top folder
     # (the staging subvolume) keeps its own owner, mode and ACLs, as the app's subvolume had them.
-    tar -C "$staging" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpf -
+    # Members are counted (-v names each): an archive without any would pass for an empty folder.
+    members=$(tar -C "$staging" --no-overwrite-dir --numeric-owner --xattrs --xattrs-include='user.*' --acls -xpvf - | wc -l)
+    [ "$members" -gt 0 ] || { echo "the archive holds nothing" >&2; exit 4; }
     top=("$staging"/* "$staging"/.[!.]* "$staging"/..?*)
     if [ "${#top[@]}" != 1 ] || [ "${top[0]}" != "$staging/$id" ] || [ -L "${top[0]}" ] || [ ! -d "${top[0]}" ]; then
       echo "the archive does not hold just the folder $id/" >&2
@@ -220,16 +224,16 @@ case "$cmd" in
     drop_staging
     if [ "$had_old" != 1 ]; then
       # Nothing of this app existed before the restore: the folder and volumes are the restored ones.
-      rm -rf --one-file-system "$dir"
+      delete_tree "$apps" "$id"
       for v in $(project_volumes); do podman volume rm -f "$v" </dev/null >/dev/null; done
     elif [ -d "$vaside" ]; then
       # `aside` ran: put back what it moved. Without the set-aside folder (aside stopped before it
       # moved it), $dir is still the app's own folder and stays.
       if [ -e "$aside" ]; then
-        rm -rf --one-file-system "$dir"
+        delete_tree "$apps" "$id"
         mv "$aside" "$dir"
       elif [ -e "$vaside/.no-folder" ]; then
-        rm -rf --one-file-system "$dir"
+        delete_tree "$apps" "$id"
       fi
       # Volumes the restore created, which the app did not have before. A recorded volume that
       # `aside` did not reach yet still holds its own content and stays as it is.
@@ -256,7 +260,9 @@ case "$cmd" in
     ;;
   commit)
     store_mounted
-    rm -rf --one-file-system "$aside" "$vaside" "$vaside.new"
+    # The app's old subvolume, with any subvolume its containers made inside (subvol.sh).
+    delete_tree "$apps" "$id.before-restore"
+    rm -rf --one-file-system "$vaside" "$vaside.new"
     echo committed
     ;;
   stop)

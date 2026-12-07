@@ -102,13 +102,13 @@
   </ul>
 
   <div class="min-h-4 flex-1"></div>
-  {#if host?.memory || host?.disk}
+  {#if host?.memory || host?.data_drive}
     <div class="flex flex-col gap-2 border-t border-border px-2.5 pt-3 text-xs">
       {#if host.memory}
         <Meter label={t("panel.host.memory")} value="{formatBytes(host.memory.used_bytes)} / {formatBytes(host.memory.total_bytes)}" fraction={host.memory.used_bytes / host.memory.total_bytes} />
       {/if}
-      {#if host.disk}
-        <Meter label={t("panel.host.disk")} value="{formatBytes(host.disk.used_bytes)} / {formatBytes(host.disk.total_bytes)}" fraction={host.disk.used_bytes / host.disk.total_bytes} />
+      {#if host.data_drive}
+        <Meter label={t("panel.host.data_drive")} value={t("panel.host.free", { free: formatBytes(host.data_drive.free_bytes) })} fraction={1 - host.data_drive.free_bytes / host.data_drive.total_bytes} />
       {/if}
     </div>
   {/if}

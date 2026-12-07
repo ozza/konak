@@ -971,7 +971,7 @@ fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
     backup::precheck(&paths)?;
-    let guard = backup::Guard::acquire("backup")?;
+    let guard = backup::Guard::acquire("backup").map_err(|_| backup::busy_code())?;
     let scheduled = why == "scheduled";
     if scheduled {
         backup::consume_slot(&paths);
@@ -1107,12 +1107,12 @@ fn spawn_update_op(
                 // The app goes back to its copy, or is finished, as at the next start.
                 log(p, &format!("{op} {id2}: the run panicked"));
                 update::recover(p, &update::Quiet, &target);
-                Err(update::Failed { step: "recover", reason: "internal error".into() })
+                Err(update::Failed { step: "recover", reason: "internal error".into(), note: None })
             }
         };
         let (state, step, error) = match &result {
             Ok(()) => ("done", "done", None),
-            Err(f) => ("failed", f.step, Some(failure_redactor(p).apply(&f.reason))),
+            Err(f) => ("failed", f.step, Some(f.text(|r| failure_redactor(p).apply(r)))),
         };
         let _ = handle.emit("update-progress", UpdateProgress { id: id2.clone(), step: step.into(), state, error: error.clone() });
         // The same redacted text goes to `app-progress`, the log and the MCP reply.
@@ -1456,6 +1456,16 @@ pub fn run() {
                     if let Err(e) = start_backup(handle.clone(), "scheduled") {
                         backup::log_once_per_slot(&k.paths, &format!("scheduled backup not started: {e}"));
                     }
+                }
+                // Expired update snapshots and leftover backup snapshots, once a day while Konak
+                // runs, under the run guard (skipped while an operation holds it; asked again later).
+                static PRUNE_TRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if installer::storage_known_ready() && update::tick_prune_due(&k.paths, installer::now(), &PRUNE_TRY) {
+                    let (paths, sup) = (k.paths.clone(), k.sup.clone());
+                    std::thread::spawn(move || {
+                        let Ok(_guard) = backup::Guard::acquire("recover") else { return };
+                        update::prune_snapshots(&paths, &update::DistroUpdateTarget(&paths, sup.clone()), installer::now());
+                    });
                 }
             });
             // A damaged state.json is left alone: nothing starts, and the window shows the error.

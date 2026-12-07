@@ -23,6 +23,8 @@ export type AppInfo = {
   folders: AppFolder[];
   /** Why the distro's last boot did not start the app (`storage_folder_missing: <folder>`), while it is not running. */
   blocked: string | null;
+  /** The app's own check after Konak put its saved state back has not passed yet (it failed, or the app was stopped); it runs again when the app is started (Stop, then Start). */
+  rewind_pending: boolean;
 };
 /** A content or library entry of a catalog app (`catalog::PanelStorage`): a Windows folder it uses. */
 export type Storage = { var: string; role: "content" | "library"; library?: string; access?: "ro" | "rw" };
@@ -33,7 +35,8 @@ export type Manifest = { id: string; default_name: string; port: number; https: 
  *  folder (an entry left out keeps its default), the `.local` name, and whether the content goes in backups. */
 export type InstallChoices = { content: Record<string, string>; name: string | null; backup_content: boolean | null }; // false takes the app's files out of backups; null leaves them as they are
 /** `check_folder`: a folder chosen for a content entry; `problem` is an `errors.<code>` that blocks Install. */
-export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: number | null; total_bytes: number | null; problem: string | null };
+/** `cloud_synced`: inside a folder a cloud app (OneDrive and the like) syncs; allowed, with a warning. */
+export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: number | null; total_bytes: number | null; problem: string | null; cloud_synced: boolean };
 
 /** Konak's shared Windows folders (`catalog::LIBRARIES`); apps mount them as library storage, none owns them. */
 export type FolderKind = "photos" | "media";
@@ -60,14 +63,18 @@ export type CaInfo = { path: string; fingerprint: string };
 export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
+/** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */
+export type Drive = { letter: string | null; free_bytes: number; total_bytes: number };
 export type HostInfo = {
   /** The supervisor runs (fresh heartbeat with keepalive and Caddy up): diagnostics are meaningful. */
   ready?: boolean;
   distro: { name: string; running: boolean };
   /** Inside Konak's distro; null while it is not running. */
   memory: Usage | null;
-  disk: Usage | null;
-  data_drive: { free_bytes: number; total_bytes: number } | null;
+  /** Konak's drive, which holds the distro's disk: its real free room (not the disk's virtual size). */
+  data_drive: Drive | null;
+  /** Each other drive that holds a folder of an installed app. */
+  folder_drives: Drive[];
   network: { lan_ip: string | null; adapter: string | null; category: string | null; firewall_ok: boolean; konak_owns_port80: boolean };
 };
 /** `code` and `args` pick the panel's text from the locale files; `evidence` and `fix` are technical English. */
@@ -265,8 +272,8 @@ export type PendingApp = {
   estimate: { downtime_s: number | null; disk_bytes: number | null };
   /** The route is closed after an update or Undo that did not finish; Konak tries again at its next start. */
   offline: boolean;
-  /** update / undo: the app's snapshot is kept; no_snapshot: none was taken. Null when only the route is known paused. */
-  offline_cause: "update" | "undo" | "no_snapshot" | null;
+  /** update / undo: the app's snapshot is kept; no_snapshot: none was taken; stuck: Konak cannot finish or roll it back. Null when only the route is known paused. */
+  offline_cause: "update" | "undo" | "no_snapshot" | "stuck" | null;
 };
 /** `step` is the engine's (`check`, `pull`, `render:<rev>`, `rollback`, ...); `state` says when it ends. */
 export type UpdateProgress = { id: string; step: string; state: "running" | "done" | "failed"; error: string | null };

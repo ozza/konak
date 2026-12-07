@@ -14,11 +14,12 @@ use windows_sys::Win32::System::JobObjects::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A command that never opens a console window. `WSL_UTF8` makes wsl.exe print UTF-8 instead of UTF-16.
+/// `WSLENV` is cleared: no Windows variable is forwarded into Konak's distro, whose scripts run as root.
 pub fn hidden(program: &str) -> Command {
     #[cfg(test)]
     let program = fake::program(program);
     let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW).env("WSL_UTF8", "1");
+    cmd.creation_flags(CREATE_NO_WINDOW).env("WSL_UTF8", "1").env_remove("WSLENV");
     cmd
 }
 
@@ -110,13 +111,19 @@ pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
 /// meanwhile. When `read` fails, the process is killed. A non-zero exit is an error carrying the
 /// end of stderr, even when `read` succeeded (a stream cut short by a failing command).
 pub fn distro_read<T>(distro: &str, script: &str, args: &[&str], read: impl FnOnce(&mut dyn std::io::Read) -> Result<T, String>) -> Result<T, String> {
+    distro_read_coded(distro, script, args, read).map_err(|(_, e)| e)
+}
+
+/// `distro_read`, with the script's exit code next to the error (`None` when the script did not
+/// end with a failing exit: `read` failed, or wsl.exe could not be run or waited for).
+pub fn distro_read_coded<T>(distro: &str, script: &str, args: &[&str], read: impl FnOnce(&mut dyn std::io::Read) -> Result<T, String>) -> Result<T, (Option<i32>, String)> {
     use std::io::Read;
     let input = script_input(script);
     // The fake's text is the raw stdout; a failed run is an error with it.
     #[cfg(test)]
     if let Some(out) = fake::distro_script(&input, args) {
-        let value = read(&mut out.text.as_bytes())?;
-        return if out.ok { Ok(value) } else { Err(format!("exit {:?}: {}", out.code, tail(&out.text, 4))) };
+        let value = read(&mut out.text.as_bytes()).map_err(|e| (None, e))?;
+        return if out.ok { Ok(value) } else { Err((out.code, format!("exit {:?}: {}", out.code, tail(&out.text, 4)))) };
     }
     let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-s", "--"];
     full.extend_from_slice(args);
@@ -126,7 +133,7 @@ pub fn distro_read<T>(distro: &str, script: &str, args: &[&str], read: impl FnOn
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot start wsl.exe: {e}"))?;
+        .map_err(|e| (None, format!("cannot start wsl.exe: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.as_bytes());
     }
@@ -138,17 +145,17 @@ pub fn distro_read<T>(distro: &str, script: &str, args: &[&str], read: impl FnOn
         }
         decode(&buf)
     });
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    let mut stdout = child.stdout.take().ok_or((None, "no stdout".to_string()))?;
     let result = read(&mut stdout);
     if result.is_err() {
         let _ = child.kill();
     }
     drop(stdout);
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait().map_err(|e| (None, e.to_string()))?;
     let err_text = errors.join().unwrap_or_default();
-    let value = result?;
+    let value = result.map_err(|e| (None, e))?;
     if !status.success() {
-        return Err(format!("exit {:?}: {}", status.code(), tail(&err_text, 4)));
+        return Err((status.code(), format!("exit {:?}: {}", status.code(), tail(&err_text, 4))));
     }
     Ok(value)
 }
@@ -373,6 +380,14 @@ pub fn tail(text: &str, lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows variables a user (or another program) listed in WSLENV would reach Konak's root
+    /// scripts in the distro (a PATH, an LD_PRELOAD): no command Konak starts forwards any.
+    #[test]
+    fn no_windows_variable_is_forwarded_into_the_distro() {
+        let cmd = hidden("wsl.exe");
+        assert!(cmd.get_envs().any(|(k, v)| k == "WSLENV" && v.is_none()), "WSLENV is cleared");
+    }
     use std::time::{Duration, Instant};
 
     #[test]

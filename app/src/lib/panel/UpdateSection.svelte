@@ -131,7 +131,8 @@
         </details>
         <p class="text-[13px] text-muted">
           {#if info?.estimate.downtime_s != null}{t("panel.mcp.update.downtime", { minutes: String(Math.max(1, Math.ceil(info.estimate.downtime_s / 60))) })}{/if}
-          {info?.estimate.disk_bytes == null ? t("panel.mcp.update.disk_unknown") : t("panel.mcp.update.disk", { size: formatBytes(info.estimate.disk_bytes) })}
+          <!-- An offer with steps always has its disk estimate (`updates::pending_apps`). -->
+          {#if info?.estimate.disk_bytes != null}{t("panel.mcp.update.disk", { size: formatBytes(info.estimate.disk_bytes) })}{/if}
         </p>
         {#if stopped}<p id="{uid}-stopped" class="text-[13px] text-muted">{t("panel.update.stopped")}</p>{/if}
         <div>

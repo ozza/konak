@@ -207,7 +207,8 @@ pub fn routes(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> Vec<Route
 pub fn routes_checked(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> (Vec<Route>, Vec<String>) {
     let mut seen = vec![HOME_NAME.to_string()];
     let (mut routes, mut skipped) = (vec![], vec![]);
-    for a in state.apps.iter().filter(|a| a.claimed) {
+    // A stopped app has no containers to answer: its site and name come back when it starts.
+    for a in state.apps.iter().filter(|a| a.claimed && !a.stopped) {
         let Some(m) = serve(&a.id) else { continue };
         if seen.contains(&a.name) {
             skipped.push(a.id.clone());
@@ -474,10 +475,11 @@ impl Supervisor {
         self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(id)
     }
 
-    /// `routes` without the paused ones.
+    /// `routes` without the paused ones, and without the apps konak-boot skipped (their folder is
+    /// missing: nothing answers until their mounts start, `apps::boot_skipped`).
     fn unpaused(&self, mut routes: Vec<Route>) -> Vec<Route> {
         let paused = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        routes.retain(|r| !paused.contains(&r.id));
+        routes.retain(|r| !paused.contains(&r.id) && !crate::apps::boot_skipped(&r.id));
         routes
     }
 
@@ -954,6 +956,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(paused, ["immich"]);
         assert_eq!(resumed, all);
+    }
+
+    /// A stopped app, or one konak-boot skipped (its folder is missing), cannot answer: its site and
+    /// `.local` name are withdrawn (no 502 for LAN users) and come back once it starts.
+    #[test]
+    fn stopped_and_boot_skipped_apps_get_no_route_until_they_start() {
+        use crate::installer::InstalledApp;
+        let app = |id: &str, name: &str, stopped| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped, last_update: None, skipped_revision: None };
+        let mut s = State::default();
+        s.apps = vec![app("jellyfin", "movies", false), app("forgejo", "git", true)];
+        let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
+        assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin"]);
+        let paths = crate::settings::tests::temp_paths("route-skipped");
+        let sup = Supervisor::new(paths.clone());
+        let all = vec![route("skip-test-a", 17101, false), route("skip-test-b", 17102, false)];
+        let _one = crate::apps::tests::BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::apps::note_boot_skipped(&["skip-test-a".to_string()]);
+        let skipped: Vec<String> = sup.unpaused(all.clone()).into_iter().map(|r| r.id).collect();
+        crate::apps::clear_boot_skipped("skip-test-a");
+        let started = sup.unpaused(all.clone());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(skipped, ["skip-test-b"]);
+        assert_eq!(started, all);
     }
 
     #[test]

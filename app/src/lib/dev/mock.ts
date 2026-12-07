@@ -58,8 +58,8 @@ const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
   memory: q.has("lowram") ? { used_bytes: 1.1 * GB, total_bytes: 3 * GB } : { used_bytes: 7.4 * GB, total_bytes: 64 * GB },
-  disk: { used_bytes: 118 * GB, total_bytes: 900 * GB },
-  data_drive: { free_bytes: 412 * GB, total_bytes: 1863 * GB },
+  data_drive: { letter: "C:", free_bytes: 412 * GB, total_bytes: 953 * GB },
+  folder_drives: [{ letter: "D:", free_bytes: 1210 * GB, total_bytes: 1863 * GB }],
   network: { lan_ip: "192.168.1.20", adapter: "Ethernet", category: q.has("public") ? "Public" : "Private", firewall_ok: !firewallMissing, konak_owns_port80: true },
 });
 const checks = () => [
@@ -82,7 +82,7 @@ function info(id: string, name: string, status: AppInfo["status"], claimed = tru
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
   const local_url = `http://127.0.0.1:${m.port}`;
-  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null };
+  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
 }
 
 let apps: AppInfo[] = q.has("empty")
@@ -250,12 +250,12 @@ export function installMock() {
         }
         case "check_folder": {
           await wait(500);
-          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: null };
-          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict" };
+          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: null, cloud_synced: false };
+          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict", cloud_synced: false };
           const picked = !a.path.startsWith(DATA);
           const full = picked || q.has("holdsfiles");
           const space = picked ? { free_bytes: 1210 * GB, total_bytes: 1863 * GB } : { free_bytes: 412 * GB, total_bytes: 953 * GB };
-          return { exists: full, holds_files: full, ...space, problem: null };
+          return { exists: full, holds_files: full, ...space, problem: null, cloud_synced: q.has("cloudsynced") };
         }
         case "folder_size":
           await wait(3000);

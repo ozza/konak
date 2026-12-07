@@ -103,16 +103,18 @@ pub fn from_catalog(m: &Manifest) -> InstallRecord {
     InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone(), storage_paths: BTreeMap::new() }
 }
 
-/// An absolute drive path (`C:\...`) without double quotes, `/`, control characters or `.` and `..`
-/// steps: the only user text that reaches a mount unit (storage.sh escapes it for systemd and checks
-/// it again).
+/// An absolute drive path (`C:\...`) without double quotes, `/`, control characters, characters
+/// Windows refuses in a name (`* ? < > |`, `:` after the drive, as in an `::$INDEX_ALLOCATION`
+/// spelling) or `.` and `..` steps: the only user text that reaches a mount unit (storage.sh escapes
+/// it for systemd and checks it again).
 pub fn windows_folder_ok(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() >= 3
         && b[0].is_ascii_alphabetic()
         && b[1] == b':'
         && b[2] == b'\\'
-        && !p.chars().any(|c| c == '"' || c == '/' || c.is_control())
+        && !p.chars().any(|c| matches!(c, '"' | '/' | '*' | '?' | '<' | '>' | '|') || c.is_control())
+        && !p[3..].contains(':')
         && !p[3..].split('\\').any(|s| s == "." || s == "..")
 }
 
@@ -223,8 +225,13 @@ pub fn wizard_folders(paths: &Paths, m: &Manifest) -> WizardFolders {
         crate::catalog::Storage::Library { library, .. } => Some((var.clone(), paths.library(library)?.to_string_lossy().into_owned())),
         _ => None,
     });
-    let kept = matches!(load(paths, &m.id), Ok(Loaded::Known(_)));
-    WizardFolders { folders: local_storage_paths(paths, m).into_iter().chain(libraries).collect(), kept }
+    // A kept record is what the reinstall renders: only its own content entries get a folder (an
+    // entry a newer revision added gets its default with the update that brings it, `keeping`).
+    let (content, kept) = match load(paths, &m.id) {
+        Ok(Loaded::Known(r)) => (content_folders(paths, &r.definition, &r.storage_paths), true),
+        _ => (local_storage_paths(paths, m), false),
+    };
+    WizardFolders { folders: content.into_iter().chain(libraries).collect(), kept }
 }
 
 impl InstallRecord {
@@ -877,6 +884,22 @@ mod tests {
         let folder = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
         assert_eq!(content, WizardFolders { folders: [("NC_FILES".to_string(), folder(paths.data.join(&nextcloud.default_name)))].into(), kept: false });
         assert_eq!(library, WizardFolders { folders: [("UPLOAD_LOCATION".to_string(), folder(paths.photos.clone()))].into(), kept: false });
+        assert_eq!(kept, WizardFolders { folders: [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into(), kept: true });
+    }
+
+    /// A kept record from before the catalog added a content entry: the reinstall renders the
+    /// record, which has no such entry, so the wizard gets no folder for it (and shows no page); the
+    /// update that brings the entry gives it its default folder (`keeping`).
+    #[test]
+    fn a_kept_record_without_a_newer_content_entry_offers_no_folder_for_it() {
+        let paths = temp_paths("rec-wizard-newer-entry");
+        let mut newer = crate::catalog::get("nextcloud").unwrap().clone();
+        newer.storage.insert("UPLOADS".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        let mut rec = from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.storage_paths = [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into();
+        save(&paths, &rec).unwrap();
+        let kept = wizard_folders(&paths, &newer);
+        let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(kept, WizardFolders { folders: [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into(), kept: true });
     }
 }

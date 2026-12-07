@@ -31,7 +31,8 @@
 #                   and gid and the umask the mode leaves, case-sensitive, nosuid and nodev; enabled
 #                   for boot. The app's units the spec
 #                   no longer names are stopped and removed. With `start`, then `mounts-start`.
-#   mounts-start <id> starts the app's mount units; exit 5 with "storage_folder_missing: <folder>"
+#   mounts-start <id> starts the app's mount units (restarts one still active whose folder is not
+#                   mounted); exit 5 with "storage_folder_missing: <folder>"
 #                   when one fails (its Windows folder is missing, or its disk is gone); once all
 #                   are started, the reason konak-boot gave for skipping the app is removed
 #   mounts-disable <id> stops and disables the app's mount units (the unit files stay)
@@ -108,11 +109,10 @@ snap_lock() {
   exec 9> "$root/.storage.lock"
   flock 9
 }
-# Deletes the snapshot or subvolume $1; a link at that name is removed itself, never followed.
+# Deletes the snapshot or subvolume $1 (a path in the store) and the subvolumes a container made
+# inside it (subvol.sh); a link at that name is removed itself, never followed.
 delete_subvol() {
-  if [ -L "$1" ]; then rm -f -- "$1"; return; fi
-  [ -e "$1" ] || return 0
-  if btrfs subvolume show "$1" >/dev/null 2>&1; then btrfs subvolume delete "$1" >/dev/null; else rm -rf --one-file-system -- "$1"; fi
+  delete_tree "$apps" "${1#"$apps"/}"
 }
 # Deletes a restore's staging folder $1 (app-restore.sh extract) and the subvolume $2 in it.
 drop_staging() {
@@ -136,10 +136,18 @@ remount_pending() {
 }
 # Starts the app's mount units; the first that fails names its Windows folder, with exit 5.
 start_units() {
-  local n win
+  local n win act point
   for n in $(app_units "$1"); do
     if [ -e "$pending/$n" ]; then remount_pending "$n"; fi
-    systemctl start "$n" && continue
+    # A oneshot unit stays active when its folder was unmounted underneath it (a drvfs mount that
+    # went away): `start` would do nothing, so it is restarted.
+    act=start
+    point=$(sed -n 's|^ExecStop=/bin/umount ||p' "$units/$n" | head -n 1)
+    if [ -n "$point" ] && systemctl is-active --quiet "$n" && ! mountpoint -q "$point"; then
+      echo "$n was active, but $point is not mounted; restarted" >&2
+      act=restart
+    fi
+    systemctl "$act" "$n" && continue
     win=$(sed -n 's/^# Windows folder: //p' "$units/$n" | head -n 1)
     # The comment drops a trailing backslash; a drive root gets it back.
     if [[ "$win" =~ ^[A-Za-z]:$ ]]; then win+='\'; fi
@@ -237,11 +245,22 @@ EOF
       [ -e "$s" ] || [ -L "$s" ] || continue
       if delete_subvol "$s"; then echo "removed stale backup snapshot: ${s##*/}"; else echo "could not remove stale backup snapshot: ${s##*/}"; fi
     done
-    # A restore's staging folder only lives while its extract runs.
+    # A restore's staging folder only lives while its extract runs. One whose extract still runs
+    # (it outlived a killed Konak and holds the app's lock, app-lock.sh) is left to it.
     for s in "$apps"/.staging-*; do
       [ -e "$s" ] || [ -L "$s" ] || continue
-      if drop_staging "$s" "${s##*/.staging-}"; then echo "removed stale restore staging: ${s##*/}"; else echo "could not remove stale restore staging: ${s##*/}"; fi
+      id=${s##*/.staging-}
+      lock_files
+      exec 7>"$lockf"
+      if ! flock -n 7; then
+        echo "kept restore staging, its restore still runs: ${s##*/}"
+      elif drop_staging "$s" "$id"; then echo "removed stale restore staging: ${s##*/}"; else echo "could not remove stale restore staging: ${s##*/}"; fi
+      exec 7>&-
     done
+    # An earlier Konak staged restores here, outside the store.
+    if [ -e "$root/restore-staging" ] || [ -L "$root/restore-staging" ]; then
+      if rm -rf --one-file-system -- "$root/restore-staging"; then echo "removed the restore staging folder of an earlier Konak"; else echo "could not remove the restore staging folder of an earlier Konak"; fi
+    fi
     ;;
   app-create)
     id=$(app_id "${2:-}")
@@ -265,10 +284,7 @@ EOF
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
     need_writable
     for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.before-restore-volumes.new" "$apps/$id.revert-new"; do
-      # A link at that name is removed itself, never followed.
-      if [ -L "$s" ]; then rm -f -- "$s"; continue; fi
-      [ -e "$s" ] || continue
-      if btrfs subvolume show "$s" >/dev/null 2>&1; then btrfs subvolume delete "$s" >/dev/null; else rm -rf --one-file-system -- "$s"; fi
+      delete_subvol "$s"
     done
     drop_staging "$apps/.staging-$id" "$id"
     rm -rf -- "${root:?}/cache/$id"
