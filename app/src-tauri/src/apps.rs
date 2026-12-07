@@ -472,7 +472,9 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
 /// (`install_folder_invalid: <folder>`) that shares no files with another folder
 /// (`install_folder_conflict: <folder>`, `records::folder_conflict`).
 pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
-    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || records::leads_into_wsl(folder)) {
+    // Not a drive root, and not a file or a path below one (the nearest existing step is a folder).
+    let no_folder = |f: &str| f.trim_end_matches('\\').len() == 2 || std::path::Path::new(f).ancestors().find(|a| a.exists()).is_some_and(|a| !a.is_dir());
+    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
         return Err(format!("install_folder_invalid: {folder}"));
     }
     if let Some(folder) = records::folder_conflict(paths, m, chosen) {
@@ -2065,6 +2067,12 @@ mod tests {
         let fine = try_folder(&base.join("Cloud"));
         let relative = new_record(&paths, &m, &[("NC_FILES".to_string(), r"Cloud\files".to_string())].into_iter().collect()).map(|_| ());
         let not_content = new_record(&paths, &m, &content_choice("MEDIA_DIR", &base.join("Cloud")).content).map(|_| ());
+        // A drive root, and a path at or below a file, are no folder for an app (the wizard's
+        // check refuses both; the install refuses them too).
+        let root = new_record(&paths, &m, &[("NC_FILES".to_string(), r"C:\".to_string())].into_iter().collect()).map(|_| ());
+        std::fs::write(base.join("a-file"), "x").unwrap();
+        let file = try_folder(&base.join("a-file"));
+        let below_file = try_folder(&base.join("a-file").join("sub"));
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&paths.home);
         for (got, want, why) in got {
@@ -2073,6 +2081,9 @@ mod tests {
         assert_eq!(fine, Ok(()));
         assert_eq!(relative, Err(r"install_folder_invalid: Cloud\files".to_string()));
         assert_eq!(not_content, Err(format!("install_folder_invalid: {}", base.join("Cloud").display())));
+        assert_eq!(root, Err(r"install_folder_invalid: C:\".to_string()));
+        assert_eq!(file, Err(format!("install_folder_invalid: {}", base.join("a-file").display())));
+        assert_eq!(below_file, Err(format!("install_folder_invalid: {}", base.join("a-file").join("sub").display())));
     }
 
     /// The content root itself, a folder above it, and another catalog app's default folder (or a
@@ -3355,7 +3366,7 @@ time="2026-11-24" level=warning msg="something""#;
         for ok in [r"C:\Users\u\Konak\Data\nextcloud", r"D:\Konak Data\it's 100%", r"C:\.hidden\a..b", r"E:\"] {
             assert!(windows_folder_ok(ok), "{ok}");
         }
-        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\.", r"C:\a/b", r"C:\a/../b"] {
+        for bad in [r"Data\x", r"\\server\share", r"C:", r"C:x", "C:\\a\"b", "C:\\a\nb", "C:\\a\tb", "C:\\a\u{7f}b", "", r"C:\a\..\b", r"C:\a\..", r"C:\.\b", r"C:\a\.", r"C:\a/b", r"C:\a/../b", r"C:\a*", r"C:\a?b", r"C:\a<b", r"C:\a>b", r"C:\a|b", r"C:\a:b", r"C:\a\b::$INDEX_ALLOCATION"] {
             assert!(!windows_folder_ok(bad), "{bad:?}");
         }
         let paths = crate::settings::tests::temp_paths("storage-paths-bad");

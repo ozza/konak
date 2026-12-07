@@ -103,16 +103,18 @@ pub fn from_catalog(m: &Manifest) -> InstallRecord {
     InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone(), storage_paths: BTreeMap::new() }
 }
 
-/// An absolute drive path (`C:\...`) without double quotes, `/`, control characters or `.` and `..`
-/// steps: the only user text that reaches a mount unit (storage.sh escapes it for systemd and checks
-/// it again).
+/// An absolute drive path (`C:\...`) without double quotes, `/`, control characters, characters
+/// Windows refuses in a name (`* ? < > |`, `:` after the drive, as in an `::$INDEX_ALLOCATION`
+/// spelling) or `.` and `..` steps: the only user text that reaches a mount unit (storage.sh escapes
+/// it for systemd and checks it again).
 pub fn windows_folder_ok(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() >= 3
         && b[0].is_ascii_alphabetic()
         && b[1] == b':'
         && b[2] == b'\\'
-        && !p.chars().any(|c| c == '"' || c == '/' || c.is_control())
+        && !p.chars().any(|c| matches!(c, '"' | '/' | '*' | '?' | '<' | '>' | '|') || c.is_control())
+        && !p[3..].contains(':')
         && !p[3..].split('\\').any(|s| s == "." || s == "..")
 }
 
