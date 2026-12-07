@@ -506,6 +506,8 @@ pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, 
 /// are only rewritten, and the next start checks them. A folder Konak cannot mount is
 /// `install_folder_invalid: <folder>` for a new install's content folder (the user may choose
 /// another), else `storage_folder_invalid: <folder>` (a saved folder or a library: nothing to choose).
+/// A content folder that leads elsewhere than noted is `storage_folder_moved: <folder>`
+/// (`records::check_place`).
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, new: &BTreeMap<String, String>, start: bool) -> Result<String, String> {
     let content = records::content_folders(paths, m, saved.unwrap_or(new));
     let mut spec = String::new();
@@ -523,6 +525,11 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             // Only a new install's content folder is one the user can still choose again.
             let chosen = saved.is_none() && matches!(s, Storage::Content { .. });
             return Err(format!("{}: {folder}", if chosen { "install_folder_invalid" } else { "storage_folder_invalid" }));
+        }
+        // A content folder that leads elsewhere than when it was chosen or first mounted (a junction
+        // swapped in since) is never mounted.
+        if matches!(s, Storage::Content { .. }) && (start || saved.is_none()) {
+            records::check_place(paths, &m.id, var, &folder)?;
         }
         let missing = || format!("storage_folder_missing: {folder}");
         if make && (start || saved.is_none()) {
@@ -848,6 +855,8 @@ fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<
         Loaded::Missing => {
             let m = manifest(id)?.clone();
             let rec = new_record(paths, &m, chosen)?;
+            // Where the checked folders lead now: the mounts refuse them once they lead elsewhere.
+            records::note_places(paths, id, &rec.storage_paths)?;
             Ok((m, Some(rec)))
         }
     }
@@ -2202,6 +2211,32 @@ pub(crate) mod tests {
             eprintln!("case flag not settable here: {settable:?}");
         }
         assert_eq!(used_files, 1, "a folder holding files is left as it is");
+    }
+
+    /// A junction swapped in at a chosen folder after its checks is never mounted: not at the
+    /// install, not at a later start. The folder as chosen mounts.
+    #[test]
+    fn a_folder_swapped_for_a_junction_after_its_check_is_not_mounted() {
+        let paths = crate::settings::tests::temp_paths("chosen-swapped");
+        let base = outside("chosen-swapped");
+        let (chosen, elsewhere) = (base.join("Cloud"), base.join("Secrets"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&paths.media).unwrap();
+        let m = with_all_roles();
+        let choice = content_choice("NC_FILES", &chosen).content;
+        records::note_places(&paths, &m.id, &choice).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&chosen).arg(&elsewhere).output().unwrap();
+        let at_install = mount_spec(&paths, &m, None, &choice, true);
+        let at_start = mount_spec(&paths, &m, Some(&choice), &BTreeMap::new(), true);
+        let _ = std::fs::remove_dir(&chosen);
+        let plain = mount_spec(&paths, &m, None, &choice, true);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "{made:?}");
+        let moved = Err(format!("storage_folder_moved: {}", chosen.display()));
+        assert_eq!(at_install, moved);
+        assert_eq!(at_start, moved);
+        assert!(plain.is_ok(), "{plain:?}");
     }
 
     #[test]
