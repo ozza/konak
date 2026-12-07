@@ -102,6 +102,11 @@ fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
     if let Some(to) = req.to {
         what["to"] = json!(to);
     }
+    reply_result(what, reply)
+}
+
+/// Konak's reply to the write request `what` as a tool result; an error carries no Windows folder.
+fn reply_result(what: Value, reply: pipe::Reply) -> Result<Value, String> {
     match reply.outcome {
         Outcome::Done => Ok(json!({"outcome": "done", "request": what})),
         Outcome::Running => Ok(json!({"outcome": "running", "request": what, "note": "approved and still running after 15 minutes; konak_status shows the result"})),
@@ -443,6 +448,20 @@ mod tests {
     use crate::installer::InstalledApp;
 
     /// An operation's error never carries a Windows folder to the MCP client.
+    /// The write tools' error replies (failed, busy, invalid, denied with Konak's reason) carry no
+    /// Windows folder, whatever later layer also cuts them.
+    #[test]
+    fn write_tool_errors_carry_no_windows_folders() {
+        let what = json!({"op": "install", "app": "nextcloud"});
+        for outcome in [Outcome::Failed, Outcome::Busy, Outcome::Invalid, Outcome::Denied] {
+            let reply = pipe::Reply::new(outcome, Some(r"install_folder_conflict: C:\Users\Jane Doe\Files; see D:\Konak\log".into()));
+            let e = reply_result(what.clone(), reply).unwrap_err();
+            assert!(!e.contains("Jane") && !e.contains(r"D:\"), "{e}");
+            assert!(e.contains("install_folder_conflict"), "{e}");
+        }
+        assert_eq!(reply_result(what.clone(), pipe::Reply::new(Outcome::Done, None)).unwrap()["outcome"], "done");
+    }
+
     #[test]
     fn operation_errors_carry_no_windows_folders() {
         assert_eq!(without_windows_paths(r"storage_folder_missing: C:\Users\Jane Doe\Konak\Data\nextcloud"), "storage_folder_missing");
