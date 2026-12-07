@@ -679,6 +679,8 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
     };
     let id = m.id.clone();
     host.step(&id, "recover");
+    // A record of an earlier Konak (phase B) names the copy it took instead of a snapshot.
+    let copy = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["copy"].as_str().map(String::from)).unwrap_or_else(|| "none".into());
     match (m.phase.as_str(), &m.snapshot) {
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
@@ -718,11 +720,19 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 Err(e) => crate::log(paths, &format!("update {id}: AN UNFINISHED UNDO FAILED; its route stays closed and the next start tries again: {e}")),
             }
         }
-        // No snapshot to rewind to: the app may be half rewound, so the route stays closed and the
-        // record stays for a person to look at.
+        // An earlier Konak's Undo (phase B, from its copy): no snapshot to rewind to, and nothing
+        // here can finish it. Logged and cleared, so it never blocks every app's update and Undo.
         ("undoing" | "undone", None) => {
+            crate::log(paths, &format!("update {id}: AN UNFINISHED UNDO NAMES NO SNAPSHOT (an earlier Konak's; its copy: {copy}); it is cleared and the app is left as it is"));
+            unmark(paths);
+            t.resume_route(&id);
+        }
+        // An earlier Konak's update (phase B) after its copy: the compose on disk is the new
+        // revision's and the state may be migrated, under the old record. Never started as it is:
+        // the route stays closed (no snapshot) and the record stays.
+        ("copied" | "rendered" | "snapshotted", None) => {
             t.pause_route(&id);
-            crate::log(paths, &format!("update {id}: an unfinished Undo names no snapshot; its route stays closed"));
+            crate::log(paths, &format!("update {id}: AN UNFINISHED UPDATE (phase {}) HAS NO SNAPSHOT; its route stays closed. The copy an earlier Konak took before it: {copy}", m.phase));
         }
         ("snapshotted" | "rendered", Some(snapshot)) => {
             t.pause_route(&id);
@@ -2075,18 +2085,48 @@ mod tests {
         assert_eq!(done, (false, Some(3)));
     }
 
-    /// An unfinished Undo that names no snapshot keeps the route closed for a person to look at.
+    /// An unfinished Undo that names no snapshot (phase B's Undo, from its copy) has nothing to
+    /// rewind to: it is logged and cleared, so it never blocks every app's update or Undo.
     #[test]
-    fn an_undo_without_a_snapshot_keeps_the_route_closed() {
-        let (paths, _) = updated("undo-nosnapshot");
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: None, old_record: serde_json::to_value(old_record()).unwrap() };
-        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
-        let t = Fake::new();
-        recover_with(&paths, &Quiet, &t, &|_, _| None);
-        let (left, app) = (inflight_file(&paths).exists(), app_state(&paths));
-        let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(t.calls(), s(&["pause jellyfin"]));
-        assert!(left && app.skipped_revision.is_none() && app.last_update.is_some());
+    fn an_undo_without_a_snapshot_is_logged_and_cleared() {
+        for phase in ["undoing", "undone"] {
+            let (paths, _) = updated(&format!("undo-nosnapshot-{phase}"));
+            let body = serde_json::json!({"id": ID, "from": 1, "to": 3, "steps_done": [], "phase": phase, "copy": r"C:\Users\x\AppData\Local\Konak\update-copies\jellyfin-1", "old_record": old_record()});
+            settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&body).unwrap()).unwrap();
+            let t = Fake::new();
+            recover_with(&paths, &Quiet, &t, &|_, _| None);
+            let (left, app) = (inflight_file(&paths).exists(), app_state(&paths));
+            let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+            let refused = go(&paths, &Fake::new(), &req(3, &[3]));
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(t.calls(), s(&["resume jellyfin"]), "{phase}");
+            assert!(!left && app.skipped_revision.is_none(), "{phase}");
+            assert!(log.contains("NAMES NO SNAPSHOT") && log.contains("update-copies"), "{phase}: {log}");
+            assert_ne!(refused.err().map(|f| f.reason).as_deref(), Some("update_unfinished"), "{phase}");
+        }
+    }
+
+    /// Phase B's record of an update stopped after its copy or render (no snapshot): the app's
+    /// compose is the new revision's and its state may be migrated, while its record is the old
+    /// one. It is never started as it is: the route stays closed (no snapshot), the record stays,
+    /// and the log names the old copy.
+    #[test]
+    fn a_phase_b_update_after_its_copy_is_never_started_as_it_is() {
+        for phase in ["copied", "rendered"] {
+            let paths = konak(&format!("phase-b-{phase}"));
+            let body = serde_json::json!({"id": ID, "from": 1, "to": 2, "steps_done": [], "phase": phase, "copy": r"C:\Users\x\AppData\Local\Konak\update-copies\jellyfin-7", "old_record": records::from_catalog(&chain()[0])});
+            settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&body).unwrap()).unwrap();
+            let t = Fake::new();
+            recover_with(&paths, &Quiet, &t, &|_, _| None);
+            let left = inflight_file(&paths).exists();
+            let offline = inflight_offline(&paths);
+            let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(t.calls(), s(&["pause jellyfin"]), "{phase}");
+            assert!(left, "{phase}");
+            assert_eq!(offline, Some((ID.to_string(), Offline::NoSnapshot)), "{phase}");
+            assert!(log.contains(r"update-copies\jellyfin-7"), "{phase}: {log}");
+        }
     }
 
     #[test]
