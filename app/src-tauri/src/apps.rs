@@ -796,7 +796,8 @@ fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
 /// The definition `install` renders `id` from, and the record to save once it is up (`None`: keep
 /// the record there is). A repair renders from the install record. An app removed with "keep data"
 /// still has its record: the reinstall renders from it (the kept data belongs to that definition)
-/// and keeps it, with its content folders (`chosen` ones are not used). Otherwise a new install
+/// and keeps it, with its content folders; a `chosen` folder that differs from them is refused
+/// (`install_kept_folder`), so the folder a user approved is never silently replaced. Otherwise a new install
 /// renders from the catalog, with the `chosen` content folders (`new_record`). A record a newer
 /// Konak wrote (`record_newer`) or that cannot be read (`record_unreadable`) refuses the install
 /// before anything runs.
@@ -805,7 +806,13 @@ fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<
         return Ok((definition(paths, id)?, None));
     }
     match records::load(paths, id)? {
-        Loaded::Known(rec) => Ok((rec.definition, None)),
+        Loaded::Known(rec) => {
+            let kept = records::content_folders(paths, &rec.definition, &rec.storage_paths);
+            if chosen.iter().any(|(var, folder)| kept.get(var) != Some(folder)) {
+                return Err("install_kept_folder".into());
+            }
+            Ok((rec.definition, None))
+        }
         Loaded::Newer { .. } => Err("record_newer".into()),
         Loaded::Legacy { .. } => Err("record_legacy".into()),
         Loaded::Missing => {
@@ -1780,6 +1787,37 @@ mod tests {
         assert_eq!(*seen.borrow(), want);
         assert_eq!(spec, Ok(format!("NC_FILES\t33\t0770\trw\t{folder}\n")));
         assert!(made, "the install makes the chosen folder");
+    }
+
+    /// A reinstall over kept data mounts the record's folder: a chosen folder that differs is refused
+    /// (`install_kept_folder`) before anything runs, the same folder passes, and the chosen name and
+    /// backup choice still apply.
+    #[test]
+    fn a_kept_record_reinstall_keeps_its_folder_and_applies_name_and_backup() {
+        let paths = set_up("kept-choices");
+        let base = outside("kept-choices");
+        let folder = base.join("Kept").to_string_lossy().into_owned();
+        let mut kept = records::from_catalog(catalog::get("nextcloud").unwrap());
+        kept.storage_paths = [("NC_FILES".to_string(), folder.clone())].into_iter().collect();
+        records::save(&paths, &kept).unwrap();
+        let ran = std::cell::RefCell::new(vec![]);
+        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts, f: &BTreeMap<String, String>| -> Result<(), String> {
+            ran.borrow_mut().push(f.clone());
+            Ok(())
+        };
+        let other = install_with(&paths, "nextcloud", &content_choice("NC_FILES", &base.join("Other")), &take(&paths, "nextcloud"), &render, &created, &no_hook);
+        let ran_after_refusal = ran.borrow().len();
+        let choices = InstallChoices { name: Some("my-cloud".into()), backup_content: true, ..content_choice("NC_FILES", &base.join("Kept")) };
+        let same = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &render, &created, &no_hook);
+        let rec = records::load(&paths, "nextcloud");
+        let content = crate::settings::load(&paths).backup.include.content;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(other.map(|a| a.name), Err("install_kept_folder".to_string()));
+        assert_eq!(ran_after_refusal, 0, "refused before anything runs");
+        assert_eq!(same.map(|a| a.name), Ok("my-cloud".to_string()));
+        assert_eq!(*ran.borrow(), [BTreeMap::new()], "no new folders: the mounts come from the kept record");
+        assert_eq!(rec, Ok(Loaded::Known(kept)), "the kept record stays as it is");
+        assert_eq!(content, ["nextcloud"]);
     }
 
     #[test]

@@ -66,6 +66,7 @@
     "storage_not_ready": "Konak is still preparing its app storage, or preparing it failed. See the notice at the top.",
     "storage_folder_missing": "Konak could not open this app's folder {folder}. Check that the folder exists and its disk is connected, then try again.",
     "install_folder_invalid": "Konak cannot use {folder} for this app. Choose a folder on a drive of this PC, such as D:\\Files.",
+    "install_kept_folder": "This app was removed earlier with its data kept, and its files stayed in their folder. Installing it again uses that folder, so another folder cannot be chosen. Close this window and start the install again to see the folder.",
     "install_folder_conflict": "{folder} overlaps a folder that is already in use: another folder of this app, the Media or Photos folder, Konak's own folder, or another app's folder. Choose a separate folder.",
     "folder_not_local": "Konak can only use a folder on a drive of this PC, such as D:\\Files. Network folders and drives that are not connected cannot be used. Choose another folder.",
     "folder_drive_root": "Konak cannot use a whole drive. Choose or create a folder on it, such as D:\\Files.",
@@ -847,7 +848,12 @@
         "later": "Choose with care: Konak cannot change this folder after the install yet. Do not move or rename it, or {app} will not start.",
         "size": "Files in it now: {size}.",
         "size_counting": "Counting the size of the files in it… You can go on meanwhile.",
-        "no_default": "Konak could not find the suggested folder. Choose a folder instead."
+        "no_default": "Konak could not find the suggested folder. Choose a folder instead.",
+        "kept_title": "Folder with your earlier files",
+        "kept_what": "When {app} was removed, its settings and data were kept, and your files stayed in this folder. Installing {app} again uses this same folder, so you find everything as you left it.",
+        "kept_fixed": "This folder cannot be changed now. If you want {app} to start afresh in another folder: install it, remove it on its page with \"Also delete the app's data\" (the files in this folder are kept), then install it again and choose the new folder. Do not move or rename this folder, or {app} will not start.",
+        "kept_missing": "This folder is not there any more, so Konak cannot install {app} again yet. Put the folder back in this place, for example by connecting its disk again, then click Check again.",
+        "recheck": "Check again"
       },
       "library": {
         "names": {

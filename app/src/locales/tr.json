@@ -66,6 +66,7 @@
     "storage_not_ready": "Konak uygulama depolamasını hâlâ hazırlıyor ya da hazırlayamadı. Üstteki bildirime bakın.",
     "storage_folder_missing": "Konak bu uygulamanın {folder} klasörünü açamadı. Klasörün var olduğunu ve diskinin bağlı olduğunu kontrol edip yeniden deneyin.",
     "install_folder_invalid": "Konak {folder} klasörünü bu uygulama için kullanamıyor. Bu bilgisayardaki bir sürücüde bir klasör seçin, örneğin D:\\Dosyalar.",
+    "install_kept_folder": "Bu uygulama daha önce verileri saklanarak kaldırılmıştı ve dosyaları kendi klasöründe duruyor. Yeniden kurulum o klasörü kullanır, bu yüzden başka bir klasör seçilemez. Klasörü görmek için bu pencereyi kapatıp kurulumu yeniden başlatın.",
     "install_folder_conflict": "{folder} zaten kullanılan bir klasörle çakışıyor: bu uygulamanın başka bir klasörü, Medya ya da Fotoğraflar klasörü, Konak'ın kendi klasörü veya başka bir uygulamanın klasörü. Ayrı bir klasör seçin.",
     "folder_not_local": "Konak yalnızca bu bilgisayardaki bir sürücüde bulunan bir klasörü kullanabilir, örneğin D:\\Dosyalar. Ağ klasörleri ve bağlı olmayan sürücüler kullanılamaz. Başka bir klasör seçin.",
     "folder_drive_root": "Konak bir sürücünün tamamını kullanamaz. O sürücüde bir klasör seçin ya da oluşturun, örneğin D:\\Dosyalar.",
@@ -847,7 +848,12 @@
         "later": "Dikkatli seçin: Konak bu klasörü kurulumdan sonra henüz değiştiremiyor. Klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
         "size": "İçindeki dosyalar şu anda: {size}.",
         "size_counting": "İçindeki dosyaların boyutu hesaplanıyor… Bu arada devam edebilirsiniz.",
-        "no_default": "Konak önerilen klasörü bulamadı. Bunun yerine bir klasör seçin."
+        "no_default": "Konak önerilen klasörü bulamadı. Bunun yerine bir klasör seçin.",
+        "kept_title": "Önceki dosyalarınızın olduğu klasör",
+        "kept_what": "{app} kaldırılırken ayarları ve verileri saklandı, dosyalarınız da bu klasörde kaldı. {app} yeniden kurulduğunda aynı klasörü kullanır; böylece her şeyi bıraktığınız gibi bulursunuz.",
+        "kept_fixed": "Bu klasör şimdi değiştirilemez. {app} uygulamasını başka bir klasörde sıfırdan başlatmak isterseniz: önce kurun, sonra uygulamanın sayfasında \"Uygulamanın verilerini de sil\" seçeneğiyle kaldırın (bu klasördeki dosyalar silinmez), ardından yeniden kurup yeni klasörü seçin. Bu klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
+        "kept_missing": "Bu klasör artık yerinde değil, bu yüzden Konak {app} uygulamasını henüz yeniden kuramıyor. Klasörü bu konuma geri getirin, örneğin diskini yeniden bağlayın; sonra Yeniden kontrol et düğmesine tıklayın.",
+        "recheck": "Yeniden kontrol et"
       },
       "library": {
         "names": {

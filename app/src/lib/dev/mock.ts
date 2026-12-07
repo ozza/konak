@@ -12,7 +12,8 @@
 // suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
 // suggested name is taken on the LAN; any name "taken" is too), ?installfail (the install fails). A folder
 // picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
-// ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
+// ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. ?keptdata: Nextcloud was removed
+// with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
@@ -50,6 +51,8 @@ const containers: Record<string, AppInfo["containers"]> = {
 const GB = 1024 ** 3;
 /** The content root: an app's suggested content folder is `<DATA><default name>`. */
 const DATA = "C:\\Users\\you\\Konak\\Data\\";
+/** Nextcloud's folder kept after a removal (?keptdata). */
+const KEPT = "D:\\Cloud";
 const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
@@ -240,10 +243,13 @@ export function installMock() {
         case "default_folders": {
           const m = catalog.find((c) => c.id === a.id)!;
           const library: Record<string, string> = { media: "C:\\Users\\you\\Konak\\Media", photos: "C:\\Users\\you\\Konak\\Photos" };
-          return Object.fromEntries(m.storage.map((s) => [s.var, s.role === "library" ? library[s.library!] : `${DATA}${m.default_name}`]));
+          const kept = m.id === "nextcloud" && (q.has("keptdata") || q.has("keptmissing"));
+          const folders = Object.fromEntries(m.storage.map((s) => [s.var, s.role === "library" ? library[s.library!] : kept ? KEPT : `${DATA}${m.default_name}`]));
+          return { folders, kept };
         }
         case "check_folder": {
           await wait(500);
+          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: null };
           if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict" };
           const picked = !a.path.startsWith(DATA);
           const full = picked || q.has("holdsfiles");

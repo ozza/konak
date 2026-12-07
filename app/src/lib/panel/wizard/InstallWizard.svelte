@@ -47,6 +47,8 @@
   const last = $derived(index === list.length - 1);
 
   let defaults = $state<Record<string, string>>({});
+  /** The app was removed with its data kept: its content folders are fixed (the reinstall uses them). */
+  let kept = $state(false);
   let folders = $state<Record<string, string>>({});
   let checks = $state<Record<string, Checked>>({});
   let loadError = $state<ErrorText | null>(null);
@@ -62,7 +64,7 @@
   onMount(async () => {
     invoke<Settings>("get_settings").then((s) => (backupSettings = s.backup), () => {});
     try {
-      defaults = await invoke<Record<string, string>>("default_folders", { id: entry.id });
+      ({ folders: defaults, kept } = await invoke<{ folders: Record<string, string>; kept: boolean }>("default_folders", { id: entry.id }));
     } catch (e) {
       loadError = errorText(e);
     }
@@ -128,7 +130,8 @@
 
   const folderReady = (v: string) => {
     const c = checks[v];
-    return !!c && c.path === folders[v] && !!c.result && !c.result.problem;
+    // A kept folder that is gone cannot be made again (its files are elsewhere, or its disk is gone).
+    return !!c && c.path === folders[v] && !!c.result && !c.result.problem && (!kept || c.result.exists);
   };
   const canNext = $derived.by(() => {
     if (page.kind === "intro") return memoryFits(entry, host?.memory?.total_bytes ?? null) !== false;
@@ -171,7 +174,7 @@
       <IntroPage {entry} {host} />
     {:else if page.kind === "folder"}
       {@const v = page.storage.var}
-      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} />
+      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
     {:else if page.kind === "library"}
       <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} />
     {:else if page.kind === "address"}

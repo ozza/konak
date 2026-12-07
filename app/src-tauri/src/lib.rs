@@ -527,9 +527,10 @@ async fn check_folder(app: AppHandle, id: String, var: String, path: String) -> 
     blocking(app, move |p| folder_check::check(p, &id, &var, &path)).await?
 }
 
-/// The install wizard's folders of catalog app `id`: content variable or library variable -> Windows folder.
+/// The install wizard's folders of catalog app `id` (content variable or library variable -> Windows
+/// folder), and whether they are those of data kept after a removal.
 #[tauri::command]
-async fn default_folders(app: AppHandle, id: String) -> Result<std::collections::BTreeMap<String, String>, String> {
+async fn default_folders(app: AppHandle, id: String) -> Result<records::WizardFolders, String> {
     let m = catalog::get(&id).ok_or("unknown_app")?;
     blocking(app, move |p| records::wizard_folders(p, m)).await
 }

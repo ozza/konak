@@ -180,15 +180,26 @@ pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, Stri
     content_folders(paths, m, &here)
 }
 
+/// The install wizard's folders of an app before its install.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct WizardFolders {
+    /// Content or library variable -> Windows folder.
+    pub folders: BTreeMap<String, String>,
+    /// The app was removed with its data kept: a reinstall uses its record's content folders, so the
+    /// wizard shows them fixed (`apps::install_definition` refuses another).
+    pub kept: bool,
+}
+
 /// The Windows folder of each content and library entry of `m` before an install, for the install
 /// wizard: content as `local_storage_paths` (a record kept after a removal wins, else the
 /// default), libraries as Konak's shared folders.
-pub fn wizard_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String, String> {
+pub fn wizard_folders(paths: &Paths, m: &Manifest) -> WizardFolders {
     let libraries = m.storage.iter().filter_map(|(var, s)| match s {
         crate::catalog::Storage::Library { library, .. } => Some((var.clone(), paths.library(library)?.to_string_lossy().into_owned())),
         _ => None,
     });
-    local_storage_paths(paths, m).into_iter().chain(libraries).collect()
+    let kept = matches!(load(paths, &m.id), Ok(Loaded::Known(_)));
+    WizardFolders { folders: local_storage_paths(paths, m).into_iter().chain(libraries).collect(), kept }
 }
 
 impl InstallRecord {
@@ -832,9 +843,15 @@ mod tests {
         let paths = temp_paths("rec-wizard-folders");
         let (nextcloud, immich) = (crate::catalog::get("nextcloud").unwrap(), crate::catalog::get("immich").unwrap());
         let (content, library) = (wizard_folders(&paths, nextcloud), wizard_folders(&paths, immich));
+        // Removed with its data kept: the record's folder, marked kept.
+        let mut rec = from_catalog(nextcloud);
+        rec.storage_paths = [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into();
+        save(&paths, &rec).unwrap();
+        let kept = wizard_folders(&paths, nextcloud);
         let _ = std::fs::remove_dir_all(&paths.home);
         let folder = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
-        assert_eq!(content, [("NC_FILES".to_string(), folder(paths.data.join(&nextcloud.default_name)))].into());
-        assert_eq!(library, [("UPLOAD_LOCATION".to_string(), folder(paths.photos.clone()))].into());
+        assert_eq!(content, WizardFolders { folders: [("NC_FILES".to_string(), folder(paths.data.join(&nextcloud.default_name)))].into(), kept: false });
+        assert_eq!(library, WizardFolders { folders: [("UPLOAD_LOCATION".to_string(), folder(paths.photos.clone()))].into(), kept: false });
+        assert_eq!(kept, WizardFolders { folders: [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into(), kept: true });
     }
 }
