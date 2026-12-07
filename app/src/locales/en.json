@@ -913,6 +913,7 @@
         "state_some_in": "Konak's backups include only the apps you picked in Settings › Backups, and {app} is one of them, so its settings and databases will be in them. You choose here only whether its files go in too.",
         "state_all": "Konak's backups include every installed app, so {app}'s settings and databases will always be in them. You choose here only whether its files go in too.",
         "state_some": "Konak's backups include only the apps you picked in Settings › Backups. Ticking this box adds {app} to them, with its settings, databases and files. Left unticked, {app} is not backed up until you add it there.",
+        "state_unread": "Konak could not read its backup settings just now, so this choice cannot be made here. The install leaves it as it is. You can choose it later in Settings › Backups.",
         "size_counting": "Counting the folder's size…",
         "before": "The box is already ticked: {app}'s files were in Konak's backups before {app} was removed, and that choice was kept. Untick it to leave them out from now on."
       },
@@ -926,6 +927,7 @@
         "backup": "Files in backups",
         "backup_yes": "Included",
         "backup_no": "Not included",
+        "backup_unchanged": "Unchanged (you can choose this in Settings › Backups)",
         "after": "When you click the install button, Konak downloads {app} and starts it. Large apps can take several minutes. If you are still on the Add an app page then, the app's page opens.",
         "installing": "Large apps can take several minutes to download. You can close this window; the install goes on and its progress shows on the Add an app page."
       }

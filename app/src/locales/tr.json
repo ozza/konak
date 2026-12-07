@@ -913,6 +913,7 @@
         "state_some_in": "Konak'ın yedeklerine yalnızca Ayarlar › Yedekler'de seçtiğiniz uygulamalar dahil edilir ve {app} bunlardan biri; bu yüzden ayarları ve veritabanları yedeklerde olur. Burada yalnızca dosyalarının da eklenip eklenmeyeceğini seçersiniz.",
         "state_all": "Konak'ın yedeklerine tüm kurulu uygulamalar dahil edilir; {app} uygulamasının ayarları ve veritabanları da her zaman dahil edilir. Burada yalnızca dosyalarının da eklenip eklenmeyeceğini seçersiniz.",
         "state_some": "Konak'ın yedeklerine yalnızca Ayarlar › Yedekler bölümünde seçtiğiniz uygulamalar dahil edilir. Bu kutuyu işaretlerseniz {app} ayarları, veritabanları ve dosyalarıyla birlikte yedeklere eklenir. İşaretlemezseniz {app}, oraya eklenene kadar yedeklenmez.",
+        "state_unread": "Konak yedek ayarlarını şu anda okuyamadı, bu yüzden bu seçim burada yapılamıyor. Kurulum bu ayarı olduğu gibi bırakır. Bunu sonradan Ayarlar › Yedekler bölümünde seçebilirsiniz.",
         "size_counting": "Klasörün boyutu hesaplanıyor…",
         "before": "Kutu zaten işaretli: {app} kaldırılmadan önce dosyaları Konak'ın yedeklerindeydi ve bu seçim saklandı. Bundan sonra yedeklere girmesinler istiyorsanız işareti kaldırın."
       },
@@ -926,6 +927,7 @@
         "backup": "Dosyaların yedeklenmesi",
         "backup_yes": "Dahil",
         "backup_no": "Dahil değil",
+        "backup_unchanged": "Değişmedi (bunu Ayarlar › Yedekler bölümünde seçebilirsiniz)",
         "after": "Kurulum düğmesine bastığınızda Konak {app} uygulamasını indirir ve başlatır. Büyük uygulamalar birkaç dakika sürebilir. O sırada hâlâ Uygulama ekle sayfasındaysanız uygulamanın sayfası açılır.",
         "installing": "Büyük uygulamaların indirilmesi birkaç dakika sürebilir. Bu pencereyi kapatabilirsiniz; kurulum sürer ve ilerlemesi Uygulama ekle sayfasında görünür."
       }

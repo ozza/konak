@@ -11,6 +11,7 @@
     checked = $bindable(),
     before,
     settings,
+    unread,
     sizes,
   }: {
     entry: Manifest;
@@ -19,6 +20,8 @@
     before: boolean;
     /** Null while they are read, or when they cannot be. */
     settings: Settings["backup"] | null;
+    /** The settings could not be read: no choice is offered (Install leaves it as it is). */
+    unread: boolean;
     /** Each content folder's size: undefined while counting, null when unknown. */
     sizes: (number | null | undefined)[];
   } = $props();
@@ -34,7 +37,9 @@
   const size = $derived(sizes.reduce<number>((sum, s) => sum + (s ?? 0), 0));
 </script>
 
-{#if backups}
+{#if unread}
+  <p class="text-sm">{t("panel.wizard.backup.state_unread", { app })}</p>
+{:else if backups}
   <p class="text-sm">{t(`panel.wizard.backup.state_${backups}`, { app })}</p>
 {/if}
 
@@ -43,7 +48,7 @@
 {/if}
 
 <div class="flex items-start gap-3 rounded-md border border-border bg-surface p-3">
-  <input id="{uid}-include" type="checkbox" bind:checked aria-describedby="{uid}-cost" class="mt-0.5 size-4 shrink-0 accent-accent" />
+  <input id="{uid}-include" type="checkbox" bind:checked disabled={!settings} aria-describedby="{uid}-cost" class="mt-0.5 size-4 shrink-0 accent-accent" />
   <div class="flex flex-col gap-1">
     <label for="{uid}-include" class="text-sm font-medium">{t("panel.wizard.backup.include", { app })}</label>
     <p id="{uid}-cost" class="text-[13px] text-text-2">

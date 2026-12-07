@@ -20,7 +20,8 @@
     folders: Record<string, string>;
     name: string;
     portSuffix: string;
-    backup: boolean;
+    /** Null while the backup settings are not read: Install leaves the choice as it is. */
+    backup: boolean | null;
     installing: boolean;
     failure: Failure | undefined;
     ondismiss: () => void;
@@ -37,7 +38,7 @@
         return [{ key, label: t("panel.wizard.summary.library", { folder: libraryName(p.storage.library) }), value: `${folders[p.storage.var] ?? "…"} (${access})`, mono: true }];
       }
       if (p.kind === "address") return [{ key, label: t("panel.wizard.summary.address"), value: `${name}.local${portSuffix}`, mono: true }];
-      if (p.kind === "backup") return [{ key, label: t("panel.wizard.summary.backup"), value: t(backup ? "panel.wizard.summary.backup_yes" : "panel.wizard.summary.backup_no") }];
+      if (p.kind === "backup") return [{ key, label: t("panel.wizard.summary.backup"), value: t(backup === null ? "panel.wizard.summary.backup_unchanged" : backup ? "panel.wizard.summary.backup_yes" : "panel.wizard.summary.backup_no") }];
       return [];
     }),
   );

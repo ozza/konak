@@ -52,8 +52,11 @@
   let folders = $state<Record<string, string>>({});
   let checks = $state<Record<string, Checked>>({});
   let loadError = $state<ErrorText | null>(null);
-  /** The backup settings, for what the backup page says; null until read (or when they cannot be). */
+  /** The backup settings, for what the backup page says; null until read (or when they cannot be).
+   *  While null, Install leaves the app's backup choice as it is (it sends `backup_content: null`). */
   let backupSettings = $state<Settings["backup"] | null>(null);
+  /** Reading the settings failed: the backup page offers no choice then. */
+  let settingsUnread = $state(false);
   // svelte-ignore state_referenced_locally
   let name = $state(entry.default_name);
   let nameResult = $state<NameResult | null>(null);
@@ -69,7 +72,7 @@
     invoke<Settings>("get_settings").then((s) => {
       backupSettings = s.backup;
       backup = backupBefore = s.backup.include.content.includes(entry.id);
-    }, () => {});
+    }, () => (settingsUnread = true));
     try {
       ({ folders: defaults, kept } = await invoke<{ folders: Record<string, string>; kept: boolean }>("default_folders", { id: entry.id }));
     } catch (e) {
@@ -161,7 +164,9 @@
     if (!last) return go(index + 1);
     const content = Object.fromEntries(Object.entries(folders).filter(([v, f]) => list.some((p) => p.kind === "folder" && p.storage.var === v) && f !== defaults[v]));
     starting = true;
-    await oninstall({ content, name, backup_content: backup }).finally(() => (starting = false));
+    // Without the settings, or without a backup page, the box says nothing: the choice stays as it is.
+    const backup_content = backupSettings && list.some((p) => p.kind === "backup") ? backup : null;
+    await oninstall({ content, name, backup_content }).finally(() => (starting = false));
   }
 
   function title(): string {
@@ -187,9 +192,9 @@
     {:else if page.kind === "address"}
       <AddressPage {entry} bind:name result={nameResult} {portSuffix} oncheck={checkName} />
     {:else if page.kind === "backup"}
-      <BackupPage {entry} bind:checked={backup} before={backupBefore} settings={backupSettings} sizes={Object.entries(checks).filter(([v, c]) => c.path === folders[v]).map(([, c]) => c.size)} />
+      <BackupPage {entry} bind:checked={backup} unread={settingsUnread} before={backupBefore} settings={backupSettings} sizes={Object.entries(checks).filter(([v, c]) => c.path === folders[v]).map(([, c]) => c.size)} />
     {:else}
-      <SummaryPage {entry} {list} {folders} {name} {portSuffix} {backup} {installing} {failure} {ondismiss} />
+      <SummaryPage {entry} {list} {folders} {name} {portSuffix} backup={backupSettings ? backup : null} {installing} {failure} {ondismiss} />
     {/if}
   </form>
   {#snippet actions()}
