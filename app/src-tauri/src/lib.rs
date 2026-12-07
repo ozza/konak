@@ -693,8 +693,8 @@ impl confirm::Host for PipeHost<'_> {
         State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
     }
 
-    fn disk_bytes(&self, _id: &str) -> Option<u64> {
-        Some(update::disk_needed())
+    fn disk_bytes(&self, id: &str) -> Option<u64> {
+        update::state_bytes(&self.k.paths, id).ok().map(update::disk_needed)
     }
 
     fn busy(&self, id: &str) -> bool {
@@ -1057,7 +1057,7 @@ fn held_reason(op: Option<&str>) -> &'static str {
 async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, String> {
     let sup = app.state::<Konak>().sup.clone();
     blocking(app, move |p| {
-        updates::pending_apps(p, &|id| sup.route_paused(id))
+        updates::pending_apps(p, &|id| sup.route_paused(id), &|id| update::state_bytes(p, id).ok())
     })
     .await
 }

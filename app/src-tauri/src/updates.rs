@@ -97,7 +97,10 @@ pub fn downtime_s(steps: &[Step], defs: &[&Manifest]) -> u64 {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Estimate {
     pub downtime_s: Option<u64>,
-    /// The least free room the update needs (`update::disk_needed`): the new images and a margin; the update also counts the app's state size, which its new revision may rewrite while the snapshot keeps the old data.
+    /// The free room the update needs before its pull (`update::disk_needed`): the new images, the
+    /// app's state size (its new revision may rewrite all of it while the snapshot keeps the old
+    /// data) and a margin, as the update's own check counts them. None when the state's size could
+    /// not be read.
     pub disk_bytes: Option<u64>,
 }
 
@@ -127,8 +130,9 @@ pub struct PendingApp {
 
 /// `pending` with each app's Undo and skip state and the estimate of its whole chain.
 /// `paused` says whether an app's route is paused in this process (the MCP server has no supervisor
-/// and passes `|_| false`; the operation record still marks the app offline there).
-pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool) -> Vec<PendingApp> {
+/// and passes `|_| false`; the operation record still marks the app offline there). `state_size` gives
+/// an app's state size (`update::state_bytes`), asked only for an app with an update.
+pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool, state_size: &dyn Fn(&str) -> Option<u64>) -> Vec<PendingApp> {
     let state = State::load(paths);
     let inflight = crate::update::inflight_offline(paths);
     let verdicts = pending(paths);
@@ -141,7 +145,7 @@ pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool) -> Vec<Pending
         .map(|(id, pending)| {
             let app = state.apps.iter().find(|a| a.id == id);
             let estimate = match steps_of(&pending) {
-                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: Some(crate::update::disk_needed()) },
+                Some(steps) => Estimate { downtime_s: Some(downtime_s(&steps, &catalog::definitions(&id))), disk_bytes: state_size(&id).map(crate::update::disk_needed) },
                 None => Estimate { downtime_s: None, disk_bytes: None },
             };
             let offline_cause = inflight.as_ref().filter(|(i, _)| *i == id).map(|(_, c)| *c);

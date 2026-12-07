@@ -46,12 +46,22 @@ pub const IMAGE_ALLOWANCE: u64 = 2 << 30;
 /// What the distro keeps free beyond the images and the app's state (`preflight`).
 const MARGIN: u64 = 1 << 30;
 
-/// The free room an update needs before its pull, as the panel and MCP show it: what `preflight`
-/// needs on the Windows volume of the distro's VHDX (`restore::short_of_space`) for an app whose
-/// state is empty; the app's state size comes on top. The distro's own disk needs the same without
+/// The free room an update of an app whose state holds `state` bytes needs before its pull, as the
+/// panel and MCP show it: what `preflight` needs on the Windows volume of the distro's VHDX
+/// (`restore::short_of_space`). The distro's own disk needs the same without
 /// `backup::SPACE_MARGIN`.
-pub fn disk_needed() -> u64 {
-    crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN).saturating_add(crate::backup::SPACE_MARGIN)
+pub fn disk_needed(state: u64) -> u64 {
+    crate::restore::restore_bytes(IMAGE_ALLOWANCE.saturating_add(state).saturating_add(MARGIN)).saturating_add(crate::backup::SPACE_MARGIN)
+}
+
+/// Bytes app `id`'s state (its subvolume) holds (`du -sxb` in the distro).
+pub fn state_bytes(paths: &Paths, id: &str) -> Result<u64, String> {
+    let out = shell::distro_script(&paths.distro, STATE_SIZE_SH, &[id]);
+    let text = out.text.trim();
+    if !out.ok {
+        return Err(format!("cannot read the size of {id}'s state: {}", shell::tail(text, 2)));
+    }
+    text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the size of {id}'s state: {text}"))
 }
 
 /// The note a rewind gives when the app's `after_state_rewind` failed; the rewind itself is done.
@@ -916,12 +926,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the distro's free space: {text}"))
     }
     fn state_bytes(&self, id: &str) -> Result<u64, String> {
-        let out = shell::distro_script(&self.0.distro, STATE_SIZE_SH, &[id]);
-        let text = out.text.trim();
-        if !out.ok {
-            return Err(format!("cannot read the size of {id}'s state: {}", shell::tail(text, 2)));
-        }
-        text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the size of {id}'s state: {text}"))
+        state_bytes(self.0, id)
     }
     fn images_present(&self, def: &Manifest) -> Result<bool, String> {
         let mut refs = crate::catalog::compose_image_refs(&def.compose);
@@ -1491,9 +1496,9 @@ mod tests {
         let t2 = Fake { free_distro: need, ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
         let paths2 = konak("space-windows");
-        let w = Fake { free_windows: disk_needed() - 1, ..Fake::new() };
+        let w = Fake { free_windows: disk_needed(0) - 1, ..Fake::new() };
         let short_windows = go(&paths2, &w, &req(2, &[]));
-        let w2 = Fake { free_windows: disk_needed(), ..Fake::new() };
+        let w2 = Fake { free_windows: disk_needed(0), ..Fake::new() };
         let enough_windows = go(&paths2, &w2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(&paths2.home);
@@ -1518,9 +1523,10 @@ mod tests {
         let t2 = Fake { state_bytes: state, free_distro: crate::restore::restore_bytes(IMAGE_ALLOWANCE + state + MARGIN), ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
         let paths2 = konak("space-state-windows");
-        let w = Fake { state_bytes: state, free_windows: disk_needed(), ..Fake::new() };
+        // What the panel and MCP show for this app (`disk_needed(state)`) is exactly what it needs.
+        let w = Fake { state_bytes: state, free_windows: disk_needed(state) - 1, ..Fake::new() };
         let short_windows = go(&paths2, &w, &req(2, &[]));
-        let w2 = Fake { state_bytes: state, free_windows: disk_needed() + state, ..Fake::new() };
+        let w2 = Fake { state_bytes: state, free_windows: disk_needed(state), ..Fake::new() };
         let enough_windows = go(&paths2, &w2, &req(2, &[]));
         let paths3 = konak("space-state-after-pull");
         let p = Fake { state_bytes: state, after_pull_distro: Some(crate::restore::restore_bytes(MARGIN)), ..Fake::new() };
