@@ -77,14 +77,14 @@ pub fn running() -> bool {
 /// The op of the run in progress (set with the guard), for the panel and the tray's Quit.
 static CURRENT_OP: Mutex<Option<String>> = Mutex::new(None);
 
-/// What holds the run guard: `backup`, `restore`, or `recover` (the startup recovery of an
-/// unfinished run); `None` when nothing runs.
 /// Why "Back up now" cannot start while the run guard is held: `backup_housekeeping` while Konak's
 /// own upkeep holds it (start-up recovery, the daily snapshot prune), else `backup_running`.
 pub fn busy_code() -> String {
     if running_op().as_deref() == Some("recover") { "backup_housekeeping" } else { "backup_running" }.into()
 }
 
+/// What holds the run guard: `backup`, `restore`, or `recover` (the startup recovery of an
+/// unfinished run); `None` when nothing runs.
 pub fn running_op() -> Option<String> {
     if !running() {
         return None;
@@ -1323,7 +1323,7 @@ fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>
 /// The quick checks `backup_now` answers at once.
 pub fn precheck(paths: &Paths) -> Result<(), String> {
     if running() {
-        return Err("backup_running".into());
+        return Err(busy_code());
     }
     if !State::try_load(paths)?.done {
         return Err("backup_not_set_up".into());
@@ -2684,9 +2684,11 @@ pub(crate) mod tests {
         assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
     }
 
-    /// "Back up now" while Konak's upkeep holds the guard says so, not that a backup runs.
+    /// "Back up now" while Konak's upkeep holds the guard says so, not that a backup runs: its
+    /// first check (`precheck`, which `start_backup` runs before taking the guard) names it.
     #[test]
     fn a_busy_guard_names_housekeeping_apart() {
+        let paths = crate::settings::tests::temp_paths("busy-upkeep");
         let take = |op: &str| loop {
             if let Ok(g) = Guard::acquire(op) {
                 break g;
@@ -2694,12 +2696,13 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         let g = take("recover");
-        let upkeep = busy_code();
+        let upkeep = precheck(&paths);
         drop(g);
         let g = take("update");
-        let other = busy_code();
+        let other = precheck(&paths);
         drop(g);
-        assert_eq!((upkeep.as_str(), other.as_str()), ("backup_housekeeping", "backup_running"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "backup_running"));
     }
 
     /// An app from an older install record with named volumes (a database volume) has them
