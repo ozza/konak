@@ -1098,7 +1098,8 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
         };
     })?;
     let app = result.ok_or_else(|| "not_installed".to_string())?;
-    if let Some(on) = choices.backup_content {
+    // A repair never applies it: the choice is the wizard's, for a new install.
+    if let Some(on) = choices.backup_content.filter(|_| !repair) {
         // The app is installed now: a settings file that cannot be saved does not undo that.
         // Under the save lock: a panel save meanwhile is never undone (the lists are deduplicated).
         // Content is backed up only with its app: a selection of apps (empty = all) gets this one too.
@@ -2228,6 +2229,20 @@ mod tests {
         assert!(!after_failure, "a failed install leaves the settings untouched");
         assert!(done.is_ok(), "{done:?}");
         assert_eq!(content, ["nextcloud"]);
+    }
+
+    /// A repair (the app is installed) never applies a backup choice: the wizard is for new installs,
+    /// and the user's settings for an installed app are changed in Settings only.
+    #[test]
+    fn a_repair_leaves_the_backup_choice_alone() {
+        let paths = set_up("repair-backup");
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        install_with(&paths, "nextcloud", &InstallChoices::default(), &take(&paths, "nextcloud"), &ok, &created, &no_hook).unwrap();
+        let repaired = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(true), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let content = crate::settings::load(&paths).backup.include.content;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(repaired.is_ok(), "{repaired:?}");
+        assert!(content.is_empty(), "{content:?}");
     }
 
     /// The wizard's box starts ticked when the app's files are already in backups (a removal leaves
