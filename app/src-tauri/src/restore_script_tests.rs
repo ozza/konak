@@ -1238,3 +1238,36 @@ fn the_write_probe_runs_as_the_apps_user_in_each_content_mount() {
     assert_eq!((bad_id, bad_var), (2, 2));
     assert!(chroot.lines().next().is_some_and(|l| l.starts_with("chroot --userspec=33:33 --groups=33 / bash -c ")), "{chroot}");
 }
+
+/// `apps::PROBE_SH`: a folder that cannot keep two names that differ only in case is named apart
+/// (`no case: <var>`), and a probe folder a killed run left behind is removed by the next probe.
+#[test]
+fn the_write_probe_tells_a_case_blind_folder_apart_and_clears_a_leftover() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("write-probe-case");
+    let mnt = base.join("mnt");
+    let sensitive = mnt.join("nextcloud").join("nc_files");
+    let blind = mnt.join("nextcloud").join("nc_other");
+    std::fs::create_dir_all(&sensitive).unwrap();
+    std::fs::create_dir_all(&blind).unwrap();
+    crate::paths::set_case_sensitive(&sensitive).unwrap();
+    std::fs::create_dir_all(sensitive.join(".konak-write-test-Ab12Cd")).unwrap();
+    std::fs::write(sensitive.join(".konak-write-test-Ab12Cd").join("x"), b"").unwrap();
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, "chroot() { shift 3; \"$@\"; }
+").unwrap();
+    let env = [("KONAK_MNT", slash(&mnt)), ("BASH_ENV", slash(&fakes))];
+    let (ok_code, ok_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files"], &env, &[]);
+    let left = names(&sensitive);
+    let (blind_code, blind_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files", "nc_other"], &env, &[]);
+    let blind_left = names(&blind);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(ok_code, 0, "{ok_text}");
+    assert!(left.is_empty(), "the leftover is gone and nothing new is left: {left:?}");
+    assert_eq!(blind_code, 7, "{blind_text}");
+    assert!(blind_text.lines().any(|l| l == "no case: nc_other"), "{blind_text}");
+    assert!(blind_left.is_empty(), "{blind_left:?}");
+}

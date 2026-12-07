@@ -873,11 +873,14 @@ pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<Inst
 }
 
 /// Writes in each of app `$1`'s content mounts (`/mnt/konak/<id>/<var>`, vars `$4...`) as its user
-/// (uid `$2`, gid `$3`, no other group): a folder, and in it two files whose names differ only in case, which must
-/// stay two; all removed again. Exit 7 with `not writable: <var>` for the first that fails: the
-/// Windows-side check runs with Konak's rights, the mount writes with the distro user's, so a
-/// folder an elevated program made can pass the one and fail the other. KONAK_MNT only exists so
-/// the script can be tested outside the distro.
+/// (uid `$2`, gid `$3`, no other group): a folder with a random name (mktemp), and in it two new
+/// files with random names that differ only in case, which must stay two; all removed again. A probe
+/// folder a killed run left (`.konak-write-test-*`, never a link) is removed first. Nothing is made
+/// through a link: the first file's name must not exist yet, the second's must not be a link, and
+/// both are made relative to the new folder with noclobber. Exit 7 with `not writable: <var>`, or `no case: <var>` when only the two names
+/// became one, for the first mount that fails. The Windows-side check runs with Konak's rights, the
+/// mount writes with the distro user's, so a folder an elevated program made can pass the one and
+/// fail the other. KONAK_MNT only exists so the script can be tested outside the distro.
 pub(crate) const PROBE_SH: &str = r#"set -euo pipefail
 id="$1" uid="$2" gid="$3"
 shift 3
@@ -886,15 +889,30 @@ shift 3
 for v in "$@"; do [[ "$v" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "bad variable: $v" >&2; exit 2; }; done
 for v in "$@"; do
   d="${KONAK_MNT:-/mnt/konak}/$id/$v"
+  rc=0
   # coreutils' chroot into / only to switch user: setpriv is not in every Debian.
-  if ! chroot --userspec="$uid:$gid" --groups="$gid" / bash -c '
+  chroot --userspec="$uid:$gid" --groups="$gid" / bash -c '
     set -eu
-    t=$(mktemp -d "$1/.konak-write-test-XXXXXX")
-    trap "rm -rf -- \"$t\"" EXIT
-    : > "$t/a"
-    : > "$t/A"
-    [ "$(ls -A -- "$t" | wc -l)" -eq 2 ] || { echo "a and A are one file in $1" >&2; exit 1; }
-  ' probe "$d" </dev/null 2>&1; then
+    cd -- "$1"
+    for old in .konak-write-test-*; do
+      if [ -d "$old" ] && [ ! -L "$old" ]; then rm -rf -- "$old" 2>/dev/null || true; fi
+    done
+    t=$(mktemp -d ./.konak-write-test-XXXXXX)
+    trap "cd / && rm -rf -- \"$1/$t\"" EXIT
+    cd -- "$t"
+    n=$(od -An -N8 -tx1 /dev/urandom | tr -d " 
+")
+    set -o noclobber
+    if [ -e "k$n" ] || [ -L "k$n" ]; then echo "k$n is there already" >&2; exit 1; fi
+    : > "./k$n"
+    if [ -L "K$n" ]; then echo "K$n is a link" >&2; exit 1; fi
+    if [ ! -e "K$n" ]; then : > "./K$n"; fi
+    [ "$(ls -A | wc -l)" -eq 2 ] || { echo "two names that differ only in case are one file in $1" >&2; exit 3; }
+  ' probe "$d" </dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    echo "no case: $v"
+    exit 7
+  elif [ "$rc" -ne 0 ]; then
     echo "not writable: $v"
     exit 7
   fi
@@ -904,7 +922,8 @@ echo writable
 
 /// Runs `PROBE_SH` for definition `m`'s content mounts as its `runs_as` user, once they are
 /// started and before its containers are: `install_folder_not_writable: <folder>` (`folders`, the
-/// new install's, else its record's or the default) when the app could not write in one.
+/// new install's, else its record's or the default) when the app could not write in one, and
+/// `install_folder_no_case: <folder>` when it could but two names that differ only in case became one.
 fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>, run: &Run) -> Result<(), String> {
     let vars: Vec<String> = m.storage.iter().filter(|(_, s)| matches!(s, Storage::Content { .. })).map(|(v, _)| v.to_lowercase()).collect();
     let Some((uid, gid)) = m.runs_as.filter(|_| !vars.is_empty()) else { return Ok(()) };
@@ -916,12 +935,14 @@ fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>,
     if out.ok {
         return Ok(());
     }
-    let failed = out.text.lines().filter_map(|l| l.trim().strip_prefix("not writable: ")).next().filter(|_| out.code == Some(7));
-    let Some(var) = failed else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id, tail(&out.text, 4)))) };
+    let failed = out.text.lines().map(str::trim).find_map(|l| {
+        l.strip_prefix("not writable: ").map(|v| ("install_folder_not_writable", v)).or_else(|| l.strip_prefix("no case: ").map(|v| ("install_folder_no_case", v)))
+    });
+    let Some((code, var)) = failed.filter(|_| out.code == Some(7)) else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id, tail(&out.text, 4)))) };
     let mut shown = records::local_storage_paths(paths, m);
     shown.extend(folders.clone());
     let folder = shown.into_iter().find(|(v, _)| v.to_lowercase() == var).map(|(_, f)| f).unwrap_or_else(|| var.to_string());
-    Err(format!("install_folder_not_writable: {folder}"))
+    Err(format!("{code}: {folder}"))
 }
 
 /// Reserves `name` for app `id` when no other app or operation holds it (`reserve`) and no other
@@ -2256,10 +2277,14 @@ mod tests {
         };
         let refused = probe_mounts(&paths, m, &chosen, &answer(false));
         let fine = probe_mounts(&paths, m, &chosen, &answer(true));
+        // A drive that writes but keeps no case (exFAT, a share) is told apart.
+        let no_case = probe_mounts(&paths, m, &chosen, &|_: &str, _: &[&str]| shell::Out { ok: false, code: Some(7), text: "no case: nc_files
+".into() });
         let no_content = probe_mounts(&paths, catalog::get("vaultwarden").unwrap(), &BTreeMap::new(), &answer(false));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(refused, Err(r"install_folder_not_writable: C:\KonakTest".to_string()));
         assert_eq!(fine, Ok(()));
+        assert_eq!(no_case, Err(r"install_folder_no_case: C:\KonakTest".to_string()));
         assert_eq!(no_content, Ok(()), "nothing to probe");
         let calls = calls.borrow();
         assert_eq!(calls.len(), 2, "{calls:?}");
