@@ -64,6 +64,8 @@
   const installing = $derived(starting || busy === "install");
 
   onMount(async () => {
+    // The dialog's showModal() puts focus on its first button; the first page's heading gets it, as every later page's does.
+    tick().then(() => document.getElementById(`${uid}-heading`)?.focus());
     invoke<Settings>("get_settings").then((s) => {
       backupSettings = s.backup;
       backup = backupBefore = s.backup.include.content.includes(entry.id);
