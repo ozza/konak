@@ -1521,19 +1521,16 @@ pub(crate) fn snapshot_delete(paths: &Paths, id: &str, name: &str) -> Result<(),
 
 /// The names of app `id`'s snapshots, sorted.
 pub(crate) fn snapshots(paths: &Paths, id: &str) -> Result<Vec<String>, String> {
-    shell::distro_read(&paths.distro, crate::installer::STORAGE_SH, &["snapshots", id], |out| {
+    shell::distro_read_coded(&paths.distro, crate::installer::STORAGE_SH, &["snapshots", id], |out| {
         let mut text = String::new();
         out.read_to_string(&mut text).map_err(|e| e.to_string())?;
         Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
     })
-    .map_err(|e| {
-        if e.starts_with("exit Some(5)") {
-            "storage_not_ready".to_string()
-        } else if e.starts_with("exit Some(9)") && e.contains("storage_read_only: ") {
-            "storage_read_only".to_string()
-        } else {
-            format!("snapshots of {id} failed: {e}")
-        }
+    // As `snapshot_result`: by the exit code, with exit 9's line.
+    .map_err(|(code, e)| match code {
+        Some(5) => "storage_not_ready".to_string(),
+        Some(9) if e.contains("storage_read_only: ") => "storage_read_only".to_string(),
+        _ => format!("snapshots of {id} failed: {e}"),
     })
 }
 
@@ -2766,6 +2763,32 @@ pub(crate) mod tests {
         let down = |code, text: &str| shell::Out { ok: false, code: Some(code), text: text.into() };
         assert_eq!(snapshot_result("x", &down(5, "not mounted")), Err("storage_not_ready".into()));
         assert!(snapshot_result("x", &down(6, "exists")).unwrap_err().contains("exists"));
+    }
+
+    /// The snapshot listing maps storage.sh's exit code: 5 is the store not mounted, 9 with its
+    /// line the store read-only. What the output says never stands in for the code.
+    #[test]
+    fn the_snapshot_listing_maps_the_exit_code() {
+        let paths = crate::settings::tests::temp_paths("snapshots-exit");
+        let listed = |code: i32, text: &'static str| {
+            let _fake = shell::fake::distro(move |_, _| shell::Out { ok: code == 0, code: Some(code), text: text.into() });
+            snapshots(&paths, "jellyfin")
+        };
+        let got = [
+            listed(0, "update-1
+backup-2
+"),
+            listed(5, "store not mounted"),
+            listed(9, "storage_read_only: /var/lib/konak"),
+            listed(1, "exit Some(5): looks like 5"),
+            listed(9, "something else"),
+        ];
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got[0], Ok(vec!["update-1".to_string(), "backup-2".to_string()]));
+        assert_eq!(got[1], Err("storage_not_ready".to_string()));
+        assert_eq!(got[2], Err("storage_read_only".to_string()));
+        assert!(got[3].as_ref().unwrap_err().starts_with("snapshots of jellyfin failed"), "{:?}", got[3]);
+        assert!(got[4].as_ref().unwrap_err().starts_with("snapshots of jellyfin failed"), "{:?}", got[4]);
     }
 
     /// Every path that starts an app's containers starts its mount units first (an app konak-boot
