@@ -74,12 +74,18 @@ pub fn size(path: &str) -> Option<u64> {
 /// flag did not hold (a non-NTFS drive, or a folder where the user lacks the rights, such as one at
 /// `C:\` root). Removes both again.
 fn probe(paths: &Paths, dir: &Path) -> Option<&'static str> {
+    probe_with(paths, dir, &|t| crate::paths::create_dirs_case_sensitive(t, t))
+}
+
+/// `probe`, with how the test folder is made passed in (so a folder that keeps no case is tested
+/// on the dev PC's NTFS).
+fn probe_with(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Result<()>) -> Option<&'static str> {
     let mut random = [0u8; 8];
     let _ = getrandom::fill(&mut random);
     let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let test = dir.join(format!(".konak-check-{hex}"));
     let _ = crate::paths::take_case_flag_failure();
-    let made = crate::paths::create_dirs_case_sensitive(&test, &test).and_then(|()| std::fs::write(test.join("a"), ""));
+    let made = make(&test).and_then(|()| std::fs::write(test.join("a"), ""));
     if let Some(why) = crate::paths::take_case_flag_failure() {
         crate::log(paths, &format!("folder check: {} cannot be made case-sensitive: {why}", dir.display()));
     }
@@ -118,6 +124,21 @@ mod tests {
 
     fn entries(p: &Path) -> Vec<String> {
         std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// A reinstall over kept data checks the app's own kept folder: its own record is no conflict.
+    #[test]
+    fn the_apps_own_kept_folder_is_no_conflict() {
+        let paths = crate::settings::tests::temp_paths("fc-own-kept");
+        let base = temp("own-kept");
+        let folder = base.join("Cloud");
+        let mut kept = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        kept.storage_paths = [("NC_FILES".to_string(), folder.to_string_lossy().into_owned())].into_iter().collect();
+        crate::records::save(&paths, &kept).unwrap();
+        let got = run(&paths, &folder);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got.problem, None);
     }
 
     #[test]
@@ -211,6 +232,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(got.problem.as_deref(), Some("folder_is_file"));
+    }
+
+    /// A folder where `a` and `A` are one file (here: a test folder made without the case flag,
+    /// as on an exFAT or FAT drive) is `folder_no_case`; nothing is left behind.
+    #[test]
+    fn a_folder_that_keeps_no_case_is_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-no-case");
+        let base = temp("no-case");
+        let blind = probe_with(&paths, &base, &|t| std::fs::create_dir(t));
+        let real = probe_with(&paths, &base, &|t| crate::paths::create_dirs_case_sensitive(t, t));
+        let left = entries(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(blind, Some("folder_no_case"));
+        assert_eq!(real, None);
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
