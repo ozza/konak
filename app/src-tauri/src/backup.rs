@@ -79,6 +79,12 @@ static CURRENT_OP: Mutex<Option<String>> = Mutex::new(None);
 
 /// What holds the run guard: `backup`, `restore`, or `recover` (the startup recovery of an
 /// unfinished run); `None` when nothing runs.
+/// Why "Back up now" cannot start while the run guard is held: `backup_housekeeping` while Konak's
+/// own upkeep holds it (start-up recovery, the daily snapshot prune), else `backup_running`.
+pub fn busy_code() -> String {
+    if running_op().as_deref() == Some("recover") { "backup_housekeeping" } else { "backup_running" }.into()
+}
+
 pub fn running_op() -> Option<String> {
     if !running() {
         return None;
@@ -2676,6 +2682,24 @@ pub(crate) mod tests {
         assert!(!out.contains("live-only"), "read from the snapshot: {out}");
         assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
         assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
+    }
+
+    /// "Back up now" while Konak's upkeep holds the guard says so, not that a backup runs.
+    #[test]
+    fn a_busy_guard_names_housekeeping_apart() {
+        let take = |op: &str| loop {
+            if let Ok(g) = Guard::acquire(op) {
+                break g;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let g = take("recover");
+        let upkeep = busy_code();
+        drop(g);
+        let g = take("update");
+        let other = busy_code();
+        drop(g);
+        assert_eq!((upkeep.as_str(), other.as_str()), ("backup_housekeeping", "backup_running"));
     }
 
     /// An app from an older install record with named volumes (a database volume) has them

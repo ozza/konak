@@ -971,7 +971,7 @@ fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
     backup::precheck(&paths)?;
-    let guard = backup::Guard::acquire("backup")?;
+    let guard = backup::Guard::acquire("backup").map_err(|_| backup::busy_code())?;
     let scheduled = why == "scheduled";
     if scheduled {
         backup::consume_slot(&paths);

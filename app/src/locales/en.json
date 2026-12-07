@@ -104,6 +104,7 @@
     "password_current_required": "Enter the current password.",
     "password_current_wrong": "The current password is wrong.",
     "backup_running": "A backup is already running.",
+    "backup_housekeeping": "Konak is tidying up its saved app states just now. Try again in a moment.",
     "backup_not_set_up": "Konak's setup has not finished yet. Finish it first, then try again.",
     "backup_no_location": "Choose a backup folder first.",
     "backup_no_password": "Set a backup password first.",

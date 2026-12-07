@@ -104,6 +104,7 @@
     "password_current_required": "Şu anki parolayı girin.",
     "password_current_wrong": "Şu anki parola yanlış.",
     "backup_running": "Zaten bir yedekleme sürüyor.",
+    "backup_housekeeping": "Konak şu an uygulamaların kaydedilmiş hâllerini düzenliyor. Biraz sonra yeniden deneyin.",
     "backup_not_set_up": "Konak'ın kurulumu henüz bitmedi. Önce kurulumu tamamlayın, sonra yeniden deneyin.",
     "backup_no_location": "Önce bir yedek klasörü seçin.",
     "backup_no_password": "Önce bir yedek parolası belirleyin.",
