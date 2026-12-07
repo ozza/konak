@@ -3,7 +3,7 @@
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appName, errorText, nameError, type AppInfo, type ErrorText, type Failure, type FolderCheck, type HostInfo, type InstallChoices, type Manifest, type Op } from "../api";
+  import { appName, errorText, nameError, type AppInfo, type ErrorText, type Failure, type FolderCheck, type HostInfo, type InstallChoices, type Manifest, type Op, type Settings } from "../api";
   import Dialog from "../Dialog.svelte";
   import { libraryName, memoryFits, pages } from "./pages";
   import IntroPage from "./IntroPage.svelte";
@@ -13,7 +13,8 @@
   import BackupPage from "./BackupPage.svelte";
   import SummaryPage from "./SummaryPage.svelte";
 
-  type Checked = { path: string; result: FolderCheck | null; error: ErrorText | null };
+  /** A folder's check; `n` tells it from a newer one. `size`: undefined while counting, null when unknown. */
+  type Checked = { path: string; n: number; result: FolderCheck | null; error: ErrorText | null; size?: number | null };
   type NameResult = { value: string; checking: boolean; error: string | null };
 
   let {
@@ -48,6 +49,9 @@
   let defaults = $state<Record<string, string>>({});
   let folders = $state<Record<string, string>>({});
   let checks = $state<Record<string, Checked>>({});
+  let loadError = $state<ErrorText | null>(null);
+  /** The backup settings, for what the backup page says; null until read (or when they cannot be). */
+  let backupSettings = $state<Settings["backup"] | null>(null);
   // svelte-ignore state_referenced_locally
   let name = $state(entry.default_name);
   let nameResult = $state<NameResult | null>(null);
@@ -56,20 +60,35 @@
   const installing = $derived(starting || busy === "install");
 
   onMount(async () => {
-    defaults = await invoke<Record<string, string>>("default_folders", { id: entry.id }).catch(() => ({}));
+    invoke<Settings>("get_settings").then((s) => (backupSettings = s.backup), () => {});
+    try {
+      defaults = await invoke<Record<string, string>>("default_folders", { id: entry.id });
+    } catch (e) {
+      loadError = errorText(e);
+    }
     folders = { ...defaults };
     if (page.kind === "folder") checkFolder(page.storage.var);
   });
 
+  let seq = 0;
+  /** Checks the folder, then counts its files' size apart (a large folder takes long; Next does not
+   *  wait for it). A newer check of the same entry drops the results of an older one. */
   async function checkFolder(v: string) {
     const path = folders[v];
     if (!path) return;
-    checks[v] = { path, result: null, error: null };
+    const n = ++seq;
+    const current = () => checks[v]?.n === n;
+    checks[v] = { path, n, result: null, error: null };
     try {
       const result = await invoke<FolderCheck>("check_folder", { id: entry.id, var: v, path });
-      if (folders[v] === path) checks[v] = { path, result, error: null };
+      if (!current()) return;
+      const count = result.holds_files && !result.problem;
+      checks[v] = { ...checks[v], result, size: count ? undefined : 0 };
+      if (!count) return;
+      const size = await invoke<number | null>("folder_size", { path }).catch(() => null);
+      if (current()) checks[v] = { ...checks[v], size };
     } catch (e) {
-      if (folders[v] === path) checks[v] = { path, result: null, error: errorText(e) };
+      if (current()) checks[v] = { ...checks[v], error: errorText(e) };
     }
   }
 
@@ -152,13 +171,13 @@
       <IntroPage {entry} {host} />
     {:else if page.kind === "folder"}
       {@const v = page.storage.var}
-      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} check={checks[v]?.path === folders[v] ? checks[v] : null} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} />
+      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} />
     {:else if page.kind === "library"}
       <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} />
     {:else if page.kind === "address"}
       <AddressPage {entry} bind:name result={nameResult} {portSuffix} oncheck={checkName} />
     {:else if page.kind === "backup"}
-      <BackupPage {entry} bind:checked={backup} sizes={Object.entries(checks).filter(([v, c]) => c.path === folders[v]).map(([, c]) => c.result?.size_bytes ?? null)} />
+      <BackupPage {entry} bind:checked={backup} settings={backupSettings} sizes={Object.entries(checks).filter(([v, c]) => c.path === folders[v]).map(([, c]) => c.size)} />
     {:else}
       <SummaryPage {entry} {list} {folders} {name} {portSuffix} {backup} {installing} {failure} {ondismiss} />
     {/if}

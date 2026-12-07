@@ -11,7 +11,8 @@
 // Install wizard (use ?empty to install any app): ?lowram (3 GB, too little for Immich), ?holdsfiles (the
 // suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
 // suggested name is taken on the LAN; any name "taken" is too), ?installfail (the install fails). A folder
-// picked in the wizard holds files. ?lang=tr or ?lang=en sets the language.
+// picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
+// ?nobackup: backups not set up. ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
@@ -162,7 +163,7 @@ let settings = {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",
     schedule: { kind: "daily", time: "03:00", weekday: 1 },
     keep: 7,
-    include: { apps: [] as string[], libraries: [] as string[], content: [] as string[] },
+    include: { apps: q.has("someapps") ? ["jellyfin"] : ([] as string[]), libraries: [] as string[], content: [] as string[] },
     password_set: !q.has("nobackup"),
   },
 };
@@ -235,12 +236,15 @@ export function installMock() {
         }
         case "check_folder": {
           await wait(500);
-          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, size_bytes: null, problem: "folder_conflict" };
+          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict" };
           const picked = !a.path.startsWith(DATA);
           const full = picked || q.has("holdsfiles");
           const space = picked ? { free_bytes: 1210 * GB, total_bytes: 1863 * GB } : { free_bytes: 412 * GB, total_bytes: 953 * GB };
-          return { exists: full, holds_files: full, ...space, size_bytes: full ? (picked ? 12.4 * GB : 830 * 1_048_576) : null, problem: null };
+          return { exists: full, holds_files: full, ...space, problem: null };
         }
+        case "folder_size":
+          await wait(3000);
+          return a.path.startsWith(DATA) ? 830 * 1_048_576 : 12.4 * GB;
         case "check_name":
           await wait(600);
           if (a.name === "taken" || (q.has("nametaken") && catalog.some((c) => c.default_name === a.name))) throw "name_taken_on_lan";

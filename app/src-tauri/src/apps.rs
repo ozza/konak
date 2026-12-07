@@ -960,8 +960,15 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
     let app = result.ok_or_else(|| "not_installed".to_string())?;
     if choices.backup_content {
         // The app is installed now: a settings file that cannot be saved does not undo that.
-        // Under the save lock: a panel save meanwhile is never undone (the list is deduplicated).
-        if let Err(e) = crate::settings::update(paths, |s| s.backup.include.content.push(id.to_string())) {
+        // Under the save lock: a panel save meanwhile is never undone (the lists are deduplicated).
+        // Content is backed up only with its app: a selection of apps (empty = all) gets this one too.
+        let include = |s: &mut crate::settings::Settings| {
+            s.backup.include.content.push(id.to_string());
+            if !s.backup.include.apps.is_empty() {
+                s.backup.include.apps.push(id.to_string());
+            }
+        };
+        if let Err(e) = crate::settings::update(paths, include) {
             crate::log(paths, &format!("install {id}: its content folders were not added to backups: {e}"));
         }
     }
@@ -1883,6 +1890,25 @@ mod tests {
         assert!(!after_failure, "a failed install leaves the settings untouched");
         assert!(done.is_ok(), "{done:?}");
         assert_eq!(content, ["nextcloud"]);
+    }
+
+    #[test]
+    fn backup_content_joins_a_selection_of_apps_but_leaves_all_apps_alone() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let choices = InstallChoices { backup_content: true, ..Default::default() };
+        let run = |tag: &str, apps: &[&str]| {
+            let paths = set_up(tag);
+            crate::settings::update(&paths, |s| s.backup.include.apps = apps.iter().map(|a| a.to_string()).collect()).unwrap();
+            let done = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+            let include = crate::settings::load(&paths).backup.include;
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(done.is_ok(), "{done:?}");
+            (include.apps, include.content)
+        };
+        let (all, all_content) = run("chosen-backup-all", &[]);
+        let (some, some_content) = run("chosen-backup-some", &["jellyfin"]);
+        assert_eq!((all, all_content), (Vec::<String>::new(), vec!["nextcloud".to_string()]));
+        assert_eq!((some, some_content), (vec!["jellyfin".to_string(), "nextcloud".to_string()], vec!["nextcloud".to_string()]));
     }
 
     #[test]

@@ -529,9 +529,15 @@ async fn check_folder(app: AppHandle, id: String, var: String, path: String) -> 
 
 /// The install wizard's folders of catalog app `id`: content variable or library variable -> Windows folder.
 #[tauri::command]
-fn default_folders(app: AppHandle, id: String) -> Result<std::collections::BTreeMap<String, String>, String> {
+async fn default_folders(app: AppHandle, id: String) -> Result<std::collections::BTreeMap<String, String>, String> {
     let m = catalog::get(&id).ok_or("unknown_app")?;
-    Ok(records::wizard_folders(&app.state::<Konak>().paths, m))
+    blocking(app, move |p| records::wizard_folders(p, m)).await
+}
+
+/// The install wizard's size of a folder chosen for content (its own call: the walk may take long).
+#[tauri::command]
+async fn folder_size(app: AppHandle, path: String) -> Result<Option<u64>, String> {
+    blocking(app, move |_| folder_check::size(&path)).await
 }
 
 /// The install wizard's check of a `.local` name for a new app (it asks the LAN).
@@ -1548,6 +1554,7 @@ pub fn run() {
             check_folder,
             check_name,
             default_folders,
+            folder_size,
             remove_app,
             rename_app,
             claim_app,

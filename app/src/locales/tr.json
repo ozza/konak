@@ -404,7 +404,7 @@
       "req_memory": "Bellek: {amount} gerekir",
       "req_memory_unknown": "Konak'ın ortamı çalışmıyor, boş bellek bilinmiyor.",
       "req_memory_ok": "Konak'ın ortamında {total} bellek var.",
-      "req_memory_low": "Konak'ın ortamında yalnızca {total} bellek var. Uygulama yavaş çalışabilir ya da açılmayabilir.",
+      "req_memory_low": "Konak'ın ortamında yalnızca {total} bellek var: bu uygulama için çok az, bu yüzden bu bilgisayara kurulamaz.",
       "req_network": "Ağ Özel olarak ayarlı",
       "req_network_ok": "Evdeki diğer cihazlar uygulamaya erişebilecek.",
       "req_network_public": "Bu ağ Ortak olarak ayarlı, evdeki diğer cihazlar henüz erişemez.",
@@ -827,8 +827,11 @@
         "free": "Bu sürücüdeki boş alan: {free} / {total}.",
         "exists": "Bu klasör zaten var. Konak onu olduğu gibi kullanır.",
         "made": "Bu klasör henüz yok. Kurulum sırasında Konak oluşturur.",
-        "holds_files": "Bu klasörde zaten dosyalar var ({size}). {app} bunları görür ve değiştirebilir; bu dosyalar {app} için değilse boş bir klasör seçin. Konak'ın kendisi klasörü asla silmez ya da boşaltmaz.",
-        "later": "Dikkatli seçin: bu dosyaları sonradan başka bir klasöre taşımak isterseniz elle taşımanız gerekir. Konak bunu henüz sizin yerinize yapamıyor."
+        "holds_files": "Bu klasörde zaten dosyalar var. {app} bunları görür ve değiştirebilir; bu dosyalar {app} için değilse boş bir klasör seçin. Konak'ın kendisi klasörü asla silmez ya da boşaltmaz.",
+        "later": "Dikkatli seçin: Konak bu klasörü kurulumdan sonra henüz değiştiremiyor. Klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
+        "size": "İçindeki dosyalar şu anda: {size}.",
+        "size_counting": "İçindeki dosyaların boyutu hesaplanıyor… Bu arada devam edebilirsiniz.",
+        "no_default": "Konak önerilen klasörü bulamadı. Bunun yerine bir klasör seçin."
       },
       "library": {
         "names": {
@@ -856,13 +859,16 @@
         "later": "Adı sonradan uygulamanın sayfasında değiştirebilirsiniz."
       },
       "backup": {
-        "intro": "Konak'ın yedeklerine {app} uygulamasının ayarları ve veritabanları her zaman girer. Bunlar için bir şey seçmeniz gerekmez.",
         "include": "{app} dosyalarını Konak'ın yedeklerine ekle",
         "size_now": "Klasörde şu anda {size} var; her yedek aşağı yukarı bu kadar büyür, dosya ekledikçe daha da büyür.",
         "size_empty": "Klasör şu anda boş. Dosya ekledikçe her yedek büyür.",
         "leave_off": "Bu dosyaların bir kopyasını zaten başka bir yerde tutuyorsanız bunu kapalı bırakın.",
         "libraries": "Fotoğraflar ve Medya gibi Konak'ın ortak klasörleri Ayarlar › Yedekler bölümünde seçilir.",
-        "later": "Bunu sonradan Ayarlar › Yedekler bölümünde değiştirebilirsiniz."
+        "later": "Bunu sonradan Ayarlar › Yedekler bölümünde değiştirebilirsiniz.",
+        "state_none": "Konak'ın yedekleri henüz ayarlanmadı. Ayarlar › Yedekler bölümünde bir yedek klasörü ve parola seçin; o zamana kadar burada ne seçerseniz seçin hiçbir şey yedeklenmez.",
+        "state_all": "Konak'ın yedeklerine tüm kurulu uygulamalar dahil edilir; {app} uygulamasının ayarları ve veritabanları da her zaman dahil edilir. Burada yalnızca dosyalarının da eklenip eklenmeyeceğini seçersiniz.",
+        "state_some": "Konak'ın yedeklerine yalnızca Ayarlar › Yedekler bölümünde seçtiğiniz uygulamalar dahil edilir. Bu kutuyu işaretlerseniz {app} ayarları, veritabanları ve dosyalarıyla birlikte yedeklere eklenir. İşaretlemezseniz {app}, oraya eklenene kadar yedeklenmez.",
+        "size_counting": "Klasörün boyutu hesaplanıyor…"
       },
       "summary": {
         "intro": "Konak bunları ayarlayacak. Bir şeyi değiştirmek için o adıma geri dönün.",
@@ -871,10 +877,10 @@
         "reads": "yalnızca okur",
         "reads_writes": "okur ve değiştirir",
         "address": "Adres",
-        "backup": "Yedeklerde dosyalar",
+        "backup": "Dosyaların yedeklenmesi",
         "backup_yes": "Dahil",
         "backup_no": "Dahil değil",
-        "after": "Kurulum düğmesine bastığınızda Konak {app} uygulamasını indirir ve başlatır. Büyük uygulamalar birkaç dakika sürebilir. Hazır olunca uygulamanın sayfası açılır.",
+        "after": "Kurulum düğmesine bastığınızda Konak {app} uygulamasını indirir ve başlatır. Büyük uygulamalar birkaç dakika sürebilir. Bu pencere o sırada hâlâ açıksa uygulamanın sayfası açılır.",
         "installing": "Büyük uygulamaların indirilmesi birkaç dakika sürebilir. Bu pencereyi kapatabilirsiniz; kurulum sürer ve ilerlemesi Uygulama ekle sayfasında görünür."
       }
     }

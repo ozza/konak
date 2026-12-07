@@ -12,8 +12,6 @@ pub struct FolderCheck {
     pub holds_files: bool,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
-    /// Bytes of the files already in the folder (what including it in backups costs now); `None` when it holds none.
-    pub size_bytes: Option<u64>,
     pub problem: Option<String>,
 }
 
@@ -48,15 +46,21 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     } else {
         probe(paths, base)
     };
-    let holds_files = exists && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some());
     Ok(FolderCheck {
         exists,
-        holds_files,
-        size_bytes: holds_files.then(|| crate::backup::folder_size(dir)),
+        holds_files: exists && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
         free_bytes,
         total_bytes,
         problem: problem.map(str::to_string),
     })
+}
+
+/// Bytes of the files in the content folder `path` (what including it in backups costs now), `None`
+/// when it is not a folder on a drive of this PC. Separate from `check`: walking a large folder
+/// takes long, and the wizard does not wait for it.
+pub fn size(path: &str) -> Option<u64> {
+    let dir = Path::new(path);
+    (crate::records::windows_folder_ok(path) && dir.is_dir()).then(|| crate::backup::folder_size(dir))
 }
 
 /// Makes `<dir>\.konak-check-<random>` the way an install makes a content folder
@@ -136,7 +140,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((empty.exists, empty.holds_files, empty.problem), (true, false, None));
         assert_eq!((full.exists, full.holds_files, full.problem), (true, true, None));
-        assert_eq!((empty.size_bytes, full.size_bytes), (None, Some(1)));
+    }
+
+    #[test]
+    fn size_counts_the_files_of_a_local_folder_only() {
+        let base = temp("size");
+        let empty = size(&base.to_string_lossy());
+        std::fs::create_dir(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub").join("notes.txt"), "abc").unwrap();
+        let full = size(&base.to_string_lossy());
+        let missing = size(&base.join("none").to_string_lossy());
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((empty, full, missing, size(r"\\server\share\Files")), (Some(0), Some(3), None, None));
     }
 
     #[test]
