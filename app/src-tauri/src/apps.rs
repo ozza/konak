@@ -1283,6 +1283,7 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
     // The containers and the state are gone: a record file that cannot be deleted is only logged,
     // so the app does not stay half removed in the panel's eyes.
     if delete_data {
+        crate::restore::cancel_for_removal(paths, id);
         if let Err(e) = records::remove(paths, id) {
             crate::log(paths, &format!("remove {id}: the install record was not deleted: {e}"));
         }
@@ -1913,6 +1914,32 @@ pub(crate) mod tests {
         for r in refused {
             assert_eq!(r.unwrap_err(), "restore_unfinished");
         }
+    }
+
+    /// Removing an app with its data (the way out of a restore whose rollback failed) cancels that
+    /// restore's recovery: the next start never puts the app's old `state.json` entry back over an
+    /// app that is gone. A keep-data removal leaves the recovery to the next start.
+    #[test]
+    fn a_delete_data_removal_cancels_an_unfinished_restore() {
+        let paths = crate::settings::tests::temp_paths("unfinished-restore-removed");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let old = serde_json::to_value(&st.apps[0]).unwrap();
+        let marker = paths.home.join("restore-inflight.json");
+        let body = serde_json::json!({"app": "jellyfin", "had_old": true, "old": old, "phase": "restore"});
+        std::fs::write(&marker, serde_json::to_vec(&body).unwrap()).unwrap();
+        let kept = remove_with(&paths, "jellyfin", false, &|_, _| ran_ok());
+        let left_after_keep = marker.is_file();
+        let removed = remove_with(&paths, "jellyfin", true, &|_, _| ran_ok());
+        let left = marker.is_file();
+        // No marker: the next start's `restore::recover` has nothing to put back.
+        let listed = State::load(&paths).apps.iter().any(|a| a.id == "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(kept.is_ok() && removed.is_ok(), "{kept:?} {removed:?}");
+        assert!(left_after_keep, "a keep-data removal leaves the recovery");
+        assert!(!left, "the delete-data removal cancels it");
+        assert!(!listed, "the app does not come back");
     }
 
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;

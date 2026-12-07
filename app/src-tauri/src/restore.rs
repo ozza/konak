@@ -587,6 +587,18 @@ fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
     settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(m).unwrap()).map_err(|e| format!("cannot record the restore in progress: {e}"))
 }
 
+/// App `id` was removed with its data: a restore of it whose rollback failed is cancelled, so no
+/// later start rolls it back and puts the app's old `state.json` entry back over an app that is
+/// gone (its data, and the set-aside copy, went with the removal). Returns whether there was one.
+pub fn cancel_for_removal(paths: &Paths, id: &str) -> bool {
+    if inflight_app(paths).as_deref() != Some(id) {
+        return false;
+    }
+    log(paths, &format!("restore {id}: the app was removed with its data, so its unfinished restore is cancelled"));
+    unmark(paths);
+    true
+}
+
 fn unmark(paths: &Paths) {
     if let Err(e) = std::fs::remove_file(inflight_file(paths)) {
         if e.kind() != io::ErrorKind::NotFound {
