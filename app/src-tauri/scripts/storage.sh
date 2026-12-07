@@ -11,8 +11,9 @@
 #   app-create <id> the app's subvolume (a no-op when it is one) and its cache folder; prints
 #                   `created` when it made the subvolume now, `existed` when it was there
 #   app-delete <id> the app's subvolume, its snapshots (<id>@*), the copies a restore set aside
-#                   (<id>.before-restore, <id>.before-restore-volumes), a leftover <id>.revert-new, a
-#                   restore's leftover staging folder (.staging-<id>) and its cache folder
+#                   (<id>.before-restore, <id>.before-restore-volumes and its half-made .new), a
+#                   leftover <id>.revert-new, a restore's leftover staging folder (.staging-<id>)
+#                   and its cache folder
 #   snapshot <id> <name>   a read-only snapshot of the app's subvolume at <id>@<name>; <name> is
 #                   update-<unix> or backup-<unix>. Exit 2 on a bad id or name, 5 when the store is
 #                   not mounted, 6 when the app has no subvolume or the snapshot exists.
@@ -248,7 +249,7 @@ EOF
   app-delete)
     id=$(app_id "${2:-}")
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
-    for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.revert-new"; do
+    for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.before-restore-volumes.new" "$apps/$id.revert-new"; do
       # A link at that name is removed itself, never followed.
       if [ -L "$s" ]; then rm -f -- "$s"; continue; fi
       [ -e "$s" ] || continue

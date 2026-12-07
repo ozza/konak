@@ -293,6 +293,9 @@ fn app_create_and_delete() {
     list.push_str(&format!("{apps}/forgejo.before-restore\n"));
     std::fs::create_dir_all(root.join("apps").join("forgejo.before-restore-volumes").join("db")).unwrap();
     std::fs::write(root.join("apps").join("forgejo.before-restore-volumes").join("db").join("data"), "x").unwrap();
+    // A restore cut short while it set the volumes aside leaves the half-made folder.
+    std::fs::create_dir_all(root.join("apps").join("forgejo.before-restore-volumes.new")).unwrap();
+    std::fs::write(root.join("apps").join("forgejo.before-restore-volumes.new").join(".volumes"), "db\n").unwrap();
     std::fs::write(&subvols, list).unwrap();
     let (d, dt) = run(&bash, &base, STORAGE_SH, &["app-delete", "forgejo"], &env, &[]);
     let left = std::fs::read_dir(root.join("apps")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>();
