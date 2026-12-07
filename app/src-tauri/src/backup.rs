@@ -183,12 +183,12 @@ fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
-/// A reader that fails with `CANCELLED` once a cancel was asked for.
-struct Cancellable<R>(R);
+/// A reader that fails with `CANCELLED` once its run's cancel flag is set.
+struct Cancellable<'a, R>(R, &'a AtomicBool);
 
-impl<R: std::io::Read> std::io::Read for Cancellable<R> {
+impl<R: std::io::Read> std::io::Read for Cancellable<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if cancelled() {
+        if self.1.load(Ordering::SeqCst) {
             return Err(std::io::Error::other(CANCELLED));
         }
         self.0.read(buf)
@@ -1183,11 +1183,16 @@ fn fail(step: &'static str, error: impl Into<String>) -> Failed {
 /// Progress events, at most twice a second for byte counts.
 struct Ctx<'a> {
     host: &'a dyn Host,
+    /// This run's cancel flag: `CANCEL` for a backup run (what `cancel` sets), its own for a copy.
+    cancel: &'a AtomicBool,
     total: Cell<u64>,
     last: Cell<Option<Instant>>,
 }
 
 impl Ctx<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
     fn step(&self, step: &'static str, app: Option<&str>, done: u64) {
         self.last.set(Some(Instant::now()));
         self.host.progress(&Progress { state: "running", step, app: app.map(String::from), done_bytes: Some(done.min(self.total.get())), total_bytes: Some(self.total.get()), error: None, detail: None, skipped: None, notes: None });
@@ -1352,7 +1357,7 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
     let t0 = Instant::now();
     let _marker = RunMarker::new(paths, "backup");
     let created = now();
-    let ctx = Ctx { host, total: Cell::new(0), last: Cell::new(None) };
+    let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
     let mut ids = vec![];
     let result = run_steps(paths, &ctx, apps, created, log_n, &mut partial, &mut ids);
@@ -1465,7 +1470,9 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
 /// listed in the backup history and never pruned. Fails unless every app is in it whole; a failure
 /// leaves no file. The manifest carries this install's `own_proof`, so a restore of it trusts its records.
 pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -> Result<PathBuf, Failed> {
-    let ctx = Ctx { host, total: Cell::new(0), last: Cell::new(None) };
+    // Nothing cancels a copy: the user's cancel is a backup run's (`CANCEL`).
+    let never = AtomicBool::new(false);
+    let ctx = Ctx { host, cancel: &never, total: Cell::new(0), last: Cell::new(None) };
     let created = now();
     let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
     let s = settings::load(paths);
@@ -1594,13 +1601,13 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             w.skip(format!("apps/{id} (left out: {why})"));
             absent.push(id.to_string());
         };
-        if cancelled() {
+        if ctx.cancelled() {
             return Err(app_fail(CANCELLED.into()));
         }
         ctx.step("app", Some(id), w.bytes());
         let deadline = Instant::now() + BUSY_WAIT;
         while !ctx.host.try_busy(id) {
-            if cancelled() {
+            if ctx.cancelled() {
                 return Err(app_fail(CANCELLED.into()));
             }
             if Instant::now() >= deadline {
@@ -1653,7 +1660,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         ctx.host.release(id, if user_cancel { &Ok(()) } else { &result });
         match result {
             Ok(()) => {}
-            Err(e) if cancelled() => return Err(app_fail(e)),
+            Err(e) if ctx.cancelled() => return Err(app_fail(e)),
             // Its data is all in the file; the app is reported failed through `release`.
             Err(e) if archived => {
                 let e = redact(&e);
@@ -1685,13 +1692,13 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         ctx.step(step, app, w.bytes());
         let mut skipped = vec![];
         walk(root, &mut skipped, label, &mut |rel, abs, meta| {
-            if cancelled() {
+            if ctx.cancelled() {
                 return Err(CANCELLED.into());
             }
             let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             match std::fs::File::open(abs) {
                 Ok(f) => {
-                    let r = std::io::BufReader::with_capacity(1 << 20, Cancellable(f));
+                    let r = std::io::BufReader::with_capacity(1 << 20, Cancellable(f, ctx.cancel));
                     let whole = w.add_reader(&format!("{label}/{rel}"), meta.len(), r, 0o644, mtime).map_err(write_error)?;
                     // A file still being written (an upload) grew or changed after its size was
                     // taken: what was archived is its start only. (One that shrank is flagged by
@@ -1726,7 +1733,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     ctx.step("verify", None, ctx.total.get());
     let b = fmt::open(&partial, pw).map_err(|e| fail("verify", e.to_string()))?;
     let read_back = b.manifest.clone();
-    b.for_each_entry(|_, _, _| if cancelled() { Err(CANCELLED.into()) } else { Ok(()) }).map_err(|e| fail("verify", e.to_string()))?;
+    b.for_each_entry(|_, _, _| if ctx.cancelled() { Err(CANCELLED.into()) } else { Ok(()) }).map_err(|e| fail("verify", e.to_string()))?;
     if read_back != manifest {
         return Err(fail("verify", "backup_damaged: the manifest read back differs"));
     }
@@ -1827,10 +1834,10 @@ fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppS
     if not_files.len() > NOT_FILES_NAMED {
         w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));
     }
-    apps.read_folder(id, snapshot, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
+    apps.read_folder(id, snapshot, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out, ctx.cancel), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
         .map_err(|e| format!("archiving the folder of {id} failed: {e}"))?;
     for v in &z.volumes {
-        apps.read_volume(&v.podman_name, &mut |out| w.add_stream(&format!("apps/{id}/volumes/{}", v.name), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
+        apps.read_volume(&v.podman_name, &mut |out| w.add_stream(&format!("apps/{id}/volumes/{}", v.name), Cancellable(out, ctx.cancel), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
             .map_err(|e| format!("exporting volume {} of {id} failed: {e}", v.podman_name))?;
     }
     Ok(())
@@ -2828,6 +2835,34 @@ pub(crate) mod tests {
         assert_eq!(names, ["konak-20260101-000000.konakbackup", "nextcloud-7.konakbackup"], "nothing pruned, no partial left");
         assert!(ghost.is_err(), "an app the copy cannot hold fails it");
         assert!(sums.skipped.is_empty());
+    }
+
+    /// A copy is not a backup run: a cancel of the running backup (the run's flag) never stops it.
+    /// It was the cause of this module's flaky copy test (Q1-F1).
+    #[test]
+    fn a_copy_ignores_a_cancel_of_the_backup_run() {
+        let (paths, out) = konak_with_apps("copy-cancel", &["nextcloud"]);
+        let dir = temp_dir("copy-cancel-dir");
+        let mut apps = FakeApps::new(false);
+        apps.sizes = vec![size("nextcloud", &["db"])];
+        let spec = CopySpec {
+            dir: dir.clone(),
+            file_name: "nextcloud-7.konakbackup".into(),
+            passphrase: SecretString::from("copy key".to_string()),
+            apps: vec!["nextcloud".into()],
+            libraries: vec![],
+            content: vec![],
+            log_n: 10,
+        };
+        // Held so no backup run of another test sees this cancel.
+        let guard = test_guard();
+        CANCEL.store(true, Ordering::SeqCst);
+        let r = write(&paths, &fake_host(), &apps, &spec);
+        CANCEL.store(false, Ordering::SeqCst);
+        drop(guard);
+        cleanup(&paths, &out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]
