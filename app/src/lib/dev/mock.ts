@@ -10,7 +10,8 @@
 // Jellyfin offline after a failed update (as after a reload).
 // Install wizard (use ?empty to install any app): ?lowram (3 GB, too little for Immich), ?holdsfiles (the
 // suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
-// suggested name is taken on the LAN; any name "taken" is too), ?installfail (the install fails). A folder
+// suggested name is taken on the LAN, so the wizard starts from <name>-2; any name "taken" is too), ?settingsfail (the settings
+// cannot be read: the backup page offers no choice), ?installfail (the install fails). A folder
 // picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
 // ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. ?keptdata: Nextcloud was removed
 // with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
@@ -343,6 +344,7 @@ export function installMock() {
           await wait(300);
           return { libraries: { photos: 2.4 * GB, media: null }, content: { nextcloud: 830 * 1_048_576 } };
         case "get_settings":
+          if (q.has("settingsfail")) throw "settings.json is unreadable: expected value at line 1 column 1";
           return settings;
         case "save_settings":
           if (a.settings.backup.keep < 1 || a.settings.backup.keep > 100) throw "settings_keep";

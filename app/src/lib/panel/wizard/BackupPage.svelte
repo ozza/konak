@@ -38,8 +38,10 @@
 </script>
 
 {#if unread}
+  <!-- Without the settings no choice can be applied: none is offered. -->
   <p class="text-sm">{t("panel.wizard.backup.state_unread", { app })}</p>
-{:else if backups}
+{:else}
+{#if backups}
   <p class="text-sm">{t(`panel.wizard.backup.state_${backups}`, { app })}</p>
 {/if}
 
@@ -62,3 +64,4 @@
   <li>{t("panel.wizard.backup.libraries")}</li>
   <li>{t("panel.wizard.backup.later")}</li>
 </ul>
+{/if}
