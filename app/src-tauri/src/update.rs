@@ -175,11 +175,14 @@ fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
     settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(m).expect("the record serializes")).map_err(|e| format!("cannot record the update in progress: {e}"))
 }
 
-fn unmark(paths: &Paths) {
-    if let Err(e) = std::fs::remove_file(inflight_file(paths)) {
-        if e.kind() != std::io::ErrorKind::NotFound {
+/// Removes the operation record; false (logged) when it is still there.
+fn unmark(paths: &Paths) -> bool {
+    match std::fs::remove_file(inflight_file(paths)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             crate::log(paths, &format!("update: cannot remove {}: {e}", inflight_file(paths).display()));
+            false
         }
+        _ => true,
     }
 }
 
@@ -408,10 +411,11 @@ fn roll_back(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, m: &Inf
     crate::log(paths, &format!("update {id} failed at {}: {}; rewinding to the snapshot", failed.step, failed.reason));
     match rewind_to(paths, t, m, app) {
         Ok(note) => {
-            unmark(paths);
+            let unmarked = unmark(paths);
             t.resume_route(id);
-            // Only a committed update keeps its snapshot (for Undo).
-            if let Some(s) = &m.snapshot {
+            // Only a committed update keeps its snapshot (for Undo). While the record stays, so
+            // does its snapshot: the next start rewinds again instead of finding it gone.
+            if let Some(s) = m.snapshot.as_ref().filter(|_| unmarked) {
                 t.drop_snapshot(id, s);
             }
             crate::log(paths, &format!("update {id}: rolled back to {:?}", m.from));
@@ -826,9 +830,12 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
             t.pause_route(&id);
             match app_of(paths, &id).and_then(|app| rewind_to(paths, t, &m, &app)) {
                 Ok(_) => {
-                    unmark(paths);
+                    let unmarked = unmark(paths);
                     t.resume_route(&id);
-                    t.drop_snapshot(&id, snapshot);
+                    // While the record stays, so does its snapshot (see `roll_back`).
+                    if unmarked {
+                        t.drop_snapshot(&id, snapshot);
+                    }
                     crate::log(paths, &format!("update {id}: an unfinished update was rewound to {snapshot}"));
                 }
                 Err(e) => crate::log(paths, &format!("update {id}: ROLLBACK OF AN UNFINISHED UPDATE FAILED; its route stays closed and the next start tries again: {e}")),
@@ -1746,6 +1753,25 @@ mod tests {
             assert_eq!(rev, Some(1), "{phase}");
             assert!(!left, "{phase}: the operation record is gone");
         }
+    }
+
+    /// A rollback that worked but whose operation record cannot be removed (held open by another
+    /// program) keeps the snapshot: the next start then finds it and rewinds again, instead of
+    /// taking a healthy app for one whose snapshot is gone ("stuck").
+    #[test]
+    fn a_record_that_cannot_be_removed_keeps_the_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let paths = konak("unmark-fails");
+        mark_phase(&paths, "rendered", true);
+        // Readable, but not deletable while this handle is open (FILE_SHARE_READ only).
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(inflight_file(&paths)).unwrap();
+        let t = Fake::holding(&["update-1"]);
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let kept = inflight_file(&paths).exists();
+        drop(held);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(kept);
+        assert!(t.dropped().is_empty(), "{:?}", t.dropped());
     }
 
     /// Before the snapshot the app's data was never changed: its old containers start again, no rewind.
