@@ -97,7 +97,7 @@ pub fn downtime_s(steps: &[Step], defs: &[&Manifest]) -> u64 {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Estimate {
     pub downtime_s: Option<u64>,
-    /// The free room the update needs for the new images (`update::disk_needed`); the app's own data is snapshotted, not copied.
+    /// The least free room the update needs (`update::disk_needed`): the new images and a margin; the update also counts the app's state size, which its new revision may rewrite while the snapshot keeps the old data.
     pub disk_bytes: Option<u64>,
 }
 

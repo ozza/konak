@@ -43,13 +43,13 @@ const DAY: u64 = 24 * 60 * 60;
 /// them in the distro. The check after the pull sees the real free space instead.
 pub const IMAGE_ALLOWANCE: u64 = 2 << 30;
 
-/// What the distro keeps free beyond the images: the new revision writes into the app's state
-/// while the snapshot holds the old blocks.
+/// What the distro keeps free beyond the images and the app's state (`preflight`).
 const MARGIN: u64 = 1 << 30;
 
 /// The free room an update needs before its pull, as the panel and MCP show it: what `preflight`
-/// needs on the Windows volume of the distro's VHDX (`restore::short_of_space`). The distro's own
-/// disk needs the same without `backup::SPACE_MARGIN`.
+/// needs on the Windows volume of the distro's VHDX (`restore::short_of_space`) for an app whose
+/// state is empty; the app's state size comes on top. The distro's own disk needs the same without
+/// `backup::SPACE_MARGIN`.
 pub fn disk_needed() -> u64 {
     crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN).saturating_add(crate::backup::SPACE_MARGIN)
 }
@@ -128,6 +128,8 @@ pub trait UpdateTarget {
     fn snapshots(&self, id: &str) -> Result<Vec<String>, String>;
     /// Bytes free on the distro's disk (`/var/lib/konak`).
     fn free_distro(&self) -> Result<u64, String>;
+    /// Bytes the app's state (its subvolume) holds.
+    fn state_bytes(&self, id: &str) -> Result<u64, String>;
     /// Bytes free for this user on the Windows volume that holds `dir` (or would: the nearest
     /// folder that exists on the way).
     fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
@@ -205,17 +207,19 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     Ok((plan, rec, app))
 }
 
-/// Room for `images` bytes of images not pulled yet and `MARGIN` more, in the distro and on the
-/// Windows volume of its VHDX, with the margins a restore keeps (`restore::short_of_space`): a full
-/// volume under the VHDX stops every app's database. The snapshot shares the app's data, and its
-/// rewind needs no new room, so the app's size does not count. Checked before the pull and again
-/// after it (with the images in), before the app is stopped.
-fn preflight(paths: &Paths, t: &dyn UpdateTarget, images: u64) -> Result<(), Failed> {
-    let writes = images.saturating_add(MARGIN);
+/// Room for `images` bytes of images not pulled yet, the app's `state` bytes and `MARGIN` more, in
+/// the distro and on the Windows volume of its VHDX, with the margins a restore keeps
+/// (`restore::short_of_space`): a full volume under the VHDX stops every app's database (btrfs
+/// turns the store read-only). The snapshot shares the app's data, but the new revision's
+/// migration may rewrite every block of it while the snapshot pins the old ones, so the state's
+/// size counts as the worst case. Checked before the pull and again after it (with the images
+/// in), before the app is stopped.
+fn preflight(paths: &Paths, t: &dyn UpdateTarget, images: u64, state: u64) -> Result<(), Failed> {
+    let writes = images.saturating_add(state).saturating_add(MARGIN);
     match crate::restore::short_of_space(paths, writes, &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
         Ok(None) => Ok(()),
         Ok(Some(why)) => {
-            crate::log(paths, &format!("update: not enough room: {why} ({images} kept for images)"));
+            crate::log(paths, &format!("update: not enough room: {why} ({images} kept for images, {state} for the app's state)"));
             Err(fail("preflight", "update_no_space"))
         }
         Err(e) => Err(fail("preflight", e)),
@@ -248,7 +252,8 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     host.step(id, "check");
     let (plan, old, app) = check(paths, req, defs)?;
     host.step(id, "preflight");
-    preflight(paths, t, IMAGE_ALLOWANCE)?;
+    let state = t.state_bytes(id).map_err(|e| fail("preflight", e))?;
+    preflight(paths, t, IMAGE_ALLOWANCE, state)?;
 
     // The app keeps running while the new images come in; a failure here touches nothing.
     host.step(id, "pull");
@@ -256,7 +261,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         t.pull(d).map_err(|e| fail("pull", e))?;
     }
     // The images took their real room now: the margin must still be free.
-    preflight(paths, t, 0)?;
+    preflight(paths, t, 0, state)?;
     crate::log(paths, &format!("update {id}: {:?} -> {} starting", old.revision, req.to));
     let mut m = Inflight {
         id: id.to_string(),
@@ -761,6 +766,13 @@ echo pulled
 
 const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib/konak </dev/null | tail -n 1\n";
 
+/// The bytes app `$1`'s state holds (its subvolume; nothing mounted below it is counted).
+const STATE_SIZE_SH: &str = r#"set -euo pipefail
+id="$1"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+du -sxb "/var/lib/konak/apps/$id" </dev/null | cut -f1
+"#;
+
 /// Stops and removes app `$1`'s containers before its rewind, the way app-restore.sh's
 /// `remove_containers` does: `down --remove-orphans` from its compose file when there is one (so a
 /// service only the new revision has goes too), then whatever still carries the project label. It
@@ -873,6 +885,14 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         }
         text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the distro's free space: {text}"))
     }
+    fn state_bytes(&self, id: &str) -> Result<u64, String> {
+        let out = shell::distro_script(&self.0.distro, STATE_SIZE_SH, &[id]);
+        let text = out.text.trim();
+        if !out.ok {
+            return Err(format!("cannot read the size of {id}'s state: {}", shell::tail(text, 2)));
+        }
+        text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the size of {id}'s state: {text}"))
+    }
     fn images_present(&self, def: &Manifest) -> Result<bool, String> {
         let mut refs = crate::catalog::compose_image_refs(&def.compose);
         refs.sort();
@@ -931,11 +951,13 @@ mod tests {
         list_fails: bool,
         /// Every `drop_snapshot` as `<id> <name>`, the name as given.
         dropped: RefCell<Vec<String>>,
+        /// What `state_bytes` answers.
+        state_bytes: u64,
     }
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]), state_bytes: 0 }
         }
         /// A fake whose `snapshots` lists `names` of the test app.
         fn holding(names: &[&str]) -> Self {
@@ -1016,6 +1038,9 @@ mod tests {
         fn free_distro(&self) -> Result<u64, String> {
             let pulled = self.calls.borrow().iter().any(|c| c.starts_with("pull "));
             Ok(self.after_pull_distro.filter(|_| pulled).unwrap_or(self.free_distro))
+        }
+        fn state_bytes(&self, _: &str) -> Result<u64, String> {
+            Ok(self.state_bytes)
         }
         fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
             self.windows_dirs.borrow_mut().push(dir.to_path_buf());
@@ -1270,6 +1295,7 @@ mod tests {
             fn drop_snapshot(&self, id: &str, name: &str) { self.0.drop_snapshot(id, name) }
             fn snapshots(&self, id: &str) -> Result<Vec<String>, String> { self.0.snapshots(id) }
             fn free_distro(&self) -> Result<u64, String> { self.0.free_distro() }
+            fn state_bytes(&self, id: &str) -> Result<u64, String> { self.0.state_bytes(id) }
             fn free_windows(&self, d: &std::path::Path) -> Result<u64, String> { self.0.free_windows(d) }
             fn images_present(&self, d: &Manifest) -> Result<bool, String> { self.0.images_present(d) }
         }
@@ -1409,12 +1435,12 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// Only the images need room (a snapshot shares the app's data): however large the app,
-    /// `images + MARGIN` and the distro's margin free is enough in the distro, one byte less is not.
+    /// An app with no state needs room for the images only: `images + MARGIN` and the distro's
+    /// margin free is enough in the distro, one byte less is not.
     #[test]
-    fn preflight_counts_images_only() {
+    fn preflight_counts_images_and_the_margin() {
         let paths = konak("preflight");
-        let at = |free: u64| preflight(&paths, &Fake { free_distro: free, ..Fake::new() }, GIB);
+        let at = |free: u64| preflight(&paths, &Fake { free_distro: free, ..Fake::new() }, GIB, 0);
         let need = crate::restore::restore_bytes(GIB + MARGIN);
         let (more, boundary, short) = (at(need + GIB), at(need), at(need - 1));
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -1448,6 +1474,37 @@ mod tests {
         assert!(w.calls().is_empty(), "nothing pulled or stopped");
         assert!(enough_windows.is_ok(), "exactly enough is enough: {enough_windows:?}");
         assert_eq!(w2.windows_dirs.borrow()[0], paths2.distro_dir(), "the volume of the distro's VHDX");
+    }
+
+    /// The new revision may rewrite every block of the app's state while the snapshot holds the old
+    /// ones: the state's size counts on top of the images and the margin, in the distro and on the
+    /// VHDX's Windows volume, before the pull and after it.
+    #[test]
+    fn the_apps_state_counts_as_growth() {
+        let state = 5 * GIB;
+        let paths = konak("space-state");
+        let t = Fake { state_bytes: state, free_distro: crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN), ..Fake::new() };
+        let short = go(&paths, &t, &req(2, &[]));
+        let t2 = Fake { state_bytes: state, free_distro: crate::restore::restore_bytes(IMAGE_ALLOWANCE + state + MARGIN), ..Fake::new() };
+        let enough = go(&paths, &t2, &req(2, &[]));
+        let paths2 = konak("space-state-windows");
+        let w = Fake { state_bytes: state, free_windows: disk_needed(), ..Fake::new() };
+        let short_windows = go(&paths2, &w, &req(2, &[]));
+        let w2 = Fake { state_bytes: state, free_windows: disk_needed() + state, ..Fake::new() };
+        let enough_windows = go(&paths2, &w2, &req(2, &[]));
+        let paths3 = konak("space-state-after-pull");
+        let p = Fake { state_bytes: state, after_pull_distro: Some(crate::restore::restore_bytes(MARGIN)), ..Fake::new() };
+        let short_after = go(&paths3, &p, &req(2, &[]));
+        for h in [&paths.home, &paths2.home, &paths3.home] {
+            let _ = std::fs::remove_dir_all(h);
+        }
+        assert_eq!(short.unwrap_err(), fail("preflight", "update_no_space"));
+        assert!(t.calls().is_empty(), "nothing pulled or stopped");
+        assert!(enough.is_ok(), "{enough:?}");
+        assert_eq!(short_windows.unwrap_err(), fail("preflight", "update_no_space"));
+        assert!(enough_windows.is_ok(), "{enough_windows:?}");
+        assert_eq!(short_after.unwrap_err(), fail("preflight", "update_no_space"));
+        assert_eq!(p.calls(), s(&["pull 2"]), "the app was never stopped");
     }
 
     /// After the pull the images are in: the margin must still be free, or the update stops there,
