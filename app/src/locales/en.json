@@ -151,7 +151,7 @@
     "update_not_in_catalog": "This app is no longer in Konak's catalog, so there is no update for it.",
     "update_not_installed": "This app is not installed.",
     "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
-    "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app (its data is kept) and restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
     "restore_unfinished": "A restore of this app did not finish, and its earlier data is not back in place yet. Quit Konak from the tray icon and open it again: Konak then puts the earlier data back. Then try again. If this message comes back after that, remove the app and choose to delete its data, then restart Konak (if the app still shows, remove it once more). You can then restore it from a backup.",
     "remove_update_unfinished": "An update of this app did not finish, so its data cannot be kept in its current state. Quit Konak from the tray icon and open it again: Konak then tries once more to put the app back as it was before the update. Or remove the app and choose to delete its data.",
     "update_up_to_date": "This app is already up to date.",
@@ -216,7 +216,7 @@
       "undo": "Undoing the update…"
     },
     "failed": {
-      "install": "Install failed. Konak stopped the app and kept its data, so you can try again.",
+      "install": "Install failed. Konak stopped the app and took back what this install had set up, so you can try again. Data kept from an earlier install of the app, and the files in your folders, are left as they were.",
       "remove": "Removing failed.",
       "rename": "Renaming failed.",
       "restart": "Restart failed.",
@@ -775,10 +775,10 @@
       "record_newer": "This app was set up by a newer Konak, so this one does not update it. The app keeps running; update Konak to get its updates.",
       "not_in_catalog": "No longer updated: this app is not in Konak's catalog any more. It keeps running, and start, stop, backup and remove still work.",
       "offline": {
-        "update": "{app} is offline after a failed update. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "stuck": "{app} is offline: Konak cannot finish or roll back its last update by itself, because something it needs for that is missing. Konak does not try again. Remove the app with its data deleted, then restore it from a backup."
+        "update": "{app} is offline after a failed update. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
+        "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
+        "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup.",
+        "stuck": "{app} is offline: Konak cannot finish or roll back its last update by itself, because something it needs for that is missing. Konak does not try again. Remove the app and choose to delete its data (the files in its Windows folders stay), then restore it from a backup."
       },
       "run": {
         "update": {

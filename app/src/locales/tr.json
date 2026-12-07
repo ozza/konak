@@ -151,7 +151,7 @@
     "update_not_in_catalog": "Bu uygulama artık Konak'ın kataloğunda değil, bu yüzden bir güncellemesi yok.",
     "update_not_installed": "Bu uygulama kurulu değil.",
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
-    "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "restore_unfinished": "Bu uygulamanın bir geri yüklemesi bitmedi ve önceki verileri henüz yerine konmadı. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak önceki verileri o zaman yerine koyar. Sonra yeniden deneyin. Bu ileti bundan sonra da çıkarsa uygulamayı kaldırın, verilerinin silinmesini seçin ve Konak'ı yeniden başlatın (uygulama hâlâ görünüyorsa bir kez daha kaldırın). Sonra uygulamayı bir yedekten geri yükleyebilirsiniz.",
     "remove_update_unfinished": "Bu uygulamanın bir güncellemesi bitmedi, bu yüzden verileri şu anki hâliyle saklanamaz. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak uygulamayı güncellemeden önceki hâline döndürmeyi bir kez daha dener. Ya da uygulamayı kaldırın ve verilerinin silinmesini seçin.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
@@ -216,7 +216,7 @@
       "undo": "Güncelleme geri alınıyor…"
     },
     "failed": {
-      "install": "Kurulum başarısız oldu. Konak uygulamayı durdurdu ve verilerini sakladı, yeniden deneyebilirsiniz.",
+      "install": "Kurulum başarısız oldu. Konak uygulamayı durdurdu ve bu kurulumun hazırladıklarını geri aldı, yeniden deneyebilirsiniz. Uygulamanın önceki kurulumundan saklanan veriler ve klasörlerinizdeki dosyalar olduğu gibi kalır.",
       "remove": "Kaldırma başarısız oldu.",
       "rename": "Ad değiştirme başarısız oldu.",
       "restart": "Yeniden başlatma başarısız oldu.",
@@ -775,10 +775,10 @@
       "record_newer": "Bu uygulama daha yeni bir Konak ile kuruldu, bu yüzden bu sürüm onu güncellemez. Uygulama çalışmaya devam eder; güncellemelerini almak için Konak'ı güncelleyin.",
       "not_in_catalog": "Artık güncellenmiyor: bu uygulama artık Konak'ın kataloğunda değil. Çalışmaya devam eder; başlatma, durdurma, yedekleme ve kaldırma çalışır.",
       "offline": {
-        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "stuck": "{app} çevrimdışı: Konak son güncellemesini kendi başına tamamlayamıyor ya da geri alamıyor, çünkü bunun için gereken bir şey eksik. Konak yeniden denemez. Uygulamayı verilerini silerek kaldırın, ardından bir yedekten geri yükleyin."
+        "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
+        "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
+        "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin.",
+        "stuck": "{app} çevrimdışı: Konak son güncellemesini kendi başına tamamlayamıyor ya da geri alamıyor, çünkü bunun için gereken bir şey eksik. Konak yeniden denemez. Uygulamayı kaldırırken verilerinin silinmesini seçin (Windows klasörlerindeki dosyalar kalır), ardından bir yedekten geri yükleyin."
       },
       "run": {
         "update": {
