@@ -407,7 +407,7 @@
       "col_name": "Name",
       "col_state": "State",
       "col_health": "Health",
-      "rewind_pending": "Konak put this app's saved settings and databases back, but the app's own check after that has not passed yet. To run the check again, stop the app and start it. If the app does not work, look at its logs.",
+      "rewind_pending": "Konak put this app's saved settings and databases back, but the app's own check after that has not passed yet. To run the check again, restart the app. If the app does not work, look at its logs.",
       "rewind_pending_stopped": "Konak put this app's saved settings and databases back. The app's own check after that runs when you start it.",
       "stopped_note": "The app is stopped. Its settings and data are kept, and Start brings it back. Other devices cannot reach it while it is stopped.",
       "reach_none": "Nobody, while it is stopped",

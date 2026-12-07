@@ -1677,11 +1677,21 @@ pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
 /// run, and a silent no-op would leave it stopped. `compose restart` also starts exited containers
 /// (an app konak-boot skipped), so the mount units are started first.
 pub fn restart(paths: &Paths, id: &str) -> Result<(), String> {
+    restart_with(paths, id, &|| compose_start(paths, id, "restart", "restart").map_err(|e| redacted_unless_code(paths, e)), &|m, h| run_hook(paths, &m.id, h))
+}
+
+/// `restart` with the containers' restart and the hook runner passed in. A running app listed in
+/// `rewind` (an Undo or a restore left it a pending `after_state_rewind`) runs it once restarted.
+fn restart_with(paths: &Paths, id: &str, restart: &dyn Fn() -> Result<(), String>, hook: &Hook) -> Result<(), String> {
     refuse_unfinished(paths, id)?;
     if installed(paths, id)?.stopped {
         return start(paths, id);
     }
-    compose_start(paths, id, "restart", "restart").map_err(|e| redacted_unless_code(paths, e))
+    restart()?;
+    if State::load(paths).rewind.iter().any(|r| r == id) {
+        run_pending_rewind(paths, &definition(paths, id)?, hook)?;
+    }
+    Ok(())
 }
 
 /// Last `lines` log lines of all the app's containers together (at most `MAX_LOG_LINES`), redacted.
@@ -3351,6 +3361,36 @@ time="2026-11-24" level=warning msg="something""#;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{:?}", r.err());
         assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert!(left.is_empty());
+    }
+
+    /// A restart of a running app listed in `rewind` runs its `after_state_rewind` once the
+    /// containers restarted, so the notice need not ask for a stop and a start.
+    #[test]
+    fn a_restart_runs_a_pending_rewind() {
+        let paths = crate::settings::tests::temp_paths("restart-rewind");
+        let mut s = state_with(&[("forgejo", "git")]);
+        s.done = true;
+        s.rewind = vec!["forgejo".into()];
+        s.save(&paths);
+        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        rec.definition.after_state_rewind = Some("rescan".into());
+        crate::records::save(&paths, &rec).unwrap();
+        let calls = std::cell::RefCell::new(vec![]);
+        let restarted = || -> Result<(), String> {
+            calls.borrow_mut().push("restart".to_string());
+            Ok(())
+        };
+        let hook = |m: &Manifest, h: &str| -> Result<String, String> {
+            calls.borrow_mut().push(format!("hook {} {h}", m.id));
+            Ok("done".into())
+        };
+        let r = restart_with(&paths, "forgejo", &restarted, &hook);
+        let left = State::load(&paths).rewind;
+        let again = restart_with(&paths, "forgejo", &restarted, &hook);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_ok() && again.is_ok(), "{r:?} {again:?}");
+        assert_eq!(*calls.borrow(), ["restart", "hook forgejo rescan", "restart"], "the hook runs once, after the restart");
         assert!(left.is_empty());
     }
 

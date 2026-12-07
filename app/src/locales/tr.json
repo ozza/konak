@@ -407,7 +407,7 @@
       "col_name": "Ad",
       "col_state": "Durum",
       "col_health": "Sağlık",
-      "rewind_pending": "Konak bu uygulamanın kaydedilmiş ayarlarını ve veritabanlarını geri koydu, ancak uygulamanın bundan sonraki kendi denetimi henüz geçilmedi. Denetimi yeniden çalıştırmak için uygulamayı durdurup yeniden başlatın. Uygulama çalışmazsa günlüklerine bakın.",
+      "rewind_pending": "Konak bu uygulamanın kaydedilmiş ayarlarını ve veritabanlarını geri koydu, ancak uygulamanın bundan sonraki kendi denetimi henüz geçilmedi. Denetimi yeniden çalıştırmak için uygulamayı yeniden başlatın. Uygulama çalışmazsa günlüklerine bakın.",
       "rewind_pending_stopped": "Konak bu uygulamanın kaydedilmiş ayarlarını ve veritabanlarını geri koydu. Uygulamanın bundan sonraki kendi denetimi, uygulamayı başlattığınızda çalışır.",
       "stopped_note": "Uygulama durduruldu. Ayarları ve verileri saklanıyor, Başlat ile geri gelir. Durduğu sürece diğer cihazlar ona erişemez.",
       "reach_none": "Durduğu sürece hiç kimse",
