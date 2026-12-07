@@ -88,7 +88,8 @@
 
         {#if status.running}
           <p class="mt-3 text-sm" role="status">{t("install.running")}</p>
-        {:else}
+        {:else if status.error !== "storage_legacy_layout"}
+          <!-- An older Konak's layout does not change by trying again; the error text says what to do. -->
           <button
             class="mt-3 rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent hover:bg-accent-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             onclick={install}>{status.error ? t("install.retry") : t("install.button")}</button

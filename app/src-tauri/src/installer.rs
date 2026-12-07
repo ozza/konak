@@ -635,6 +635,12 @@ fn ensure_run(paths: &Paths, retry: bool) -> Result<(), String> {
     storage_result(&out)
 }
 
+/// Whether the last ensure found stray files under the store's mountpoint (`storage_stray_files`),
+/// so the next one mounts over them (`--retry`).
+fn retry_over_stray_files(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> bool {
+    matches!(&*lock_storage(cell), Some(Err(e)) if e == "storage_stray_files")
+}
+
 fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::sync::MutexGuard<'_, Option<Result<(), String>>> {
     cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -755,7 +761,8 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             if !out.ok {
                 return Err(format!("container engine install failed: {}", tail(&out.text, 6)));
             }
-            storage_ensure(paths, false)?;
+            // The setup page's Retry after stray files were found is the panel's Retry: mount over them.
+            storage_ensure(paths, retry_over_stray_files(&STORAGE))?;
         }
         "network" => {
             let ip = lan_ip().ok_or("no LAN IP address")?;
@@ -802,6 +809,16 @@ mod tests {
     /// The gate runs `ensure` itself once when none ran in this process and setup is done; never
     /// before setup is done, never while the startup sequence's ensure is pending (it answers
     /// `storage_not_ready` then), and never again after a result (a failure waits for Retry).
+    #[test]
+    fn setup_retries_the_store_over_stray_files_only_after_they_were_found() {
+        let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
+        assert!(retry_over_stray_files(&cell(Some(Err("storage_stray_files".into())))));
+        assert!(!retry_over_stray_files(&cell(None)), "the first try");
+        assert!(!retry_over_stray_files(&cell(Some(Ok(())))));
+        assert!(!retry_over_stray_files(&cell(Some(Err("storage_legacy_layout".into())))));
+        assert!(!retry_over_stray_files(&cell(Some(Err("app storage setup failed: x".into())))));
+    }
+
     #[test]
     fn the_storage_gate_runs_ensure_once_when_none_ran() {
         use std::cell::Cell;
