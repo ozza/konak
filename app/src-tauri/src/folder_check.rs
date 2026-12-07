@@ -93,13 +93,13 @@ fn probe_random(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Resu
         crate::log(paths, &format!("folder check: no random bytes for the probe: {e}"));
         return Some("folder_not_writable");
     }
+    // Only an empty leftover is removed (remove_dir never deletes what a folder holds, and on a
+    // junction removes only the link): deleting files in one could follow a junction swapped in.
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if e.file_name().to_string_lossy().starts_with(".konak-check-") && crate::paths::is_plain_folder(&p) {
-            for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_file(f.path());
-            }
-            let _ = std::fs::remove_dir(&p);
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = name.strip_prefix(".konak-check-").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours && std::fs::remove_dir(e.path()).is_err() {
+            crate::log(paths, &format!("folder check: {} left by an earlier check is not empty; left as it is", e.path().display()));
         }
     }
     let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -272,26 +272,37 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// A probe folder a killed check left (`.konak-check-*`, a plain folder) is removed by the next
-    /// probe of that folder; anything else of that name prefix that is not a plain folder stays.
-    /// Without random bytes the probe fails instead of using a name others can guess.
+    /// An empty probe folder a killed check left (`.konak-check-<16 hex>`) is removed by the next
+    /// probe of that folder. One that holds something stays (its files are never deleted: the
+    /// folder could be a junction swapped in); a junction of that name loses only the link, never a
+    /// file of the folder it leads to. Any other name stays. Without random bytes the probe fails instead of using a guessable name.
     #[test]
-    fn the_probe_clears_leftovers_and_needs_random_names() {
+    fn the_probe_clears_empty_leftovers_and_needs_random_names() {
         let paths = crate::settings::tests::temp_paths("fc-leftover");
         let base = temp("leftover");
+        let elsewhere = temp("leftover-target");
+        std::fs::write(elsewhere.join("precious"), "x").unwrap();
         std::fs::create_dir_all(base.join(".konak-check-0000000000000000")).unwrap();
-        std::fs::write(base.join(".konak-check-0000000000000000").join("a"), "").unwrap();
-        std::fs::write(base.join(".konak-check-file"), "a file").unwrap();
+        std::fs::create_dir_all(base.join(".konak-check-1111111111111111")).unwrap();
+        std::fs::write(base.join(".konak-check-1111111111111111").join("a"), "").unwrap();
+        std::fs::create_dir_all(base.join(".konak-check-other")).unwrap();
+        let junction = base.join(".konak-check-2222222222222222");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&elsewhere).stdout(std::process::Stdio::null()).status().unwrap();
         let ok = probe(&paths, &base);
         let left = entries(&base);
+        let target = entries(&elsewhere);
         let no_random = probe_random(&paths, &base, &|t| crate::paths::create_dirs_case_sensitive(t, t), &|_| Err("no entropy".into()));
         let after = entries(&base);
+        let _ = std::fs::remove_dir(&junction);
         let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&elsewhere);
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(made.success(), "junction");
         assert_eq!(ok, None);
-        assert_eq!(left, [".konak-check-file".to_string()]);
+        assert_eq!(left, [".konak-check-1111111111111111".to_string(), ".konak-check-other".to_string()]);
+        assert_eq!(target, ["precious".to_string()], "nothing deleted through the junction");
         assert_eq!(no_random, Some("folder_not_writable"));
-        assert_eq!(after, [".konak-check-file".to_string()], "nothing made");
+        assert_eq!(after, left, "nothing made");
     }
 
     #[test]
