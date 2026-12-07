@@ -493,6 +493,38 @@ pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, 
     Ok(rec)
 }
 
+/// The content folders of the new installs that run now, by app: their records are saved only once
+/// they are up, so `records::folder_conflict` cannot see them yet.
+static INSTALLING: std::sync::Mutex<BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// A running new install's hold on its content folders (`claim_folders`); released when dropped.
+pub(crate) struct FolderClaim(String);
+
+impl Drop for FolderClaim {
+    fn drop(&mut self) {
+        INSTALLING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// Holds `rec`'s content folders for its new install until the claim is dropped (after its record
+/// is saved, or its failure). Under one lock, the folders are checked again against the saved
+/// records (`records::folder_conflict`: an install that finished meanwhile) and against the other
+/// installs still running: `install_folder_conflict: <folder>` when they share files.
+pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
+    let mut running = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(folder) = records::folder_conflict(paths, m, &rec.storage_paths) {
+        return Err(format!("install_folder_conflict: {folder}"));
+    }
+    let overlap = |a: &str, b: &str| crate::settings::inside(std::path::Path::new(a), std::path::Path::new(b)) || crate::settings::inside(std::path::Path::new(b), std::path::Path::new(a));
+    let others = running.iter().filter(|(id, _)| **id != m.id).flat_map(|(_, f)| f);
+    let theirs: Vec<&String> = others.collect();
+    if let Some(folder) = rec.storage_paths.values().find(|f| theirs.iter().any(|o| overlap(f, o))) {
+        return Err(format!("install_folder_conflict: {folder}"));
+    }
+    running.insert(m.id.clone(), rec.storage_paths.values().cloned().collect());
+    Ok(FolderClaim(m.id.clone()))
+}
+
 /// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
 /// ro|rw<TAB>folder" lines), each Windows folder checked first. Content folders come from `saved`
 /// (the install record), else from `new` (a new install's folders, not saved yet), else the
@@ -1047,6 +1079,8 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id, &choices.content)?;
     let m = &m;
+    // Held until this function returns: past the record's save, or the failure's cleanup.
+    let _claim = new_record.as_ref().map(|rec| claim_folders(paths, m, rec)).transpose()?;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
         None => {
@@ -2211,6 +2245,29 @@ pub(crate) mod tests {
             eprintln!("case flag not settable here: {settable:?}");
         }
         assert_eq!(used_files, 1, "a folder holding files is left as it is");
+    }
+
+    /// Two new installs that run at once never take folders that share files: the second sees the
+    /// first one's folders while it runs (its record is not saved yet), and is free once it ended.
+    #[test]
+    fn a_running_install_holds_its_folders() {
+        let paths = crate::settings::tests::temp_paths("install-claims");
+        let base = outside("install-claims");
+        // Ids of their own: the claims are process-wide, and other tests install the catalog apps.
+        let mut m = with_all_roles();
+        m.id = "claims-first".into();
+        let mut other = m.clone();
+        other.id = "claims-other".into();
+        let first = new_record(&paths, &m, &content_choice("NC_FILES", &base.join("Shared")).content).unwrap();
+        let second = new_record(&paths, &other, &content_choice("NC_FILES", &base.join("Shared").join("inner")).content).unwrap();
+        let held = claim_folders(&paths, &m, &first).unwrap();
+        let clash = claim_folders(&paths, &other, &second).map(|_| ());
+        drop(held);
+        let free = claim_folders(&paths, &other, &second).map(|_| ());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(clash, Err(format!("install_folder_conflict: {}", base.join("Shared").join("inner").display())));
+        assert_eq!(free, Ok(()));
     }
 
     /// A junction swapped in at a chosen folder after its checks is never mounted: not at the
