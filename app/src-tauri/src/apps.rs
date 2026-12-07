@@ -574,8 +574,8 @@ pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, chosen: &BTreeMap<Strin
 /// or a disk that is gone is never replaced by an empty one). Without `start`, an app with a record
 /// (a render of an app that is not started) gets its folders neither made nor checked: the units
 /// are only rewritten, and the next start checks them. A folder Konak cannot mount is
-/// `install_folder_invalid: <folder>` for a new install's content folder (the user may choose
-/// another), else `storage_folder_invalid: <folder>` (a saved folder or a library: nothing to choose).
+/// `install_folder_invalid: <folder>` for a new install's content folder in `new` (the user may
+/// choose another), else `storage_folder_invalid: <folder>` (a saved folder or a library: nothing to choose).
 /// A content folder that leads elsewhere than noted is `storage_folder_moved: <folder>`
 /// (`records::check_place`).
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, new: &BTreeMap<String, String>, start: bool) -> Result<String, String> {
@@ -592,8 +592,9 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
         };
         // Also a folder that leads into a WSL distro (`records::leads_into_wsl`), as chosen or since.
         if !windows_folder_ok(&folder) || records::leads_into_wsl(&folder) {
-            // Only a new install's content folder is one the user can still choose again.
-            let chosen = saved.is_none() && matches!(s, Storage::Content { .. });
+            // Only a new install's content folder (given in `new`) is one the user can still choose
+            // again; a restore of an app new to this PC has no record and nothing to choose.
+            let chosen = saved.is_none() && matches!(s, Storage::Content { .. }) && new.contains_key(var);
             return Err(format!("{}: {folder}", if chosen { "install_folder_invalid" } else { "storage_folder_invalid" }));
         }
         // A content folder that leads elsewhere than when it was chosen or first mounted (a junction
@@ -3749,6 +3750,12 @@ time="2026-11-24" level=warning msg="something""#;
         let new_bad = mount_spec(&paths, &m, None, &saved, true);
         assert_eq!(saved_bad, Err("storage_folder_invalid: C:\\a\"b".to_string()));
         assert_eq!(new_bad, Err("install_folder_invalid: C:\\a\"b".to_string()));
+        // A restore of an app new to this PC (no record yet, no folder chosen) has nothing to
+        // choose either: its default folder is not one the user picked.
+        let mut odd = paths.clone();
+        odd.data = std::path::PathBuf::from("C:\\a\"b");
+        let restored_bad = mount_spec(&odd, &m, None, &BTreeMap::new(), true);
+        assert_eq!(restored_bad, Err(format!("storage_folder_invalid: {}", odd.data.join("nextcloud").display())));
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 
