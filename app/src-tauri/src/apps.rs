@@ -679,14 +679,20 @@ fn start_with_pending_rewind(paths: &Paths, a: &InstalledApp, up: &dyn Fn(&Manif
     if !State::load(paths).rewind.contains(&a.id) {
         return Ok(false);
     }
-    let id = a.id.as_str();
-    let m = definition(paths, id)?;
+    let m = definition(paths, &a.id)?;
     up(&m)?;
+    run_pending_rewind(paths, &m, hook)?;
+    Ok(true)
+}
+
+/// The listed `after_state_rewind` of app `m`, which is up: unlisted once it worked (or when the
+/// definition has none); a failure is logged and stays listed for the next start.
+fn run_pending_rewind(paths: &Paths, m: &Manifest, hook: &dyn Fn(&Manifest, &str) -> Result<String, String>) -> Result<(), String> {
+    let id = m.id.as_str();
     let Some(h) = m.after_state_rewind.as_deref() else {
-        update_state(paths, |s| s.rewind.retain(|r| r != id))?;
-        return Ok(true);
+        return update_state(paths, |s| s.rewind.retain(|r| r != id));
     };
-    match hook(&m, h) {
+    match hook(m, h) {
         Ok(out) => {
             crate::log(paths, &format!("start {id}: pending after_state_rewind done: {}", tail(&out, 3)));
             if let Err(e) = update_state(paths, |s| s.rewind.retain(|r| r != id)) {
@@ -696,7 +702,7 @@ fn start_with_pending_rewind(paths: &Paths, a: &InstalledApp, up: &dyn Fn(&Manif
         // `hook` gives redacted text (`run_hook`).
         Err(e) => crate::log(paths, &format!("start {id}: pending after_state_rewind failed, tried again at the next start: {e}")),
     }
-    Ok(true)
+    Ok(())
 }
 
 /// How long the published port may take to answer from Windows once the app itself answered.
@@ -1055,7 +1061,10 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
         Some(a) => start_with_pending_rewind(paths, a, &|m| render(m, &name, claimed, render_ports(paths)?, &folders), hook)
             .and_then(|pending| if pending { Ok(()) } else { render(m, &name, claimed, render_ports(paths)?, &folders) }),
         // Freeze the definition once the app is up, before it is listed as installed.
-        None => render(m, &name, claimed, render_ports(paths)?, &folders).and_then(|()| new_record.as_ref().map_or(Ok(()), |rec| records::save(paths, rec))),
+        // A reinstall over kept data runs the hook a removal kept for it, once the app is up.
+        None => render(m, &name, claimed, render_ports(paths)?, &folders)
+            .and_then(|()| new_record.as_ref().map_or(Ok(()), |rec| records::save(paths, rec)))
+            .and_then(|()| if State::load(paths).rewind.iter().any(|r| r == id) { run_pending_rewind(paths, m, hook) } else { Ok(()) }),
     };
     if let Err(e) = rendered {
         if !repair {
@@ -1207,7 +1216,10 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
     update_state(paths, |s| {
         s.apps.retain(|a| a.id != id);
         s.rerender.retain(|r| r != id);
-        s.rewind.retain(|r| r != id);
+        // A pending `after_state_rewind` belongs to the data: kept with it for the reinstall.
+        if delete_data {
+            s.rewind.retain(|r| r != id);
+        }
     })?;
     crate::update::cancel_for_removal(paths, id);
     // "Keep data" keeps the record too: the kept data belongs to that definition, and a reinstall
@@ -3065,6 +3077,42 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(r.is_ok(), "{:?}", r.err());
         assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
         assert!(left.is_empty());
+    }
+
+    /// A "keep data" removal keeps a pending `after_state_rewind` with the data it belongs to, and
+    /// the reinstall over that data runs it once the app is up. A removal with the data drops it.
+    #[test]
+    fn a_kept_data_reinstall_runs_a_pending_rewind() {
+        let paths = crate::settings::tests::temp_paths("reinstall-rewind");
+        let mut s = state_with(&[("forgejo", "git")]);
+        s.done = true;
+        s.rewind = vec!["forgejo".into()];
+        s.save(&paths);
+        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        rec.definition.after_state_rewind = Some("rescan".into());
+        crate::records::save(&paths, &rec).unwrap();
+        remove_with(&paths, "forgejo", false, &|_, _| ran_ok()).unwrap();
+        let kept = State::load(&paths).rewind;
+        let calls = std::cell::RefCell::new(vec![]);
+        let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
+            calls.borrow_mut().push(format!("up {}", m.id));
+            Ok(())
+        };
+        let hook = |m: &Manifest, h: &str| -> Result<String, String> {
+            calls.borrow_mut().push(format!("hook {} {h}", m.id));
+            Ok("done".into())
+        };
+        let r = install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &render, &|_, _| ran_ok(), &hook);
+        let left = State::load(&paths).rewind;
+        update_state(&paths, |s| s.rewind = vec!["forgejo".into()]).unwrap();
+        remove_with(&paths, "forgejo", true, &|_, _| ran_ok()).unwrap();
+        let deleted = State::load(&paths).rewind;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(kept, ["forgejo"], "kept with the data");
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert!(left.is_empty());
+        assert!(deleted.is_empty(), "dropped with the data");
     }
 
     /// A start of an app listed in `rewind` brings it up with the health checks, then runs its
