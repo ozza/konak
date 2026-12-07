@@ -775,7 +775,8 @@
       "offline": {
         "update": "{app} is offline after a failed update. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
         "undo": "{app} is offline after a failed Undo. Konak tries again at its next start; the state saved before the update is kept. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
-        "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup."
+        "no_snapshot": "{app} is offline after a failed update: it did not start again. Konak tries again at its next start. If Konak cannot bring it back, remove the app (its data is kept) and restore it from a backup.",
+        "stuck": "{app} is offline: Konak cannot finish or roll back its last update by itself, because something it needs for that is missing. Konak does not try again. Remove the app with its data deleted, then restore it from a backup."
       },
       "run": {
         "update": {

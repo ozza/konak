@@ -265,8 +265,8 @@ export type PendingApp = {
   estimate: { downtime_s: number | null; disk_bytes: number | null };
   /** The route is closed after an update or Undo that did not finish; Konak tries again at its next start. */
   offline: boolean;
-  /** update / undo: the app's snapshot is kept; no_snapshot: none was taken. Null when only the route is known paused. */
-  offline_cause: "update" | "undo" | "no_snapshot" | null;
+  /** update / undo: the app's snapshot is kept; no_snapshot: none was taken; stuck: Konak cannot finish or roll it back. Null when only the route is known paused. */
+  offline_cause: "update" | "undo" | "no_snapshot" | "stuck" | null;
 };
 /** `step` is the engine's (`check`, `pull`, `render:<rev>`, `rollback`, ...); `state` says when it ends. */
 export type UpdateProgress = { id: string; step: string; state: "running" | "done" | "failed"; error: string | null };

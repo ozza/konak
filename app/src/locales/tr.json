@@ -775,7 +775,8 @@
       "offline": {
         "update": "{app}, başarısız bir güncellemeden sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
         "undo": "{app}, başarısız bir geri almadan sonra çevrimdışı. Konak bir sonraki açılışında yeniden dener; güncelleme öncesi kaydedilen hâl saklanıyor. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
-        "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin."
+        "no_snapshot": "{app}, başarısız bir güncellemeden sonra çevrimdışı: yeniden başlamadı. Konak bir sonraki açılışında yeniden dener. Konak uygulamayı geri getiremezse uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin.",
+        "stuck": "{app} çevrimdışı: Konak son güncellemesini kendi başına tamamlayamıyor ya da geri alamıyor, çünkü bunun için gereken bir şey eksik. Konak yeniden denemez. Uygulamayı verilerini silerek kaldırın, ardından bir yedekten geri yükleyin."
       },
       "run": {
         "update": {

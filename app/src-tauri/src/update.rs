@@ -158,7 +158,8 @@ struct Inflight {
     from: Option<u32>,
     to: u32,
     steps_done: Vec<u32>,
-    /// `pulled` | `stopped` | `snapshotted` | `rendered` | `commit`.
+    /// `pulled` | `stopped` | `snapshotted` | `rendered` | `commit`; `undoing` | `undone` for an
+    /// Undo; `snapshot_gone` once a rollback or Undo found its snapshot missing (`SNAPSHOT_GONE`).
     phase: String,
     /// The name of the pre-update snapshot, once it exists.
     snapshot: Option<String>,
@@ -678,16 +679,29 @@ pub enum Offline {
     Undo,
     /// The old app did not start again before any snapshot was taken (or the record is unreadable).
     NoSnapshot,
+    /// Konak cannot finish or roll back the update by itself: the snapshot a rollback or Undo needs is
+    /// gone, or the definition of the revision it committed to is not in this catalog. Only a
+    /// removal with the data deleted (and a restore) or, for a missing definition, a newer Konak ends it.
+    Stuck,
 }
+
+/// The phase a rollback or Undo is left at when the snapshot it needs is gone: never retried.
+const SNAPSHOT_GONE: &str = "snapshot_gone";
 
 /// The app an unfinished update or Undo left with its route closed, and why. A record at its commit
 /// is not one: every step passed and the route was resumed (or is at the next start).
 pub fn inflight_offline(paths: &Paths) -> Option<(String, Offline)> {
+    inflight_offline_with(paths, &|id, rev| crate::catalog::definition(id, rev).is_some())
+}
+
+fn inflight_offline_with(paths: &Paths, known: &dyn Fn(&str, u32) -> bool) -> Option<(String, Offline)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
         return inflight_app(paths).map(|id| (id, Offline::NoSnapshot));
     };
     let cause = match (m.phase.as_str(), &m.snapshot) {
+        (SNAPSHOT_GONE, _) => Offline::Stuck,
+        ("commit", _) if !known(&m.id, m.to) => Offline::Stuck,
         ("commit", _) => return None,
         ("undoing" | "undone", _) => Offline::Undo,
         (_, Some(_)) => Offline::Update,
@@ -711,7 +725,31 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
     host.step(&id, "recover");
     // A record of an earlier Konak (phase B) names the copy it took instead of a snapshot.
     let copy = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["copy"].as_str().map(String::from)).unwrap_or_else(|| "none".into());
+    // A rollback or Undo whose snapshot is gone can never rewind: its containers are not taken down
+    // at every start for a revert that fails. A listing that fails says nothing; the rewind is tried.
+    let needs_snapshot = matches!(m.phase.as_str(), "snapshotted" | "rendered" | "undoing");
+    if let (true, Some(snapshot)) = (needs_snapshot, &m.snapshot) {
+        if t.snapshots(&id).is_ok_and(|names| !names.contains(snapshot)) {
+            t.pause_route(&id);
+            crate::log(paths, &format!("update {id}: THE SNAPSHOT {snapshot} THAT THE UNFINISHED {} NEEDS IS GONE; the app stays offline and is not tried again. Remove it with its data deleted, then restore it from a backup", if m.phase == "undoing" { "UNDO" } else { "UPDATE" }));
+            if let Err(e) = mark(paths, &Inflight { phase: SNAPSHOT_GONE.into(), ..m.clone() }) {
+                crate::log(paths, &format!("update {id}: the missing snapshot could not be recorded: {e}"));
+            }
+            return Some(id);
+        }
+    }
     match (m.phase.as_str(), &m.snapshot) {
+        (SNAPSHOT_GONE, _) => {
+            t.pause_route(&id);
+            crate::log(paths, &format!("update {id}: offline: the snapshot its unfinished update or Undo needs is gone; remove the app with its data deleted, then restore it from a backup"));
+        }
+        // Every step passed but this catalog lacks the revision the app's state was migrated to:
+        // saving no record would leave the old revision's record on the new state. The app stays
+        // offline with the operation record kept, which a Konak with that revision finishes.
+        ("commit", _) if def_of(&id, m.to).is_none() => {
+            t.pause_route(&id);
+            crate::log(paths, &format!("update {id}: AN UPDATE HAD REACHED ITS COMMIT, BUT REVISION {} IS NOT IN THIS CATALOG; the app stays offline until a Konak that has it starts, or it is removed with its data deleted", m.to));
+        }
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
             let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| {
@@ -736,8 +774,8 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 Err(e) => crate::log(paths, &format!("update {id}: the record of revision {} could not be saved at start: {e}", m.to)),
             }
             t.resume_route(&id);
-            // A save that failed is tried again at the next start; a missing definition never comes back.
-            if saved.is_ok() || def_of(&id, m.to).is_none() {
+            // A save that failed is tried again at the next start.
+            if saved.is_ok() {
                 unmark(paths);
             }
         }
@@ -1567,19 +1605,79 @@ mod tests {
         settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(&m).unwrap()).unwrap();
     }
 
-    /// A record at its commit is not offline (every step passed); before it, an update with a
-    /// snapshot, one without, and an Undo each tell their own cause.
+    /// A record at its commit is not offline (every step passed) while its revision is in the
+    /// catalog; before it, an update with a snapshot, one without, and an Undo each tell their own
+    /// cause; a commit without its revision and a rewind whose snapshot is gone are stuck.
     #[test]
     fn inflight_offline_tells_each_phase() {
         let paths = konak("offline-phases");
+        let defs = chain();
+        let known = |_: &str, rev: u32| defs.iter().any(|d| d.revision == rev);
         let mut got = vec![];
-        for (phase, snapshot) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false)] {
+        for (phase, snapshot) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false), (SNAPSHOT_GONE, true)] {
             mark_phase(&paths, phase, snapshot);
-            got.push(inflight_offline(&paths));
+            got.push(inflight_offline_with(&paths, &known));
         }
+        mark_phase(&paths, "commit", true);
+        let unknown = inflight_offline_with(&paths, &|_, _| false);
         let _ = std::fs::remove_dir_all(&paths.home);
         let off = |c| Some((ID.to_string(), c));
-        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoSnapshot), off(Offline::Undo), off(Offline::Undo)]);
+        assert_eq!(got, [None, None, off(Offline::Update), off(Offline::NoSnapshot), off(Offline::Undo), off(Offline::Undo), off(Offline::Stuck)]);
+        assert_eq!(unknown, off(Offline::Stuck));
+    }
+
+    /// Konak ended at the commit and this catalog lacks the revision the state was migrated to:
+    /// the old record is never left on the new state as if nothing happened. The operation record
+    /// stays, the route stays closed, and a Konak that has the revision finishes the commit.
+    #[test]
+    fn a_commit_without_its_definition_keeps_the_record_and_the_route_closed() {
+        let paths = konak("commit-no-def");
+        mark_phase(&paths, "commit", true);
+        let t = Fake::new();
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let (kept, rev, offline) = (inflight_file(&paths).exists(), revision(&paths), inflight_offline_with(&paths, &|_, _| false));
+        let defs = chain();
+        let t2 = Fake::new();
+        recover_with(&paths, &Quiet, &t2, &|_, rev| defs.iter().find(|d| d.revision == rev).cloned());
+        let (left, rev2) = (inflight_file(&paths).exists(), revision(&paths));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.calls(), s(&["pause jellyfin"]));
+        assert!(kept, "the operation record stays");
+        assert_eq!(rev, Some(1), "the record is not touched");
+        assert_eq!(offline, Some((ID.to_string(), Offline::Stuck)));
+        assert_eq!(t2.calls(), s(&["resume jellyfin"]));
+        assert_eq!((left, rev2), (false, Some(3)));
+    }
+
+    /// A rollback or Undo whose snapshot is gone (deleted outside Konak) is never tried: no
+    /// containers are taken down for a revert that must fail, at this start or any later one. The
+    /// route stays closed with its own cause. A listing that fails proves nothing: the rewind runs.
+    #[test]
+    fn a_rewind_whose_snapshot_is_gone_is_never_tried() {
+        for phase in ["snapshotted", "rendered", "undoing"] {
+            let paths = konak(&format!("gone-{phase}"));
+            mark_phase(&paths, phase, true);
+            let t = Fake::holding(&["update-2"]);
+            let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
+            let saved = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok());
+            let offline = inflight_offline(&paths);
+            let t2 = Fake::new();
+            recover_with(&paths, &Quiet, &t2, &|_, _| None);
+            let left = inflight_file(&paths).exists();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(got.as_deref(), Some(ID), "{phase}");
+            assert_eq!(t.calls(), s(&["pause jellyfin"]), "{phase}: no rewind");
+            assert_eq!(saved.map(|m| m.phase).as_deref(), Some(SNAPSHOT_GONE), "{phase}");
+            assert_eq!(offline, Some((ID.to_string(), Offline::Stuck)), "{phase}");
+            assert_eq!(t2.calls(), s(&["pause jellyfin"]), "{phase}: not tried at a later start either");
+            assert!(left, "{phase}: a removal with the data deleted clears it");
+        }
+        let paths = konak("gone-unlisted");
+        mark_phase(&paths, "rendered", true);
+        let t = Fake { list_fails: true, ..Fake::new() };
+        recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(t.calls(), s(&["pause jellyfin", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]));
     }
 
     /// At start, a commit whose record cannot be saved keeps its operation record (the next start
@@ -1616,7 +1714,7 @@ mod tests {
             mark_phase(&paths, phase, true);
             // The record file may already hold a newer revision.
             records::save(&paths, &records::from_catalog(&chain()[2])).unwrap();
-            let t = Fake::new();
+            let t = Fake::holding(&["update-1"]);
             let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
             let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
             let _ = std::fs::remove_dir_all(&paths.home);
@@ -1668,7 +1766,7 @@ mod tests {
     fn a_failed_rollback_at_start_keeps_the_record_and_keeps_the_route_closed() {
         let paths = konak("recover-fail");
         mark_phase(&paths, "rendered", true);
-        let t = Fake::failing(&["rewind"]);
+        let t = Fake { fail: s(&["rewind"]), ..Fake::holding(&["update-1"]) };
         let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
         let left = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2048,7 +2146,7 @@ mod tests {
         let (paths, _) = updated("undo-crash");
         let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: Some(kept(&paths)), old_record: serde_json::to_value(old_record()).unwrap() };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
-        let t = Fake::new();
+        let t = Fake::holding(&[&kept(&paths)]);
         let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
         let (app, rec, left) = (app_state(&paths), records::load(&paths, ID).unwrap(), inflight_file(&paths).exists());
         assert_eq!(got.as_deref(), Some(ID));
@@ -2096,11 +2194,11 @@ mod tests {
         let late = unix + UNDO_DAYS * DAY + 10;
         let lister = Fake::holding(&[&snapshot]);
         prune_snapshots(&paths, &lister, late);
-        let t2 = Fake::failing(&["rewind"]);
+        let t2 = Fake { fail: s(&["rewind"]), ..Fake::holding(&[&snapshot]) };
         recover_with(&paths, &Quiet, &t2, &|_, _| None);
         prune_snapshots(&paths, &lister, late + 2 * DAY);
         let (app, left) = (app_state(&paths), inflight_file(&paths).exists());
-        let t3 = Fake::new();
+        let t3 = Fake::holding(&[&snapshot]);
         recover_with(&paths, &Quiet, &t3, &|_, _| None);
         let done = (inflight_file(&paths).exists(), app_state(&paths).skipped_revision);
         let _ = std::fs::remove_dir_all(&paths.home);
