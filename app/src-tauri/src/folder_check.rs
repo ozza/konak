@@ -13,6 +13,8 @@ pub struct FolderCheck {
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub problem: Option<String>,
+    /// Inside a folder a cloud app syncs (`sync_roots`): allowed, the wizard warns.
+    pub cloud_synced: bool,
 }
 
 /// Checks `path` as the folder of content entry `var` of catalog app `id`, in this order: a drive
@@ -58,7 +60,26 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
         free_bytes,
         total_bytes,
         problem: problem.map(str::to_string),
+        cloud_synced: in_sync_root(path, &sync_roots()),
     })
+}
+
+/// Folders a cloud app syncs: OneDrive's (its own variables, personal and work), and the usual
+/// folders of other sync apps in the user's profile.
+fn sync_roots() -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(std::env::var_os).map(Into::into).collect();
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        roots.extend(["Dropbox", "iCloudDrive", "Google Drive", "My Drive", "Box"].iter().map(|n| Path::new(&profile).join(n)));
+    }
+    roots
+}
+
+/// Whether `path` is one of `roots` or lies inside one (Windows paths: case and a trailing `\`
+/// do not count; a root shorter than a folder on a drive is ignored).
+fn in_sync_root(path: &str, roots: &[std::path::PathBuf]) -> bool {
+    let norm = |p: &str| p.trim_end_matches('\\').to_lowercase();
+    let path = norm(path);
+    roots.iter().map(|r| norm(&r.to_string_lossy())).filter(|r| r.len() > 3).any(|r| path == r || path.starts_with(&format!("{r}\\")))
 }
 
 /// Bytes of the files in the content folder `path` (what including it in backups costs now), `None`
@@ -328,6 +349,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(inside.problem.as_deref(), Some("folder_conflict"));
         assert_eq!(home.problem.as_deref(), Some("folder_conflict"));
+    }
+
+    /// A folder a cloud app syncs (OneDrive and the like) is allowed but flagged, so the wizard
+    /// can warn: the sync app may upload every file, or keep files only online.
+    #[test]
+    fn a_folder_inside_a_sync_root_is_flagged() {
+        let roots = [PathBuf::from(r"C:\Users\Jane\OneDrive"), PathBuf::from(r"C:\Users\Jane\OneDrive - Contoso\"), PathBuf::from("")];
+        let flagged = |p: &str| in_sync_root(p, &roots);
+        assert!(flagged(r"C:\Users\Jane\OneDrive") && flagged(r"c:\users\jane\onedrive\Konak\Cloud\"));
+        assert!(flagged(r"C:\Users\Jane\OneDrive - Contoso\Files"));
+        assert!(!flagged(r"C:\Users\Jane\OneDriveOld\Files") && !flagged(r"C:\Users\Jane\Documents\Cloud") && !flagged(r"D:\Cloud"));
+        let paths = crate::settings::tests::temp_paths("fc-sync");
+        let base = temp("sync");
+        let got = run(&paths, &base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!got.cloud_synced, "a temp folder is not synced");
     }
 
     #[test]

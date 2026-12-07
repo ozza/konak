@@ -33,7 +33,8 @@ export type Manifest = { id: string; default_name: string; port: number; https: 
  *  folder (an entry left out keeps its default), the `.local` name, and whether the content goes in backups. */
 export type InstallChoices = { content: Record<string, string>; name: string | null; backup_content: boolean | null }; // false takes the app's files out of backups; null leaves them as they are
 /** `check_folder`: a folder chosen for a content entry; `problem` is an `errors.<code>` that blocks Install. */
-export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: number | null; total_bytes: number | null; problem: string | null };
+/** `cloud_synced`: inside a folder a cloud app (OneDrive and the like) syncs; allowed, with a warning. */
+export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: number | null; total_bytes: number | null; problem: string | null; cloud_synced: boolean };
 
 /** Konak's shared Windows folders (`catalog::LIBRARIES`); apps mount them as library storage, none owns them. */
 export type FolderKind = "photos" | "media";
