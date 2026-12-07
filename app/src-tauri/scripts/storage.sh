@@ -28,7 +28,7 @@
 #   mounts-write <id> <spec_b64> [start]
 #                   one oneshot unit per "VAR<TAB>owner<TAB>mode<TAB>ro|rw<TAB>C:\folder" line of the
 #                   spec, mounting the folder at /mnt/konak/<id>/<var lowercased> with that owner as uid
-#                   and gid and the umask the mode leaves, case-sensitive, nosuid and nodev; enabled
+#                   and gid and the umask the mode leaves, case-sensitive, nosuid, nodev and noexec; enabled
 #                   for boot. The app's units the spec
 #                   no longer names are stopped and removed. With `start`, then `mounts-start`.
 #   mounts-start <id> starts the app's mount units (restarts one still active whose folder is not
@@ -350,7 +350,7 @@ EOF
       esc=${esc//%/%%}
       esc=${esc//\$/\$\$}
       # case=dir: folders Linux makes are case-sensitive, so `A` and `a` stay two files.
-      opts=uid=$owner,gid=$owner,metadata,case=dir,nosuid,nodev,umask=$(printf '%03o' $((8#777 & ~8#$mode)))
+      opts=uid=$owner,gid=$owner,metadata,case=dir,nosuid,nodev,noexec,umask=$(printf '%03o' $((8#777 & ~8#$mode)))
       if [ "$access" = ro ]; then opts=$opts,ro; fi
       names+=("konak-mount-$id-$lc.service")
       texts+=("[Unit]

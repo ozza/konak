@@ -496,14 +496,14 @@ fn mount_units_written_with_owner_mode_ro() {
         "Type=oneshot",
         "RemainAfterExit=yes",
         "ExecStartPre=/bin/mkdir -p /mnt/konak/nextcloud/files",
-        r#"ExecStart=/bin/mount -t drvfs "D:\\Konak Data\\100%%\\$$HOME\\it's" /mnt/konak/nextcloud/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,umask=007"#,
+        r#"ExecStart=/bin/mount -t drvfs "D:\\Konak Data\\100%%\\$$HOME\\it's" /mnt/konak/nextcloud/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,noexec,umask=007"#,
         "ExecStop=/bin/umount /mnt/konak/nextcloud/files",
         "WantedBy=multi-user.target",
         r"# Windows folder: D:\Konak Data\100%\$HOME\it's",
     ] {
         assert!(has_line(&files, line), "{line} in\n{files}");
     }
-    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "C:\\Users\\u\\Konak\\Media" /mnt/konak/nextcloud/media -o uid=1000,gid=1000,metadata,case=dir,nosuid,nodev,umask=022,ro"#), "{media}");
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "C:\\Users\\u\\Konak\\Media" /mnt/konak/nextcloud/media -o uid=1000,gid=1000,metadata,case=dir,nosuid,nodev,noexec,umask=022,ro"#), "{media}");
     assert!(log.contains("systemctl daemon-reload\n"), "{log}");
     assert!(log.contains("systemctl enable konak-mount-nextcloud-files.service konak-mount-nextcloud-media.service\n"), "{log}");
     assert!(!log.contains("systemctl start"), "written only: {log}");
@@ -572,8 +572,8 @@ fn same_folder_two_owners() {
     let log = log(&base);
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
-    assert!(has_line(&one, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,umask=007"#), "{one}");
-    assert!(has_line(&two, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app-two/files -o uid=999,gid=999,metadata,case=dir,nosuid,nodev,umask=007"#), "{two}");
+    assert!(has_line(&one, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,noexec,umask=007"#), "{one}");
+    assert!(has_line(&two, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app-two/files -o uid=999,gid=999,metadata,case=dir,nosuid,nodev,noexec,umask=007"#), "{two}");
     assert!(!one_after);
     assert_eq!(two_after, two);
     assert!(log.contains("systemctl disable --now konak-mount-app-files.service\n"), "{log}");
@@ -941,7 +941,7 @@ fn changed_units_remount_while_stopped_and_unstoppable_units_stay() {
     assert!(!ps_failed_log.contains("try-restart") && pending_after_ps_fail, "{ps_failed_log}");
     assert_eq!((c1, c2, c3, c4), (0, 0, 0, 0), "{t1}\n{t2}\n{t3}\n{t4}");
     assert!(has_line(&media, "# Windows folder: E:"), "{media}");
-    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,case=dir,nosuid,nodev,umask=000,ro"#), "{media}");
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,case=dir,nosuid,nodev,noexec,umask=000,ro"#), "{media}");
     assert!(stopped_log.contains("systemctl try-restart konak-mount-app-files.service\n"), "{stopped_log}");
     assert!(!running_log.contains("try-restart"), "{running_log}");
     assert!(t3.contains("applies at its next start: konak-mount-app-files.service"), "{t3}");
