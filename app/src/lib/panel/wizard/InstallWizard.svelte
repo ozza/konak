@@ -41,7 +41,9 @@
 
   const uid = $props.id();
   const app = $derived(appName(entry.id));
-  const list = $derived(pages(entry));
+  // A reinstall over kept data renders the kept record: a content entry it lacks (a newer revision
+  // added it) has no folder from the backend and gets no page; its update gives it its default.
+  const list = $derived(pages(entry).filter((p) => !(kept && p.kind === "folder" && !(p.storage.var in defaults))));
   let index = $state(0);
   const page = $derived(list[index]);
   const last = $derived(index === list.length - 1);
