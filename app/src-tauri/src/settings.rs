@@ -218,11 +218,25 @@ pub fn check_location(paths: &Paths, location: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `check_location` for a location the user chooses now, which also must not hold Konak's content
+/// root or an app's content folder (installed, or kept by a removal): every install with a folder
+/// there would clash with it (`records::folder_conflict`), a kept-data reinstall included. Only
+/// when it is chosen: a backup run keeps writing to a location saved before this rule.
+pub fn check_new_location(paths: &Paths, location: &str) -> Result<(), String> {
+    check_location(paths, location)?;
+    let dir = Path::new(location);
+    let holds = |f: &Path| inside(f, dir);
+    if holds(&paths.data) || crate::records::apps_with_folders(paths).iter().any(|id| crate::backup::content_folders(paths, id).values().any(|f| holds(Path::new(f)))) {
+        return Err("settings_location_holds_app_files".into());
+    }
+    Ok(())
+}
+
 /// Validation of what the panel sends. Each error is a locale key under `errors.`.
 pub fn validate(paths: &Paths, s: &Settings) -> Result<(), String> {
     validate_fields(paths, s)?;
     if let Some(loc) = &s.backup.location {
-        check_location(paths, loc)?;
+        check_new_location(paths, loc)?;
     }
     Ok(())
 }
@@ -283,7 +297,7 @@ pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Setti
     }
     validate_fields(paths, &new)?;
     if let Some(loc) = new.backup.location.as_deref().filter(|l| old.backup.location.as_deref() != Some(*l)) {
-        check_location(paths, loc)?;
+        check_new_location(paths, loc)?;
     }
     if old.autostart != new.autostart {
         apply_autostart(new.autostart)?;
@@ -681,6 +695,34 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&files);
         assert_eq!(before_install, None, "only installed apps' folders count");
         assert_eq!(installed.as_deref(), Some("settings_location_in_app_files"));
+    }
+
+    /// A backup folder that holds Konak's content root, or an app's content folder (installed, or
+    /// kept by a removal), is refused: every install with a folder there would clash with it, a
+    /// kept-data reinstall included.
+    #[test]
+    fn a_location_that_holds_app_files_is_refused() {
+        let mut paths = temp_paths("location-holds");
+        let outside = std::env::temp_dir().join(format!("konak-settings-holds-{}", std::process::id()));
+        paths.data = outside.join("Konak").join("Data");
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let files = outside.join("Files").join("cloud");
+        std::fs::create_dir_all(&files).unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.storage_paths.insert("NC_FILES".into(), files.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let code = |p: &std::path::Path| check_new_location(&paths, &p.to_string_lossy()).err();
+        let (root, files_parent) = (code(&outside.join("Konak")), code(&outside.join("Files")));
+        // A backup run's check: a location saved before keeps working.
+        let saved_before = check_location(&paths, &outside.join("Konak").to_string_lossy()).err();
+        std::fs::create_dir_all(outside.join("Backups")).unwrap();
+        let fine = code(&outside.join("Backups"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&outside);
+        assert_eq!(root.as_deref(), Some("settings_location_holds_app_files"), "above the content root");
+        assert_eq!(files_parent.as_deref(), Some("settings_location_holds_app_files"), "above a kept app's folder");
+        assert_eq!(fine, None);
+        assert_eq!(saved_before, None);
     }
 
     #[test]

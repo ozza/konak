@@ -151,16 +151,32 @@ fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
 /// (installed or not: its default install would land there). The content root itself, or a folder
 /// above it, is refused too; a folder of the app's own under it is not.
 pub fn folder_conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Option<String> {
+    conflict(paths, m, chosen, crate::settings::load(paths).backup.location)
+}
+
+/// `folder_conflict` finds a clash, and only with the backup location: the wizard names that cause.
+pub fn conflict_is_backup_only(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> bool {
+    folder_conflict(paths, m, chosen).is_some() && conflict(paths, m, chosen, None).is_none()
+}
+
+/// The apps whose content folders are taken: installed, and removed with their data kept (their
+/// record stays).
+pub fn apps_with_folders(paths: &Paths) -> Vec<String> {
+    let mut ids: Vec<String> = crate::installer::State::load(paths).apps.into_iter().map(|a| a.id).collect();
+    let kept = std::fs::read_dir(paths.records_dir()).into_iter().flatten().flatten();
+    ids.extend(kept.filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_string)));
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// `folder_conflict` with the backup location given (`None`: not checked).
+fn conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, backup: Option<String>) -> Option<String> {
     use std::path::Path;
     let overlap = |a: &str, b: &str| crate::settings::inside(Path::new(a), Path::new(b)) || crate::settings::inside(Path::new(b), Path::new(a));
     let own = content_folders(paths, m, chosen);
-    // Apps installed, and apps whose record stays after a removal that kept their data.
-    let mut others: Vec<String> = crate::installer::State::load(paths).apps.into_iter().map(|a| a.id).collect();
-    let kept = std::fs::read_dir(paths.records_dir()).into_iter().flatten().flatten();
-    others.extend(kept.filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_string)));
+    let mut others = apps_with_folders(paths);
     others.retain(|id| *id != m.id);
-    others.sort();
-    others.dedup();
     let defaults = crate::catalog::all().iter().filter(|c| c.id != m.id).map(|c| paths.data.join(&c.default_name));
     let fixed: Vec<String> = crate::catalog::LIBRARIES
         .iter()
@@ -168,7 +184,7 @@ pub fn folder_conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, St
         .chain([paths.home.clone()])
         .chain(defaults)
         .map(|p| p.to_string_lossy().into_owned())
-        .chain(crate::settings::load(paths).backup.location)
+        .chain(backup)
         .chain(others.iter().flat_map(|id| crate::backup::content_folders(paths, id).into_values()))
         .collect();
     chosen

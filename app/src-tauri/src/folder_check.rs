@@ -19,7 +19,8 @@ pub struct FolderCheck {
 /// path of this PC (`folder_not_local`), not a drive root (`folder_drive_root`), not leading into a
 /// WSL distro (`folder_not_local`, `records::leads_into_wsl`), a folder or nothing
 /// at the path (`folder_is_file`), no files shared with another folder (`folder_conflict`,
-/// `records::folder_conflict`), then a probe (`probe`). A folder that does not exist is probed on
+/// `records::folder_conflict`; `folder_conflict_backup` when the backup location is the only
+/// clash), then a probe (`probe`). A folder that does not exist is probed on
 /// its nearest existing parent and is not made.
 pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderCheck, String> {
     let m = crate::catalog::get(id).ok_or("unknown_app")?;
@@ -46,7 +47,8 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     let problem = if !base.is_dir() {
         Some("folder_is_file")
     } else if crate::records::folder_conflict(paths, m, &[(var.to_string(), path.to_string())].into()).is_some() {
-        Some("folder_conflict")
+        // The backup location alone: Settings can move it, and the wizard says so.
+        Some(if crate::records::conflict_is_backup_only(paths, m, &[(var.to_string(), path.to_string())].into()) { "folder_conflict_backup" } else { "folder_conflict" })
     } else {
         probe(paths, base)
     };
@@ -181,6 +183,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&link);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((there.as_deref(), below.as_deref()), (Some("folder_not_local"), Some("folder_not_local")));
+    }
+
+    /// A folder that clashes only with the backup location says so (`folder_conflict_backup`), so
+    /// the wizard can name the cause; any other clash is `folder_conflict`.
+    #[test]
+    fn a_clash_with_the_backup_location_is_told_apart() {
+        let paths = crate::settings::tests::temp_paths("fc-backup");
+        let base = temp("backup-clash");
+        let location = base.join("Backups");
+        std::fs::create_dir_all(&location).unwrap();
+        crate::settings::update(&paths, |s| s.backup.location = Some(location.to_string_lossy().into_owned())).unwrap();
+        let code = |p: &std::path::Path| check(&paths, "nextcloud", "NC_FILES", &p.to_string_lossy()).unwrap().problem;
+        let (above, inside_home) = (code(&base), code(&paths.home.join("files")));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(above.as_deref(), Some("folder_conflict_backup"));
+        assert_eq!(inside_home.as_deref(), Some("folder_conflict"));
     }
 
     #[test]
