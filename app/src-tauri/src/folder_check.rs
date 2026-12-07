@@ -12,6 +12,8 @@ pub struct FolderCheck {
     pub holds_files: bool,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+    /// Bytes of the files already in the folder (what including it in backups costs now); `None` when it holds none.
+    pub size_bytes: Option<u64>,
     pub problem: Option<String>,
 }
 
@@ -46,9 +48,11 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     } else {
         probe(paths, base)
     };
+    let holds_files = exists && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some());
     Ok(FolderCheck {
         exists,
-        holds_files: exists && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
+        holds_files,
+        size_bytes: holds_files.then(|| crate::backup::folder_size(dir)),
         free_bytes,
         total_bytes,
         problem: problem.map(str::to_string),
@@ -132,6 +136,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((empty.exists, empty.holds_files, empty.problem), (true, false, None));
         assert_eq!((full.exists, full.holds_files, full.problem), (true, true, None));
+        assert_eq!((empty.size_bytes, full.size_bytes), (None, Some(1)));
     }
 
     #[test]

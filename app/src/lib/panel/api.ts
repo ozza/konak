@@ -27,6 +27,12 @@ export type Storage = { var: string; role: "content" | "library"; library?: stri
 /** A catalog app as `list_catalog` gives it (`catalog::PanelApp`). */
 export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; storage: Storage[] };
 
+/** What the install wizard sends with `install_app` (`apps::InstallChoices`): content variable -> Windows
+ *  folder (an entry left out keeps its default), the `.local` name, and whether the content goes in backups. */
+export type InstallChoices = { content: Record<string, string>; name: string | null; backup_content: boolean };
+/** `check_folder`: a folder chosen for a content entry; `problem` is an `errors.<code>` that blocks Install. */
+export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: number | null; total_bytes: number | null; size_bytes: number | null; problem: string | null };
+
 /** Konak's shared Windows folders (`catalog::LIBRARIES`); apps mount them as library storage, none owns them. */
 export type FolderKind = "photos" | "media";
 export const LIBRARIES: FolderKind[] = ["photos", "media"];

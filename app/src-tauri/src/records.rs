@@ -180,6 +180,17 @@ pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, Stri
     content_folders(paths, m, &here)
 }
 
+/// The Windows folder of each content and library entry of `m` before an install, for the install
+/// wizard: content as `local_storage_paths` (a record kept after a removal wins, else the
+/// default), libraries as Konak's shared folders.
+pub fn wizard_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String, String> {
+    let libraries = m.storage.iter().filter_map(|(var, s)| match s {
+        crate::catalog::Storage::Library { library, .. } => Some((var.clone(), paths.library(library)?.to_string_lossy().into_owned())),
+        _ => None,
+    });
+    local_storage_paths(paths, m).into_iter().chain(libraries).collect()
+}
+
 impl InstallRecord {
     /// This record with the content folders of `previous`, the app's record before it (an update
     /// never forgets where its content lives); a content entry `previous` lacks (a new revision
@@ -814,5 +825,16 @@ mod tests {
         backfill_all(&paths, &|_| Ok("  
 ".into()));
         assert_eq!(load(&paths, &id), Ok(Loaded::Missing));
+    }
+
+    #[test]
+    fn wizard_folders_name_the_default_content_folder_and_the_libraries() {
+        let paths = temp_paths("rec-wizard-folders");
+        let (nextcloud, immich) = (crate::catalog::get("nextcloud").unwrap(), crate::catalog::get("immich").unwrap());
+        let (content, library) = (wizard_folders(&paths, nextcloud), wizard_folders(&paths, immich));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let folder = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(content, [("NC_FILES".to_string(), folder(paths.data.join(&nextcloud.default_name)))].into());
+        assert_eq!(library, [("UPLOAD_LOCATION".to_string(), folder(paths.photos.clone()))].into());
     }
 }

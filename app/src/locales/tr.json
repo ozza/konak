@@ -786,20 +786,126 @@
         "confirm": "Güncellemeyi geri al"
       },
       "skipped_heading": "Revizyon {from} → {to} (geri alındı)"
+    },
+    "wizard": {
+      "title": "{app} kurulumu",
+      "step": "Adım {n} / {total}",
+      "back": "Geri",
+      "next": "İleri",
+      "cancel": "Vazgeç",
+      "titles": {
+        "intro": "{app} ne yapar, neye ihtiyaç duyar",
+        "folder": "{app} dosyalarınızı nerede tutacak",
+        "library": "Konak'ın {folder} klasörü",
+        "address": "Uygulamayı açacağınız adres",
+        "backup": "Yedekler",
+        "summary": "Seçimlerinizi kontrol edin"
+      },
+      "intro": {
+        "memory_title": "Bellek",
+        "memory_ok": "{app} en az {need} bellek ister. Bu bilgisayarda Konak'ın ortamında {total} bellek var, bu yeterli.",
+        "memory_low": "{app} en az {need} bellek ister, ama bu bilgisayarda Konak'ın ortamında yalnızca {total} bellek var. Daha az bellekle uygulama açılmaz ya da kullanırken durur. Kurulu uygulamalarınız bundan etkilenmez.",
+        "memory_unknown": "{app} en az {need} bellek ister. Konak'ın ortamı şu anda çalışmadığı için Konak bu bilgisayarın belleğini kontrol edemiyor. Yine de devam edebilirsiniz.",
+        "refused": "{app} bu bilgisayara kurulamaz",
+        "setup_title": "Sonraki adımlarda neler ayarlanır",
+        "setup_address": "Ev ağınızda, {app} uygulamasını web tarayıcısında açacağınız bir adres (örneğin {name}.local).",
+        "setup_folder": "Bu bilgisayarda, {app} içinde tuttuğunuz dosyalar için bir klasör.",
+        "setup_library": "Konak'ın ortak {folder} klasörüne erişim.",
+        "nothing_yet": "Son adımdaki kurulum düğmesine basana kadar hiçbir şey kurulmaz. O zamana kadar geri dönüp her seçimi değiştirebilir ya da vazgeçebilirsiniz."
+      },
+      "folder": {
+        "what": "{app}, ona eklediğiniz dosyaları bu klasörde tutar.",
+        "yours": "Bunlar size ait, sıradan Windows dosyaları olarak kalır. Diğer klasörler gibi Dosya Gezgini'nde açabilir, kopyalayabilir ve yedekleyebilirsiniz.",
+        "safe": "{app} güncellemeleri ve bir güncellemenin geri alınması bu klasördeki dosyaları asla değiştirmez ya da silmez. {app} kaldırıldığında da silinmezler.",
+        "suggested": "Önerilen klasör",
+        "chosen": "Seçilen klasör",
+        "choose": "Başka bir klasör seç",
+        "use_suggested": "Önerilen klasörü kullan",
+        "pick_title": "{app} için bir klasör seçin",
+        "checking": "Klasör kontrol ediliyor…",
+        "check_failed": "Konak bu klasörü kontrol edemedi.",
+        "free": "Bu sürücüdeki boş alan: {free} / {total}.",
+        "exists": "Bu klasör zaten var. Konak onu olduğu gibi kullanır.",
+        "made": "Bu klasör henüz yok. Kurulum sırasında Konak oluşturur.",
+        "holds_files": "Bu klasörde zaten dosyalar var ({size}). {app} bunları görür ve değiştirebilir; bu dosyalar {app} için değilse boş bir klasör seçin. Konak'ın kendisi klasörü asla silmez ya da boşaltmaz.",
+        "later": "Dikkatli seçin: bu dosyaları sonradan başka bir klasöre taşımak isterseniz elle taşımanız gerekir. Konak bunu henüz sizin yerinize yapamıyor."
+      },
+      "library": {
+        "names": {
+          "photos": "Fotoğraflar",
+          "media": "Medya"
+        },
+        "what_ro": "{app}, Konak'ın {folder} klasöründeki dosyaları okur ve size gösterir. Onları değiştirmez ya da silmez.",
+        "what_rw": "{app}, Konak'ın {folder} klasörüne dosya kaydeder ve içindeki dosyaları değiştirebilir.",
+        "where": "Nerede",
+        "access_ro": "{app} bu klasörü yalnızca okuyabilir.",
+        "access_rw": "{app} bu klasörü okuyabilir ve değiştirebilir.",
+        "shared": "Bu, Konak'ın ortak {folder} klasörüdür. Birden çok uygulama kullanabilir ve hiçbirine ait değildir; bu yüzden {app} kaldırıldığında silinmez.",
+        "add_files": "Sıradan bir Windows klasörüdür: dosyalarını Dosya Gezgini'nde ekleyebilir, açabilir ve kopyalayabilirsiniz.",
+        "fixed": "Konak her zaman bu klasörü kullanır; şimdilik değiştirilemez."
+      },
+      "address": {
+        "intro": "{app} uygulamasını web tarayıcısında bu adresten açarsınız. Yazması ve hatırlaması kolay, kısa bir ad seçin.",
+        "label": "Ad",
+        "hint": "Küçük harf, rakam ve kısa çizgi.",
+        "checking": "Ağınızda başka bir uygulamanın ya da cihazın bu adı kullanmadığı kontrol ediliyor…",
+        "free": "{url} kullanılabilir.",
+        "who_title": "Kimler açabilir",
+        "who_first": "Kurulumdan hemen sonra {app} uygulamasını yalnızca bu bilgisayar açabilir; böylece yönetici hesabını önce siz oluşturursunuz.",
+        "who_after": "Yönetici hesabı oluşturulunca ev ağınızdaki her cihaz {app} uygulamasını bu adresten açabilir: telefonlar, tabletler ve diğer bilgisayarlar.",
+        "later": "Adı sonradan uygulamanın sayfasında değiştirebilirsiniz."
+      },
+      "backup": {
+        "intro": "Konak'ın yedeklerine {app} uygulamasının ayarları ve veritabanları her zaman girer. Bunlar için bir şey seçmeniz gerekmez.",
+        "include": "{app} dosyalarını Konak'ın yedeklerine ekle",
+        "size_now": "Klasörde şu anda {size} var; her yedek aşağı yukarı bu kadar büyür, dosya ekledikçe daha da büyür.",
+        "size_empty": "Klasör şu anda boş. Dosya ekledikçe her yedek büyür.",
+        "leave_off": "Bu dosyaların bir kopyasını zaten başka bir yerde tutuyorsanız bunu kapalı bırakın.",
+        "libraries": "Fotoğraflar ve Medya gibi Konak'ın ortak klasörleri Ayarlar › Yedekler bölümünde seçilir.",
+        "later": "Bunu sonradan Ayarlar › Yedekler bölümünde değiştirebilirsiniz."
+      },
+      "summary": {
+        "intro": "Konak bunları ayarlayacak. Bir şeyi değiştirmek için o adıma geri dönün.",
+        "folder": "{app} dosyalarının klasörü",
+        "library": "Konak'ın {folder} klasörü",
+        "reads": "yalnızca okur",
+        "reads_writes": "okur ve değiştirir",
+        "address": "Adres",
+        "backup": "Yedeklerde dosyalar",
+        "backup_yes": "Dahil",
+        "backup_no": "Dahil değil",
+        "after": "Kurulum düğmesine bastığınızda Konak {app} uygulamasını indirir ve başlatır. Büyük uygulamalar birkaç dakika sürebilir. Hazır olunca uygulamanın sayfası açılır.",
+        "installing": "Büyük uygulamaların indirilmesi birkaç dakika sürebilir. Bu pencereyi kapatabilirsiniz; kurulum sürer ve ilerlemesi Uygulama ekle sayfasında görünür."
+      }
     }
   },
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Filmlerinizi, dizilerinizi ve müziğinizi her cihazda izleyin."
+      "description": "Filmlerinizi, dizilerinizi ve müziğinizi her cihazda izleyin.",
+      "wizard": {
+        "library": {
+          "media": "Jellyfin filmlerinizi, dizilerinizi ve müziğinizi Konak'ın {folder} klasöründen okur ve kitaplığında listeler. Dosyalarınızı Dosya Gezgini ile bu klasöre kopyalayın; Jellyfin onları değiştirmez ya da silmez. Yeni dosyalar Jellyfin'in bir sonraki kitaplık taramasından sonra görünür."
+        }
+      }
     },
     "immich": {
       "name": "Immich",
-      "description": "Telefonunuzdaki fotoğraf ve videoları yedekleyin, hepsine tek yerden göz atın."
+      "description": "Telefonunuzdaki fotoğraf ve videoları yedekleyin, hepsine tek yerden göz atın.",
+      "wizard": {
+        "library": {
+          "photos": "Immich, telefonunuzdan yedeklediğiniz ya da web sayfasından yüklediğiniz fotoğraf ve videoları, kendi oluşturduğu alt klasörlerde Konak'ın {folder} klasörüne kaydeder. Onları orada değiştirebilir ve silebilir de; örneğin Immich'te bir fotoğrafı sildiğinizde."
+        }
+      }
     },
     "nextcloud": {
       "name": "Nextcloud",
-      "description": "Dosyalarınız, takviminiz ve kişileriniz için cihazlarınız arasında eşitlenen kendi bulutunuz."
+      "description": "Dosyalarınız, takviminiz ve kişileriniz için cihazlarınız arasında eşitlenen kendi bulutunuz.",
+      "wizard": {
+        "folder": {
+          "NC_FILES": "Nextcloud, telefonlarınızdan ve bilgisayarlarınızdan yüklediğiniz ya da eşitlediğiniz dosyaları bu klasörde tutar: bulutunuza koyduğunuz belgeler, fotoğraflar ve diğer her şey. Her Nextcloud hesabı burada kendi alt klasörünü alır. Dosyaları Nextcloud üzerinden ekleyin: Dosya Gezgini ile bu klasöre kopyaladığınız dosyalar Nextcloud'da kendiliğinden görünmez."
+        }
+      }
     },
     "vaultwarden": {
       "name": "Vaultwarden",

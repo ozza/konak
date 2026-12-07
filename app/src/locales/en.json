@@ -786,20 +786,126 @@
         "confirm": "Undo update"
       },
       "skipped_heading": "Revision {from} → {to} (undone)"
+    },
+    "wizard": {
+      "title": "Install {app}",
+      "step": "Step {n} of {total}",
+      "back": "Back",
+      "next": "Next",
+      "cancel": "Cancel",
+      "titles": {
+        "intro": "What {app} does and what it needs",
+        "folder": "Where {app} keeps your files",
+        "library": "Konak's {folder} folder",
+        "address": "The address you open it at",
+        "backup": "Backups",
+        "summary": "Check your choices"
+      },
+      "intro": {
+        "memory_title": "Memory",
+        "memory_ok": "{app} needs at least {need} of memory. Konak's environment on this PC has {total}, so that is enough.",
+        "memory_low": "{app} needs at least {need} of memory, but Konak's environment on this PC has only {total}. With less, the app would not start, or would stop while you use it. The apps you have already installed are not affected.",
+        "memory_unknown": "{app} needs at least {need} of memory. Konak's environment is not running right now, so Konak cannot check this PC's memory. You can still go on.",
+        "refused": "{app} cannot be installed on this PC",
+        "setup_title": "What the next steps set up",
+        "setup_address": "An address on your home network, such as {name}.local, where you open {app} in a web browser.",
+        "setup_folder": "A folder on this PC for the files you keep in {app}.",
+        "setup_library": "Access to Konak's shared {folder} folder.",
+        "nothing_yet": "Nothing is installed until you click the install button on the last step. Until then you can go back and change any choice, or cancel."
+      },
+      "folder": {
+        "what": "{app} keeps the files you add to it in this folder.",
+        "yours": "They stay normal Windows files that belong to you. You can open, copy and back them up in File Explorer like any other folder.",
+        "safe": "Updates of {app}, and undoing an update, never change or delete the files in this folder. Removing {app} does not delete them either.",
+        "suggested": "Suggested folder",
+        "chosen": "Chosen folder",
+        "choose": "Choose another folder",
+        "use_suggested": "Use the suggested folder",
+        "pick_title": "Choose a folder for {app}",
+        "checking": "Checking the folder…",
+        "check_failed": "Konak could not check this folder.",
+        "free": "Free space on this drive: {free} of {total}.",
+        "exists": "This folder already exists. Konak uses it as it is.",
+        "made": "This folder does not exist yet. Konak creates it when you install.",
+        "holds_files": "This folder already holds files ({size}). {app} will see them and can change them, so choose an empty folder unless these files are meant for {app}. Konak itself never deletes or empties the folder.",
+        "later": "Choose with care: to move these files to another folder later, you would have to move them by hand. Konak cannot do that for you yet."
+      },
+      "library": {
+        "names": {
+          "photos": "Photos",
+          "media": "Media"
+        },
+        "what_ro": "{app} reads the files in Konak's {folder} folder and shows them to you. It does not change or delete them.",
+        "what_rw": "{app} saves files into Konak's {folder} folder and can change the files in it.",
+        "where": "Where it is",
+        "access_ro": "{app} can only read this folder.",
+        "access_rw": "{app} can read and change this folder.",
+        "shared": "This is Konak's shared {folder} folder. Several apps can use it and none of them owns it, so removing {app} does not delete it.",
+        "add_files": "It is a normal Windows folder: you can add, open and copy its files in File Explorer.",
+        "fixed": "Konak always uses this folder; it cannot be changed yet."
+      },
+      "address": {
+        "intro": "You open {app} in a web browser at this address. Choose a short name that is easy to type and remember.",
+        "label": "Name",
+        "hint": "Lower-case letters, digits and hyphens.",
+        "checking": "Checking that no other app or device on your network uses this name…",
+        "free": "{url} is free.",
+        "who_title": "Who can open it",
+        "who_first": "Right after the install, only this PC can open {app}, so that you create its admin account first.",
+        "who_after": "Once the admin account exists, every device on your home network can open {app} at this address: phones, tablets and other computers.",
+        "later": "You can rename it later on the app's page."
+      },
+      "backup": {
+        "intro": "Konak's backups always include {app}'s settings and databases. You do not need to choose anything for those.",
+        "include": "Include {app}'s files in Konak's backups",
+        "size_now": "The folder holds {size} now, so each backup grows by about that much, and by more as you add files.",
+        "size_empty": "The folder is empty now. Each backup grows as you add files to it.",
+        "leave_off": "Leave this off if you already keep a copy of these files somewhere else.",
+        "libraries": "Konak's shared folders, such as Photos and Media, are chosen in Settings › Backups.",
+        "later": "You can change this later in Settings › Backups."
+      },
+      "summary": {
+        "intro": "This is what Konak will set up. To change something, go back to its step.",
+        "folder": "Folder for {app}'s files",
+        "library": "Konak's {folder} folder",
+        "reads": "reads only",
+        "reads_writes": "reads and changes",
+        "address": "Address",
+        "backup": "Files in backups",
+        "backup_yes": "Included",
+        "backup_no": "Not included",
+        "after": "When you click the install button, Konak downloads {app} and starts it. Large apps can take several minutes. The app's page opens when it is ready.",
+        "installing": "Large apps can take several minutes to download. You can close this window; the install goes on and its progress shows on the Add an app page."
+      }
     }
   },
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device."
+      "description": "Watch your movies, shows and music on any device.",
+      "wizard": {
+        "library": {
+          "media": "Jellyfin reads your movies, shows and music from Konak's {folder} folder and lists them in its library. Copy your files into this folder in File Explorer; Jellyfin does not change or delete them. New files show up after Jellyfin's next library scan."
+        }
+      }
     },
     "immich": {
       "name": "Immich",
-      "description": "Back up the photos and videos from your phone and browse them in one place."
+      "description": "Back up the photos and videos from your phone and browse them in one place.",
+      "wizard": {
+        "library": {
+          "photos": "Immich saves the photos and videos you back up from your phone, or upload on its web page, into Konak's {folder} folder, in sub-folders it makes. It can also change and delete them there, for example when you delete a photo in Immich."
+        }
+      }
     },
     "nextcloud": {
       "name": "Nextcloud",
-      "description": "Your own cloud for files, calendars and contacts, synced across your devices."
+      "description": "Your own cloud for files, calendars and contacts, synced across your devices.",
+      "wizard": {
+        "folder": {
+          "NC_FILES": "Nextcloud keeps the files you upload or sync from your phones and computers in this folder: the documents, photos and anything else you put in your cloud. Each Nextcloud account gets its own sub-folder in it. Add files through Nextcloud: files you copy into this folder in File Explorer do not show up in Nextcloud on their own."
+        }
+      }
     },
     "vaultwarden": {
       "name": "Vaultwarden",

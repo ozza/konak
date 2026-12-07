@@ -1077,7 +1077,7 @@ fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&
     Ok(())
 }
 
-fn folder_size(root: &Path) -> u64 {
+pub(crate) fn folder_size(root: &Path) -> u64 {
     let mut total = 0;
     let _ = walk(root, &mut vec![], "", &mut |_, _, m| {
         total += m.len();

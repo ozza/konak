@@ -8,6 +8,10 @@
 // rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the restart of
 // the old app before a snapshot (offline, no snapshot), ?undofail fails an Undo there. ?offline starts with
 // Jellyfin offline after a failed update (as after a reload).
+// Install wizard (use ?empty to install any app): ?lowram (3 GB, too little for Immich), ?holdsfiles (the
+// suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
+// suggested name is taken on the LAN; any name "taken" is too), ?installfail (the install fails). A folder
+// picked in the wizard holds files. ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
@@ -43,10 +47,12 @@ const containers: Record<string, AppInfo["containers"]> = {
 };
 
 const GB = 1024 ** 3;
+/** The content root: an app's suggested content folder is `<DATA><default name>`. */
+const DATA = "C:\\Users\\you\\Konak\\Data\\";
 const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
-  memory: { used_bytes: 7.4 * GB, total_bytes: 64 * GB },
+  memory: q.has("lowram") ? { used_bytes: 1.1 * GB, total_bytes: 3 * GB } : { used_bytes: 7.4 * GB, total_bytes: 64 * GB },
   disk: { used_bytes: 118 * GB, total_bytes: 900 * GB },
   data_drive: { free_bytes: 412 * GB, total_bytes: 1863 * GB },
   network: { lan_ip: "192.168.1.20", adapter: "Ethernet", category: q.has("public") ? "Public" : "Private", firewall_ok: !firewallMissing, konak_owns_port80: true },
@@ -150,7 +156,7 @@ const status = () => ({
 });
 
 let settings = {
-  language: "system",
+  language: q.get("lang") ?? "system",
   autostart: true,
   backup: {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",
@@ -215,11 +221,30 @@ export function installMock() {
           await wait(800);
           return null;
         case "install_app":
+          console.info("[mock] install", a.id, a.choices);
           return op(a.id, "install", () => {
+            if (q.has("installfail")) return "storage_folder_missing: D:\\Files\\Cloud";
             const m = catalog.find((c) => c.id === a.id)!;
-            apps = [...apps, info(a.id, m.default_name, "starting", false)];
+            apps = [...apps, info(a.id, a.choices?.name ?? m.default_name, "starting", false)];
             return null;
-          });
+          }, 3000);
+        case "default_folders": {
+          const m = catalog.find((c) => c.id === a.id)!;
+          const library: Record<string, string> = { media: "C:\\Users\\you\\Konak\\Media", photos: "C:\\Users\\you\\Konak\\Photos" };
+          return Object.fromEntries(m.storage.map((s) => [s.var, s.role === "library" ? library[s.library!] : `${DATA}${m.default_name}`]));
+        }
+        case "check_folder": {
+          await wait(500);
+          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, size_bytes: null, problem: "folder_conflict" };
+          const picked = !a.path.startsWith(DATA);
+          const full = picked || q.has("holdsfiles");
+          const space = picked ? { free_bytes: 1210 * GB, total_bytes: 1863 * GB } : { free_bytes: 412 * GB, total_bytes: 953 * GB };
+          return { exists: full, holds_files: full, ...space, size_bytes: full ? (picked ? 12.4 * GB : 830 * 1_048_576) : null, problem: null };
+        }
+        case "check_name":
+          await wait(600);
+          if (a.name === "taken" || (q.has("nametaken") && catalog.some((c) => c.default_name === a.name))) throw "name_taken_on_lan";
+          return null;
         case "app_stats":
           return apps
             .filter((x) => x.status !== "stopped")
@@ -349,6 +374,8 @@ export function installMock() {
           progress("restore-progress", (a.apps as string[]).map((id) => ["restore_app", id] as [string, string | null]), 3000);
           return null;
         case "plugin:dialog|open":
+          // The install wizard's picker title names the app ("... for Nextcloud" / "... için ...").
+          if (a.options?.directory && / (for|için) /.test(a.options.title ?? "")) return "D:\\Files\\Cloud";
           return a.options?.directory ? "E:\\KonakBackups" : "D:\\Backups\\Konak\\konak-20261125-030000.konakbackup";
         case "restart_app":
           return op(a.id, "restart", () => null);
