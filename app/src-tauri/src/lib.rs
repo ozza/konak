@@ -1331,6 +1331,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 if let Some(id) = update::inflight_app(&paths) {
                     sup.pause_route(&id);
                 }
+                // An app konak-boot skipped (its folder missing) gets no route from the first tick.
+                apps::note_skips(&paths);
                 sup.start()
             },
             || {
@@ -1681,6 +1683,19 @@ mod tests {
 ").unwrap()];
             assert!(body.contains("installer::storage_ready(&app.state::<Konak>().paths)?"), "{f} does not check the storage");
         }
+    }
+
+    /// The apps konak-boot skipped are read before the supervisor's first tick, so a tray-only
+    /// Konak (no panel or MCP listing) never routes the LAN to an app that is not running.
+    #[test]
+    fn boot_skips_are_read_before_the_supervisor_starts() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let body = &body[..body.find("
+}
+").unwrap()];
+        let (skips, start) = (body.find("apps::note_skips(&paths);"), body.find("sup.start()"));
+        assert!(skips.is_some() && skips < start, "note_skips before sup.start(): {skips:?} {start:?}");
     }
 
     /// App folders outside the btrfs store (an older Konak's distro): nothing starts, and the

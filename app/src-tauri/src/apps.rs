@@ -263,6 +263,15 @@ pub fn url(m: &Manifest, name: &str, ports: WebPorts) -> String {
     ports.url(m.https, name)
 }
 
+/// Reads which apps konak-boot skipped at the distro's boot (`note_boot_skipped`), so their routes
+/// close at once, before any panel or MCP listing (a tray-only Konak may never list them).
+pub fn note_skips(paths: &Paths) {
+    match podman_ps(paths) {
+        Ok((_, skipped)) => note_boot_skipped(&skipped.keys().cloned().collect::<Vec<_>>()),
+        Err(e) => crate::log(paths, &format!("boot skips not read: {e}")),
+    }
+}
+
 /// Installed apps with live container status. When the distro cannot be read, status is `unknown`.
 pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let state = State::load(paths);
