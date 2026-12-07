@@ -961,6 +961,8 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         crate::apps::revert(self.0, id, name)?;
         // The record first: the render writes the mounts from its definition and `storage_paths`.
         put_back_record(self.0, old)?;
+        // `post_rename` runs here on every rewind, even with the name unchanged: the state put back
+        // may hold the address from before a later rename, and the hook is safe to run again.
         crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up)?;
         // A stopped app's hook waits for its start (`rewind_to` lists it).
         let Some(hook) = old.definition.after_state_rewind.as_deref().filter(|_| up) else { return Ok(None) };
