@@ -60,7 +60,8 @@
   // Until the user picks one, the first app that is not installed yet.
   let pick = $derived(catalog.find((m) => m.id === picked) ?? catalog.find((m) => !isInstalled(m.id)) ?? catalog[0]);
 
-  type Req = { ok: boolean | null; title: string; detail: string };
+  /** `ok`: true met, false refused, "caution" allowed with a warning (as the wizard shows it), null unknown. */
+  type Req = { ok: boolean | "caution" | null; title: string; detail: string };
   let reqs = $derived.by((): Req[] => {
     if (!pick) return [];
     // The wizard's rule (`memoryStatus`): refused only when the PC itself is short.
@@ -68,7 +69,7 @@
     const total = formatBytes((memory === "low" ? host?.pc_memory_bytes : host?.memory?.total_bytes) ?? 0);
     const list: Req[] = [
       {
-        ok: memory === "fits" ? true : memory === "low" || memory === "wsl_short" ? false : null,
+        ok: memory === "fits" ? true : memory === "low" ? false : memory === "wsl_short" ? "caution" : null,
         title: t("panel.add.req_memory", { amount: formatBytes(pick.min_ram_mb * 1_048_576) }),
         detail: t(`panel.add.req_memory_${memory === "fits" ? "ok" : memory}`, { total }),
       },
@@ -82,7 +83,7 @@
     return list;
   });
 
-  const reqTone = (ok: boolean | null) => (ok === null ? "bg-muted/15 text-muted" : ok ? "bg-ok-bg text-ok" : "bg-warn/15 text-warn");
+  const reqTone = (ok: Req["ok"]) => (ok === null ? "bg-muted/15 text-muted" : ok === "caution" ? "bg-warn/15 text-warn" : ok ? "bg-ok-bg text-ok" : "bg-error-bg text-error");
 </script>
 
 <section aria-labelledby="add-title" class="mx-auto flex w-full max-w-[1320px] flex-col gap-5">
@@ -173,7 +174,7 @@
               {#each reqs as r (r.title)}
                 <li class="flex items-start gap-2.5 border-b border-border-soft py-2 last:border-0">
                   <span class="mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-full {reqTone(r.ok)}">
-                    <Icon name={r.ok === false ? "warn" : "check"} size={12} stroke={3} />
+                    <Icon name={r.ok === false || r.ok === "caution" ? "warn" : "check"} size={12} stroke={3} />
                   </span>
                   <span class="flex min-w-0 flex-col">
                     <span class="text-[13px] font-medium">{r.title}</span>
