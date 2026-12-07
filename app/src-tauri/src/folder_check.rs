@@ -3,6 +3,7 @@
 use crate::paths::Paths;
 use serde::Serialize;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What the wizard shows for a chosen folder. `problem` is an error code the panel explains
 /// (`errors.<code>`), `None` when the folder can be used.
@@ -56,7 +57,8 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     };
     Ok(FolderCheck {
         exists,
-        holds_files: exists && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
+        // A file at any depth; a folder that cannot be told (unreadable, a junction) counts as one.
+        holds_files: exists && crate::restore::holds_a_file(dir) != Some(false),
         free_bytes,
         total_bytes,
         problem: problem.map(str::to_string),
@@ -82,12 +84,29 @@ fn in_sync_root(path: &str, roots: &[std::path::PathBuf]) -> bool {
     roots.iter().map(|r| norm(&r.to_string_lossy())).filter(|r| r.len() > 3).any(|r| path == r || path.starts_with(&format!("{r}\\")))
 }
 
+/// The size walks started so far: a walk gives up once a newer one starts (`size_walk`).
+static SIZE_WALKS: AtomicU64 = AtomicU64::new(0);
+
 /// Bytes of the files in the content folder `path` (what including it in backups costs now), `None`
-/// when it is not a folder on a drive of this PC. Separate from `check`: walking a large folder
-/// takes long, and the wizard does not wait for it.
+/// when it is not a folder on a drive of this PC, or when a newer size walk started meanwhile (the
+/// wizard only shows the newest one, so an older walk of a large folder stops reading the disk).
+/// Separate from `check`: walking a large folder takes long, and the wizard does not wait for it.
 pub fn size(path: &str) -> Option<u64> {
     let dir = Path::new(path);
-    (crate::records::windows_folder_ok(path) && dir.is_dir()).then(|| crate::backup::folder_size(dir))
+    if !(crate::records::windows_folder_ok(path) && dir.is_dir()) {
+        return None;
+    }
+    size_walk(dir, &SIZE_WALKS, &|| ())
+}
+
+/// The size of `dir` as walk number `walks + 1`; `None` once `walks` moved on. `each_file` runs before
+/// every file (a test starts a newer walk there).
+fn size_walk(dir: &Path, walks: &AtomicU64, each_file: &dyn Fn()) -> Option<u64> {
+    let mine = walks.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::backup::folder_size_while(dir, &mut || {
+        each_file();
+        walks.load(Ordering::SeqCst) == mine
+    })
 }
 
 /// Makes `<dir>\.konak-check-<random>` the way an install makes a content folder
@@ -373,5 +392,37 @@ mod tests {
         assert_eq!(verdict(&Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)), false), Some("folder_not_writable"));
         assert_eq!(verdict(&Ok(()), false), Some("folder_no_case"));
         assert_eq!(verdict(&Ok(()), true), None);
+    }
+
+    /// Only a regular file at some depth counts: empty sub-folders are no files to warn about.
+    #[test]
+    fn a_folder_with_only_empty_sub_folders_holds_no_files() {
+        let paths = crate::settings::tests::temp_paths("fc-empty-subs");
+        let base = temp("empty-subs");
+        std::fs::create_dir_all(base.join("a").join("b")).unwrap();
+        std::fs::create_dir(base.join("c")).unwrap();
+        let subs = run(&paths, &base);
+        std::fs::write(base.join("a").join("b").join("notes.txt"), "x").unwrap();
+        let deep = run(&paths, &base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((subs.exists, subs.holds_files), (true, false));
+        assert!(deep.holds_files, "a file deep inside counts");
+    }
+
+    /// A newer size walk ends an older one: the older one gives up (None) instead of reading on.
+    #[test]
+    fn a_newer_size_walk_stops_an_older_one() {
+        let base = temp("size-gen");
+        std::fs::create_dir(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub").join("notes.txt"), "abc").unwrap();
+        std::fs::write(base.join("more.txt"), "de").unwrap();
+        let walks = std::sync::atomic::AtomicU64::new(0);
+        let current = size_walk(&base, &walks, &|| ());
+        let newer_started = size_walk(&base, &walks, &|| {
+            walks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((current, newer_started), (Some(5), None));
     }
 }

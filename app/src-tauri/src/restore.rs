@@ -206,7 +206,7 @@ fn files_missing(paths: &Paths, def: &AppDef, record: &InstallRecord, summary: &
 /// Whether `dir` holds a regular file at any depth: `Some(false)` when it is missing or holds
 /// folders only, `None` when that cannot be told (a folder or entry that cannot be read, or a link
 /// or junction, which is not followed).
-fn holds_a_file(dir: &Path) -> Option<bool> {
+pub(crate) fn holds_a_file(dir: &Path) -> Option<bool> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),

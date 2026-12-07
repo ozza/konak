@@ -1184,12 +1184,21 @@ fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&
 }
 
 pub(crate) fn folder_size(root: &Path) -> u64 {
+    folder_size_while(root, &mut || true).unwrap_or(0)
+}
+
+/// `folder_size`, asking `go_on` before each file: `None` once it says no, and the walk ends there.
+pub(crate) fn folder_size_while(root: &Path, go_on: &mut dyn FnMut() -> bool) -> Option<u64> {
     let mut total = 0;
-    let _ = walk(root, &mut vec![], "", &mut |_, _, m| {
+    let stopped = walk(root, &mut vec![], "", &mut |_, _, m| {
+        if !go_on() {
+            return Err("stopped".into());
+        }
         total += m.len();
         Ok(())
-    });
-    total
+    })
+    .is_err();
+    (!stopped).then_some(total)
 }
 
 // ---- The run ---------------------------------------------------------------------------------------
