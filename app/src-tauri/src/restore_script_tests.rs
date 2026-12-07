@@ -1142,6 +1142,40 @@ fn a_failing_container_listing_stops_the_down_steps() {
     assert_eq!(left, ["jellyfin"], "nothing set aside");
 }
 
+/// app-remove.sh without the app's compose file removes whatever carries the project label, and a
+/// listing that fails stops the removal: the app's folder is deleted next, and a container still
+/// running with a bind mount into it could race that delete (subvol.sh).
+#[test]
+fn app_remove_without_a_compose_file_removes_the_containers_by_label() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("remove-by-label");
+    let log = base.join("calls.log");
+    let fakes = |fail: bool| format!(
+        "docker-compose() {{ echo \"compose $*\" >> '{l}'; }}\npodman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then {ps}; fi; }}\n",
+        l = slash(&log),
+        ps = if fail { "return 125" } else { "echo c1" }
+    );
+    std::fs::create_dir_all(base.join("root").join("apps")).unwrap();
+    let run_with = |fail: bool| {
+        std::fs::write(base.join("fakes.sh"), fakes(fail)).unwrap();
+        let env = [("KONAK_ROOT", slash(&base.join("root"))), ("BASH_ENV", slash(&base.join("fakes.sh")))];
+        let r = run(&bash, &base, crate::apps::REMOVE_SH, &["jellyfin", "--delete-data"], &env, &[]);
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        (r, calls)
+    };
+    let ((code, text), calls) = run_with(false);
+    let ((fcode, _), fcalls) = run_with(true);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(calls.contains("podman ps -aq --filter label=com.docker.compose.project=jellyfin\n") && calls.contains("podman rm -f -t 60 c1\n"), "{calls}");
+    assert!(calls.contains("compose -p jellyfin down --remove-orphans --volumes"), "{calls}");
+    assert_ne!(fcode, 0, "{fcalls}");
+}
+
 /// `update::DOWN_SH` (the first step of an update's rewind): with the app folder gone (Konak ended
 /// inside storage.sh revert, between its delete and its rename) it still succeeds, removing what
 /// carries the project label, so the revert that repairs the folder is reached; with a compose
