@@ -173,7 +173,17 @@ pub fn wsl_path(p: &str) -> bool {
         let l = s.replace('/', "\\").to_lowercase();
         ["\\\\wsl$", "\\\\wsl.localhost"].iter().any(|h| l == *h || l.starts_with(&format!("{h}\\")))
     };
-    wsl(p) || wsl(&norm(Path::new(p)))
+    wsl(p) || wsl(&resolved(Path::new(p)))
+}
+
+/// `norm`: the path as Windows resolves it. Tests cannot make a link into a WSL distro without
+/// touching WSL: a path under one of `tests::leads_into_wsl`'s folders resolves there.
+fn resolved(p: &Path) -> String {
+    #[cfg(test)]
+    if tests::LEADS_INTO_WSL.with(|l| l.borrow().iter().any(|f| inside(p, f))) {
+        return r"\\wsl.localhost\konak\fake".into();
+    }
+    norm(p)
 }
 
 /// Checks a backup location: absolute, not inside a WSL distro, an existing folder, writable, and
@@ -453,6 +463,16 @@ pub mod dpapi {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    thread_local! {
+        pub(super) static LEADS_INTO_WSL: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(vec![]) };
+    }
+
+    /// On this thread, `wsl_path` takes `dir` and every path under it for a link (a mapped drive,
+    /// a junction) into a WSL distro.
+    pub fn leads_into_wsl(dir: &std::path::Path) {
+        LEADS_INTO_WSL.with(|l| l.borrow_mut().push(dir.to_path_buf()));
+    }
+
     /// A key file that exists is never replaced, whatever the new one holds.
     #[test]
     fn link_new_never_replaces_a_file() {

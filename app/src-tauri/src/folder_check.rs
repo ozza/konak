@@ -16,7 +16,8 @@ pub struct FolderCheck {
 }
 
 /// Checks `path` as the folder of content entry `var` of catalog app `id`, in this order: a drive
-/// path of this PC (`folder_not_local`), not a drive root (`folder_drive_root`), a folder or nothing
+/// path of this PC (`folder_not_local`), not a drive root (`folder_drive_root`), not leading into a
+/// WSL distro (`folder_not_local`, `records::leads_into_wsl`), a folder or nothing
 /// at the path (`folder_is_file`), no files shared with another folder (`folder_conflict`,
 /// `records::folder_conflict`), then a probe (`probe`). A folder that does not exist is probed on
 /// its nearest existing parent and is not made.
@@ -31,6 +32,9 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     }
     if path.trim_end_matches('\\').len() == 2 {
         return refused("folder_drive_root");
+    }
+    if crate::records::leads_into_wsl(path) {
+        return refused("folder_not_local");
     }
     let dir = Path::new(path);
     // None: the drive itself is not there.
@@ -162,6 +166,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let want = ["folder_drive_root", "folder_drive_root", "folder_not_local", "folder_not_local", "folder_not_local", "folder_not_local"];
         assert_eq!(got.map(|c| c.unwrap_or_default()), want.map(str::to_string));
+    }
+
+    /// A folder that leads into a WSL distro (a mapped drive or a link to `\\wsl.localhost\...`),
+    /// itself or through the nearest folder on its way that exists: its app's container would reach
+    /// the distro's files as root.
+    #[test]
+    fn a_folder_that_leads_into_wsl_is_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-wsl");
+        let link = temp("wsl-link");
+        crate::settings::tests::leads_into_wsl(&link);
+        let code = |p: &std::path::Path| check(&paths, "nextcloud", "NC_FILES", &p.to_string_lossy()).unwrap().problem;
+        let (there, below) = (code(&link), code(&link.join("Files")));
+        let _ = std::fs::remove_dir_all(&link);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((there.as_deref(), below.as_deref()), (Some("folder_not_local"), Some("folder_not_local")));
     }
 
     #[test]

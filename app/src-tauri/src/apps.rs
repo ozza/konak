@@ -472,7 +472,7 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
 /// (`install_folder_invalid: <folder>`) that shares no files with another folder
 /// (`install_folder_conflict: <folder>`, `records::folder_conflict`).
 pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
-    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder)) {
+    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || records::leads_into_wsl(folder)) {
         return Err(format!("install_folder_invalid: {folder}"));
     }
     if let Some(folder) = records::folder_conflict(paths, m, chosen) {
@@ -508,7 +508,8 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             }
             Storage::State { .. } | Storage::Cache { .. } => continue,
         };
-        if !windows_folder_ok(&folder) {
+        // Also a folder that leads into a WSL distro (`records::leads_into_wsl`), as chosen or since.
+        if !windows_folder_ok(&folder) || records::leads_into_wsl(&folder) {
             // Only a new install's content folder is one the user can still choose again.
             let chosen = saved.is_none() && matches!(s, Storage::Content { .. });
             return Err(format!("{}: {folder}", if chosen { "install_folder_invalid" } else { "storage_folder_invalid" }));
@@ -3052,6 +3053,26 @@ time="2026-11-24" level=warning msg="something""#;
     }
 
     /// A new install's record keeps the content folder it was given (`<content root>\<default
+    /// A chosen content folder, or a library, that leads into a WSL distro is refused before
+    /// anything is written: a new install's folder with `install_folder_invalid`, a library (or a
+    /// saved folder) at every mount with `storage_folder_invalid`.
+    #[test]
+    fn a_folder_that_leads_into_wsl_is_never_mounted() {
+        let paths = crate::settings::tests::temp_paths("wsl-folders");
+        let m = with_all_roles();
+        let link = std::env::temp_dir().join(format!("konak-wsl-link-{}", std::process::id()));
+        std::fs::create_dir_all(&link).unwrap();
+        crate::settings::tests::leads_into_wsl(&link);
+        let chosen: BTreeMap<String, String> = [("NC_FILES".to_string(), link.join("Files").to_string_lossy().to_string())].into();
+        let new = new_record(&paths, &m, &chosen).map(|_| ());
+        crate::settings::tests::leads_into_wsl(&paths.media);
+        let library = mount_spec(&paths, &m, None, &BTreeMap::new(), true);
+        let _ = std::fs::remove_dir_all(&link);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(new, Err(format!("install_folder_invalid: {}", chosen["NC_FILES"])));
+        assert_eq!(library, Err(format!("storage_folder_invalid: {}", paths.media.display())));
+    }
+
     /// name>`), so a rename or a moved content root never moves it; the mounts read it from there.
     #[test]
     fn storage_paths_saved_in_record() {

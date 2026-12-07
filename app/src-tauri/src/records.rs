@@ -3,7 +3,7 @@
 //! Konak that does not understand its format, and never replaced when it cannot be read.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +114,13 @@ pub fn windows_folder_ok(p: &str) -> bool {
         && b[2] == b'\\'
         && !p.chars().any(|c| c == '"' || c == '/' || c.is_control())
         && !p[3..].split('\\').any(|s| s == "." || s == "..")
+}
+
+/// The folder leads into a WSL distro (`settings::wsl_path`): itself, or the nearest folder on its
+/// way that exists (a mapped drive or a link to one), for a folder not made yet. Mounted into an
+/// app, it would give the app's containers the distro's files with root's rights.
+pub fn leads_into_wsl(p: &str) -> bool {
+    crate::settings::wsl_path(p) || Path::new(p).ancestors().find(|a| a.exists()).is_some_and(|a| crate::settings::wsl_path(&a.to_string_lossy()))
 }
 
 /// The Windows folder of each content entry: the one `saved` in the install record, else
