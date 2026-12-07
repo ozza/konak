@@ -517,7 +517,15 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
         if make && (start || saved.is_none()) {
             // Made from Windows, so drvfs case=dir does not mark it: Konak does.
             let dir = std::path::Path::new(&folder);
+            // An empty content folder the user made for it (the picker's "New folder") is marked
+            // too; one holding files is left as it is (Windows refuses the flag there).
+            let empty = matches!(s, Storage::Content { .. }) && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
             let made = crate::paths::create_dirs_case_sensitive(dir, dir);
+            if empty {
+                if let Err(e) = crate::paths::set_case_sensitive(dir) {
+                    crate::log(paths, &format!("storage {var}: {e}; file names that differ only in case share one file there"));
+                }
+            }
             // Taken before an error returns, so it is never logged later under another name.
             if let Some(e) = crate::paths::take_case_flag_failure() {
                 crate::log(paths, &format!("storage {var}: {e}; file names that differ only in case share one file there"));
@@ -1933,6 +1941,42 @@ mod tests {
 
     /// The missing folders above a chosen one are the user's, made plainly; only the chosen folder
     /// gets the case-sensitive flag (`create_dirs_case_sensitive` with the folder as its top).
+    /// A chosen folder that is already there and empty (the folder picker's "New folder") gets the
+    /// case-sensitive flag as well; one holding files is left as it is.
+    #[test]
+    fn an_existing_empty_chosen_folder_is_made_case_sensitive() {
+        let paths = crate::settings::tests::temp_paths("chosen-existing-empty");
+        let base = outside("chosen-existing-empty");
+        let (empty, used) = (base.join("New folder"), base.join("Used"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&used).unwrap();
+        std::fs::write(used.join("a.txt"), "user file").unwrap();
+        let m = with_all_roles();
+        std::fs::create_dir_all(&paths.media).unwrap();
+        let _ = crate::paths::take_case_flag_failure();
+        let spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &empty).content, true);
+        let used_spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &used).content, true);
+        // Settable here at all? A fresh folder tells (the dev PC's temp dir is NTFS).
+        let probe = base.join("probe");
+        std::fs::create_dir_all(&probe).unwrap();
+        let settable = crate::paths::set_case_sensitive(&probe);
+        let files = |dir: &std::path::Path| {
+            std::fs::write(dir.join("X"), "upper").unwrap();
+            std::fs::write(dir.join("x"), "lower").unwrap();
+            std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file() && e.file_name().len() == 1).count()
+        };
+        let (empty_files, used_files) = (files(&empty), files(&used));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(spec.is_ok() && used_spec.is_ok(), "{spec:?} {used_spec:?}");
+        if settable.is_ok() {
+            assert_eq!(empty_files, 2, "the empty chosen folder is case-sensitive");
+        } else {
+            eprintln!("case flag not settable here: {settable:?}");
+        }
+        assert_eq!(used_files, 1, "a folder holding files is left as it is");
+    }
+
     #[test]
     fn missing_parents_of_a_chosen_folder_are_made_plainly() {
         let paths = crate::settings::tests::temp_paths("chosen-parents");
