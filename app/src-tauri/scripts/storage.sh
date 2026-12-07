@@ -237,11 +237,22 @@ EOF
       [ -e "$s" ] || [ -L "$s" ] || continue
       if delete_subvol "$s"; then echo "removed stale backup snapshot: ${s##*/}"; else echo "could not remove stale backup snapshot: ${s##*/}"; fi
     done
-    # A restore's staging folder only lives while its extract runs.
+    # A restore's staging folder only lives while its extract runs. One whose extract still runs
+    # (it outlived a killed Konak and holds the app's lock, app-lock.sh) is left to it.
     for s in "$apps"/.staging-*; do
       [ -e "$s" ] || [ -L "$s" ] || continue
-      if drop_staging "$s" "${s##*/.staging-}"; then echo "removed stale restore staging: ${s##*/}"; else echo "could not remove stale restore staging: ${s##*/}"; fi
+      id=${s##*/.staging-}
+      lock_files
+      exec 7>"$lockf"
+      if ! flock -n 7; then
+        echo "kept restore staging, its restore still runs: ${s##*/}"
+      elif drop_staging "$s" "$id"; then echo "removed stale restore staging: ${s##*/}"; else echo "could not remove stale restore staging: ${s##*/}"; fi
+      exec 7>&-
     done
+    # An earlier Konak staged restores here, outside the store.
+    if [ -e "$root/restore-staging" ] || [ -L "$root/restore-staging" ]; then
+      if rm -rf --one-file-system -- "$root/restore-staging"; then echo "removed the restore staging folder of an earlier Konak"; else echo "could not remove the restore staging folder of an earlier Konak"; fi
+    fi
     ;;
   app-create)
     id=$(app_id "${2:-}")

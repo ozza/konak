@@ -13,7 +13,8 @@ use std::process::{Command, Stdio};
 
 const FAKES: &[(&str, &str)] = &[
     ("modprobe", "echo \"modprobe $*\" >> \"$FAKE_LOG\"\n"),
-    ("flock", "exit 0\n"),
+    // FAKE_LOCK_BUSY: a lock asked for without waiting (`-n`) is held by another step.
+    ("flock", "[ \"$1\" = -n ] && [ -n \"${FAKE_LOCK_BUSY:-}\" ] && exit 1\nexit 0\n"),
     ("truncate", "echo \"truncate $*\" >> \"$FAKE_LOG\"\n: > \"${@: -1}\"\n"),
     ("mkfs.btrfs", "echo \"mkfs.btrfs $*\" >> \"$FAKE_LOG\"\n[ -f \"${@: -1}\" ]\n"),
     // `start` fails for the units named in FAKE_FAIL_UNITS (a missing Windows folder); `is-active`
@@ -74,6 +75,7 @@ fn setup(bash: &Path, tag: &str) -> (PathBuf, Vec<(&'static str, String)>) {
         ("KONAK_ETC", slash(&base.join("etc"))),
         ("FAKE_LOG", slash(&base.join("fake.log"))),
         ("FAKE_STATE", slash(&base.join("fake"))),
+        ("KONAK_RUN_DIR", slash(&base)),
         ("PATH", path),
     ];
     let names: Vec<&str> = FAKES.iter().map(|(n, _)| *n).collect();
@@ -1404,6 +1406,51 @@ fn ensure_removes_a_leftover_staging_subvolume() {
     assert_eq!(after_ensure, (false, false, true), "the app's own subvolume stays");
     assert_eq!(dcode, 0, "{dtext}");
     assert!(!after_delete);
+}
+
+/// A staging folder whose extract still runs (an orphaned `app-restore.sh extract` holds the app's
+/// lock, app-lock.sh) is left to it: deleting it could make its rename into place fail half-way.
+/// It goes at a later start, once the lock is free.
+#[test]
+fn ensure_leaves_a_staging_folder_whose_extract_still_runs() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env, _) = store_with_app(&bash, "staging-busy");
+    let root = base.join("root").join("apps");
+    std::fs::create_dir_all(root.join(".staging-a").join("a")).unwrap();
+    env.push(("FAKE_LOCK_BUSY", "1".into()));
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let kept = root.join(".staging-a").join("a").exists();
+    env.pop();
+    let (code2, text2) = store(&bash, &base, &env, &["ensure"]);
+    let gone = !root.join(".staging-a").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((code, code2), (0, 0), "{text}\n{text2}");
+    assert!(kept && text.contains("kept restore staging, its restore still runs: .staging-a"), "{text}");
+    assert!(gone && text2.contains("removed stale restore staging: .staging-a"), "{text2}");
+}
+
+/// An earlier Konak staged restores in `<root>/restore-staging`, outside the store: ensure removes
+/// what it left, with a line for Konak's log.
+#[test]
+fn ensure_removes_the_old_restore_staging_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, _) = store_with_app(&bash, "staging-old");
+    let old = base.join("root").join("restore-staging");
+    std::fs::create_dir_all(old.join("a").join("data")).unwrap();
+    std::fs::write(old.join("a").join("data").join("f"), "x").unwrap();
+    let (code, text) = store(&bash, &base, &env, &["ensure"]);
+    let gone = !old.exists();
+    let (code2, text2) = store(&bash, &base, &env, &["ensure"]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((code, code2), (0, 0), "{text}");
+    assert!(gone && text.contains("removed the restore staging folder of an earlier Konak"), "{text}");
+    assert!(!text2.contains("restore staging"), "once: {text2}");
 }
 
 /// A store that btrfs turned read-only (a write error such as a full disk) is refused with
