@@ -146,6 +146,7 @@
     "update_not_installed": "Bu uygulama kurulu değil.",
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
     "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "restore_unfinished": "Bu uygulamanın bir geri yüklemesi bitmedi ve önceki verileri henüz yerine konmadı. Bunları geri koymak için Konak'ı yeniden başlatın, sonra yeniden deneyin. Bu ileti kalırsa nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."

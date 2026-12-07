@@ -548,6 +548,13 @@ fn inflight_file(paths: &Paths) -> PathBuf {
     paths.home.join("restore-inflight.json")
 }
 
+/// The app a restore turn that did not finish names (its rollback or commit is tried again at the
+/// next start), if any.
+pub fn inflight_app(paths: &Paths) -> Option<String> {
+    let body = std::fs::read(inflight_file(paths)).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["app"].as_str().map(String::from))
+}
+
 fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
     settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(m).unwrap()).map_err(|e| format!("cannot record the restore in progress: {e}"))
 }

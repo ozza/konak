@@ -179,6 +179,10 @@ pub fn run(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, guard: &G
 /// The definitions of the request's chain, the app's record before it, and its `state.json` entry.
 fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Result<(Vec<&'d Manifest>, InstallRecord, InstalledApp), Failed> {
     let refuse = |code: &str| fail("check", code);
+    // Its rollback at the next start would replace the updated state (and leave the new record).
+    if crate::restore::inflight_app(paths).as_deref() == Some(req.id.as_str()) {
+        return Err(refuse("restore_unfinished"));
+    }
     let state = State::try_load(paths).map_err(|e| fail("check", e))?;
     let app = state.apps.iter().find(|a| a.id == req.id).cloned().ok_or_else(|| refuse("update_not_installed"))?;
     // A user-stopped app is not updated: each step must start it to prove it healthy.
@@ -561,6 +565,9 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
         }
     }
     host.step(id, "check");
+    if crate::restore::inflight_app(paths).as_deref() == Some(id) {
+        return Err(fail("check", "restore_unfinished"));
+    }
     let state = State::try_load(paths).map_err(|e| fail("check", e))?;
     let app = state.apps.iter().find(|a| a.id == id).ok_or_else(|| fail("check", "update_not_installed"))?;
     let last = app.last_update.clone().filter(|l| !expired(l, now)).ok_or_else(unavailable)?;
@@ -1349,6 +1356,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail("check", "update_app_stopped"));
         assert!(t.calls().is_empty());
+    }
+
+    /// A restore of the app whose rollback failed (its marker stays for the next start): neither an
+    /// update nor an Undo runs on the data that rollback will replace.
+    #[test]
+    fn an_unfinished_restore_of_the_app_refuses_update_and_undo() {
+        let paths = konak("restore-pending");
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        let t = Fake::new();
+        let r = go(&paths, &t, &req(2, &[]));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail("check", "restore_unfinished"));
+        assert!(t.calls().is_empty());
+        let (paths, unix) = updated("undo-restore-pending");
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        let t = Fake::holding(&[&kept(&paths)]);
+        let u = undo_go(&paths, &t, unix + 60);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(u.unwrap_err(), fail("check", "restore_unfinished"));
+        assert!(t.calls().is_empty(), "{:?}", t.calls());
     }
 
     /// The record moved since the person confirmed the update (another update, a restore): nothing runs.

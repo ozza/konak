@@ -916,7 +916,7 @@ type Hook<'a> = dyn Fn(&Manifest, &str) -> Result<String, String> + 'a;
 /// A repair brings a stopped app up like `start`: a pending `after_state_rewind` runs then
 /// (`start_with_pending_rewind`).
 fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickName, render: &Render, run: &Run, hook: &Hook) -> Result<InstalledApp, String> {
-    refuse_unfinished_update(paths, id)?;
+    refuse_unfinished(paths, id)?;
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id, &choices.content)?;
     let m = &m;
@@ -1027,13 +1027,18 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
 
 /// `update_unfinished` while an update or Undo of the app did not finish (`update-inflight.json`
 /// names it): its recovery at the next start puts the pre-update copy back, which would overwrite
-/// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`). Panel
-/// and MCP both come through here.
-fn refuse_unfinished_update(paths: &Paths, id: &str) -> Result<(), String> {
-    match crate::update::inflight_app(paths) {
-        Some(i) if i == id => Err("update_unfinished".into()),
-        _ => Ok(()),
+/// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`).
+/// `restore_unfinished` while a restore of the app did not finish (`restore-inflight.json` names
+/// it; its rollback failed): the next start's rollback would replace whatever the app wrote
+/// meanwhile. Panel and MCP both come through here (install, start, restart, rename, claim).
+fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
+    if crate::update::inflight_app(paths).as_deref() == Some(id) {
+        return Err("update_unfinished".into());
     }
+    if crate::restore::inflight_app(paths).as_deref() == Some(id) {
+        return Err("restore_unfinished".into());
+    }
+    Ok(())
 }
 
 /// Removes the app's containers (`remove_steps`); `delete_data` also deletes its data in the distro.
@@ -1100,6 +1105,7 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
 /// Renames an installed app: local checks, LAN conflict check, then re-renders its env (and runs the
 /// manifest's `post_rename` hook). On failure the old name is rendered back.
 pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     validate_name(&State::try_load(paths)?, id, new_name)?;
@@ -1142,6 +1148,7 @@ pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
 /// A web-port switch during the render (which can take minutes) re-renders only claimed apps, so it
 /// skips this one; the claim then renders it again for the ports Caddy serves on by now.
 pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     // The first render runs no hook; a follow-up for new ports is a re-render like a port switch's.
@@ -1385,6 +1392,7 @@ fn redacted_unless_code(paths: &Paths, e: String) -> String {
 /// state went back in time while it was stopped (listed in `rewind`) is rendered and started with
 /// the health checks instead, and its `after_state_rewind` runs before it counts as running.
 pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     let a = installed(paths, id)?;
     // Never on empty mount points: a missing folder refuses the start with its name.
     mounts_start(paths, id).map_err(|e| redacted_unless_code(paths, if e.starts_with(FOLDER_MISSING) { e } else { format!("start of {id} failed: {e}") }))?;
@@ -1399,6 +1407,7 @@ pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
 /// run, and a silent no-op would leave it stopped. `compose restart` also starts exited containers
 /// (an app konak-boot skipped), so the mount units are started first.
 pub fn restart(paths: &Paths, id: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     if installed(paths, id)?.stopped {
         return start(paths, id);
     }
@@ -1664,6 +1673,35 @@ mod tests {
         assert_eq!(seen, [("A_FILES", "content", None), ("B_FILES", "content", None), ("Z_PHOTOS", "library", Some("photos"))]);
         assert_eq!(got[2].access, Some(Access::Rw));
         assert_eq!(got[2].path, paths.library("photos").unwrap().to_string_lossy());
+    }
+
+    /// While a restore of the app did not finish (its rollback failed; the next start tries it again),
+    /// install, start, restart, rename and claim refuse it before anything runs: the rollback would
+    /// replace what they wrote. Other apps are not affected.
+    #[test]
+    fn an_unfinished_restore_refuses_the_apps_operations() {
+        let paths = crate::settings::tests::temp_paths("unfinished-restore");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        let ran = std::cell::Cell::new(0);
+        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
+            ran.set(ran.get() + 1);
+            Ok(())
+        };
+        let install = |id: &str| install_with(&paths, id, &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
+        let repaired = install("jellyfin");
+        let other = install("forgejo");
+        let ran_other = ran.get();
+        let refused = [start(&paths, "jellyfin"), restart(&paths, "jellyfin"), rename(&paths, "jellyfin", "films"), claim(&paths, "jellyfin")];
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(repaired.unwrap_err(), "restore_unfinished");
+        assert!(other.is_ok(), "{other:?}");
+        assert_eq!(ran_other, 1, "only the other app's install ran");
+        for r in refused {
+            assert_eq!(r.unwrap_err(), "restore_unfinished");
+        }
     }
 
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;
