@@ -255,15 +255,23 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 /// changed: a stored folder that is unavailable now (an unplugged USB disk, a sleeping NAS) does
 /// not block the other settings; a backup run checks it again. Returns the settings as now stored.
 pub fn save(paths: &Paths, new: &Settings) -> Result<Settings, String> {
-    let mut new = new.clone();
+    update(paths, |s| *s = new.clone())
+}
+
+/// `save` of the stored settings with `change` made to them, all under the save lock, so a save
+/// in between can never be undone by a stale copy (a change Konak makes itself, such as an
+/// install's backup choice).
+pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old = load(paths);
+    let mut new = old.clone();
+    change(&mut new);
     new.backup.location = new.backup.location.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
     for list in [&mut new.backup.include.apps, &mut new.backup.include.libraries, &mut new.backup.include.content] {
         list.sort();
         list.dedup();
     }
     validate_fields(paths, &new)?;
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let old = load(paths);
     if let Some(loc) = new.backup.location.as_deref().filter(|l| old.backup.location.as_deref() != Some(*l)) {
         check_location(paths, loc)?;
     }
@@ -481,6 +489,35 @@ pub(crate) mod tests {
         // Rename onto a file another thread holds open can still fail on Windows; a vanished temp
         // file (os error 2) must not happen any more.
         assert!(results.iter().all(|r| r.as_ref().map_err(|e| e.kind()) != Err(std::io::ErrorKind::NotFound)), "{results:?}");
+    }
+
+    /// Two changes to different fields at once: the one that started later waits for the other's
+    /// save, then changes what that saved, so neither is lost.
+    #[test]
+    fn update_never_loses_a_field_saved_meanwhile() {
+        let paths = temp_paths("update-interleave");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let install = {
+            let paths = paths.clone();
+            std::thread::spawn(move || {
+                update(&paths, |s| {
+                    ready_tx.send(()).unwrap();
+                    // The other change starts while this one has loaded and not saved yet.
+                    started_rx.recv().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    s.backup.include.content.push("nextcloud".into());
+                })
+            })
+        };
+        ready_rx.recv().unwrap();
+        started_tx.send(()).unwrap();
+        let other = update(&paths, |s| s.backup.keep = 20);
+        let first = install.join().unwrap();
+        let s = load(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(first.is_ok() && other.is_ok(), "{first:?} {other:?}");
+        assert_eq!((s.backup.keep, s.backup.include.content), (20, vec!["nextcloud".to_string()]));
     }
 
     pub fn temp_paths(tag: &str) -> Paths {

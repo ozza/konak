@@ -138,21 +138,35 @@ fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
 /// The first folder in `chosen` (content variable -> Windows folder picked for a new install of
 /// `m`) that another folder would share files with: the same folder, one inside it or one it is
 /// inside. The others are the app's other content folders (chosen or default), the libraries,
-/// Konak's home and the content folders of the other installed apps.
+/// Konak's home, the content folders of the other apps that are installed or removed with their
+/// data kept (their record), and every other catalog app's default folder `<data>\<default name>`
+/// (installed or not: its default install would land there). The content root itself, or a folder
+/// above it, is refused too; a folder of the app's own under it is not.
 pub fn folder_conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Option<String> {
     use std::path::Path;
     let overlap = |a: &str, b: &str| crate::settings::inside(Path::new(a), Path::new(b)) || crate::settings::inside(Path::new(b), Path::new(a));
     let own = content_folders(paths, m, chosen);
+    // Apps installed, and apps whose record stays after a removal that kept their data.
+    let mut others: Vec<String> = crate::installer::State::load(paths).apps.into_iter().map(|a| a.id).collect();
+    let kept = std::fs::read_dir(paths.records_dir()).into_iter().flatten().flatten();
+    others.extend(kept.filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_string)));
+    others.retain(|id| *id != m.id);
+    others.sort();
+    others.dedup();
+    let defaults = crate::catalog::all().iter().filter(|c| c.id != m.id).map(|c| paths.data.join(&c.default_name));
     let fixed: Vec<String> = crate::catalog::LIBRARIES
         .iter()
-        .filter_map(|l| paths.library(l))
-        .chain([&paths.home])
+        .filter_map(|l| paths.library(l).cloned())
+        .chain([paths.home.clone()])
+        .chain(defaults)
         .map(|p| p.to_string_lossy().into_owned())
-        .chain(crate::installer::State::load(paths).apps.iter().filter(|a| a.id != m.id).flat_map(|a| crate::backup::content_folders(paths, &a.id).into_values()))
+        .chain(others.iter().flat_map(|id| crate::backup::content_folders(paths, id).into_values()))
         .collect();
     chosen
         .iter()
-        .find(|(var, folder)| own.iter().any(|(v, f)| v != *var && overlap(folder, f)) || fixed.iter().any(|f| overlap(folder, f)))
+        .find(|(var, folder)| {
+            crate::settings::inside(&paths.data, Path::new(folder.as_str())) || own.iter().any(|(v, f)| v != *var && overlap(folder, f)) || fixed.iter().any(|f| overlap(folder, f))
+        })
         .map(|(_, folder)| folder.clone())
 }
 

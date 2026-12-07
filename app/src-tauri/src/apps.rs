@@ -946,12 +946,9 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
     let app = result.ok_or_else(|| "not_installed".to_string())?;
     if choices.backup_content {
         // The app is installed now: a settings file that cannot be saved does not undo that.
-        let mut s = crate::settings::load(paths);
-        if !s.backup.include.content.iter().any(|c| c == id) {
-            s.backup.include.content.push(id.to_string());
-            if let Err(e) = crate::settings::save(paths, &s) {
-                crate::log(paths, &format!("install {id}: its content folders were not added to backups: {e}"));
-            }
+        // Under the save lock: a panel save meanwhile is never undone (the list is deduplicated).
+        if let Err(e) = crate::settings::update(paths, |s| s.backup.include.content.push(id.to_string())) {
+            crate::log(paths, &format!("install {id}: its content folders were not added to backups: {e}"));
         }
     }
     if !repair && m.claim_at_install {
@@ -1764,6 +1761,75 @@ mod tests {
         assert_eq!(fine, Ok(()));
         assert_eq!(relative, Err(r"install_folder_invalid: Cloud\files".to_string()));
         assert_eq!(not_content, Err(format!("install_folder_invalid: {}", base.join("Cloud").display())));
+    }
+
+    /// The content root itself, a folder above it, and another catalog app's default folder (or a
+    /// folder inside it) are refused, installed or not: that app's later default install would
+    /// share the files. A folder of its own under the root is fine, as is the app's own default.
+    #[test]
+    fn a_folder_on_the_content_root_or_another_apps_default_is_refused() {
+        let mut paths = crate::settings::tests::temp_paths("chosen-root");
+        let base = outside("chosen-root");
+        paths.data = base.join("Data");
+        let m = with_all_roles();
+        let other = paths.data.join(&catalog::get("forgejo").unwrap().default_name);
+        let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
+        let conflict = |p: &std::path::Path| Err(format!("install_folder_conflict: {}", p.display()));
+        let cases = [(paths.data.clone(), "the content root"), (base.clone(), "above the content root"), (other.clone(), "another app's default folder"), (other.join("sub"), "inside another app's default folder")];
+        let got: Vec<_> = cases.iter().map(|(p, why)| (try_folder(p), conflict(p), *why)).collect();
+        let own_name = try_folder(&paths.data.join("My Cloud"));
+        let own_default = try_folder(&paths.data.join("nextcloud"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for (got, want, why) in got {
+            assert_eq!(got, want, "{why}");
+        }
+        assert_eq!(own_name, Ok(()));
+        assert_eq!(own_default, Ok(()));
+    }
+
+    /// An app removed with its data kept is not installed, but its record keeps its folder, where
+    /// its files still are and where a reinstall mounts it again: no other app may get it.
+    #[test]
+    fn a_kept_apps_folder_is_refused() {
+        let paths = crate::settings::tests::temp_paths("chosen-kept");
+        let base = outside("chosen-kept");
+        let mut kept = records::from_catalog(catalog::get("forgejo").unwrap());
+        kept.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
+        kept.storage_paths = [("FILES".to_string(), base.join("Kept").to_string_lossy().into_owned())].into_iter().collect();
+        records::save(&paths, &kept).unwrap();
+        let m = with_all_roles();
+        let got = new_record(&paths, &m, &content_choice("NC_FILES", &base.join("Kept").join("x")).content).map(|_| ());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, Err(format!("install_folder_conflict: {}", base.join("Kept").join("x").display())));
+    }
+
+    /// The missing folders above a chosen one are the user's, made plainly; only the chosen folder
+    /// gets the case-sensitive flag (`create_dirs_case_sensitive` with the folder as its top).
+    #[test]
+    fn missing_parents_of_a_chosen_folder_are_made_plainly() {
+        let paths = crate::settings::tests::temp_paths("chosen-parents");
+        let base = outside("chosen-parents");
+        let chosen = base.join("New").join("Deep").join("Files");
+        let m = with_all_roles();
+        std::fs::create_dir_all(&paths.media).unwrap();
+        let _ = crate::paths::take_case_flag_failure();
+        let spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &chosen).content, true);
+        let failure = crate::paths::take_case_flag_failure();
+        let files = |dir: &std::path::Path| {
+            std::fs::write(dir.join("X"), "upper").unwrap();
+            std::fs::write(dir.join("x"), "lower").unwrap();
+            std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file()).count()
+        };
+        let (new, deep, leaf) = (files(&base.join("New")), files(&base.join("New").join("Deep")), files(&chosen));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(spec.is_ok(), "{spec:?}");
+        assert_eq!((new, deep), (1, 1), "parents are plain Windows folders");
+        if failure.is_none() {
+            assert_eq!(leaf, 2, "the chosen folder is case-sensitive");
+        } else {
+            eprintln!("case flag not settable here: {failure:?}");
+        }
     }
 
     #[test]
