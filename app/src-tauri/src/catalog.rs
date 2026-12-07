@@ -421,11 +421,16 @@ const SERVICE_KEYS: [&str; 28] = [
     "expose",
 ];
 
+/// Label key prefixes a catalog compose file may not set: compose's own (konak-boot, the install's
+/// `probe_target` and the removal scripts find an app's containers by `com.docker.compose.project`,
+/// which a spoofed label would point at another app) and Konak's namespace.
+const RESERVED_LABELS: [&str; 3] = ["com.docker.compose.", "konak.", "io.konak."];
+
 /// The bind sources of a compose file, read the way compose reads it (`parse_compose`): the source
 /// of every service `volumes` entry, short (`src:dst[:mode]`) or long (`type: bind`, `source:`).
 /// Fails closed: a top-level key other than `services`, `networks`, `name`, `version` and `x-*`; a
 /// network other than a plain bridge (`driver: bridge`, `external: false`; no `name`, which could
-/// join another app's network); a `sysctls` key outside `net.*`; a service key
+/// join another app's network); a `sysctls` key outside `net.*`; a label in `RESERVED_LABELS`; a service key
 /// outside `SERVICE_KEYS`; the `host` network; an `env_file` other than `.env`; a named, anonymous
 /// or image volume; and any item or key the walk does not know are errors.
 pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
@@ -470,6 +475,16 @@ pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
                     };
                     if let Some(bad) = names.iter().find(|n| !n.is_some_and(|n| n.starts_with("net."))) {
                         return Err(format!("service {name}: sysctl {bad:?} is not allowed (net.* only)"));
+                    }
+                }
+                "labels" => {
+                    let keys: Vec<Option<&str>> = match v {
+                        Yaml::Hash(h) => h.keys().map(Yaml::as_str).collect(),
+                        Yaml::Array(a) => a.iter().map(|e| e.as_str().map(|e| e.split('=').next().unwrap_or_default())).collect(),
+                        _ => vec![None],
+                    };
+                    if let Some(bad) = keys.iter().find(|k| !k.is_some_and(|k| !RESERVED_LABELS.iter().any(|r| k.starts_with(r)))) {
+                        return Err(format!("service {name}: label {bad:?} is not allowed (compose's and Konak's own labels are reserved)"));
                     }
                 }
                 "networks" => {
@@ -1658,13 +1673,19 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             ("k8s-file logging", format!("{head}    logging:\n      driver: k8s-file\n      options:\n        path: /etc/x\n")),
             ("kernel sysctl", format!("{head}    sysctls:\n      kernel.core_pattern: \"|/tmp/x\"\n")),
             ("kernel sysctl in a list", format!("{head}    sysctls:\n      - kernel.core_pattern=|/tmp/x\n")),
+            // The project label konak-boot, probe_target and the removal scripts filter on.
+            ("compose project label", format!("{head}    labels:\n      com.docker.compose.project: nextcloud\n")),
+            ("compose label in a list", format!("{head}    labels:\n      - com.docker.compose.service=db\n")),
+            ("konak label", format!("{head}    labels:\n      konak.app: x\n")),
+            ("io.konak label", format!("{head}    labels:\n      - io.konak.role=x\n")),
+            ("labels not a list or mapping", format!("{head}    labels: x\n")),
         ];
         for (what, compose) in cases {
             let e = check_contract(&with_storage(STATE, "", &compose)).unwrap_err();
             assert!(e.contains("not allowed"), "{what}: {e}");
         }
         let fine = format!(
-            "networks:\n  n:\n    driver: bridge\n    external: false\n{head}    sysctls:\n      net.core.somaxconn: 1024\n    container_name: a\n    hostname: a\n    networks: [n]\n    restart: always\n    x-note: 1\n    shm_size: 128mb\n    stop_signal: SIGKILL\n    entrypoint: /x.sh\n"
+            "networks:\n  n:\n    driver: bridge\n    external: false\n{head}    sysctls:\n      net.core.somaxconn: 1024\n    container_name: a\n    hostname: a\n    networks: [n]\n    restart: always\n    x-note: 1\n    shm_size: 128mb\n    stop_signal: SIGKILL\n    entrypoint: /x.sh\n    labels:\n      org.example.role: web\n"
         );
         assert_eq!(check_contract(&with_storage(STATE, "", &fine)), Ok(()));
     }
