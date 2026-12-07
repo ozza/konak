@@ -975,7 +975,7 @@ fn fresh_install_id(paths: &Paths) -> (String, bool) {
 /// line.
 ///
 /// A run that left something out (a content folder on an unplugged drive, a busy app) is partial:
-/// for each installed app and each ticked folder, the newest file that holds it is kept even
+/// for each installed app backups hold and each ticked folder, the newest file that holds it is kept even
 /// beyond `keep`, unless the written file (holding `written_apps`) holds it itself. Returns the
 /// deleted names.
 pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, written: &Path, written_apps: &[String]) -> Vec<String> {
@@ -994,6 +994,8 @@ pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, wr
     let wanted: Vec<String> = State::load(paths)
         .apps
         .iter()
+        // Only the apps backups hold: a selection (empty = all) leaves the others out on purpose.
+        .filter(|a| s.backup.include.apps.is_empty() || s.backup.include.apps.contains(&a.id))
         .map(|a| format!("app:{}", a.id))
         .chain(s.backup.include.content.iter().map(|a| format!("content:{a}")))
         .chain(s.backup.include.libraries.iter().map(|l| format!("library:{l}")))
@@ -2201,6 +2203,37 @@ pub(crate) mod tests {
         // keep 2: today's and day 13's; day 11 is the newest with the content folder and day 10
         // the newest with vaultwarden, so both stay too.
         assert_eq!(deleted, [name(12)]);
+    }
+
+    /// An app the user took out of backups (a selection of apps that leaves it out) keeps no old file
+    /// beyond `keep`: only the apps backups hold count as left out.
+    #[test]
+    fn retention_keeps_nothing_for_an_app_taken_out_of_backups() {
+        use crate::backup_format::tests::{manifest, pw, write_sample};
+        let paths = crate::settings::tests::temp_paths("retention-taken-out");
+        let dir = temp_dir("retention-taken-out");
+        let (pw_now, t, day) = ("the backup password", now(), 86_400);
+        let mut st = State::default();
+        st.apps = ["nextcloud", "vaultwarden"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect();
+        st.save(&paths);
+        settings::update(&paths, |s| s.backup.include.apps = vec!["nextcloud".into()]).unwrap();
+        let app = |id: &str| AppManifest { id: id.into(), ..manifest(0).apps[0].clone() };
+        let ours = |created: u64, apps: &[&str]| Manifest { install_id: Some(install_id(&paths)), apps: apps.iter().map(|a| app(a)).collect(), ..manifest(created) };
+        let name = |d: u64| format!("konak-202611{d:02}-030000.konakbackup");
+        let entry = |file: &Path, created: u64, apps: &[&str]| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true };
+        // Day 10: both apps. Then vaultwarden was taken out of backups.
+        for (d, apps) in [(10, &["nextcloud", "vaultwarden"][..]), (11, &["nextcloud"][..]), (12, &["nextcloud"][..]), (13, &["nextcloud"][..])] {
+            let path = dir.join(name(d));
+            write_sample(&path, pw_now, &ours(t - (20 - d) * day, apps), b"x");
+            record(&paths, entry(&path, t - (20 - d) * day, apps));
+        }
+        let written = dir.join(name(14));
+        write_sample(&written, pw_now, &ours(t, &["nextcloud"]), b"x");
+        let mut deleted = prune(&paths, &dir, 2, &pw(pw_now), &written, &["nextcloud".to_string()]);
+        deleted.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(deleted, [name(10), name(11), name(12)]);
     }
 
     #[test]
