@@ -1520,6 +1520,9 @@ fn app_delete_and_revert_delete_nested_subvolumes_first() {
     assert_eq!(rcode, 0, "{rtext}");
     let deletes = |log: &str| log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).map(|p| p.replace(&format!("{apps}/"), "")).collect::<Vec<_>>();
     assert_eq!(deletes(&rlog), ["a/data/x/y", "a/data/x", "a"], "{rlog}");
+    // The revert says which nested subvolumes went with the state it replaced (Konak logs them).
+    let said: Vec<&str> = rtext.lines().filter_map(|l| l.strip_prefix(crate::apps::NESTED_DELETED)).collect();
+    assert_eq!(said, ["data/x/y", "data/x"], "{rtext}");
     assert_eq!(dcode, 0, "{dtext}");
     assert_eq!(deletes(&dlog), ["a/data/x", "a", "a@update-1"], "{dlog}");
     assert!(gone && other);

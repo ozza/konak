@@ -21,7 +21,9 @@
 #                   not mounted, 6 when the app has no subvolume or the snapshot exists.
 #   revert <id> <name>     the app's subvolume replaced by a writable snapshot of <id>@<name>, which
 #                   stays; made as <id>.revert-new first, so a failure leaves the live state as it
-#                   was. Exit 6, nothing touched, when <id>@<name> is missing.
+#                   was. Exit 6, nothing touched, when <id>@<name> is missing. Prints one
+#                   "nested subvolume deleted with the replaced state: <path>" line per subvolume a
+#                   container made inside the replaced state.
 #   snapshot-delete <id> <name>  deletes <id>@<name>; a no-op when it is not there
 #   snapshots <id>  the names of the app's snapshots, one per line, sorted
 #   cache-delete <id> the app's cache folder only (rebuildable; a keep-data removal)
@@ -306,6 +308,11 @@ EOF
     # state untouched, and a leftover copy of an earlier failed revert goes first.
     delete_subvol "$apps/$id.revert-new"
     btrfs subvolume snapshot "$apps/$id@$name" "$apps/$id.revert-new" >/dev/null
+    # The subvolumes a container made inside the live state go with it: each is named for Konak's
+    # log (shell-quoted, one line each), so their loss is never silent.
+    while IFS= read -r -d '' p; do
+      printf 'nested subvolume deleted with the replaced state: %q\n' "${p#"$id"/}"
+    done < <(nested_subvols "$apps" "$id")
     delete_subvol "$apps/$id"
     mv -T -- "$apps/$id.revert-new" "$apps/$id"
     ;;

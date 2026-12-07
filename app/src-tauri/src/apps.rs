@@ -1611,9 +1611,18 @@ pub(crate) fn snapshot(paths: &Paths, id: &str, name: &str) -> Result<(), String
     snapshot_call(paths, "snapshot", "snapshot", id, name)
 }
 
-/// App `id`'s state replaced by a writable copy of its snapshot `name`, which stays.
+/// The start of storage.sh revert's line for each nested subvolume it deleted with the state it
+/// replaced (then the subvolume's path in the app's folder, shell-quoted).
+pub(crate) const NESTED_DELETED: &str = "nested subvolume deleted with the replaced state: ";
+
+/// App `id`'s state replaced by a writable copy of its snapshot `name`, which stays. Each nested
+/// subvolume (one a container made) deleted with the replaced state gets a log line.
 pub(crate) fn revert(paths: &Paths, id: &str, name: &str) -> Result<(), String> {
-    snapshot_call(paths, "revert", "revert", id, name)
+    let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["revert", id, name]);
+    for line in out.text.lines().filter(|l| l.starts_with(NESTED_DELETED)) {
+        crate::log(paths, &format!("revert of {id} to {name}: {line}"));
+    }
+    snapshot_result(&format!("revert of {id}"), &out)
 }
 
 /// Deletes snapshot `name` of app `id`; none there is fine.
