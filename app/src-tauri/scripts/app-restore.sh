@@ -77,8 +77,10 @@ remove_containers() {
     (cd "$dir" && docker-compose -f compose.yml -p "$id" down --remove-orphans -t 60 </dev/null)
   fi
   # Whatever is left without a compose file (an extract that failed before it was in place).
-  local c n
-  for c in $(podman ps -aq --filter "$label" </dev/null); do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
+  # A listing that fails is an error (set -e), never an empty list.
+  local c n cs
+  cs=$(podman ps -aq --filter "$label" </dev/null)
+  for c in $cs; do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
   for n in $(podman network ls -q --filter "$label" </dev/null); do podman network rm -f "$n" </dev/null >/dev/null; done
 }
 

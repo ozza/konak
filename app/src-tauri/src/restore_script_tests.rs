@@ -1092,6 +1092,32 @@ fn aside_extract_and_rollback_refuse_without_the_store() {
     assert!(left.3.is_empty(), "nothing extracted");
 }
 
+/// A `podman ps -aq` that fails is an error of the rewind's DOWN_SH and of app-restore.sh's
+/// `remove_containers` (aside, rollback), never an empty list: the state would be swapped under
+/// containers that may still run.
+#[test]
+fn a_failing_container_listing_stops_the_down_steps() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("ps-fails");
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, "docker-compose() { :; }\npodman() { if [ \"$1 $2\" = 'ps -aq' ]; then echo 'cannot connect to Podman' >&2; return 125; fi; }\nflock() { :; }\n").unwrap();
+    let apps = base.join("root").join("apps");
+    std::fs::create_dir_all(apps.join("jellyfin")).unwrap();
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let mut env = restore_env(&base);
+    env.extend([("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&fakes))]);
+    let down = run(&bash, &base, crate::update::DOWN_SH, &["jellyfin"], &env, &[]);
+    let aside = run(&bash, &base, RESTORE_SH, &["aside", "jellyfin"], &env, &[]);
+    let left = names(&apps);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(down.0 != 0 && !down.1.contains("down\n"), "{down:?}");
+    assert!(aside.0 != 0, "{aside:?}");
+    assert_eq!(left, ["jellyfin"], "nothing set aside");
+}
+
 /// `update::DOWN_SH` (the first step of an update's rewind): with the app folder gone (Konak ended
 /// inside storage.sh revert, between its delete and its rename) it still succeeds, removing what
 /// carries the project label, so the revert that repairs the folder is reached; with a compose
