@@ -2323,6 +2323,30 @@ pub(crate) mod tests {
         assert_eq!(left, b"{\"backup\": {\"location\": \"D:\\\\Backups\"", "the damaged file stays as it was");
     }
 
+    /// A backup choice whose save fails (the settings file cannot be written) does not undo or fail
+    /// an install that succeeded: the app is installed, and the choice can be made in Settings.
+    #[test]
+    fn a_failed_settings_save_after_the_install_still_succeeds() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let paths = set_up("chosen-backup-unwritable");
+        crate::settings::update(&paths, |s| s.backup.include.content = vec!["jellyfin".into()]).unwrap();
+        let file = paths.home.join("settings.json");
+        let before = std::fs::read(&file).unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms.clone()).unwrap();
+        let done = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(true), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let after = std::fs::read(&file).unwrap();
+        let listed = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&file, perms);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(listed, ["nextcloud"]);
+        assert_eq!(after, before, "the save failed, so the file is as it was");
+    }
+
     /// Before the containers start, the install writes in each content folder as the app's user
     /// (inside the distro, through its mount): a folder the app cannot write in (one an elevated
     /// program made at C:\ root) stops the install with `install_folder_not_writable: <folder>`,
