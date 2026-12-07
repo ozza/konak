@@ -159,7 +159,8 @@
     "update_up_to_date": "This app is already up to date.",
     "undo_check_failed": "Konak could not check the saved state of this app just now. Nothing was changed. Try again in a moment.",
     "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
-    "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."
+    "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again.",
+    "install_memory_low": "This PC has less memory than the app needs, so Konak did not install it."
   },
   "tray": {
     "open": "Open Konak",
@@ -863,7 +864,8 @@
       "intro": {
         "memory_title": "Memory",
         "memory_ok": "{app} needs at least {need} of memory. The apps in Konak can use {total} of this PC's memory, so that is enough.",
-        "memory_low": "{app} needs at least {need} of memory, but the apps in Konak can use only {total} of this PC's memory. With less, the app would not start, or would stop while you use it. The apps you have already installed are not affected.",
+        "memory_low": "{app} needs at least {need} of memory, but this PC has only {total}. With less, the app would not start, or would stop while you use it. The apps you have already installed are not affected.",
+        "memory_wsl_short": "{app} needs at least {need} of memory. This PC has enough, but WSL lets the apps in Konak use only {total} of it, so the app may be slow or stop while you use it. You can still install it. To give the apps more, raise the memory limit in the WSL Settings app.",
         "memory_unknown": "{app} needs at least {need} of memory. Konak cannot check this PC's memory right now, because the part of Konak that runs the apps is not running. You can still go on.",
         "memory_checking": "Checking how much of this PC's memory the apps in Konak can use…",
         "refused": "{app} cannot be installed on this PC",

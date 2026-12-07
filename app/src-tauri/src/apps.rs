@@ -493,6 +493,44 @@ pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, 
     Ok(rec)
 }
 
+/// How an app's memory need (`min_ram_mb`) fits this PC.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum MemoryFit {
+    Fits,
+    /// The PC has enough, but WSL gives Konak's environment less (about half the PC's memory by
+    /// default): installed with a warning, since the user can give WSL more.
+    WslShort,
+    /// The PC itself has less: the install is refused.
+    Low,
+}
+
+/// The install's memory rule, the same for the panel's wizard and MCP's `install_app`: refused only
+/// when the PC's total memory is below `need_mb`; WSL's share below it is a warning. An unknown
+/// measure never refuses.
+pub fn memory_fit(need_mb: u32, pc_total_mb: Option<u64>, wsl_total_mb: Option<u64>) -> MemoryFit {
+    let need = u64::from(need_mb);
+    if pc_total_mb.is_some_and(|t| t < need) {
+        MemoryFit::Low
+    } else if wsl_total_mb.is_some_and(|t| t < need) {
+        MemoryFit::WslShort
+    } else {
+        MemoryFit::Fits
+    }
+}
+
+/// A new install of `id` on a PC whose memory is below its need is `install_memory_low` (MCP's
+/// `install_app`; the panel's wizard refuses before it). A repair is never refused.
+pub fn memory_allows(paths: &Paths, id: &str) -> Result<(), String> {
+    if State::load(paths).apps.iter().any(|a| a.id == id) {
+        return Ok(());
+    }
+    let Some(m) = catalog::get(id) else { return Ok(()) };
+    match memory_fit(m.min_ram_mb, crate::diag::host_ram().map(|(_, total)| total), None) {
+        MemoryFit::Low => Err("install_memory_low".into()),
+        _ => Ok(()),
+    }
+}
+
 /// The content folders of the new installs that run now, by app: their records are saved only once
 /// they are up, so `records::folder_conflict` cannot see them yet.
 static INSTALLING: std::sync::Mutex<BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(BTreeMap::new());
@@ -2282,6 +2320,22 @@ pub(crate) mod tests {
             eprintln!("case flag not settable here: {settable:?}");
         }
         assert_eq!(used_files, 1, "a folder holding files is left as it is");
+    }
+
+    /// Only the PC's own memory refuses an install; WSL's smaller share (about half by default) is a
+    /// warning, and an unknown measure lets it go on.
+    #[test]
+    fn memory_is_refused_only_by_the_pcs_own_memory() {
+        assert_eq!(memory_fit(8192, Some(12_000), Some(6_000)), MemoryFit::WslShort, "a 12 GB PC, WSL at half");
+        assert_eq!(memory_fit(8192, Some(6_000), Some(3_000)), MemoryFit::Low);
+        assert_eq!(memory_fit(8192, Some(16_000), Some(9_000)), MemoryFit::Fits);
+        assert_eq!(memory_fit(8192, None, None), MemoryFit::Fits);
+        assert_eq!(memory_fit(8192, Some(12_000), None), MemoryFit::Fits);
+        let paths = crate::settings::tests::temp_paths("memory-allows");
+        let installed = State::load(&paths).apps.is_empty();
+        let r = memory_allows(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(installed && r.is_ok(), "this PC has the memory jellyfin needs: {r:?}");
     }
 
     /// Two new installs that run at once never take folders that share files: the second sees the

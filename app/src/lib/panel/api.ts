@@ -72,6 +72,8 @@ export type HostInfo = {
   distro: { name: string; running: boolean };
   /** Inside Konak's distro; null while it is not running. */
   memory: Usage | null;
+  /** The PC's own memory; an install is refused only when this is below the app's need. */
+  pc_memory_bytes?: number | null;
   /** Konak's drive, which holds the distro's disk: its real free room (not the disk's virtual size). */
   data_drive: Drive | null;
   /** Each other drive that holds a folder of an installed app. */

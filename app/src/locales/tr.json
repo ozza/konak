@@ -159,7 +159,8 @@
     "update_up_to_date": "Bu uygulama zaten güncel.",
     "undo_check_failed": "Konak bu uygulamanın kaydedilen hâlini şu an denetleyemedi. Hiçbir şey değiştirilmedi. Biraz sonra yeniden deneyin.",
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
-    "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
+    "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın.",
+    "install_memory_low": "Bu bilgisayarın belleği uygulamanın istediğinden az, bu yüzden Konak onu kurmadı."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -863,7 +864,8 @@
       "intro": {
         "memory_title": "Bellek",
         "memory_ok": "{app} en az {need} bellek ister. Konak'taki uygulamalar bu bilgisayarın belleğinden {total} kullanabilir, bu yeterli.",
-        "memory_low": "{app} en az {need} bellek ister, ama Konak'taki uygulamalar bu bilgisayarın belleğinden yalnızca {total} kullanabilir. Daha az bellekle uygulama açılmaz ya da kullanırken durur. Kurulu uygulamalarınız bundan etkilenmez.",
+        "memory_low": "{app} en az {need} bellek istiyor, ancak bu bilgisayarda yalnızca {total} var. Daha azıyla uygulama açılmaz ya da kullanırken durur. Kurulu uygulamalarınız bundan etkilenmez.",
+        "memory_wsl_short": "{app} en az {need} bellek istiyor. Bu bilgisayarda yeterince var, ancak WSL Konak'taki uygulamaların bunun yalnızca {total} kadarını kullanmasına izin veriyor; bu yüzden uygulama yavaş çalışabilir ya da kullanırken durabilir. Yine de kurabilirsiniz. Uygulamalara daha fazla bellek vermek için WSL Ayarları uygulamasından bellek sınırını yükseltin.",
         "memory_unknown": "{app} en az {need} bellek ister. Konak'ın uygulamaları çalıştıran bölümü şu anda çalışmadığı için Konak bu bilgisayarın belleğini kontrol edemiyor. Yine de devam edebilirsiniz.",
         "memory_checking": "Konak'taki uygulamaların bu bilgisayarın belleğinden ne kadarını kullanabileceği kontrol ediliyor…",
         "refused": "{app} bu bilgisayara kurulamaz",

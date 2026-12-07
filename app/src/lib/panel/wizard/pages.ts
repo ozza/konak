@@ -35,9 +35,14 @@ export function appText(id: string, own: string, generic: string, vars: Record<s
 /** The display name of a Konak library ("Photos", "Media"). */
 export const libraryName = (library: string | undefined) => t(`panel.wizard.library.names.${library ?? ""}`);
 
-/** The memory check of page 1: null while Konak's environment does not report its memory. */
-export function memoryFits(entry: Manifest, totalBytes: number | null): boolean | null {
-  return totalBytes === null ? null : totalBytes >= entry.min_ram_mb * 1_048_576;
+/** The memory check of page 1, the rule of `apps::memory_fit`: "low" (refused) only when the PC
+ *  itself has less than the app needs; "wsl_short" (a warning) when only WSL's share of it is short;
+ *  null while Konak's environment does not report its share. */
+export function memoryFits(entry: Manifest, pcBytes: number | null, wslBytes: number | null): "fits" | "wsl_short" | "low" | null {
+  const need = entry.min_ram_mb * 1_048_576;
+  if (pcBytes !== null && pcBytes < need) return "low";
+  if (wslBytes === null) return null;
+  return wslBytes < need ? "wsl_short" : "fits";
 }
 
 /** What Konak's backups do today: not set up, every app, or only the apps the user picked; null while unknown. */

@@ -837,7 +837,10 @@ fn failure_redactor(paths: &Paths) -> redact::Redactor {
 fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), String>>) -> Result<(), String> {
     let (id, id2, op, done) = (a.id.clone(), a.id.clone(), a.op.as_str(), Some(done));
     match a.op {
-        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())),
+        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| {
+            apps::memory_allows(p, &id2)?;
+            apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())
+        }),
         pipe::Op::Remove => {
             let work = remove_op(&app, id2, a.delete_data);
             spawn_op_notify(app, id, op, done, work)

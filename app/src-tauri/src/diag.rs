@@ -686,6 +686,8 @@ pub fn host_info(paths: &Paths, category: Option<String>) -> serde_json::Value {
         "ready": ready,
         "distro": {"name": d.name, "running": d.running},
         "memory": used_total(mem),
+        // The PC's own memory: an install is refused only when this is short (`apps::memory_fit`).
+        "pc_memory_bytes": host_ram().map(|(_, total)| total * MB),
         "data_drive": konak_drive,
         "folder_drives": folder_drives,
         "network": {

@@ -156,7 +156,7 @@
     return !!c && c.path === folders[v] && !!c.result && !c.result.problem && (!kept || c.result.exists);
   };
   const canNext = $derived.by(() => {
-    if (page.kind === "intro") return memoryFits(entry, host?.memory?.total_bytes ?? null) !== false;
+    if (page.kind === "intro") return memoryFits(entry, host?.pc_memory_bytes ?? null, host?.memory?.total_bytes ?? null) !== "low";
     if (page.kind === "folder") return folderReady(page.storage.var);
     return true;
   });
