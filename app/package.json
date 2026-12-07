@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "node scripts/check-locales.mjs && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri"
   },
@@ -28,6 +29,7 @@
     "svelte-check": "^4.0.0",
     "tailwindcss": "^4.3.5",
     "typescript": "~5.6.2",
-    "vite": "^6.0.3"
+    "vite": "^6.0.3",
+    "vitest": "3.2.4"
   }
 }

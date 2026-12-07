@@ -5,7 +5,7 @@
   import { t } from "$lib/i18n";
   import { appName, errorText, nameError, type AppInfo, type ErrorText, type Failure, type FolderCheck, type HostInfo, type InstallChoices, type Manifest, type Op, type Settings } from "../api";
   import Dialog from "../Dialog.svelte";
-  import { libraryName, memoryFits, pages } from "./pages";
+  import { backupContent, libraryName, memoryFits, pages } from "./pages";
   import IntroPage from "./IntroPage.svelte";
   import FolderPage from "./FolderPage.svelte";
   import LibraryPage from "./LibraryPage.svelte";
@@ -176,8 +176,7 @@
     if (!last) return go(index + 1);
     const content = Object.fromEntries(Object.entries(folders).filter(([v, f]) => list.some((p) => p.kind === "folder" && p.storage.var === v) && f !== defaults[v]));
     starting = true;
-    // Without the settings, or without a backup page, the box says nothing: the choice stays as it is.
-    const backup_content = backupSettings && list.some((p) => p.kind === "backup") ? backup : null;
+    const backup_content = backupContent(backupSettings, list, backup);
     await oninstall({ content, name, backup_content }).finally(() => (starting = false));
   }
 

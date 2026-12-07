@@ -58,3 +58,9 @@ export function backupCoverage(settings: Settings["backup"] | null, app: AppInfo
   const inApps = mode === "all" || settings.include.apps.includes(app.id);
   return { app: inApps, files: inApps && settings.include.content.includes(app.id) };
 }
+
+/** What Install sends as `backup_content`: the backup box's state, or null (the app's choice stays as it
+ *  is) when the settings could not be read or the wizard has no backup page. */
+export function backupContent(settings: Settings["backup"] | null, list: Page[], checked: boolean): boolean | null {
+  return settings && list.some((p) => p.kind === "backup") ? checked : null;
+}
