@@ -604,6 +604,32 @@ mod tests {
         assert_eq!((refused, not_refused), (Some(REFUSED_EXIT), None));
     }
 
+    /// An app install in another Konak process is waited for like a backup: `--stop` (an update of
+    /// Konak) and `--uninstall` never cut it in the middle. Installs run beside each other and
+    /// beside a backup, so their marker is its own and stays while any install of the process runs.
+    #[test]
+    fn an_install_is_waited_for() {
+        let paths = crate::settings::tests::temp_paths("uninstall-install");
+        let mut child = shell::hidden("ping.exe").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let image = crate::diag::process_image(child.id()).unwrap();
+        std::fs::write(paths.home.join("install-running.json"), format!(r#"{{"pid":{},"op":"install"}}"#, child.id())).unwrap();
+        let busy = wait_for_backup(&paths, Path::new(&image), std::time::Duration::ZERO);
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_file(paths.home.join("install-running.json")).unwrap();
+        // Two installs of this process: the marker stays until the last one ends, in any order.
+        let first = crate::backup::InstallMarker::new(&paths);
+        let second = crate::backup::InstallMarker::new(&paths);
+        drop(first);
+        let while_second = paths.home.join("install-running.json").is_file();
+        drop(second);
+        let after = paths.home.join("install-running.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let e = busy.unwrap_err();
+        assert!(e.contains("install still runs"), "{e}");
+        assert!(while_second && !after);
+    }
+
     #[test]
     fn the_nsis_uninstaller_stops_when_the_cleanup_is_refused() {
         let hooks = include_str!("../windows/hooks.nsh");

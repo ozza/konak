@@ -854,6 +854,8 @@ pub struct InstallChoices {
 /// Installs an app with the user's `choices`, or re-renders and restarts an installed one under its
 /// current name (repair).
 pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<InstalledApp, String> {
+    // `--stop` (a Konak update) and an uninstall wait for it instead of cutting it in the middle.
+    let _marker = crate::backup::InstallMarker::new(paths);
     install_with(
         paths,
         id,

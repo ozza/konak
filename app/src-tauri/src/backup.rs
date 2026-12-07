@@ -120,6 +120,48 @@ impl Drop for RunMarker {
     }
 }
 
+/// While an app install runs in this process, `install-running.json` in the Konak home names it,
+/// so `--stop` and an uninstall wait for it as for a backup. Installs run beside each other and
+/// beside the run guard's operations, so they do not share `op-running.json`, whose markers nest
+/// last in, first out: the file stays while any install of this process runs.
+pub struct InstallMarker(PathBuf);
+
+static INSTALLS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+
+fn install_marker_file(paths: &Paths) -> PathBuf {
+    paths.home.join("install-running.json")
+}
+
+impl InstallMarker {
+    pub fn new(paths: &Paths) -> InstallMarker {
+        let file = install_marker_file(paths);
+        let mut running = INSTALLS.lock().unwrap_or_else(|e| e.into_inner());
+        match running.iter_mut().find(|(f, _)| *f == file) {
+            Some((_, n)) => *n += 1,
+            None => {
+                running.push((file.clone(), 1));
+                if let Err(e) = settings::write_atomic(&file, serde_json::json!({ "pid": std::process::id(), "op": "install" }).to_string().as_bytes()) {
+                    crate::log(paths, &format!("install: cannot write {}: {e}", file.display()));
+                }
+            }
+        }
+        InstallMarker(file)
+    }
+}
+
+impl Drop for InstallMarker {
+    fn drop(&mut self) {
+        let mut running = INSTALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = running.iter().position(|(f, _)| *f == self.0) {
+            running[i].1 -= 1;
+            if running[i].1 == 0 {
+                running.remove(i);
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+}
+
 // ---- Cancel and keep-awake ---------------------------------------------------------------------
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -181,13 +223,17 @@ impl Drop for KeepAwake {
     }
 }
 
-/// The backup or restore another live process of `exe` runs: its pid and op (`backup`, `restore`).
+/// The backup, restore, update or app install another live process of `exe` runs: its pid and op
+/// (`backup`, `restore`, `install`, ...).
 pub fn running_elsewhere(paths: &Paths, exe: &Path) -> Option<(u32, String)> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(run_marker_file(paths)).ok()?).ok()?;
-    let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
-    let image = crate::diag::process_image(pid)?;
-    let same = |a: &Path, b: &Path| a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"));
-    (pid != std::process::id() && same(Path::new(&image), exe)).then(|| (pid, v["op"].as_str().unwrap_or("backup").to_string()))
+    let marked = |file: PathBuf| -> Option<(u32, String)> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
+        let image = crate::diag::process_image(pid)?;
+        let same = |a: &Path, b: &Path| a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"));
+        (pid != std::process::id() && same(Path::new(&image), exe)).then(|| (pid, v["op"].as_str().unwrap_or("backup").to_string()))
+    };
+    marked(run_marker_file(paths)).or_else(|| marked(install_marker_file(paths)))
 }
 
 // ---- What the engine needs from its caller ---------------------------------------------------------
