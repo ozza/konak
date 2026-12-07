@@ -80,17 +80,39 @@ fn probe(paths: &Paths, dir: &Path) -> Option<&'static str> {
 /// `probe`, with how the test folder is made passed in (so a folder that keeps no case is tested
 /// on the dev PC's NTFS).
 fn probe_with(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Result<()>) -> Option<&'static str> {
-    let mut random = [0u8; 8];
-    let _ = getrandom::fill(&mut random);
+    probe_random(paths, dir, make, &|b| getrandom::fill(b).map_err(|e| e.to_string()))
+}
+
+/// `probe_with`, with the source of random bytes passed in. The folder and the file in it get random
+/// names, and the file is made only if it is new: a folder swapped for a junction meanwhile never
+/// gets an existing file truncated or deleted. Without random bytes nothing is made. A plain folder
+/// a killed probe left (`.konak-check-*`) is removed first.
+fn probe_random(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Result<()>, fill: &dyn Fn(&mut [u8]) -> Result<(), String>) -> Option<&'static str> {
+    let mut random = [0u8; 16];
+    if let Err(e) = fill(&mut random) {
+        crate::log(paths, &format!("folder check: no random bytes for the probe: {e}"));
+        return Some("folder_not_writable");
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if e.file_name().to_string_lossy().starts_with(".konak-check-") && crate::paths::is_plain_folder(&p) {
+            for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_file(f.path());
+            }
+            let _ = std::fs::remove_dir(&p);
+        }
+    }
     let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let test = dir.join(format!(".konak-check-{hex}"));
+    let (folder, file) = hex.split_at(16);
+    let test = dir.join(format!(".konak-check-{folder}"));
+    let name = format!("k{file}");
     let _ = crate::paths::take_case_flag_failure();
-    let made = make(&test).and_then(|()| std::fs::write(test.join("a"), ""));
+    let made = make(&test).and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(test.join(&name)).map(|_| ()));
     if let Some(why) = crate::paths::take_case_flag_failure() {
         crate::log(paths, &format!("folder check: {} cannot be made case-sensitive: {why}", dir.display()));
     }
-    let case_sensitive = !test.join("A").exists();
-    let _ = std::fs::remove_file(test.join("a"));
+    let case_sensitive = !test.join(name.to_uppercase()).exists();
+    let _ = std::fs::remove_file(test.join(&name));
     let _ = std::fs::remove_dir(&test);
     verdict(&made, case_sensitive)
 }
@@ -248,6 +270,28 @@ mod tests {
         assert_eq!(blind, Some("folder_no_case"));
         assert_eq!(real, None);
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A probe folder a killed check left (`.konak-check-*`, a plain folder) is removed by the next
+    /// probe of that folder; anything else of that name prefix that is not a plain folder stays.
+    /// Without random bytes the probe fails instead of using a name others can guess.
+    #[test]
+    fn the_probe_clears_leftovers_and_needs_random_names() {
+        let paths = crate::settings::tests::temp_paths("fc-leftover");
+        let base = temp("leftover");
+        std::fs::create_dir_all(base.join(".konak-check-0000000000000000")).unwrap();
+        std::fs::write(base.join(".konak-check-0000000000000000").join("a"), "").unwrap();
+        std::fs::write(base.join(".konak-check-file"), "a file").unwrap();
+        let ok = probe(&paths, &base);
+        let left = entries(&base);
+        let no_random = probe_random(&paths, &base, &|t| crate::paths::create_dirs_case_sensitive(t, t), &|_| Err("no entropy".into()));
+        let after = entries(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(ok, None);
+        assert_eq!(left, [".konak-check-file".to_string()]);
+        assert_eq!(no_random, Some("folder_not_writable"));
+        assert_eq!(after, [".konak-check-file".to_string()], "nothing made");
     }
 
     #[test]
