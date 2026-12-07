@@ -2845,20 +2845,39 @@ pub(crate) mod tests {
         assert_eq!(after.rendered_ports, WebPorts::FALLBACKS[1]);
     }
 
+    /// Answers `HTTP/1.0 200` to up to `max` connections `listener` gets within `window`, and
+    /// returns how many it answered. It never waits past `window`: a change that connects fewer
+    /// times fails its test instead of hanging `cargo test` in `accept`.
+    fn answer_within(listener: std::net::TcpListener, max: usize, window: std::time::Duration) -> usize {
+        use std::io::{Read, Write};
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + window;
+        let mut answered = 0;
+        while answered < max && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut c, _)) => {
+                    let _ = c.set_nonblocking(false);
+                    let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let _ = c.read(&mut [0u8; 64]);
+                    let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+                    answered += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+        answered
+    }
+
     #[test]
     fn an_install_needs_its_published_port_to_answer_from_windows() {
-        use std::io::{Read, Write};
         // Loopback only: nothing on the LAN, no firewall prompt.
         let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = answering.local_addr().unwrap().port();
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut c, _) = answering.accept().unwrap();
-            let _ = c.read(&mut [0u8; 64]);
-            c.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
-        });
+        let server = std::thread::spawn(move || answer_within(answering, 1, std::time::Duration::from_secs(30)));
         assert_eq!(windows_side_check("jellyfin", port, std::time::Duration::from_secs(5)), Ok(()));
-        server.join().unwrap();
+        assert_eq!(server.join().unwrap(), 1);
         let e = windows_side_check("jellyfin", closed, std::time::Duration::from_millis(1)).unwrap_err();
         assert!(e.contains("runs, but its published port") && e.contains(&format!("127.0.0.1:{closed}")) && e.contains("from Windows"), "{e}");
     }
@@ -2930,16 +2949,7 @@ pub(crate) mod tests {
         old.definition.port = answering.local_addr().unwrap().port();
         old.definition.after_state_rewind = Some("true".into());
         // The two renders that start the app check it once each.
-        let server = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for _ in 0..2 {
-                let (mut c, _) = answering.accept().unwrap();
-                let _ = c.read(&mut [0u8; 64]);
-                c.write_all(b"HTTP/1.0 200 OK
-
-").unwrap();
-            }
-        });
+        let server = std::thread::spawn(move || answer_within(answering, 2, std::time::Duration::from_secs(60)));
         let hook_fails = std::rc::Rc::new(std::cell::Cell::new(false));
         let calls = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
         let (seen, fails, record) = (calls.clone(), hook_fails.clone(), crate::records::path(&paths, "jellyfin").unwrap());
@@ -2977,8 +2987,9 @@ pub(crate) mod tests {
         let stopped = target.rewind("jellyfin", "update-1", &old, "films", true, false);
         let stopped_calls = take();
         drop(fake);
-        server.join().unwrap();
+        let answered = server.join().unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(answered, 2, "each render that starts the app checks it once");
         assert_eq!(up, Ok(None));
         assert_eq!(up_calls, ["down", "storage revert jellyfin update-1", "mounts", "up (record written)", "hook"], "{up_calls:?}");
         assert_eq!(failed, Ok(Some(crate::update::REWIND_HOOK_FAILED)));
