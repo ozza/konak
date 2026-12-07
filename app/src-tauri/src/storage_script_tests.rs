@@ -1482,7 +1482,9 @@ fn nested_subvolume_names_and_links_never_lead_outside_the_app() {
     let subvols = base.join("fake").join("subvols");
     let list = std::fs::read_to_string(&subvols).unwrap() + &format!("{apps}/a/data/link\n");
     std::fs::write(&subvols, list).unwrap();
-    let (code, text) = store(&bash, &base, &env, &["app-delete", "a"]);
+    // (The fake still lists the link as a subvolume inside `a`, so it refuses to delete `a` itself;
+    // what counts here is that nothing outside `a` is deleted.)
+    let (_, text) = store(&bash, &base, &env, &["app-delete", "a"]);
     let log = log(&base);
     let other = root.join("ab").join("data").join("z").join("f").is_file();
     let _ = std::fs::remove_dir(&link);
