@@ -64,7 +64,8 @@ export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" 
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */
-export type Drive = { letter: string | null; free_bytes: number; total_bytes: number };
+/** `low`: Konak's drive has under 10 GiB free (diag::LOW_DRIVE_BYTES). */
+export type Drive = { letter: string | null; free_bytes: number; total_bytes: number; low?: boolean };
 export type HostInfo = {
   /** The supervisor runs (fresh heartbeat with keepalive and Caddy up): diagnostics are meaningful. */
   ready?: boolean;

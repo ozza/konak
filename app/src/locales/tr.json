@@ -378,7 +378,8 @@
       "port80_owner": "80 numaralı port",
       "lan_adapter": "Doğru ağ bağdaştırıcısı",
       "wsl_networking": "WSL ağ modu",
-      "store": "Uygulama deposu"
+      "store": "Uygulama deposu",
+      "disk_space": "Konak için boş alan"
     },
     "detail": {
       "recent_logs": "Son kayıtlar",
@@ -506,6 +507,11 @@
         "not_mounted": "Konak'ın uygulama deposu bağlı değil, bu yüzden hiçbir uygulama başlayamaz.",
         "read_only": "Konak'ın uygulama deposu değişiklik kabul etmeyi bıraktı; bunun nedeni genellikle Konak'ı barındıran sürücüde yerin bitmesidir.",
         "ok": "Uygulama deposu bağlı ve değişiklik kabul ediyor."
+      },
+      "disk_space": {
+        "low": "Konak'ı barındıran sürücüde yalnızca {free} GB boş yer var. Dolduğunda her uygulamanın depolaması salt okunur olur.",
+        "ok": "Konak'ı barındıran sürücüde {free} GB boş yer var.",
+        "unknown": "Konak, sürücüsündeki boş alanı okuyamadı."
       }
     },
     "diag_fix": {
@@ -544,6 +550,10 @@
       "store": {
         "not_mounted": "Konak'tan sistem tepsisi simgesiyle çıkın ve yeniden başlatın. Sorun sürerse panelin üstündeki bildirim nedenini söyler.",
         "read_only": "Konak'ı barındıran sürücüde yer açın, sonra bilgisayarı yeniden başlatın."
+      },
+      "disk_space": {
+        "low": "Konak'ı barındıran sürücüde yer açın; örneğin Geri Dönüşüm Kutusu'nu boşaltın ya da büyük dosyaları başka bir sürücüye taşıyın.",
+        "unknown": "Tanılamayı yeniden çalıştırın."
       }
     },
     "mcp": {
@@ -756,7 +766,8 @@
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",
       "backup_partial": "Son zamanlanmış yedekleme kaydedildi, ancak içinde olması gerekenlerden {count} tanesi dışarıda kaldı; örneğin sürücüsü bağlı olmayan bir klasör. Hangileri olduğunu görmek için yedekleme ayarlarını açın.",
-      "backup_open": "Yedekleme ayarları"
+      "backup_open": "Yedekleme ayarları",
+      "drive_low": "Konak'ı barındıran {drive} sürücüsünde yalnızca {free} boş yer kaldı. Dolduğunda hiçbir uygulama bir şey kaydedemez. O sürücüde yer açın."
     },
     "updates": {
       "title": "Güncellemeler",

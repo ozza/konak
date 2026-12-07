@@ -1,10 +1,11 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { t } from "$lib/i18n";
-  import { errorText, type ScheduledRun, type WebPorts } from "./api";
+  import { errorText, formatBytes, type Drive, type ScheduledRun, type WebPorts } from "./api";
   import Icon from "./Icon.svelte";
 
   let {
+    lowDrive,
     networkCategory,
     firewallMissing,
     repairing,
@@ -14,6 +15,8 @@
     backupFailure,
     onbackup,
   }: {
+    /** Konak's drive while it has little free space left; `null` otherwise. */
+    lowDrive: Drive | null;
     networkCategory: string | null;
     firewallMissing: boolean;
     repairing: boolean;
@@ -113,6 +116,12 @@
     </button>
     {#if repairing}<p class="sr-only" role="status">{t("panel.repair.running")}</p>{/if}
   </section>
+{/if}
+
+{#if lowDrive}
+  <p class="flex items-start gap-3 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-3.5 text-[13px] text-warn-text" role="status">
+    <span class="mt-0.5 text-warn-title"><Icon name="warn" /></span>{t("panel.notice.drive_low", { free: formatBytes(lowDrive.free_bytes), drive: lowDrive.letter ?? "" })}
+  </p>
 {/if}
 
 {#if networkCategory === "Public"}

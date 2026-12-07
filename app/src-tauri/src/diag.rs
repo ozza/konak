@@ -662,7 +662,7 @@ fn folder_drives(konak: &Path, folders: &[String]) -> Vec<String> {
 /// size says nothing about the room left), then each other drive with a folder of an installed app.
 fn drives(paths: &Paths) -> (serde_json::Value, serde_json::Value) {
     use serde_json::json;
-    let space = |dir: &Path, letter: Option<String>| disk_space_bytes(dir).map(|(free, total)| json!({"letter": letter, "free_bytes": free, "total_bytes": total}));
+    let space = |dir: &Path, letter: Option<String>| disk_space_bytes(dir).map(|(free, total)| json!({"letter": letter, "free_bytes": free, "total_bytes": total, "low": drive_low(free)}));
     let konak = paths.distro_dir();
     let folders: Vec<String> = crate::installer::State::load(paths).apps.iter().flat_map(|a| crate::apps::windows_folders(paths, &a.id)).map(|f| f.path).collect();
     let others: Vec<serde_json::Value> = folder_drives(&konak, &folders).into_iter().filter_map(|l| space(Path::new(&format!("{l}\\")), Some(l))).collect();
@@ -742,6 +742,8 @@ pub struct Facts {
     pub wsl_net: Option<String>,
     /// Output of `STORE_SH`; `None` when the distro is not running.
     pub store: Option<String>,
+    /// (free, total) bytes of the drive that holds the distro's disk; `None` when it cannot be read.
+    pub konak_drive: Option<(u64, u64)>,
     /// The published ports of `netavark`, probed from Windows on 127.0.0.1.
     pub probes: Vec<PortProbe>,
     /// Whether port 80 on the LAN IP can be bound now; `None` without a LAN IP.
@@ -765,9 +767,10 @@ pub fn gather(paths: &Paths) -> Facts {
     let keepalive_image = heartbeat.as_ref().and_then(|h| h.pids.keepalive).and_then(process_image);
     let (forward, netavark, wsl_net) = (in_distro(paths, &distro, FORWARD_SH), in_distro(paths, &distro, NETAVARK_SH), in_distro(paths, &distro, WSLNET_SH));
     let store = in_distro(paths, &distro, STORE_SH);
+    let konak_drive = disk_space_bytes(&paths.distro_dir());
     let probes = probe_ports(&netavark.as_deref().map(published_ports).unwrap_or_default());
     let port80_bindable = lan_ip.as_deref().map(|ip| crate::services::can_bind(ip, WebPorts::STANDARD.http));
-    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, store, probes, port80_bindable }
+    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, store, konak_drive, probes, port80_bindable }
 }
 
 pub fn forward_policy(f: &Facts) -> Check {
@@ -975,8 +978,30 @@ pub fn store(f: &Facts) -> Check {
     check("store", "ok", format!("/var/lib/konak/apps: {line}"), "").msg("store.ok", &[])
 }
 
+/// Free room on Konak's drive below which the panel and diagnose warn: once that drive is full,
+/// btrfs turns the app store, and with it every app's state, read-only.
+pub const LOW_DRIVE_BYTES: u64 = 10 * 1024 * MB;
+
+/// Whether `free` bytes on Konak's drive is low enough to warn (`LOW_DRIVE_BYTES`).
+pub fn drive_low(free: u64) -> bool {
+    free < LOW_DRIVE_BYTES
+}
+
+/// Konak's drive (the one that holds the distro's disk) before it fills, with its free room in GB.
+pub fn drive_space(f: &Facts) -> Check {
+    let Some((free, total)) = f.konak_drive else {
+        return check("disk_space", "warn", "the free space of the drive that holds Konak could not be read", "Run the check again.").msg("disk_space.unknown", &[]);
+    };
+    let gb = format!("{:.1}", free as f64 / (1024 * MB) as f64);
+    let evidence = format!("{gb} GB free of {:.1} GB on the drive that holds Konak", total as f64 / (1024 * MB) as f64);
+    if drive_low(free) {
+        return check("disk_space", "warn", evidence, "Free up space on that drive: when it is full, every app's storage turns read-only.").msg("disk_space.low", &[("free", gb)]);
+    }
+    check("disk_space", "ok", evidence, "").msg("disk_space.ok", &[("free", gb)])
+}
+
 pub fn diagnose(f: &Facts) -> Vec<Check> {
-    vec![forward_policy(f), stale_netavark(f), keepalive(f), port80(f), lan_adapter(f), wsl_networking(f), store(f)]
+    vec![forward_policy(f), stale_netavark(f), keepalive(f), port80(f), lan_adapter(f), wsl_networking(f), store(f), drive_space(f)]
 }
 
 #[cfg(test)]
@@ -1053,6 +1078,7 @@ mod tests {
             netavark: Some("table present\ncontainer jellyfin\nport jellyfin 17101\n".into()),
             wsl_net: Some("mode nat\nrange 32768\t60999\n".into()),
             store: Some("btrfs rw,noatime,discard=async\n".into()),
+            konak_drive: Some((400 * 1024 * MB, 900 * 1024 * MB)),
             probes: vec![probe("jellyfin", 17101, true)],
             port80_bindable: Some(false),
         }
@@ -1070,9 +1096,9 @@ mod tests {
     fn healthy_facts_pass_every_check() {
         let f = facts();
         let checks = diagnose(&f);
-        assert_eq!(checks.iter().map(|c| c.check).collect::<Vec<_>>(), ["forward_policy", "stale_netavark", "keepalive", "port80_owner", "lan_adapter", "wsl_networking", "store"]);
+        assert_eq!(checks.iter().map(|c| c.check).collect::<Vec<_>>(), ["forward_policy", "stale_netavark", "keepalive", "port80_owner", "lan_adapter", "wsl_networking", "store", "disk_space"]);
         assert!(checks.iter().all(|c| c.status == "ok" && c.fix.is_empty()), "{checks:?}");
-        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.ok", "stale_netavark.ok", "keepalive.ok", "port80_owner.ok", "lan_adapter.ok", "wsl_networking.nat", "store.ok"]);
+        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.ok", "stale_netavark.ok", "keepalive.ok", "port80_owner.ok", "lan_adapter.ok", "wsl_networking.nat", "store.ok", "disk_space.ok"]);
     }
 
     /// The app store (the btrfs file mounted at the apps folder) is checked: mounted, btrfs and
@@ -1092,6 +1118,25 @@ mod tests {
         assert_eq!(code_of(None), ("warn", "distro_down"));
     }
 
+    /// Konak's drive is checked before it fills: under 10 GiB free is a warning (a full drive turns
+    /// every app's state read-only); a drive that cannot be read is a warning too.
+    #[test]
+    fn a_nearly_full_konak_drive_is_a_warning() {
+        let mut f = facts();
+        let mut code_of = |drive: Option<(u64, u64)>| {
+            f.konak_drive = drive;
+            let c = drive_space(&f);
+            (c.status, c.code, c.args.get("free").cloned(), c.fix.is_empty())
+        };
+        let gib = 1024 * MB;
+        assert_eq!(code_of(Some((50 * gib, 900 * gib))), ("ok", "disk_space.ok", Some("50.0".into()), true));
+        assert_eq!(code_of(Some((10 * gib, 900 * gib))), ("ok", "disk_space.ok", Some("10.0".into()), true));
+        assert_eq!(code_of(Some((10 * gib - 1, 900 * gib))), ("warn", "disk_space.low", Some("10.0".into()), false));
+        assert_eq!(code_of(Some((gib / 2, 60 * gib))), ("warn", "disk_space.low", Some("0.5".into()), false));
+        assert_eq!(code_of(None), ("warn", "disk_space.unknown", None, false));
+        assert!(drive_low(9 * gib) && !drive_low(11 * gib));
+    }
+
     #[test]
     fn problems_are_reported_with_a_fix() {
         let mut f = facts();
@@ -1107,7 +1152,7 @@ mod tests {
         assert!(checks[0].evidence.contains("-P FORWARD DROP"));
         assert!(checks[3].evidence.contains("httpd.exe"));
         assert!(checks[1].fix.contains("podman network reload --all") && !checks[1].fix.contains("nft delete"));
-        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.drop", "stale_netavark.table_missing", "keepalive.not_running", "port80_owner.taken", "lan_adapter.virtual", "wsl_networking.nat", "store.ok"]);
+        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.drop", "stale_netavark.table_missing", "keepalive.not_running", "port80_owner.taken", "lan_adapter.virtual", "wsl_networking.nat", "store.ok", "disk_space.ok"]);
         assert_eq!(checks[3].args["owner"], "httpd.exe (pid 4)");
         assert_eq!(checks[4].args["adapter"], "vEthernet (WSL)");
         let nic = |alias: &str, description: &str| Adapter { alias: alias.into(), description: description.into(), index: 1, category: "Private".into() };
@@ -1490,7 +1535,7 @@ mod tests {
         f.store = None;
         f.probes.clear();
         f.heartbeat.as_mut().unwrap().last_tick_unix = 900;
-        assert_eq!(statuses(&f), ["warn", "warn", "fail", "ok", "ok", "warn", "warn"]);
+        assert_eq!(statuses(&f), ["warn", "warn", "fail", "ok", "ok", "warn", "warn", "ok"]);
         assert_eq!(wsl_networking(&f).code, "distro_down");
         assert!(forward_policy(&f).evidence.starts_with("distro not running"));
         assert!(keepalive(&f).evidence.contains("100 s old"));
@@ -1500,7 +1545,7 @@ mod tests {
         f.lan_ip = Some("10.0.0.9".into());
         f.net.as_mut().unwrap().port80.clear();
         f.port80_bindable = Some(true);
-        assert_eq!(statuses(&f), ["ok", "ok", "warn", "warn", "ok", "ok", "ok"]);
+        assert_eq!(statuses(&f), ["ok", "ok", "warn", "warn", "ok", "ok", "ok", "ok"]);
 
         // Caddy keeps exiting: the port check says so.
         let mut f = facts();

@@ -378,7 +378,8 @@
       "port80_owner": "Port 80",
       "lan_adapter": "Right network adapter",
       "wsl_networking": "WSL networking",
-      "store": "App storage"
+      "store": "App storage",
+      "disk_space": "Free space for Konak"
     },
     "detail": {
       "recent_logs": "Recent logs",
@@ -506,6 +507,11 @@
         "not_mounted": "Konak's app storage is not mounted, so no app can start.",
         "read_only": "Konak's app storage stopped accepting changes, usually because the drive that holds Konak ran out of space.",
         "ok": "The app storage is mounted and accepts changes."
+      },
+      "disk_space": {
+        "low": "Only {free} GB is free on the drive that holds Konak. When it is full, every app's storage turns read-only.",
+        "ok": "{free} GB is free on the drive that holds Konak.",
+        "unknown": "Konak could not read the free space of its drive."
       }
     },
     "diag_fix": {
@@ -544,6 +550,10 @@
       "store": {
         "not_mounted": "Quit Konak from the tray icon and start it again. If it stays, the notice at the top of the panel says why.",
         "read_only": "Free up space on the drive that holds Konak, then restart the PC."
+      },
+      "disk_space": {
+        "low": "Free up space on the drive that holds Konak, for example by emptying the Recycle Bin or moving large files to another drive.",
+        "unknown": "Run the diagnostics again."
       }
     },
     "mcp": {
@@ -756,7 +766,8 @@
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",
       "backup_partial": "The last scheduled backup was saved, but {count} of the things it should hold were left out, for example a folder on a drive that was not connected. Open the backup settings to see which.",
-      "backup_open": "Backup settings"
+      "backup_open": "Backup settings",
+      "drive_low": "Only {free} is free on drive {drive}, which holds Konak. When it is full, every app stops being able to save anything. Free up space on that drive."
     },
     "updates": {
       "title": "Updates",
