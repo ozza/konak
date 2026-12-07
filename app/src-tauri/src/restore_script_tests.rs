@@ -1176,6 +1176,38 @@ fn app_remove_without_a_compose_file_removes_the_containers_by_label() {
     assert_ne!(fcode, 0, "{fcalls}");
 }
 
+/// app-remove.sh with the app's compose file (under KONAK_ROOT) runs `down` there with that file:
+/// volumes go only with --delete-data, and nothing is removed by label.
+#[test]
+fn app_remove_with_a_compose_file_takes_the_app_down_in_its_folder() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("remove-compose");
+    let log = base.join("calls.log");
+    std::fs::write(
+        base.join("fakes.sh"),
+        format!("docker-compose() {{ echo \"compose $(basename \"$PWD\") $*\" >> '{l}'; }}\npodman() {{ echo \"podman $*\" >> '{l}'; }}\n", l = slash(&log)),
+    )
+    .unwrap();
+    let app = base.join("root").join("apps").join("jellyfin");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("compose.yml"), "services: {}\n").unwrap();
+    let env = [("KONAK_ROOT", slash(&base.join("root"))), ("BASH_ENV", slash(&base.join("fakes.sh")))];
+    let mut results = vec![];
+    for args in [&["jellyfin"][..], &["jellyfin", "--delete-data"][..]] {
+        let r = run(&bash, &base, crate::apps::REMOVE_SH, args, &env, &[]);
+        results.push((r, std::fs::read_to_string(&log).unwrap_or_default()));
+        let _ = std::fs::remove_file(&log);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    let [((keep_code, keep_text), keep), ((del_code, del_text), del)] = [results.remove(0), results.remove(0)];
+    assert_eq!((keep_code, del_code), (0, 0), "{keep_text} {del_text}");
+    assert_eq!(keep, "compose jellyfin -f compose.yml -p jellyfin down --remove-orphans\n");
+    assert_eq!(del, "compose jellyfin -f compose.yml -p jellyfin down --remove-orphans --volumes\n");
+}
+
 /// `update::DOWN_SH` (the first step of an update's rewind): with the app folder gone (Konak ended
 /// inside storage.sh revert, between its delete and its rename) it still succeeds, removing what
 /// carries the project label, so the revert that repairs the folder is reached; with a compose
