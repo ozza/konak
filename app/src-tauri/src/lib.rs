@@ -1708,7 +1708,8 @@ mod tests {
 
     /// Every error, note and step code the backend can send has a text in both locale files. Codes
     /// listed in `PENDING` are new and get their texts in the panel round; remove them from the
-    /// list then.
+    /// list then. The install wizard's families (`install_*`, `folder_*`, `name_*`, `remove_*`) are
+    /// in it too, from the files that make them.
     #[test]
     fn every_backend_code_has_a_text() {
         const PENDING: &[&str] = &[];
@@ -1722,6 +1723,10 @@ mod tests {
             include_str!("update.rs"),
             include_str!("updates.rs"),
             include_str!("installer.rs"),
+            include_str!("apps.rs"),
+            include_str!("records.rs"),
+            include_str!("folder_check.rs"),
+            include_str!("mcp.rs"),
         ];
         let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let has_text = |code: &str| {
@@ -1729,9 +1734,10 @@ mod tests {
                 [&l["errors"][code], &l["panel"]["restore"]["note"][code], &l["panel"]["backup"]["step"][code]].iter().any(|v| v.is_string())
             })
         };
-        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage)_[a-z_]+)""#).unwrap();
-        // Literals of that shape that are not codes (a settings field in tests).
-        const NOT_CODES: &[&str] = &["password_set"];
+        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
+        // Literals of that shape that are not codes (a settings field in tests, MCP tool names and
+        // fields).
+        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "remove_app", "update_app"];
         let mut missing: Vec<&str> = sources
             .iter()
             .flat_map(|s| re.captures_iter(s).map(|c| c.get(1).unwrap().as_str()))
@@ -1743,6 +1749,43 @@ mod tests {
         // Once the texts exist, the pending list must shrink with them.
         let stale: Vec<&&str> = PENDING.iter().filter(|c| has_text(c)).collect();
         assert!(stale.is_empty(), "remove from PENDING, they have texts now: {stale:?}");
+    }
+
+    /// Every code that carries a folder (`storage_folder_*`, `install_folder_*`, `restore_folder_*`,
+    /// then `: <folder>`) made anywhere in the backend or its scripts is one the MCP redaction keeps
+    /// as a code (`mcp::without_windows_paths`) and the panel shows with its text (`errorText`), and
+    /// it has a text in both locale files.
+    #[test]
+    fn every_folder_code_is_known_to_mcp_and_the_panel() {
+        let sources = [
+            include_str!("apps.rs"),
+            include_str!("records.rs"),
+            include_str!("folder_check.rs"),
+            include_str!("restore.rs"),
+            include_str!("update.rs"),
+            include_str!("installer.rs"),
+            include_str!("backup.rs"),
+            include_str!("lib.rs"),
+            include_str!("../scripts/storage.sh"),
+            include_str!("../scripts/app-restore.sh"),
+        ];
+        let code = regex::Regex::new(r"\b((?:storage|install|restore)_folder_[a-z_]+)\b").unwrap();
+        let mut codes: Vec<&str> = sources.iter().flat_map(|s| code.captures_iter(s).map(|c| c.get(1).unwrap().as_str())).collect();
+        codes.sort();
+        codes.dedup();
+        let listed = |src: &str, re: &str| -> Vec<String> {
+            let caps = regex::Regex::new(re).unwrap().captures(src).unwrap_or_else(|| panic!("no list for {re}"));
+            caps[1].split('|').map(str::to_string).collect()
+        };
+        let mcp = listed(include_str!("mcp.rs"), r#"Regex::new\(r"\\b\(([a-z_|]+)\): "#);
+        let panel = listed(include_str!("../../src/lib/panel/api.ts"), r"/\^\(([a-z_|]+)\): \(\.\+\)\$/s");
+        let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(codes.len() >= 6, "{codes:?}");
+        for c in codes {
+            assert!(mcp.iter().any(|m| m == c), "{c} is missing from mcp.rs's code list: {mcp:?}");
+            assert!(panel.iter().any(|m| m == c), "{c} is missing from api.ts errorText's list: {panel:?}");
+            assert!(locales.iter().all(|l| l["errors"][c].is_string()), "{c} has no text");
+        }
     }
 
     #[test]
