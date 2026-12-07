@@ -73,6 +73,13 @@
       backupSettings = s.backup;
       backup = backupBefore = s.backup.include.content.includes(entry.id);
     }, () => (settingsUnread = true));
+    // The default name may be taken (another app, another device): start from the first free one.
+    invoke<string | null>("suggest_name", { id: entry.id }).then((free) => {
+      if (!free || name !== entry.default_name) return;
+      name = free;
+      nameResult = { value: free, checking: false, error: null };
+      nameCheck = { value: free, done: Promise.resolve(true) };
+    }, () => {});
     try {
       ({ folders: defaults, kept } = await invoke<{ folders: Record<string, string>; kept: boolean }>("default_folders", { id: entry.id }));
     } catch (e) {

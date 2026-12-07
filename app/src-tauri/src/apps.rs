@@ -948,6 +948,26 @@ pub fn check_name(paths: &Paths, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The install wizard's first name for a new app: the first of `base`, `base-2` ... `base-5` that
+/// `check_name` accepts, like `pick_name` but with nothing reserved. `None` when all are taken or
+/// a check fails for another reason (no LAN address): the wizard keeps the default name, and its
+/// own check of it then says why.
+pub fn suggest_name(paths: &Paths, base: &str) -> Option<String> {
+    suggest_name_with(base, &|n| check_name(paths, n))
+}
+
+fn suggest_name_with(base: &str, check: &dyn Fn(&str) -> Result<(), String>) -> Option<String> {
+    for i in 1..=5 {
+        let name = if i == 1 { base.to_string() } else { format!("{base}-{i}") };
+        match check(&name) {
+            Ok(()) => return Some(name),
+            Err(e) if matches!(e.as_str(), "name_in_use" | "name_taken_on_lan" | "name_reserved") => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 /// Reserves a name: with `exact`, that one (`take_name`), else the first free one from a base
 /// (`pick_name`); both ask the LAN.
 type PickName<'a> = dyn Fn(&State, &str, bool) -> Result<(String, Reservation), String> + 'a;
@@ -2407,6 +2427,20 @@ mod tests {
         assert_eq!(taken.unwrap_err(), "name_in_use");
         assert_eq!(invalid.unwrap_err(), "invalid_name");
         assert_eq!(reserved.unwrap_err(), "name_reserved");
+    }
+
+    #[test]
+    fn the_suggested_name_is_the_first_free_one() {
+        let taken = |n: &str| match n {
+            "cloud" => Err("name_taken_on_lan".to_string()),
+            "cloud-2" => Err("name_in_use".to_string()),
+            _ => Ok(()),
+        };
+        assert_eq!(suggest_name_with("cloud", &taken).as_deref(), Some("cloud-3"));
+        assert_eq!(suggest_name_with("git", &taken).as_deref(), Some("git"));
+        // All five taken, or the LAN cannot be asked: none (the wizard's check of the default says why).
+        assert_eq!(suggest_name_with("cloud", &|_| Err("name_taken_on_lan".into())), None);
+        assert_eq!(suggest_name_with("cloud", &|_| Err("no_lan_ip".into())), None);
     }
 
     #[test]

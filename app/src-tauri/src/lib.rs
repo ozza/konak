@@ -547,6 +547,13 @@ async fn check_name(app: AppHandle, name: String) -> Result<(), String> {
     blocking(app, move |p| apps::check_name(p, &name)).await?
 }
 
+/// The install wizard's first name for catalog app `id`: the first free one from its default name.
+#[tauri::command]
+async fn suggest_name(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    let base = catalog::get(&id).ok_or("unknown_app")?.default_name.clone();
+    blocking(app, move |p| apps::suggest_name(p, &base)).await
+}
+
 /// The user has created the admin account on this PC: publish the app's `.local` name.
 #[tauri::command]
 fn claim_app(app: AppHandle, id: String) -> Result<(), String> {
@@ -1556,6 +1563,7 @@ pub fn run() {
             install_app,
             check_folder,
             check_name,
+            suggest_name,
             default_folders,
             folder_size,
             remove_app,

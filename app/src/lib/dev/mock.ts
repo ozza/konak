@@ -259,6 +259,11 @@ export function installMock() {
         case "folder_size":
           await wait(3000);
           return a.path.startsWith(DATA) ? 830 * 1_048_576 : 12.4 * GB;
+        case "suggest_name": {
+          await wait(800);
+          const base = catalog.find((c) => c.id === a.id)?.default_name ?? null;
+          return base && q.has("nametaken") ? `${base}-2` : base;
+        }
         case "check_name":
           await wait(600);
           if (a.name === "taken" || (q.has("nametaken") && catalog.some((c) => c.default_name === a.name))) throw "name_taken_on_lan";
