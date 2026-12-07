@@ -1192,7 +1192,8 @@ pub(crate) fn folder_size_while(root: &Path, go_on: &mut dyn FnMut() -> bool) ->
     let mut total = 0;
     let stopped = walk(root, &mut vec![], "", &mut |_, _, m| {
         if !go_on() {
-            return Err("stopped".into());
+            // Ends the walk only; never shown (and no error code).
+            return Err(String::new());
         }
         total += m.len();
         Ok(())
