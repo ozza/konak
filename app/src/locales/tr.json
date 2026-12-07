@@ -65,6 +65,7 @@
     "storage_stray_files": "Konak'ın uygulama depolaması bağlanamadı ve onun yerine dosyalar yazıldı. Tekrar deneyin: Konak depolamasını bu dosyaların üzerine bağlar (dosyalar silinmez, yalnızca gizlenir ve Konak'ın günlüğünde listelenir). Sorun sürerse Bu bilgisayar sayfasında tanılamayı çalıştırın.",
     "storage_not_ready": "Konak uygulama depolamasını hâlâ hazırlıyor ya da hazırlayamadı. Üstteki bildirime bakın.",
     "storage_folder_missing": "Konak bu uygulamanın {folder} klasörünü açamadı. Klasörün var olduğunu ve diskinin bağlı olduğunu kontrol edip yeniden deneyin.",
+    "storage_folder_invalid": "Konak bu uygulamanın {folder} klasörünü kullanamıyor: bu bilgisayardaki bir sürücüde bulunan bir klasör değil, bu yüzden Konak onu uygulamaya bağlayamıyor. Konak bir uygulamanın klasörünü henüz değiştiremiyor.",
     "install_folder_invalid": "Konak {folder} klasörünü bu uygulama için kullanamıyor. Bu bilgisayardaki bir sürücüde bir klasör seçin, örneğin D:\\Dosyalar.",
     "install_kept_folder": "Bu uygulama daha önce verileri saklanarak kaldırılmıştı ve dosyaları kendi klasöründe duruyor. Yeniden kurulum o klasörü kullanır, bu yüzden başka bir klasör seçilemez. Klasörü görmek için bu pencereyi kapatıp kurulumu yeniden başlatın.",
     "install_folder_conflict": "{folder} zaten kullanılan bir klasörle çakışıyor: bu uygulamanın başka bir klasörü, Medya ya da Fotoğraflar klasörü, Konak'ın kendi klasörü, Konak'ın yedeklerinin kaydedildiği klasör veya başka bir uygulamanın klasörü. Ayrı bir klasör seçin.",

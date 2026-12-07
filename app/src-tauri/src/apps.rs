@@ -493,7 +493,9 @@ pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, 
 /// yet is made; any other missing folder is `storage_folder_missing: <folder>` (a deleted folder
 /// or a disk that is gone is never replaced by an empty one). Without `start`, an app with a record
 /// (a render of an app that is not started) gets its folders neither made nor checked: the units
-/// are only rewritten, and the next start checks them.
+/// are only rewritten, and the next start checks them. A folder Konak cannot mount is
+/// `install_folder_invalid: <folder>` for a new install's content folder (the user may choose
+/// another), else `storage_folder_invalid: <folder>` (a saved folder or a library: nothing to choose).
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, new: &BTreeMap<String, String>, start: bool) -> Result<String, String> {
     let content = records::content_folders(paths, m, saved.unwrap_or(new));
     let mut spec = String::new();
@@ -507,7 +509,9 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             Storage::State { .. } | Storage::Cache { .. } => continue,
         };
         if !windows_folder_ok(&folder) {
-            return Err(format!("install_folder_invalid: {folder}"));
+            // Only a new install's content folder is one the user can still choose again.
+            let chosen = saved.is_none() && matches!(s, Storage::Content { .. });
+            return Err(format!("{}: {folder}", if chosen { "install_folder_invalid" } else { "storage_folder_invalid" }));
         }
         let missing = || format!("storage_folder_missing: {folder}");
         if make && (start || saved.is_none()) {
@@ -3050,7 +3054,12 @@ time="2026-11-24" level=warning msg="something""#;
         let m = with_all_roles();
         let saved = [("NC_FILES".to_string(), "C:\\a\"b".to_string())].into_iter().collect();
         std::fs::create_dir_all(&paths.media).unwrap();
-        assert_eq!(mount_spec(&paths, &m, Some(&saved), &BTreeMap::new(), true), Err("install_folder_invalid: C:\\a\"b".to_string()));
+        // A saved folder (start, restore, rename) has nothing to choose: a neutral code. Only a new
+        // install's folder asks the user to choose another.
+        let saved_bad = mount_spec(&paths, &m, Some(&saved), &BTreeMap::new(), true);
+        let new_bad = mount_spec(&paths, &m, None, &saved, true);
+        assert_eq!(saved_bad, Err("storage_folder_invalid: C:\\a\"b".to_string()));
+        assert_eq!(new_bad, Err("install_folder_invalid: C:\\a\"b".to_string()));
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 
