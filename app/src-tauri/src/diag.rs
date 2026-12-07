@@ -163,6 +163,7 @@ extern "system" {
     fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
     fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
 }
 
@@ -649,13 +650,24 @@ fn drive_letter(p: &str) -> Option<String> {
 }
 
 /// The drives other than Konak's (`konak`, the folder that holds the distro's disk) that hold one
-/// of `folders`, once each, in letter order.
-fn folder_drives(konak: &Path, folders: &[String]) -> Vec<String> {
+/// of `folders`, once each, in letter order. A network drive (`network`) is left out: asking an
+/// offline one for its free room can take seconds, on every poll of This PC.
+fn folder_drives(konak: &Path, folders: &[String], network: &dyn Fn(&str) -> bool) -> Vec<String> {
     let own = drive_letter(&konak.to_string_lossy());
     let mut letters: Vec<String> = folders.iter().filter_map(|f| drive_letter(f)).filter(|l| Some(l) != own.as_ref()).collect();
     letters.sort();
     letters.dedup();
+    letters.retain(|l| !network(l));
     letters
+}
+
+/// Whether drive `letter` (`D:`) is a mapped network drive. Windows answers from its own table,
+/// without asking the server.
+fn is_network_drive(letter: &str) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    let wide: Vec<u16> = format!("{letter}\\").encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated root path.
+    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOTE }
 }
 
 /// Free room on real drives, for This PC: Konak's drive (it holds the distro's disk, whose virtual
@@ -665,7 +677,7 @@ fn drives(paths: &Paths) -> (serde_json::Value, serde_json::Value) {
     let space = |dir: &Path, letter: Option<String>| disk_space_bytes(dir).map(|(free, total)| json!({"letter": letter, "free_bytes": free, "total_bytes": total, "low": drive_low(free)}));
     let konak = paths.distro_dir();
     let folders: Vec<String> = crate::installer::State::load(paths).apps.iter().flat_map(|a| crate::apps::windows_folders(paths, &a.id)).map(|f| f.path).collect();
-    let others: Vec<serde_json::Value> = folder_drives(&konak, &folders).into_iter().filter_map(|l| space(Path::new(&format!("{l}\\")), Some(l))).collect();
+    let others: Vec<serde_json::Value> = folder_drives(&konak, &folders, &is_network_drive).into_iter().filter_map(|l| space(Path::new(&format!("{l}\\")), Some(l))).collect();
     (space(&konak, drive_letter(&konak.to_string_lossy())).unwrap_or(serde_json::Value::Null), json!(others))
 }
 
@@ -1016,7 +1028,11 @@ mod tests {
     #[test]
     fn the_folder_drives_are_the_other_drives_once() {
         let folders = [r"D:\Cloud", r"c:\Users\Jane\Pictures", r"d:\Films", r"E:\Photos\x", r"\\server\share", "relative"].map(String::from);
-        assert_eq!(folder_drives(Path::new(r"C:\Users\Jane\AppData\Local\Konak"), &folders), ["D:", "E:"]);
+        let konak = Path::new(r"C:\Users\Jane\AppData\Local\Konak");
+        assert_eq!(folder_drives(konak, &folders, &|_| false), ["D:", "E:"]);
+        // A network drive is left out: an offline one would hold up every This PC poll.
+        assert_eq!(folder_drives(konak, &folders, &|l| l == "E:"), ["D:"]);
+        assert!(!is_network_drive("C:"), "the system drive is local");
         let paths = crate::settings::tests::temp_paths("host-drives");
         let (konak, others) = drives(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
