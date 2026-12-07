@@ -31,7 +31,8 @@
 #                   and gid and the umask the mode leaves, case-sensitive, nosuid and nodev; enabled
 #                   for boot. The app's units the spec
 #                   no longer names are stopped and removed. With `start`, then `mounts-start`.
-#   mounts-start <id> starts the app's mount units; exit 5 with "storage_folder_missing: <folder>"
+#   mounts-start <id> starts the app's mount units (restarts one still active whose folder is not
+#                   mounted); exit 5 with "storage_folder_missing: <folder>"
 #                   when one fails (its Windows folder is missing, or its disk is gone); once all
 #                   are started, the reason konak-boot gave for skipping the app is removed
 #   mounts-disable <id> stops and disables the app's mount units (the unit files stay)
@@ -135,10 +136,18 @@ remount_pending() {
 }
 # Starts the app's mount units; the first that fails names its Windows folder, with exit 5.
 start_units() {
-  local n win
+  local n win act point
   for n in $(app_units "$1"); do
     if [ -e "$pending/$n" ]; then remount_pending "$n"; fi
-    systemctl start "$n" && continue
+    # A oneshot unit stays active when its folder was unmounted underneath it (a drvfs mount that
+    # went away): `start` would do nothing, so it is restarted.
+    act=start
+    point=$(sed -n 's|^ExecStop=/bin/umount ||p' "$units/$n" | head -n 1)
+    if [ -n "$point" ] && systemctl is-active --quiet "$n" && ! mountpoint -q "$point"; then
+      echo "$n was active, but $point is not mounted; restarted" >&2
+      act=restart
+    fi
+    systemctl "$act" "$n" && continue
     win=$(sed -n 's/^# Windows folder: //p' "$units/$n" | head -n 1)
     # The comment drops a trailing backslash; a drive root gets it back.
     if [[ "$win" =~ ^[A-Za-z]:$ ]]; then win+='\'; fi

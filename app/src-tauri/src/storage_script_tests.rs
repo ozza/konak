@@ -580,6 +580,30 @@ fn same_folder_two_owners() {
     assert!(!log.contains("disable --now konak-mount-app-two-files.service"), "{log}");
 }
 
+/// A oneshot mount unit stays active after its folder was unmounted underneath it (a drvfs mount
+/// that went away): mounts-start finds the folder not mounted and restarts that unit, and leaves
+/// one whose folder is mounted alone.
+#[test]
+fn mounts_start_restarts_an_active_unit_whose_folder_is_not_mounted() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "storage-stale");
+    let spec = b64("FILES\t33\t0770\trw\tE:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n");
+    assert_eq!(run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &spec], &env, &[]).0, 0);
+    env.push(("FAKE_ACTIVE", "konak-mount-app-files.service konak-mount-app-media.service".to_string()));
+    env.push(("FAKE_MOUNTED", "/mnt/konak/app/media".to_string()));
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (code, text) = run(&bash, &base, STORAGE_SH, &["mounts-start", "app"], &env, &[]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(log.contains("systemctl restart konak-mount-app-files.service"), "{log}");
+    assert!(!log.contains("systemctl restart konak-mount-app-media.service"), "{log}");
+    assert!(text.contains("konak-mount-app-files.service was active, but /mnt/konak/app/files is not mounted; restarted"), "{text}");
+}
+
 /// A missing Windows folder fails its own unit: the app's install or start is refused with the
 /// folder named, another app's mounts start, and konak-boot starts every app but that one.
 #[test]
