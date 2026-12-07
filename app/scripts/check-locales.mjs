@@ -32,12 +32,59 @@ console.log(`diagnose: ${codes.length} message codes, all have panel texts`);
 const NOT_PANEL_FILES = new Set(["mcp.rs", "pipe.rs"]);
 const NOT_PANEL_CODES = new Set(["expired", "no_such_request", "no_reboot_pending"]);
 const srcDir = new URL("../src-tauri/src/", import.meta.url);
+
+// `src` without its `#[cfg(test)] mod ... { ... }` blocks; code before, between and after them stays.
+// Braces are counted outside string, raw string and char literals and comments.
+function withoutTestModules(src) {
+  const head = /#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+\s*\{/g;
+  let out = "";
+  let from = 0;
+  for (let m; (m = head.exec(src)); ) {
+    out += src.slice(from, m.index);
+    let i = m.index + m[0].length;
+    let depth = 1;
+    while (i < src.length && depth > 0) {
+      const c = src[i];
+      const raw = /^r(#*)"/.exec(src.slice(i, i + 20));
+      if (raw && !/\w/.test(src[i - 1] ?? "")) {
+        const end = src.indexOf(`"${raw[1]}`, i + raw[0].length);
+        i = end < 0 ? src.length : end + 1 + raw[1].length;
+      } else if (c === '"') {
+        i++;
+        while (i < src.length && src[i] !== '"') i += src[i] === "\\" ? 2 : 1;
+        i++;
+      } else if (c === "'" && /^'(\\.|[^\\'])'/.test(src.slice(i, i + 4))) {
+        i += src[i + 1] === "\\" ? 4 : 3;
+      } else if (src.startsWith("//", i)) {
+        const end = src.indexOf("\n", i);
+        i = end < 0 ? src.length : end;
+      } else {
+        if (c === "{") depth++;
+        if (c === "}") depth--;
+        i++;
+      }
+    }
+    from = i;
+    head.lastIndex = i;
+  }
+  return out + src.slice(from);
+}
+
+const codesIn = (src) => [...withoutTestModules(src).matchAll(/Err\((?:format!\()?"([a-z][a-z0-9_]*)(?::[^"]*)?"/g)].map((m) => m[1]);
+
+// Self-test: a code after a test module is still found; one inside it (with braces in its strings,
+// a char literal and a raw string) is not.
+const planted = codesIn(
+  'fn a() { Err("first_code") }\n#[cfg(test)]\nmod tests {\n  fn t() { let _ = ("{", \'}\', r#"}"#); Err("test_only_code") }\n}\nfn b() { Err(format!("planted_missing_code: {x}")) }\n',
+);
+if (planted.join() !== "first_code,planted_missing_code") {
+  console.error(`check-locales self-test failed: found ${planted.join()}`);
+  process.exit(1);
+}
+
 const errors = new Map();
 for (const file of readdirSync(srcDir).filter((f) => f.endsWith(".rs") && !f.endsWith("_tests.rs") && !NOT_PANEL_FILES.has(f))) {
-  let src = readFileSync(new URL(file, srcDir), "utf8");
-  const tests = src.search(/#\[cfg\(test\)\]\s*(pub(\(crate\))?\s+)?mod /);
-  if (tests >= 0) src = src.slice(0, tests);
-  for (const m of src.matchAll(/Err\((?:format!\()?"([a-z][a-z0-9_]*)(?::[^"]*)?"/g)) if (!NOT_PANEL_CODES.has(m[1])) errors.set(m[1], file);
+  for (const c of codesIn(readFileSync(new URL(file, srcDir), "utf8"))) if (!NOT_PANEL_CODES.has(c)) errors.set(c, file);
 }
 const missingErrors = [...errors].filter(([c]) => !en.has(`errors.${c}`) || !tr.has(`errors.${c}`));
 if (missingErrors.length) {
