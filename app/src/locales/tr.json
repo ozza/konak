@@ -154,6 +154,7 @@
     "restore_unfinished": "Bu uygulamanın bir geri yüklemesi bitmedi ve önceki verileri henüz yerine konmadı. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak önceki verileri o zaman yerine koyar. Sonra yeniden deneyin. Bu ileti bundan sonra da çıkarsa uygulamayı kaldırın, verilerinin silinmesini seçin ve Konak'ı yeniden başlatın (uygulama hâlâ görünüyorsa bir kez daha kaldırın). Sonra uygulamayı bir yedekten geri yükleyebilirsiniz.",
     "remove_update_unfinished": "Bu uygulamanın bir güncellemesi bitmedi, bu yüzden verileri şu anki hâliyle saklanamaz. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak uygulamayı güncellemeden önceki hâline döndürmeyi bir kez daha dener. Ya da uygulamayı kaldırın ve verilerinin silinmesini seçin.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
+    "undo_check_failed": "Konak bu uygulamanın kaydedilen hâlini şu an denetleyemedi. Hiçbir şey değiştirilmedi. Biraz sonra yeniden deneyin.",
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
   },

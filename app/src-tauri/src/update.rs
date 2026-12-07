@@ -617,7 +617,11 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
     match t.snapshots(id) {
         Ok(names) if names.contains(&last.snapshot) => {}
         Ok(_) => return Err(refuse(format!("snapshot {} is not in the distro", last.snapshot))),
-        Err(e) => return Err(refuse(format!("the snapshots could not be listed: {e}"))),
+        // Most likely passing (the distro busy): its own code, so the panel says to try again.
+        Err(e) => {
+            crate::log(paths, &format!("undo {id}: the snapshots could not be listed: {e}"));
+            return Err(fail("check", "undo_check_failed"));
+        }
     }
     let old = records::decode(last.old_record.clone()).map_err(|e| refuse(format!("the record from before the update is unreadable: {e}")))?;
     match t.images_present(&old.definition) {
@@ -1833,6 +1837,19 @@ mod tests {
 
     fn old_record() -> InstallRecord {
         records::from_catalog(&chain()[0])
+    }
+
+    /// A listing of the snapshots that fails (the distro busy for a moment) is not "Undo is gone
+    /// for good": its own code, which the panel words as "try again", and nothing is dropped.
+    #[test]
+    fn a_failed_snapshot_listing_in_undo_is_retryable() {
+        let (paths, unix) = updated("undo-list-fails");
+        let t = Fake { list_fails: true, ..Fake::new() };
+        let r = undo_go(&paths, &t, unix + 1);
+        let app = app_state(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail("check", "undo_check_failed"));
+        assert!(app.last_update.is_some(), "the Undo is still offered");
     }
 
     fn undo_go(paths: &Paths, t: &Fake, now: u64) -> Result<(), Failed> {

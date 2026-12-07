@@ -154,6 +154,7 @@
     "restore_unfinished": "A restore of this app did not finish, and its earlier data is not back in place yet. Quit Konak from the tray icon and open it again: Konak then puts the earlier data back. Then try again. If this message comes back after that, remove the app and choose to delete its data, then restart Konak (if the app still shows, remove it once more). You can then restore it from a backup.",
     "remove_update_unfinished": "An update of this app did not finish, so its data cannot be kept in its current state. Quit Konak from the tray icon and open it again: Konak then tries once more to put the app back as it was before the update. Or remove the app and choose to delete its data.",
     "update_up_to_date": "This app is already up to date.",
+    "undo_check_failed": "Konak could not check the saved state of this app just now. Nothing was changed. Try again in a moment.",
     "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."
   },
