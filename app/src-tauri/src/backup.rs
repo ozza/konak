@@ -1602,6 +1602,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     let mut absent: Vec<String> = vec![];
     let redactor = std::cell::OnceCell::new();
     let redact = |t: &str| redactor.get_or_init(|| apps.redactor()).apply(t);
+    // Snapshots whose drop failed: tried once more after the apps, then by the daily prune
+    // (`update::prune_snapshots`) or at the next start (`storage.sh ensure`).
+    let mut undropped: Vec<(String, String)> = vec![];
     'apps: for z in &sizes {
         let id = z.id.as_str();
         let app_fail = |e: String| Failed { step: "app", app: Some(id.to_string()), error: e };
@@ -1655,7 +1658,8 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             Some(name) => {
                 let read = archive_app(apps, ctx, &mut w, z, &name, created);
                 if let Err(e) = apps.drop_snapshot(id, &name) {
-                    crate::log(paths, &format!("backup: snapshot {name} of {id} not deleted, removed at the next start: {}", redact(&e)));
+                    crate::log(paths, &format!("backup: snapshot {name} of {id} not deleted, tried again at the end of the run: {}", redact(&e)));
+                    undropped.push((id.to_string(), name.clone()));
                 }
                 archived = read.is_ok();
                 match (read, stopped) {
@@ -1682,6 +1686,13 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             // the file stays whole without it.
             Err(e) if w.bytes() == before && !is_write_error(&e) => left_out(&mut w, &e),
             Err(e) => return Err(app_fail(e)),
+        }
+    }
+
+    for (id, name) in &undropped {
+        match apps.drop_snapshot(id, name) {
+            Ok(()) => crate::log(paths, &format!("backup: snapshot {name} of {id} deleted on the second try")),
+            Err(e) => crate::log(paths, &format!("backup: snapshot {name} of {id} still not deleted, removed by the daily prune or at the next start: {}", redact(&e))),
         }
     }
 
@@ -1905,6 +1916,8 @@ pub(crate) mod tests {
         fail_read: bool,
         /// `snapshot` fails (as storage.sh's exit 5 maps it).
         fail_snapshot: bool,
+        /// How many `drop_snapshot` calls fail first.
+        drop_fails: std::cell::Cell<u32>,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -1913,7 +1926,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false, drop_fails: std::cell::Cell::new(0) }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -1946,6 +1959,11 @@ pub(crate) mod tests {
         }
         fn drop_snapshot(&self, id: &str, name: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("drop {id}@{name}"));
+            let fails = self.drop_fails.get();
+            if fails > 0 {
+                self.drop_fails.set(fails - 1);
+                return Err("Could not destroy subvolume: Device or resource busy".into());
+            }
             Ok(())
         }
         fn not_files(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
@@ -2641,6 +2659,25 @@ pub(crate) mod tests {
         assert!(!out.contains("live-only"), "read from the snapshot: {out}");
         assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
         assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
+    }
+
+    /// A backup snapshot whose drop fails (busy for a moment) is tried again at the end of the run,
+    /// instead of keeping the app's old blocks until Konak's next start.
+    #[test]
+    fn a_snapshot_whose_drop_failed_is_dropped_at_the_end_of_the_run() {
+        let (paths, out) = konak_with_apps("run-drop-retry", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.drop_fails.set(1);
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        cleanup(&paths, &out);
+        let drops = apps.calls.borrow().iter().filter(|c| c.starts_with("drop ")).count();
+        assert_eq!(drops, 2, "{:?}", apps.calls.borrow());
+        assert!(log.contains("snapshot backup-1 of nextcloud deleted on the second try"), "{log}");
     }
 
     /// A subvolume a container made inside the app's folder is an empty folder in the snapshot, so
