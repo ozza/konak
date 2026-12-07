@@ -114,6 +114,7 @@
     "restore_app_exists": "Bu uygulama zaten kurulu. Mevcut olanın üzerine geri yüklemek için yukarıda adının geçtiği kutuyu işaretleyip geri yüklemeyi yeniden başlatın.",
     "restore_app_not_in_backup": "Bu uygulama yedekte yok.",
     "restore_aside_exists": "Bu uygulamanın önceki bir geri yüklemesi bitmedi ve kendiliğinden geri alınamadı. Konak'ı yeniden başlatın. Bu ileti kalırsa nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "restore_rollback_pending": "Geri yüklenmedi: bu geri yüklemedeki önceki bir uygulamanın eski hâline döndürülmesi başarısız oldu, bu yüzden Konak burada durdu. Bunu tamamlamak için Konak'ı yeniden başlatın, sonra bu uygulamayı yeniden geri yükleyin.",
     "restore_no_free_name": "Bu uygulama için ağınızda boş bir ad bulunamadı.",
     "restore_path_refused": "Yedekte Konak'ın yazmayacağı bir dosya yolu var.",
     "restore_file_changed": "Yedek dosyası geri yükleme sırasında değişti.",

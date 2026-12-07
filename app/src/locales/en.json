@@ -114,6 +114,7 @@
     "restore_app_exists": "This app is already installed. To restore it over the current one, tick the box above that names it and start the restore again.",
     "restore_app_not_in_backup": "This app is not in the backup.",
     "restore_aside_exists": "An earlier restore of this app did not finish and could not be undone automatically. Restart Konak. If this message stays, the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "restore_rollback_pending": "Not restored: putting back an earlier app of this restore failed, so Konak stopped here. Restart Konak to finish putting it back, then restore this app again.",
     "restore_no_free_name": "No free name was found for this app on your network.",
     "restore_path_refused": "The backup contains a file path Konak will not write.",
     "restore_file_changed": "The backup file changed while it was being restored.",
