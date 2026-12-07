@@ -1,0 +1,284 @@
+//! The install wizard's check of a content folder the user picks, before Install.
+
+use crate::paths::Paths;
+use serde::Serialize;
+use std::path::Path;
+
+/// What the wizard shows for a chosen folder. `problem` is an error code the panel explains
+/// (`errors.<code>`), `None` when the folder can be used.
+#[derive(Serialize, Debug, PartialEq, Default)]
+pub struct FolderCheck {
+    pub exists: bool,
+    pub holds_files: bool,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub problem: Option<String>,
+}
+
+/// Checks `path` as the folder of content entry `var` of catalog app `id`, in this order: a drive
+/// path of this PC (`folder_not_local`), not a drive root (`folder_drive_root`), not leading into a
+/// WSL distro (`folder_not_local`, `records::leads_into_wsl`), a folder or nothing
+/// at the path (`folder_is_file`), no files shared with another folder (`folder_conflict`,
+/// `records::folder_conflict`; `folder_conflict_backup` when the backup location is the only
+/// clash), then a probe (`probe`). A folder that does not exist is probed on
+/// its nearest existing parent and is not made.
+pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderCheck, String> {
+    let m = crate::catalog::get(id).ok_or("unknown_app")?;
+    if !matches!(m.storage.get(var), Some(crate::catalog::Storage::Content { .. })) {
+        return Err(format!("{var} is not a content folder of {id}"));
+    }
+    let refused = |code: &str| Ok(FolderCheck { problem: Some(code.to_string()), ..FolderCheck::default() });
+    if !crate::records::windows_folder_ok(path) {
+        return refused("folder_not_local");
+    }
+    if path.trim_end_matches('\\').len() == 2 {
+        return refused("folder_drive_root");
+    }
+    if crate::records::leads_into_wsl(path) {
+        return refused("folder_not_local");
+    }
+    let dir = Path::new(path);
+    // None: the drive itself is not there.
+    let Some(base) = dir.ancestors().find(|p| p.exists()) else {
+        return refused("folder_not_local");
+    };
+    let exists = dir.is_dir();
+    let (free_bytes, total_bytes) = crate::diag::disk_space_bytes(dir).unzip();
+    let problem = if !base.is_dir() {
+        Some("folder_is_file")
+    } else if crate::records::folder_conflict(paths, m, &[(var.to_string(), path.to_string())].into()).is_some() {
+        // The backup location alone: Settings can move it, and the wizard says so.
+        Some(if crate::records::conflict_is_backup_only(paths, m, &[(var.to_string(), path.to_string())].into()) { "folder_conflict_backup" } else { "folder_conflict" })
+    } else {
+        probe(paths, base)
+    };
+    Ok(FolderCheck {
+        exists,
+        holds_files: exists && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
+        free_bytes,
+        total_bytes,
+        problem: problem.map(str::to_string),
+    })
+}
+
+/// Bytes of the files in the content folder `path` (what including it in backups costs now), `None`
+/// when it is not a folder on a drive of this PC. Separate from `check`: walking a large folder
+/// takes long, and the wizard does not wait for it.
+pub fn size(path: &str) -> Option<u64> {
+    let dir = Path::new(path);
+    (crate::records::windows_folder_ok(path) && dir.is_dir()).then(|| crate::backup::folder_size(dir))
+}
+
+/// Makes `<dir>\.konak-check-<random>` the way an install makes a content folder
+/// (`paths::create_dirs_case_sensitive`), writes a file `a` in it and looks for `A`: found, the
+/// flag did not hold (a non-NTFS drive, or a folder where the user lacks the rights, such as one at
+/// `C:\` root). Removes both again.
+fn probe(paths: &Paths, dir: &Path) -> Option<&'static str> {
+    probe_with(paths, dir, &|t| crate::paths::create_dirs_case_sensitive(t, t))
+}
+
+/// `probe`, with how the test folder is made passed in (so a folder that keeps no case is tested
+/// on the dev PC's NTFS).
+fn probe_with(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Result<()>) -> Option<&'static str> {
+    let mut random = [0u8; 8];
+    let _ = getrandom::fill(&mut random);
+    let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let test = dir.join(format!(".konak-check-{hex}"));
+    let _ = crate::paths::take_case_flag_failure();
+    let made = make(&test).and_then(|()| std::fs::write(test.join("a"), ""));
+    if let Some(why) = crate::paths::take_case_flag_failure() {
+        crate::log(paths, &format!("folder check: {} cannot be made case-sensitive: {why}", dir.display()));
+    }
+    let case_sensitive = !test.join("A").exists();
+    let _ = std::fs::remove_file(test.join("a"));
+    let _ = std::fs::remove_dir(&test);
+    verdict(&made, case_sensitive)
+}
+
+/// The probe's answer: a folder or file that could not be made, else a folder that is not
+/// case-sensitive, is a problem.
+fn verdict(made: &std::io::Result<()>, case_sensitive: bool) -> Option<&'static str> {
+    match made {
+        Err(_) => Some("folder_not_writable"),
+        Ok(()) if !case_sensitive => Some("folder_no_case"),
+        Ok(()) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// An empty test folder in the dev PC's temp dir (NTFS), outside Konak's home.
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("konak-folder-check-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run(paths: &Paths, p: &Path) -> FolderCheck {
+        check(paths, "nextcloud", "NC_FILES", &p.to_string_lossy()).unwrap()
+    }
+
+    fn entries(p: &Path) -> Vec<String> {
+        std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// A reinstall over kept data checks the app's own kept folder: its own record is no conflict.
+    #[test]
+    fn the_apps_own_kept_folder_is_no_conflict() {
+        let paths = crate::settings::tests::temp_paths("fc-own-kept");
+        let base = temp("own-kept");
+        let folder = base.join("Cloud");
+        let mut kept = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        kept.storage_paths = [("NC_FILES".to_string(), folder.to_string_lossy().into_owned())].into_iter().collect();
+        crate::records::save(&paths, &kept).unwrap();
+        let got = run(&paths, &folder);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got.problem, None);
+    }
+
+    #[test]
+    fn a_new_folder_is_fine_and_not_made() {
+        let paths = crate::settings::tests::temp_paths("fc-new");
+        let base = temp("new");
+        let folder = base.join("Files").join("Cloud");
+        let got = run(&paths, &folder);
+        let made = folder.exists() || base.join("Files").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got.problem, None);
+        assert!(!got.exists && !got.holds_files);
+        assert!(got.free_bytes.is_some_and(|f| f > 0) && got.total_bytes.is_some_and(|t| t > 0), "{got:?}");
+        assert!(!made, "the check makes no folder");
+    }
+
+    #[test]
+    fn a_folder_with_files_says_so() {
+        let paths = crate::settings::tests::temp_paths("fc-files");
+        let base = temp("files");
+        let empty = run(&paths, &base);
+        std::fs::write(base.join("notes.txt"), "x").unwrap();
+        let full = run(&paths, &base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((empty.exists, empty.holds_files, empty.problem), (true, false, None));
+        assert_eq!((full.exists, full.holds_files, full.problem), (true, true, None));
+    }
+
+    #[test]
+    fn size_counts_the_files_of_a_local_folder_only() {
+        let base = temp("size");
+        let empty = size(&base.to_string_lossy());
+        std::fs::create_dir(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub").join("notes.txt"), "abc").unwrap();
+        let full = size(&base.to_string_lossy());
+        let missing = size(&base.join("none").to_string_lossy());
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((empty, full, missing, size(r"\\server\share\Files")), (Some(0), Some(3), None, None));
+    }
+
+    #[test]
+    fn a_drive_root_and_a_unc_path_are_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-root");
+        let code = |p: &str| check(&paths, "nextcloud", "NC_FILES", p).unwrap().problem;
+        let got = [code(r"C:\"), code(r"D:\"), code(r"\\server\share\Files"), code("Files"), code("C:Files"), code(r"\\?\C:\Files")];
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let want = ["folder_drive_root", "folder_drive_root", "folder_not_local", "folder_not_local", "folder_not_local", "folder_not_local"];
+        assert_eq!(got.map(|c| c.unwrap_or_default()), want.map(str::to_string));
+    }
+
+    /// A folder that leads into a WSL distro (a mapped drive or a link to `\\wsl.localhost\...`),
+    /// itself or through the nearest folder on its way that exists: its app's container would reach
+    /// the distro's files as root.
+    #[test]
+    fn a_folder_that_leads_into_wsl_is_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-wsl");
+        let link = temp("wsl-link");
+        crate::settings::tests::leads_into_wsl(&link);
+        let code = |p: &std::path::Path| check(&paths, "nextcloud", "NC_FILES", &p.to_string_lossy()).unwrap().problem;
+        let (there, below) = (code(&link), code(&link.join("Files")));
+        let _ = std::fs::remove_dir_all(&link);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((there.as_deref(), below.as_deref()), (Some("folder_not_local"), Some("folder_not_local")));
+    }
+
+    /// A folder that clashes only with the backup location says so (`folder_conflict_backup`), so
+    /// the wizard can name the cause; any other clash is `folder_conflict`.
+    #[test]
+    fn a_clash_with_the_backup_location_is_told_apart() {
+        let paths = crate::settings::tests::temp_paths("fc-backup");
+        let base = temp("backup-clash");
+        let location = base.join("Backups");
+        std::fs::create_dir_all(&location).unwrap();
+        crate::settings::update(&paths, |s| s.backup.location = Some(location.to_string_lossy().into_owned())).unwrap();
+        let code = |p: &std::path::Path| check(&paths, "nextcloud", "NC_FILES", &p.to_string_lossy()).unwrap().problem;
+        let (above, inside_home) = (code(&base), code(&paths.home.join("files")));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(above.as_deref(), Some("folder_conflict_backup"));
+        assert_eq!(inside_home.as_deref(), Some("folder_conflict"));
+    }
+
+    #[test]
+    fn a_file_at_the_path_is_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-file");
+        let base = temp("file");
+        std::fs::write(base.join("Cloud"), "x").unwrap();
+        let got = run(&paths, &base.join("Cloud"));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got.problem.as_deref(), Some("folder_is_file"));
+    }
+
+    /// A folder where `a` and `A` are one file (here: a test folder made without the case flag,
+    /// as on an exFAT or FAT drive) is `folder_no_case`; nothing is left behind.
+    #[test]
+    fn a_folder_that_keeps_no_case_is_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-no-case");
+        let base = temp("no-case");
+        let blind = probe_with(&paths, &base, &|t| std::fs::create_dir(t));
+        let real = probe_with(&paths, &base, &|t| crate::paths::create_dirs_case_sensitive(t, t));
+        let left = entries(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(blind, Some("folder_no_case"));
+        assert_eq!(real, None);
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn the_probe_leaves_nothing_behind() {
+        let paths = crate::settings::tests::temp_paths("fc-probe");
+        let base = temp("probe");
+        std::fs::create_dir(base.join("Cloud")).unwrap();
+        let existing = run(&paths, &base.join("Cloud"));
+        let missing = run(&paths, &base.join("New").join("Cloud"));
+        let (in_folder, in_parent) = (entries(&base.join("Cloud")), entries(&base));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((existing.problem, missing.problem), (None, None));
+        assert!(in_folder.is_empty(), "{in_folder:?}");
+        assert_eq!(in_parent, vec!["Cloud".to_string()]);
+    }
+
+    #[test]
+    fn a_folder_inside_the_konak_home_is_a_conflict() {
+        let paths = crate::settings::tests::temp_paths("fc-home");
+        let inside = run(&paths, &paths.home.join("Cloud"));
+        let home = run(&paths, &paths.home);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(inside.problem.as_deref(), Some("folder_conflict"));
+        assert_eq!(home.problem.as_deref(), Some("folder_conflict"));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_take_the_case_flag_or_be_written_is_refused() {
+        assert_eq!(verdict(&Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)), false), Some("folder_not_writable"));
+        assert_eq!(verdict(&Ok(()), false), Some("folder_no_case"));
+        assert_eq!(verdict(&Ok(()), true), None);
+    }
+}

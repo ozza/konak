@@ -2,7 +2,8 @@
   import type { Snippet } from "svelte";
 
   // Modal <dialog>: showModal() makes the page behind inert, Escape closes it, Tab wraps inside it,
-  // and focus goes back to the opener on close. `drawer` docks it to the right edge. While
+  // and focus goes back to the opener on close. `drawer` docks it to the right edge; `wide`
+  // gives room to a page of text, such as the install wizard. While
   // `dismissable` is false (work is running that the dialog reports on), Escape and a click on the
   // backdrop do not close it.
   let {
@@ -10,10 +11,11 @@
     title,
     onclose,
     drawer = false,
+    wide = false,
     dismissable = true,
     children,
     actions,
-  }: { open: boolean; title: string; onclose: () => void; drawer?: boolean; dismissable?: boolean; children: Snippet; actions?: Snippet } = $props();
+  }: { open: boolean; title: string; onclose: () => void; drawer?: boolean; wide?: boolean; dismissable?: boolean; children: Snippet; actions?: Snippet } = $props();
 
   const titleId = $props.id();
   let el: HTMLDialogElement;
@@ -62,7 +64,7 @@
   onclick={(e) => e.target === el && dismissable && el.close()}
   class="border border-border bg-panel text-text backdrop:bg-black/50 {drawer
     ? 'fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-2xl'
-    : 'm-auto w-[calc(100%-2rem)] max-w-md rounded-md'}"
+    : `m-auto w-[calc(100%-2rem)] rounded-md ${wide ? 'max-w-2xl' : 'max-w-md'}`}"
 >
   <div class="flex h-full flex-col gap-4 p-5">
     <h2 id={titleId} class="text-lg font-semibold break-words">{title}</h2>

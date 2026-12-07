@@ -21,17 +21,20 @@ pub(crate) fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// A `BASH_ENV` entry that puts fakes of timedatectl and readlink first on PATH, both knowing no
-/// time zone, so app-install.sh writes `KONAK_TZ=UTC` whatever the host has. (Git's bash.exe puts
-/// /usr/bin before the inherited PATH, so PATH is set inside each bash.)
-pub(crate) fn no_time_zone(base: &Path) -> (&'static str, String) {
+/// A `BASH_ENV` entry for app-install.sh: fakes of timedatectl and readlink first on PATH, both
+/// knowing no time zone, so it writes `KONAK_TZ=UTC` whatever the host has, and a `flock` that
+/// always gets the app's lock (Git's bash has none), with the lock files in `<base>/run`. (Git's
+/// bash.exe puts /usr/bin before the inherited PATH, so PATH is set inside each bash.)
+pub(crate) fn install_fakes(base: &Path) -> (&'static str, String) {
     let shim = base.join("tz-shim");
     std::fs::create_dir_all(&shim).unwrap();
     for tool in ["timedatectl", "readlink"] {
         std::fs::write(shim.join(tool), "#!/bin/bash\nexit 1\n").unwrap();
     }
+    std::fs::write(shim.join("flock"), "#!/bin/bash\nexit 0\n").unwrap();
+    std::fs::create_dir_all(base.join("run")).unwrap();
     let first = base.join("tz-first.sh");
-    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
+    std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\nexport KONAK_RUN_DIR='{}'\n", slash(&shim), slash(&base.join("run")))).unwrap();
     ("BASH_ENV", slash(&first))
 }
 
@@ -106,7 +109,8 @@ fn restore_env(base: &Path) -> Vec<(&'static str, String)> {
     std::fs::create_dir_all(&shim).unwrap();
     std::fs::write(shim.join("flock"), "#!/bin/sh\nexit 0\n").unwrap();
     // The state store is mounted at the apps folder (and only there) unless FAKE_NO_STORE is set.
-    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
+    // FAKE_RO: the store is mounted read-only.
+    std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *OPTIONS*\"--mountpoint $KONAK_ROOT/apps\") if [ -n \"$FAKE_RO\" ]; then echo ro,noatime; else echo rw,noatime; fi ;; *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
     // btrfs: a subvolume is a folder listed in `<base>/subvols`; every call is logged to
     // `<base>/btrfs.log`.
     std::fs::write(
@@ -387,7 +391,8 @@ fn which_links_stay_inside_the_app_folder() {
 }
 
 /// The extract rules Git's bash cannot exercise (symlinks, devices, setuid, xattrs), pinned as text;
-/// `extract_refuses_links_devices_and_setuid_in_a_distro` runs them.
+/// `extract_refuses_links_devices_and_setuid_in_a_distro` runs them. Each must be a whole line of
+/// its own, so a rule commented out (or merged into another line) fails here.
 #[test]
 fn the_extract_rules_stay_in_the_script() {
     for rule in [
@@ -397,7 +402,7 @@ fn the_extract_rules_stay_in_the_script() {
         "find \"$staging/$id\" -type f -perm /6000 -exec chmod ug-s {} + </dev/null",
         "[ -d \"$dir\" ] && [ ! -L \"$dir\" ] && [ -z \"$(ls -A -- \"$dir\")\" ] || { echo \"$dir is not the empty app folder storage.sh app-create makes\" >&2; exit 3; }",
     ] {
-        assert!(RESTORE_SH.contains(rule), "{rule}");
+        assert!(RESTORE_SH.lines().any(|l| l.trim() == rule), "not a line of its own: {rule}");
     }
 }
 
@@ -620,7 +625,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     };
     use base64::Engine;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-    let install_sh = include_str!("../scripts/app-install.sh");
+    let install_sh = crate::apps::INSTALL_SH;
     let base = temp("install-links");
     let apps_dir = base.join("apps");
     let dir = apps_dir.join("forgejo");
@@ -633,7 +638,7 @@ fn install_writes_never_go_through_what_sits_at_compose_yml_and_env() {
     std::fs::hard_link(&victim, dir.join("compose.yml")).unwrap();
     std::fs::hard_link(&victim_env, dir.join(".env")).unwrap();
     std::fs::write(dir.join(".env.new"), b"left over").unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), no_time_zone(&base)];
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), install_fakes(&base)];
     let (compose_b64, env_b64) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
     let args = ["forgejo", "17101", "/", &compose_b64, &env_b64, "FORGEJO_SECRET_KEY", "-", "-", "render"];
     let (code, text) = run(&bash, &base, install_sh, &args, &env, &[]);
@@ -817,11 +822,11 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     };
     use base64::Engine;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-    let install_sh = include_str!("../scripts/app-install.sh");
+    let install_sh = crate::apps::INSTALL_SH;
     let base = temp("install-probe");
     let stubs = base.join("stubs");
     std::fs::create_dir_all(&stubs).unwrap();
-    for tool in ["docker-compose", "podman", "curl"] {
+    for tool in ["docker-compose", "podman", "curl", "flock"] {
         std::fs::write(stubs.join(tool), "#!/bin/bash\nexit 0\n").unwrap();
     }
     let apps_dir = base.join("apps");
@@ -836,7 +841,8 @@ fn install_waits_for_the_migration_probe_within_the_health_timeout() {
     let install_sh = format!("PATH=\"{stub_dir}:$PATH\"
 {install_sh}");
     let install_sh = install_sh.as_str();
-    let env = [("KONAK_APPS_DIR", slash(&apps_dir))];
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_RUN_DIR", slash(&base.join("run")))];
     let (compose, dotenv) = (b64("services: {}"), b64("KONAK_HOST=git.local"));
     let common = ["forgejo", "17101", "/", compose.as_str(), dotenv.as_str(), "-", "-", "-", "up"];
     let with = |timeout: &str, probe: &str| -> (i32, String) {
@@ -1053,6 +1059,7 @@ fn the_rewind_down_script_works_without_the_app_folder() {
         format!(
             "docker-compose() {{ echo \"compose $(basename \"$PWD\") $*\" >> '{l}'; }}
 podman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then echo c1; fi; }}
+flock() {{ :; }}
 ",
             l = slash(&log)
         ),
@@ -1060,7 +1067,8 @@ podman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then echo 
     .unwrap();
     let apps = base.join("apps");
     std::fs::create_dir_all(&apps).unwrap();
-    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&fakes))];
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps)), ("BASH_ENV", slash(&fakes)), ("KONAK_RUN_DIR", slash(&base.join("run")))];
     let calls = || {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&log);
@@ -1086,4 +1094,181 @@ podman() {{ echo \"podman $*\" >> '{l}'; if [ \"$1 $2\" = 'ps -aq' ]; then echo 
     assert_eq!(here_calls[0], "compose jellyfin -f compose.yml -p jellyfin down --remove-orphans -t 60");
     assert_eq!(here_calls[1..], sweep);
     assert_eq!(bad_code, 2);
+}
+
+/// A shim folder (put first on PATH) with a `flock` that logs its arguments to `<base>/flock.log`
+/// and, with `-n`, says the lock is taken (a leftover step holds it); a wait (`-w`) gets it.
+fn busy_flock(base: &Path) -> String {
+    let shim = base.join("flock-shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    std::fs::write(shim.join("flock"), format!("#!/bin/bash\necho \"flock $*\" >> '{}'\n[ \"$1\" != -n ]\n", slash(&base.join("flock.log")))).unwrap();
+    format!("{};{}", shim.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// app-install.sh holds the app's lock (the one a restore's extract and import hold) from before
+/// it writes anything until it ends, with its pid beside it: a rewind or a rollback at the next
+/// start can then end a render that outlived Konak.
+#[test]
+fn an_install_holds_the_apps_lock() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let base = temp("install-lock");
+    let (apps_dir, run_dir) = (base.join("apps"), base.join("run"));
+    std::fs::create_dir_all(apps_dir.join("forgejo")).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_RUN_DIR", slash(&run_dir)), ("PATH", busy_flock(&base))];
+    let args = ["forgejo", "17101", "/", &b64("services: {}"), &b64("KONAK_HOST=git.local"), "-", "-", "-", "render"];
+    let (code, text) = run(&bash, &base, crate::apps::INSTALL_SH, &args, &env, &[]);
+    let flock = std::fs::read_to_string(base.join("flock.log")).unwrap_or_default();
+    let pid = std::fs::read_to_string(run_dir.join("konak-app-forgejo.pid")).unwrap_or_default();
+    let lock = run_dir.join("konak-app-forgejo.lock").is_file();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(flock, "flock -w 600 9\n");
+    assert!(lock && !pid.trim().is_empty() && pid.trim().chars().all(|c| c.is_ascii_digit()), "{pid:?}");
+}
+
+/// The rewind's DOWN_SH ends a step that still holds the app's lock (a render whose wsl.exe was
+/// killed with Konak) before it removes the containers, so nothing starts the new revision on the
+/// state the revert puts back.
+#[test]
+fn the_rewind_down_script_ends_a_running_step_first() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("rewind-stop");
+    let (apps_dir, run_dir) = (base.join("apps"), base.join("run"));
+    std::fs::create_dir_all(&apps_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, "docker-compose() { :; }\npodman() { :; }\n").unwrap();
+    // The leftover render: holds the lock file as its fd 9 and wrote its pid, as hold_lock does.
+    let lockf = format!("{}/konak-app-jellyfin.lock", slash(&run_dir));
+    let holder_sh = base.join("holder.sh");
+    std::fs::write(&holder_sh, format!("exec 9>'{lockf}'\necho $$ > '{}/konak-app-jellyfin.pid'\nsleep 60\necho done\n", slash(&run_dir))).unwrap();
+    let mut holder = Command::new(&bash).arg(slash(&holder_sh)).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let started = std::time::Instant::now();
+    while !run_dir.join("konak-app-jellyfin.pid").is_file() && started.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_RUN_DIR", slash(&run_dir)), ("PATH", busy_flock(&base)), ("BASH_ENV", slash(&fakes))];
+    let (code, text) = run(&bash, &base, crate::update::DOWN_SH, &["jellyfin"], &env, &[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ended = loop {
+        if holder.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = holder.kill();
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let flock = std::fs::read_to_string(base.join("flock.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    assert!(ended, "the leftover step still runs");
+    assert_eq!(flock, "flock -n 8\nflock -w 120 8\n");
+}
+
+/// A read-only store is refused like a missing one (exit 8), with its own marker: nothing is moved,
+/// set aside or deleted on it.
+#[test]
+fn restore_steps_refuse_a_read_only_store() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("restore-ro");
+    let mut env = restore_env(&base);
+    env.push(("FAKE_RO", "1".into()));
+    let apps = base.join("root").join("apps");
+    std::fs::create_dir_all(apps.join("forgejo.before-restore")).unwrap();
+    let mut answers = vec![];
+    for args in [&["commit", "forgejo"][..], &["aside", "forgejo"], &["rollback", "forgejo", "1"]] {
+        let (code, text) = run(&bash, &base, RESTORE_SH, args, &env, &[]);
+        answers.push((args.join(" "), code, text));
+    }
+    let kept = apps.join("forgejo.before-restore").is_dir();
+    let _ = std::fs::remove_dir_all(&base);
+    for (args, code, text) in answers {
+        assert_eq!(code, 8, "{args}: {text}");
+        assert!(text.contains("storage_read_only"), "{args}: {text}");
+    }
+    assert!(kept);
+    assert_eq!(store_error(true, "exit Some(8): storage_read_only: the state store at /x is read-only"), Some("storage_read_only".into()));
+}
+
+/// `apps::PROBE_SH`: as the app's user (chroot --userspec), each content mount takes a folder and two files
+/// whose names differ only in case, and is left as it was; one that does not is named, exit 7.
+#[test]
+fn the_write_probe_runs_as_the_apps_user_in_each_content_mount() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("write-probe");
+    let mnt = base.join("mnt");
+    let good = mnt.join("nextcloud").join("nc_files");
+    std::fs::create_dir_all(&good).unwrap();
+    // A Linux mkdir in a drvfs mount with case=dir makes a case-sensitive folder; here NTFS's flag
+    // (inherited by the probe's folder) stands in for it.
+    crate::paths::set_case_sensitive(&good).unwrap();
+    std::fs::write(good.join("photo.jpg"), b"kept").unwrap();
+    let log = base.join("chroot.log");
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, format!("chroot() {{ echo \"chroot $*\" >> '{}'; shift 3; \"$@\"; }}\n", slash(&log))).unwrap();
+    let env = [("KONAK_MNT", slash(&mnt)), ("BASH_ENV", slash(&fakes))];
+    let (ok_code, ok_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files"], &env, &[]);
+    let left = names(&good);
+    // A mount point with nothing mounted where the app cannot write (here: not even there).
+    let (bad_code, bad_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files", "other"], &env, &[]);
+    let (bad_id, _) = run(&bash, &base, crate::apps::PROBE_SH, &["../x", "33", "33", "nc_files"], &env, &[]);
+    let (bad_var, _) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "../etc"], &env, &[]);
+    let chroot = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(ok_code, 0, "{ok_text}");
+    assert_eq!(left, ["photo.jpg"], "nothing left behind");
+    assert_eq!(bad_code, 7, "{bad_text}");
+    assert!(bad_text.lines().any(|l| l == "not writable: other"), "{bad_text}");
+    assert_eq!((bad_id, bad_var), (2, 2));
+    assert!(chroot.lines().next().is_some_and(|l| l.starts_with("chroot --userspec=33:33 --groups=33 / bash -c ")), "{chroot}");
+}
+
+/// `apps::PROBE_SH`: a folder that cannot keep two names that differ only in case is named apart
+/// (`no case: <var>`), and a probe folder a killed run left behind is removed by the next probe.
+#[test]
+fn the_write_probe_tells_a_case_blind_folder_apart_and_clears_a_leftover() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("write-probe-case");
+    let mnt = base.join("mnt");
+    let sensitive = mnt.join("nextcloud").join("nc_files");
+    let blind = mnt.join("nextcloud").join("nc_other");
+    std::fs::create_dir_all(&sensitive).unwrap();
+    std::fs::create_dir_all(&blind).unwrap();
+    crate::paths::set_case_sensitive(&sensitive).unwrap();
+    std::fs::create_dir_all(sensitive.join(".konak-write-test-Ab12Cd")).unwrap();
+    std::fs::write(sensitive.join(".konak-write-test-Ab12Cd").join("x"), b"").unwrap();
+    let fakes = base.join("fakes.sh");
+    std::fs::write(&fakes, "chroot() { shift 3; \"$@\"; }
+").unwrap();
+    let env = [("KONAK_MNT", slash(&mnt)), ("BASH_ENV", slash(&fakes))];
+    let (ok_code, ok_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files"], &env, &[]);
+    let left = names(&sensitive);
+    let (blind_code, blind_text) = run(&bash, &base, crate::apps::PROBE_SH, &["nextcloud", "33", "33", "nc_files", "nc_other"], &env, &[]);
+    let blind_left = names(&blind);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(ok_code, 0, "{ok_text}");
+    assert!(left.is_empty(), "the leftover is gone and nothing new is left: {left:?}");
+    assert_eq!(blind_code, 7, "{blind_text}");
+    assert!(blind_text.lines().any(|l| l == "no case: nc_other"), "{blind_text}");
+    assert!(blind_left.is_empty(), "{blind_left:?}");
 }

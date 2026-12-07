@@ -43,15 +43,25 @@ const DAY: u64 = 24 * 60 * 60;
 /// them in the distro. The check after the pull sees the real free space instead.
 pub const IMAGE_ALLOWANCE: u64 = 2 << 30;
 
-/// What the distro keeps free beyond the images: the new revision writes into the app's state
-/// while the snapshot holds the old blocks.
+/// What the distro keeps free beyond the images and the app's state (`preflight`).
 const MARGIN: u64 = 1 << 30;
 
-/// The free room an update needs before its pull, as the panel and MCP show it: what `preflight`
-/// needs on the Windows volume of the distro's VHDX (`restore::short_of_space`). The distro's own
-/// disk needs the same without `backup::SPACE_MARGIN`.
-pub fn disk_needed() -> u64 {
-    crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN).saturating_add(crate::backup::SPACE_MARGIN)
+/// The free room an update of an app whose state holds `state` bytes needs before its pull, as the
+/// panel and MCP show it: what `preflight` needs on the Windows volume of the distro's VHDX
+/// (`restore::short_of_space`). The distro's own disk needs the same without
+/// `backup::SPACE_MARGIN`.
+pub fn disk_needed(state: u64) -> u64 {
+    crate::restore::restore_bytes(IMAGE_ALLOWANCE.saturating_add(state).saturating_add(MARGIN)).saturating_add(crate::backup::SPACE_MARGIN)
+}
+
+/// Bytes app `id`'s state (its subvolume) holds (`du -sxb` in the distro).
+pub fn state_bytes(paths: &Paths, id: &str) -> Result<u64, String> {
+    let out = shell::distro_script(&paths.distro, STATE_SIZE_SH, &[id]);
+    let text = out.text.trim();
+    if !out.ok {
+        return Err(format!("cannot read the size of {id}'s state: {}", shell::tail(text, 2)));
+    }
+    text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the size of {id}'s state: {text}"))
 }
 
 /// The note a rewind gives when the app's `after_state_rewind` failed; the rewind itself is done.
@@ -128,6 +138,8 @@ pub trait UpdateTarget {
     fn snapshots(&self, id: &str) -> Result<Vec<String>, String>;
     /// Bytes free on the distro's disk (`/var/lib/konak`).
     fn free_distro(&self) -> Result<u64, String>;
+    /// Bytes the app's state (its subvolume) holds.
+    fn state_bytes(&self, id: &str) -> Result<u64, String>;
     /// Bytes free for this user on the Windows volume that holds `dir` (or would: the nearest
     /// folder that exists on the way).
     fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
@@ -179,6 +191,10 @@ pub fn run(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, guard: &G
 /// The definitions of the request's chain, the app's record before it, and its `state.json` entry.
 fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Result<(Vec<&'d Manifest>, InstallRecord, InstalledApp), Failed> {
     let refuse = |code: &str| fail("check", code);
+    // Its rollback at the next start would replace the updated state (and leave the new record).
+    if crate::restore::inflight_app(paths).as_deref() == Some(req.id.as_str()) {
+        return Err(refuse("restore_unfinished"));
+    }
     let state = State::try_load(paths).map_err(|e| fail("check", e))?;
     let app = state.apps.iter().find(|a| a.id == req.id).cloned().ok_or_else(|| refuse("update_not_installed"))?;
     // A user-stopped app is not updated: each step must start it to prove it healthy.
@@ -201,17 +217,19 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     Ok((plan, rec, app))
 }
 
-/// Room for `images` bytes of images not pulled yet and `MARGIN` more, in the distro and on the
-/// Windows volume of its VHDX, with the margins a restore keeps (`restore::short_of_space`): a full
-/// volume under the VHDX stops every app's database. The snapshot shares the app's data, and its
-/// rewind needs no new room, so the app's size does not count. Checked before the pull and again
-/// after it (with the images in), before the app is stopped.
-fn preflight(paths: &Paths, t: &dyn UpdateTarget, images: u64) -> Result<(), Failed> {
-    let writes = images.saturating_add(MARGIN);
+/// Room for `images` bytes of images not pulled yet, the app's `state` bytes and `MARGIN` more, in
+/// the distro and on the Windows volume of its VHDX, with the margins a restore keeps
+/// (`restore::short_of_space`): a full volume under the VHDX stops every app's database (btrfs
+/// turns the store read-only). The snapshot shares the app's data, but the new revision's
+/// migration may rewrite every block of it while the snapshot pins the old ones, so the state's
+/// size counts as the worst case. Checked before the pull and again after it (with the images
+/// in), before the app is stopped.
+fn preflight(paths: &Paths, t: &dyn UpdateTarget, images: u64, state: u64) -> Result<(), Failed> {
+    let writes = images.saturating_add(state).saturating_add(MARGIN);
     match crate::restore::short_of_space(paths, writes, &[], &|| t.free_distro(), &|d| t.free_windows(d)) {
         Ok(None) => Ok(()),
         Ok(Some(why)) => {
-            crate::log(paths, &format!("update: not enough room: {why} ({images} kept for images)"));
+            crate::log(paths, &format!("update: not enough room: {why} ({images} kept for images, {state} for the app's state)"));
             Err(fail("preflight", "update_no_space"))
         }
         Err(e) => Err(fail("preflight", e)),
@@ -244,7 +262,8 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     host.step(id, "check");
     let (plan, old, app) = check(paths, req, defs)?;
     host.step(id, "preflight");
-    preflight(paths, t, IMAGE_ALLOWANCE)?;
+    let state = t.state_bytes(id).map_err(|e| fail("preflight", e))?;
+    preflight(paths, t, IMAGE_ALLOWANCE, state)?;
 
     // The app keeps running while the new images come in; a failure here touches nothing.
     host.step(id, "pull");
@@ -252,7 +271,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         t.pull(d).map_err(|e| fail("pull", e))?;
     }
     // The images took their real room now: the margin must still be free.
-    preflight(paths, t, 0)?;
+    preflight(paths, t, 0, state)?;
     crate::log(paths, &format!("update {id}: {:?} -> {} starting", old.revision, req.to));
     let mut m = Inflight {
         id: id.to_string(),
@@ -561,6 +580,9 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
         }
     }
     host.step(id, "check");
+    if crate::restore::inflight_app(paths).as_deref() == Some(id) {
+        return Err(fail("check", "restore_unfinished"));
+    }
     let state = State::try_load(paths).map_err(|e| fail("check", e))?;
     let app = state.apps.iter().find(|a| a.id == id).ok_or_else(|| fail("check", "update_not_installed"))?;
     let last = app.last_update.clone().filter(|l| !expired(l, now)).ok_or_else(unavailable)?;
@@ -603,6 +625,26 @@ fn undo_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard:
 /// finished (at its commit); the app's route ends resumed. Returns the app's id.
 pub fn recover(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget) -> Option<String> {
     recover_with(paths, host, t, &|id, rev| crate::catalog::definition(id, rev).cloned())
+}
+
+/// An earlier Konak (phase B) kept a full copy of an app's folder before each update in
+/// `<home>\update-copies`; nothing uses them now (their Undo is dropped on load,
+/// `installer::last_update_or_none`), and each can be as large as a whole database. Deleted at
+/// start with a log line, unless an unfinished update of that Konak still names a copy there (its
+/// recovery's log names it for a person to look at).
+pub fn remove_phase_b_copies(paths: &Paths) {
+    let dir = paths.home.join("update-copies");
+    if !dir.exists() {
+        return;
+    }
+    let named = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v["copy"].is_string());
+    if named {
+        return crate::log(paths, &format!("update: {} is kept: an unfinished update of an earlier Konak names a copy in it", dir.display()));
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => crate::log(paths, &format!("update: deleted {}, the update copies of an earlier Konak", dir.display())),
+        Err(e) => crate::log(paths, &format!("update: the update copies of an earlier Konak in {} were not deleted: {e}", dir.display())),
+    }
 }
 
 /// The app an unfinished update left behind, if any (what `recover` works on).
@@ -667,6 +709,8 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
     };
     let id = m.id.clone();
     host.step(&id, "recover");
+    // A record of an earlier Konak (phase B) names the copy it took instead of a snapshot.
+    let copy = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["copy"].as_str().map(String::from)).unwrap_or_else(|| "none".into());
     match (m.phase.as_str(), &m.snapshot) {
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
@@ -706,11 +750,19 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 Err(e) => crate::log(paths, &format!("update {id}: AN UNFINISHED UNDO FAILED; its route stays closed and the next start tries again: {e}")),
             }
         }
-        // No snapshot to rewind to: the app may be half rewound, so the route stays closed and the
-        // record stays for a person to look at.
+        // An earlier Konak's Undo (phase B, from its copy): no snapshot to rewind to, and nothing
+        // here can finish it. Logged and cleared, so it never blocks every app's update and Undo.
         ("undoing" | "undone", None) => {
+            crate::log(paths, &format!("update {id}: AN UNFINISHED UNDO NAMES NO SNAPSHOT (an earlier Konak's; its copy: {copy}); it is cleared and the app is left as it is"));
+            unmark(paths);
+            t.resume_route(&id);
+        }
+        // An earlier Konak's update (phase B) after its copy: the compose on disk is the new
+        // revision's and the state may be migrated, under the old record. Never started as it is:
+        // the route stays closed (no snapshot) and the record stays.
+        ("copied" | "rendered" | "snapshotted", None) => {
             t.pause_route(&id);
-            crate::log(paths, &format!("update {id}: an unfinished Undo names no snapshot; its route stays closed"));
+            crate::log(paths, &format!("update {id}: AN UNFINISHED UPDATE (phase {}) HAS NO SNAPSHOT; its route stays closed. The copy an earlier Konak took before it: {copy}", m.phase));
         }
         ("snapshotted" | "rendered", Some(snapshot)) => {
             t.pause_route(&id);
@@ -754,15 +806,27 @@ echo pulled
 
 const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib/konak </dev/null | tail -n 1\n";
 
+/// The bytes app `$1`'s state holds (its subvolume; nothing mounted below it is counted).
+const STATE_SIZE_SH: &str = r#"set -euo pipefail
+id="$1"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+du -sxb "/var/lib/konak/apps/$id" </dev/null | cut -f1
+"#;
+
 /// Stops and removes app `$1`'s containers before its rewind, the way app-restore.sh's
 /// `remove_containers` does: `down --remove-orphans` from its compose file when there is one (so a
 /// service only the new revision has goes too), then whatever still carries the project label. It
 /// never needs the app folder: Konak may have ended inside storage.sh revert, between its delete
-/// and its rename, and only the revert that follows puts the folder back. KONAK_APPS_DIR only
-/// exists so the script can be tested outside the distro.
-pub(crate) const DOWN_SH: &str = r#"set -euo pipefail
+/// and its rename, and only the revert that follows puts the folder back. A render of the app that
+/// outlived Konak's wsl.exe (it holds the app's lock, app-lock.sh) is ended first, and the lock is
+/// held while the containers go. KONAK_APPS_DIR only exists so the script can be tested outside the
+/// distro.
+pub(crate) const DOWN_SH: &str = concat!(
+    include_str!("../scripts/app-lock.sh"),
+    r#"set -euo pipefail
 id="$1"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+stop_running
 dir="${KONAK_APPS_DIR:-/var/lib/konak/apps}/$id"
 export DOCKER_HOST=unix:///run/podman/podman.sock
 unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
@@ -774,7 +838,8 @@ fi
 for c in $(podman ps -aq --filter "$label" </dev/null); do podman rm -f -t 60 "$c" </dev/null >/dev/null; done
 for n in $(podman network ls -q --filter "$label" </dev/null); do podman network rm -f "$n" </dev/null >/dev/null; done
 echo down
-"#;
+"#
+);
 
 const IMAGES_SH: &str = r#"set -euo pipefail
 for ref in "$@"; do
@@ -860,6 +925,9 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         }
         text.lines().last().and_then(|l| l.trim().parse().ok()).ok_or_else(|| format!("cannot read the distro's free space: {text}"))
     }
+    fn state_bytes(&self, id: &str) -> Result<u64, String> {
+        state_bytes(self.0, id)
+    }
     fn images_present(&self, def: &Manifest) -> Result<bool, String> {
         let mut refs = crate::catalog::compose_image_refs(&def.compose);
         refs.sort();
@@ -918,11 +986,13 @@ mod tests {
         list_fails: bool,
         /// Every `drop_snapshot` as `<id> <name>`, the name as given.
         dropped: RefCell<Vec<String>>,
+        /// What `state_bytes` answers.
+        state_bytes: u64,
     }
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]) }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]), state_bytes: 0 }
         }
         /// A fake whose `snapshots` lists `names` of the test app.
         fn holding(names: &[&str]) -> Self {
@@ -1003,6 +1073,9 @@ mod tests {
         fn free_distro(&self) -> Result<u64, String> {
             let pulled = self.calls.borrow().iter().any(|c| c.starts_with("pull "));
             Ok(self.after_pull_distro.filter(|_| pulled).unwrap_or(self.free_distro))
+        }
+        fn state_bytes(&self, _: &str) -> Result<u64, String> {
+            Ok(self.state_bytes)
         }
         fn free_windows(&self, dir: &std::path::Path) -> Result<u64, String> {
             self.windows_dirs.borrow_mut().push(dir.to_path_buf());
@@ -1257,6 +1330,7 @@ mod tests {
             fn drop_snapshot(&self, id: &str, name: &str) { self.0.drop_snapshot(id, name) }
             fn snapshots(&self, id: &str) -> Result<Vec<String>, String> { self.0.snapshots(id) }
             fn free_distro(&self) -> Result<u64, String> { self.0.free_distro() }
+            fn state_bytes(&self, id: &str) -> Result<u64, String> { self.0.state_bytes(id) }
             fn free_windows(&self, d: &std::path::Path) -> Result<u64, String> { self.0.free_windows(d) }
             fn images_present(&self, d: &Manifest) -> Result<bool, String> { self.0.images_present(d) }
         }
@@ -1351,6 +1425,26 @@ mod tests {
         assert!(t.calls().is_empty());
     }
 
+    /// A restore of the app whose rollback failed (its marker stays for the next start): neither an
+    /// update nor an Undo runs on the data that rollback will replace.
+    #[test]
+    fn an_unfinished_restore_of_the_app_refuses_update_and_undo() {
+        let paths = konak("restore-pending");
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        let t = Fake::new();
+        let r = go(&paths, &t, &req(2, &[]));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail("check", "restore_unfinished"));
+        assert!(t.calls().is_empty());
+        let (paths, unix) = updated("undo-restore-pending");
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        let t = Fake::holding(&[&kept(&paths)]);
+        let u = undo_go(&paths, &t, unix + 60);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(u.unwrap_err(), fail("check", "restore_unfinished"));
+        assert!(t.calls().is_empty(), "{:?}", t.calls());
+    }
+
     /// The record moved since the person confirmed the update (another update, a restore): nothing runs.
     #[test]
     fn a_record_that_changed_since_the_confirmation_is_refused() {
@@ -1376,12 +1470,12 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// Only the images need room (a snapshot shares the app's data): however large the app,
-    /// `images + MARGIN` and the distro's margin free is enough in the distro, one byte less is not.
+    /// An app with no state needs room for the images only: `images + MARGIN` and the distro's
+    /// margin free is enough in the distro, one byte less is not.
     #[test]
-    fn preflight_counts_images_only() {
+    fn preflight_counts_images_and_the_margin() {
         let paths = konak("preflight");
-        let at = |free: u64| preflight(&paths, &Fake { free_distro: free, ..Fake::new() }, GIB);
+        let at = |free: u64| preflight(&paths, &Fake { free_distro: free, ..Fake::new() }, GIB, 0);
         let need = crate::restore::restore_bytes(GIB + MARGIN);
         let (more, boundary, short) = (at(need + GIB), at(need), at(need - 1));
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -1402,9 +1496,9 @@ mod tests {
         let t2 = Fake { free_distro: need, ..Fake::new() };
         let enough = go(&paths, &t2, &req(2, &[]));
         let paths2 = konak("space-windows");
-        let w = Fake { free_windows: disk_needed() - 1, ..Fake::new() };
+        let w = Fake { free_windows: disk_needed(0) - 1, ..Fake::new() };
         let short_windows = go(&paths2, &w, &req(2, &[]));
-        let w2 = Fake { free_windows: disk_needed(), ..Fake::new() };
+        let w2 = Fake { free_windows: disk_needed(0), ..Fake::new() };
         let enough_windows = go(&paths2, &w2, &req(2, &[]));
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(&paths2.home);
@@ -1415,6 +1509,38 @@ mod tests {
         assert!(w.calls().is_empty(), "nothing pulled or stopped");
         assert!(enough_windows.is_ok(), "exactly enough is enough: {enough_windows:?}");
         assert_eq!(w2.windows_dirs.borrow()[0], paths2.distro_dir(), "the volume of the distro's VHDX");
+    }
+
+    /// The new revision may rewrite every block of the app's state while the snapshot holds the old
+    /// ones: the state's size counts on top of the images and the margin, in the distro and on the
+    /// VHDX's Windows volume, before the pull and after it.
+    #[test]
+    fn the_apps_state_counts_as_growth() {
+        let state = 5 * GIB;
+        let paths = konak("space-state");
+        let t = Fake { state_bytes: state, free_distro: crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN), ..Fake::new() };
+        let short = go(&paths, &t, &req(2, &[]));
+        let t2 = Fake { state_bytes: state, free_distro: crate::restore::restore_bytes(IMAGE_ALLOWANCE + state + MARGIN), ..Fake::new() };
+        let enough = go(&paths, &t2, &req(2, &[]));
+        let paths2 = konak("space-state-windows");
+        // What the panel and MCP show for this app (`disk_needed(state)`) is exactly what it needs.
+        let w = Fake { state_bytes: state, free_windows: disk_needed(state) - 1, ..Fake::new() };
+        let short_windows = go(&paths2, &w, &req(2, &[]));
+        let w2 = Fake { state_bytes: state, free_windows: disk_needed(state), ..Fake::new() };
+        let enough_windows = go(&paths2, &w2, &req(2, &[]));
+        let paths3 = konak("space-state-after-pull");
+        let p = Fake { state_bytes: state, after_pull_distro: Some(crate::restore::restore_bytes(MARGIN)), ..Fake::new() };
+        let short_after = go(&paths3, &p, &req(2, &[]));
+        for h in [&paths.home, &paths2.home, &paths3.home] {
+            let _ = std::fs::remove_dir_all(h);
+        }
+        assert_eq!(short.unwrap_err(), fail("preflight", "update_no_space"));
+        assert!(t.calls().is_empty(), "nothing pulled or stopped");
+        assert!(enough.is_ok(), "{enough:?}");
+        assert_eq!(short_windows.unwrap_err(), fail("preflight", "update_no_space"));
+        assert!(enough_windows.is_ok(), "{enough_windows:?}");
+        assert_eq!(short_after.unwrap_err(), fail("preflight", "update_no_space"));
+        assert_eq!(p.calls(), s(&["pull 2"]), "the app was never stopped");
     }
 
     /// After the pull the images are in: the margin must still be free, or the update stops there,
@@ -1795,6 +1921,21 @@ mod tests {
         assert_eq!(t.dropped(), [format!("jellyfin {old}")], "a snapshot a last_update names stays");
     }
 
+    /// A rollback that keeps failing at each start (phase `rendered`, no `last_update` names its
+    /// snapshot) for more than `UNDO_DAYS`: its snapshot is the only way back and is never pruned.
+    #[test]
+    fn prune_keeps_the_snapshot_of_a_rollback_still_pending_after_seven_days() {
+        let paths = konak("prune-pending");
+        let now = 100 * DAY;
+        let pending = format!("update-{}", now - 2 * UNDO_DAYS * DAY);
+        let m = Inflight { id: ID.into(), from: Some(1), to: 2, steps_done: vec![], phase: "rendered".into(), snapshot: Some(pending.clone()), old_record: serde_json::Value::Null };
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+        let t = Fake { listed: vec![(ID.to_string(), pending.clone())], ..Fake::new() };
+        prune_snapshots(&paths, &t, now);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(t.dropped().is_empty(), "{:?}", t.dropped());
+    }
+
     /// Snapshots no `last_update` names (a crash before their drop, a removed app's): an
     /// `update-<unix>` older than `UNDO_DAYS` goes by its name, a fresh one stays.
     #[test]
@@ -1970,18 +2111,70 @@ mod tests {
         assert_eq!(done, (false, Some(3)));
     }
 
-    /// An unfinished Undo that names no snapshot keeps the route closed for a person to look at.
+    /// An unfinished Undo that names no snapshot (phase B's Undo, from its copy) has nothing to
+    /// rewind to: it is logged and cleared, so it never blocks every app's update or Undo.
     #[test]
-    fn an_undo_without_a_snapshot_keeps_the_route_closed() {
-        let (paths, _) = updated("undo-nosnapshot");
-        let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "undoing".into(), snapshot: None, old_record: serde_json::to_value(old_record()).unwrap() };
-        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
-        let t = Fake::new();
-        recover_with(&paths, &Quiet, &t, &|_, _| None);
-        let (left, app) = (inflight_file(&paths).exists(), app_state(&paths));
+    fn an_undo_without_a_snapshot_is_logged_and_cleared() {
+        for phase in ["undoing", "undone"] {
+            let (paths, _) = updated(&format!("undo-nosnapshot-{phase}"));
+            let body = serde_json::json!({"id": ID, "from": 1, "to": 3, "steps_done": [], "phase": phase, "copy": r"C:\Users\x\AppData\Local\Konak\update-copies\jellyfin-1", "old_record": old_record()});
+            settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&body).unwrap()).unwrap();
+            let t = Fake::new();
+            recover_with(&paths, &Quiet, &t, &|_, _| None);
+            let (left, app) = (inflight_file(&paths).exists(), app_state(&paths));
+            let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+            let refused = go(&paths, &Fake::new(), &req(3, &[3]));
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(t.calls(), s(&["resume jellyfin"]), "{phase}");
+            assert!(!left && app.skipped_revision.is_none(), "{phase}");
+            assert!(log.contains("NAMES NO SNAPSHOT") && log.contains("update-copies"), "{phase}: {log}");
+            assert_ne!(refused.err().map(|f| f.reason).as_deref(), Some("update_unfinished"), "{phase}");
+        }
+    }
+
+    /// An earlier Konak's (phase B) `update-copies` folder is deleted at start with a log line; it
+    /// is kept while an unfinished update of that Konak names a copy in it.
+    #[test]
+    fn phase_b_copies_are_deleted_unless_an_unfinished_update_names_one() {
+        let paths = konak("phase-b-copies");
+        let copies = paths.home.join("update-copies");
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::write(copies.join("jellyfin-7.konakbackup"), b"x").unwrap();
+        let body = serde_json::json!({"id": ID, "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "copy": copies.join("jellyfin-7.konakbackup"), "old_record": null});
+        settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&body).unwrap()).unwrap();
+        remove_phase_b_copies(&paths);
+        let kept = copies.join("jellyfin-7.konakbackup").is_file();
+        std::fs::remove_file(inflight_file(&paths)).unwrap();
+        remove_phase_b_copies(&paths);
+        let gone = !copies.exists();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(t.calls(), s(&["pause jellyfin"]));
-        assert!(left && app.skipped_revision.is_none() && app.last_update.is_some());
+        assert!(kept, "an unfinished update names it");
+        assert!(gone);
+        assert!(log.contains("update-copies"), "{log}");
+    }
+
+    /// Phase B's record of an update stopped after its copy or render (no snapshot): the app's
+    /// compose is the new revision's and its state may be migrated, while its record is the old
+    /// one. It is never started as it is: the route stays closed (no snapshot), the record stays,
+    /// and the log names the old copy.
+    #[test]
+    fn a_phase_b_update_after_its_copy_is_never_started_as_it_is() {
+        for phase in ["copied", "rendered"] {
+            let paths = konak(&format!("phase-b-{phase}"));
+            let body = serde_json::json!({"id": ID, "from": 1, "to": 2, "steps_done": [], "phase": phase, "copy": r"C:\Users\x\AppData\Local\Konak\update-copies\jellyfin-7", "old_record": records::from_catalog(&chain()[0])});
+            settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&body).unwrap()).unwrap();
+            let t = Fake::new();
+            recover_with(&paths, &Quiet, &t, &|_, _| None);
+            let left = inflight_file(&paths).exists();
+            let offline = inflight_offline(&paths);
+            let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(t.calls(), s(&["pause jellyfin"]), "{phase}");
+            assert!(left, "{phase}");
+            assert_eq!(offline, Some((ID.to_string(), Offline::NoSnapshot)), "{phase}");
+            assert!(log.contains(r"update-copies\jellyfin-7"), "{phase}: {log}");
+        }
     }
 
     #[test]

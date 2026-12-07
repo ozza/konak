@@ -22,14 +22,15 @@
 #                                    folder and volume content back (refused when the set-aside
 #                                    folder has no record of the volumes)
 #   commit id                        deletes the set-aside copies
-#   stop id                          ends a still running extract or import of the app (Konak cut
-#                                    its stream) and waits until it has ended
+#   stop id                          ends a still running extract, import or render of the app
+#                                    (Konak cut its stream) and waits until it has ended
 # aside, extract, rollback and commit refuse (exit 8) while Konak's state store is not mounted at
 # the apps folder: they would move, write or delete app data on the bare mountpoint, where the
-# store hides it.
+# store hides it; and while it is mounted read-only (a "storage_read_only: ..." line).
 # Every command but extract and import keeps stdin closed; those two read the data from it, holding
-# the app's lock meanwhile. rollback and stop end such a step and wait for the lock first, so a
-# step whose wsl.exe was killed can never move a folder into place after a rollback.
+# the app's lock (app-lock.sh, put before this script) meanwhile. rollback and stop end such a step,
+# or a render app-install.sh still runs, and wait for the lock first, so a step whose wsl.exe was
+# killed can never move a folder into place after a rollback.
 set -euo pipefail
 shopt -s nullglob
 cmd="$1" id="$2"
@@ -41,8 +42,6 @@ dir=$apps/$id aside=$apps/$id.before-restore vaside=$apps/$id.before-restore-vol
 # Inside the store, so the staged folder is renamed into place, never copied: files moved between
 # two subvolumes are copied, a subvolume renamed is not.
 staging=$apps/.staging-$id
-run=${KONAK_RUN_DIR:-/run}
-lockf=$run/konak-restore-$id.lock pidf=$run/konak-restore-$id.pid
 export DOCKER_HOST=unix:///run/podman/podman.sock
 # docker-compose reads only the compose.yml Konak rendered (`-f`), never a file the environment names.
 unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
@@ -62,41 +61,14 @@ drop_staging() {
   rm -rf --one-file-system -- "$staging"
 }
 
-# The app's lock, held by extract and import (and by whatever they start) until they end.
-hold_lock() {
-  exec 9>"$lockf"
-  flock -w 600 9 || { echo "another restore step of $id is still running" >&2; exit 6; }
-  echo $$ > "$pidf"
-}
-
-# TERM to a process and all its descendants (procps may not be installed: /proc is read directly).
-kill_tree() {
-  local p=$1 s line rest ppid k kids=()
-  for s in /proc/[0-9]*/stat; do
-    { read -r line < "$s"; } 2>/dev/null || continue
-    rest=${line##*) }
-    read -r _ ppid _ <<< "$rest"
-    if [ "$ppid" = "$p" ]; then k=${s#/proc/}; kids+=("${k%/stat}"); fi
-  done
-  kill -TERM "$p" 2>/dev/null || true
-  for k in "${kids[@]}"; do kill_tree "$k"; done
-}
-
-# Ends a running extract or import of this app and waits for its lock, then keeps it (fd 8) for
-# the rest of this command. The pid in the pid file is signalled only while the lock is taken and
-# only if that process holds the lock file open as its fd 9 (a stale pid may belong to another).
-stop_running() {
-  exec 8>"$lockf"
-  flock -n 8 && return 0
-  local p
-  p=$(cat "$pidf" 2>/dev/null || true)
-  if [[ "$p" =~ ^[0-9]+$ ]] && [ "$(readlink "/proc/$p/fd/9" 2>/dev/null)" = "$lockf" ]; then kill_tree "$p"; fi
-  flock -w 120 8 || { echo "the running restore step of $id did not end" >&2; exit 6; }
-}
-
 # Konak's state store (storage.sh) is the btrfs filesystem mounted at the apps folder.
+# A store btrfs turned read-only (after a write error) is refused the same way, with its own code.
 store_mounted() {
   [ "$(findmnt -n -o FSTYPE --mountpoint "$apps" 2>/dev/null </dev/null)" = btrfs ] || { echo "the state store is not mounted at $apps" >&2; exit 8; }
+  if findmnt -n -o OPTIONS --mountpoint "$apps" 2>/dev/null </dev/null | tr , '\n' | grep -qxF ro; then
+    echo "storage_read_only: the state store at $apps is read-only" >&2
+    exit 8
+  fi
 }
 
 remove_containers() {

@@ -21,7 +21,7 @@
     "reboot": "Windows'u yeniden başlat",
     "distro": "Konak'ın Linux ortamını oluştur",
     "systemd": "Ortamı yapılandır",
-    "engine": "Konteyner motorunu kur",
+    "engine": "Konteyner motorunu ve uygulama deposunu kur",
     "network": "konak.local adresini ağda erişilebilir yap"
   },
   "state": {
@@ -63,8 +63,22 @@
     "storage_legacy_layout": "Konak'ın uygulama depolaması değişti; bu sürüm önceki sürümün kurduğu uygulamaları çalıştıramaz ve yedeklerini geri yükleyemez. Verilerini korumak için önceki Konak sürümünü kullanın ve onun aldığı yedekleri saklayın.",
     "storage_failed": "Konak uygulama depolamasını hazırlayamadı, bu yüzden hiçbir uygulama başlatılmadı. Tekrar deneyin. Sorun sürerse Konak'ın verilerinin bulunduğu sürücüde yer açın, ardından Bu bilgisayar sayfasında tanılamayı çalıştırın.",
     "storage_stray_files": "Konak'ın uygulama depolaması bağlanamadı ve onun yerine dosyalar yazıldı. Tekrar deneyin: Konak depolamasını bu dosyaların üzerine bağlar (dosyalar silinmez, yalnızca gizlenir ve Konak'ın günlüğünde listelenir). Sorun sürerse Bu bilgisayar sayfasında tanılamayı çalıştırın.",
-    "storage_not_ready": "Konak uygulama depolamasını hâlâ hazırlıyor ya da hazırlayamadı. Üstteki bildirime bakın.",
+    "storage_not_ready": "Konak uygulama deposunu hâlâ hazırlıyor. Biraz bekleyip yeniden deneyin. Hazırlık başarısız olduysa panelin üstündeki bildirim nedenini söyler.",
+    "storage_read_only": "Konak'ın uygulama deposu artık değişiklik kabul etmiyor; bunun nedeni genellikle Konak'ın bulunduğu sürücüde yerin bitmesidir. O sürücüde yer açın, sonra bilgisayarı yeniden başlatın. O zamana kadar uygulamalar hiçbir şey kaydedemez.",
     "storage_folder_missing": "Konak bu uygulamanın {folder} klasörünü açamadı. Klasörün var olduğunu ve diskinin bağlı olduğunu kontrol edip yeniden deneyin.",
+    "storage_folder_invalid": "Konak bu uygulamanın {folder} klasörünü kullanamıyor: bu bilgisayardaki bir sürücüde bulunan bir klasör değil, bu yüzden Konak onu uygulamaya bağlayamıyor. Konak bir uygulamanın klasörünü henüz değiştiremiyor.",
+    "install_folder_invalid": "Konak {folder} klasörünü bu uygulama için kullanamıyor. Bu bilgisayardaki bir sürücüde bir klasör seçin, örneğin D:\\Dosyalar.",
+    "install_kept_folder": "Bu uygulama daha önce verileri saklanarak kaldırılmıştı ve dosyaları kendi klasöründe duruyor. Yeniden kurulum o klasörü kullanır, bu yüzden başka bir klasör seçilemez. Klasörü görmek için bu pencereyi kapatıp kurulumu yeniden başlatın.",
+    "install_folder_conflict": "{folder} zaten kullanılan bir klasörle çakışıyor: bu uygulamanın başka bir klasörü, Medya ya da Fotoğraflar klasörü, Konak'ın kendi klasörü, Konak'ın yedeklerinin kaydedildiği klasör veya başka bir uygulamanın klasörü. Ayrı bir klasör seçin.",
+    "install_folder_not_writable": "Uygulama {folder} klasörüne dosya kaydedemiyor. Bu çoğunlukla yönetici olarak çalışan bir programın oluşturduğu klasörlerde olur, örneğin doğrudan C:\\ altındaki bir klasörde. Başka bir klasör seçin ya da kendiniz yeni bir klasör oluşturun, örneğin kullanıcı klasörünüzde.",
+    "install_folder_no_case": "Uygulamalar dosyalarını {folder} klasöründe tutamaz: sürücü, gereken dosya adlarını desteklemiyor. Bu, USB sürücülerde ve ağ sürücülerinde sık görülür. Başka bir sürücüde ya da kullanıcı klasörünüzde bir klasör seçin.",
+    "folder_not_local": "Konak yalnızca bu bilgisayardaki bir sürücüde bulunan bir klasörü kullanabilir, örneğin D:\\Dosyalar. Ağ klasörleri ve bağlı olmayan sürücüler kullanılamaz. Başka bir klasör seçin.",
+    "folder_drive_root": "Konak bir sürücünün tamamını kullanamaz. O sürücüde bir klasör seçin ya da oluşturun, örneğin D:\\Dosyalar.",
+    "folder_conflict": "Bu klasör zaten kullanılan bir klasörle çakışıyor: bu uygulamanın başka bir klasörü, Medya ya da Fotoğraflar klasörü, Konak'ın kendi klasörü, Konak'ın yedeklerinin kaydedildiği klasör veya başka bir uygulamanın klasörü. Ayrı bir klasör seçin.",
+    "folder_conflict_backup": "Bu klasör, Konak'ın yedeklerini kaydettiği klasörle çakışıyor. Ayrı bir klasör seçin ya da önce Ayarlar › Yedekler bölümünden yedekleri başka bir klasöre taşıyın.",
+    "folder_not_writable": "Konak bu klasöre yazamıyor. Dosya kaydedebildiğiniz bir klasör seçin, örneğin kullanıcı klasörünüzün içinde bir klasör.",
+    "folder_no_case": "Uygulamalar dosyalarını bu klasörde tutamaz: sürücü, gereken dosya adlarını desteklemiyor ya da Windows buna bu konumda izin vermiyor. Başka bir sürücüde ya da kullanıcı klasörünüzde bir klasör seçin.",
+    "folder_is_file": "Bu konumda bir klasör değil, bir dosya var. Bir klasör seçin.",
     "no_lan_ip": "Bu bilgisayar bir ağa bağlı değil.",
     "busy": "Bu uygulamada başka bir işlem sürüyor. Bittiğinde tekrar deneyin.",
     "unknown_app": "Bu uygulama katalogda yok.",
@@ -76,6 +90,7 @@
     "settings_weekday": "Haftanın bir gününü seçin.",
     "settings_keep": "1 ile 100 arasında yedek saklayın.",
     "settings_location_in_app_files": "Uygulamalarınızın dosyalarınızı tuttuğu klasörlerin dışında bir klasör seçin.",
+    "settings_location_holds_app_files": "Yedekler bu klasöre kaydedilemez: içinde uygulamalarınızın dosyalarınızı tuttuğu klasörler var. Bunları içermeyen bir klasör seçin, örneğin başka bir sürücüde.",
     "settings_unknown_library": "Seçilen klasörlerden biri Konak'ın bildiği bir klasör değil.",
     "settings_unknown_app": "Seçilen uygulamalardan biri kurulu değil.",
     "settings_location_relative": "Tam bir klasör yolu seçin.",
@@ -89,7 +104,7 @@
     "password_current_required": "Şu anki parolayı girin.",
     "password_current_wrong": "Şu anki parola yanlış.",
     "backup_running": "Zaten bir yedekleme sürüyor.",
-    "backup_not_set_up": "Önce bir yedek klasörü seçin ve parola belirleyin.",
+    "backup_not_set_up": "Konak'ın kurulumu henüz bitmedi. Önce kurulumu tamamlayın, sonra yeniden deneyin.",
     "backup_no_location": "Önce bir yedek klasörü seçin.",
     "backup_no_password": "Önce bir yedek parolası belirleyin.",
     "backup_no_space": "Yedek klasöründe yeterli boş alan yok.",
@@ -104,6 +119,7 @@
     "restore_app_exists": "Bu uygulama zaten kurulu. Mevcut olanın üzerine geri yüklemek için yukarıda adının geçtiği kutuyu işaretleyip geri yüklemeyi yeniden başlatın.",
     "restore_app_not_in_backup": "Bu uygulama yedekte yok.",
     "restore_aside_exists": "Bu uygulamanın önceki bir geri yüklemesi bitmedi ve kendiliğinden geri alınamadı. Konak'ı yeniden başlatın. Bu ileti kalırsa nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "restore_rollback_pending": "Geri yüklenmedi: Konak bu geri yüklemedeki önceki bir uygulamayı eski hâline döndüremedi, bu yüzden o uygulamanın verilerini korumak için burada durdu. O uygulamayı eski hâline döndürmeyi tamamlamak için sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın, sonra bu uygulamayı yeniden geri yükleyin.",
     "restore_no_free_name": "Bu uygulama için ağınızda boş bir ad bulunamadı.",
     "restore_path_refused": "Yedekte Konak'ın yazmayacağı bir dosya yolu var.",
     "restore_file_changed": "Yedek dosyası geri yükleme sırasında değişti.",
@@ -135,6 +151,8 @@
     "update_not_installed": "Bu uygulama kurulu değil.",
     "update_target_unknown": "Bu güncelleme artık sunulmuyor. Sayfayı yenileyip tekrar deneyin.",
     "update_unfinished": "Önceki bir güncelleme bitmedi ve kendiliğinden düzeltilemedi. Konak'ı yeniden başlatın. Bu ileti kalırsa uygulamayı kaldırın (verileri saklanır) ve bir yedekten geri yükleyin; nedenini %LOCALAPPDATA%\\Konak\\logs\\install.log günlüğü söyler.",
+    "restore_unfinished": "Bu uygulamanın bir geri yüklemesi bitmedi ve önceki verileri henüz yerine konmadı. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak önceki verileri o zaman yerine koyar. Sonra yeniden deneyin. Bu ileti bundan sonra da çıkarsa uygulamayı kaldırın, verilerinin silinmesini seçin ve Konak'ı yeniden başlatın (uygulama hâlâ görünüyorsa bir kez daha kaldırın). Sonra uygulamayı bir yedekten geri yükleyebilirsiniz.",
+    "remove_update_unfinished": "Bu uygulamanın bir güncellemesi bitmedi, bu yüzden verileri şu anki hâliyle saklanamaz. Sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın: Konak uygulamayı güncellemeden önceki hâline döndürmeyi bir kez daha dener. Ya da uygulamayı kaldırın ve verilerinin silinmesini seçin.",
     "update_up_to_date": "Bu uygulama zaten güncel.",
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın."
@@ -353,7 +371,8 @@
       "keepalive": "Ortam uyanık kalıyor",
       "port80_owner": "80 numaralı port",
       "lan_adapter": "Doğru ağ bağdaştırıcısı",
-      "wsl_networking": "WSL ağ modu"
+      "wsl_networking": "WSL ağ modu",
+      "store": "Uygulama deposu"
     },
     "detail": {
       "recent_logs": "Son kayıtlar",
@@ -379,7 +398,23 @@
       "col_state": "Durum",
       "col_health": "Sağlık",
       "stopped_note": "Uygulama durduruldu. Ayarları ve verileri saklanıyor, Başlat ile geri gelir. Durduğu sürece diğer cihazlar ona erişemez.",
-      "reach_none": "Durduğu sürece hiç kimse"
+      "reach_none": "Durduğu sürece hiç kimse",
+      "files": {
+        "title": "Dosyalar ve yedekler",
+        "open": "Dosya Gezgini'nde göster",
+        "open_failed": "Dosya Gezgini bu klasörü açamadı. Klasörün hâlâ yerinde olduğundan emin olun.",
+        "content_fixed": "Konak bu klasörü henüz değiştiremiyor. Klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
+        "backups": "Yedekler",
+        "backup_unknown": "Konak yedek ayarlarını okuyamadı.",
+        "backup_none": "Konak'ın yedekleri henüz kurulmadı, bu yüzden hiçbir şey yedeklenmiyor.",
+        "backup_app_out": "{app}, Konak'ın yedeklerinde değil.",
+        "backup_app_only": "{app} uygulamasının ayarları ve veritabanları Konak'ın yedeklerinde.",
+        "backup_all": "{app} uygulamasının ayarları, veritabanları ve dosyaları Konak'ın yedeklerinde.",
+        "backup_no_files": "{app} uygulamasının ayarları ve veritabanları Konak'ın yedeklerinde, dosyaları ise değil.",
+        "backup_where": "Bunu ve ortak klasörlerin yedeklenmesini şuradan değiştirirsiniz:",
+        "backup_link": "Ayarlar › Yedekler",
+        "address_where": "Adresi, bu sayfanın üstündeki Adını değiştir düğmesiyle değiştirirsiniz."
+      }
     },
     "add": {
       "title": "Uygulama ekle",
@@ -396,7 +431,7 @@
       "req_memory": "Bellek: {amount} gerekir",
       "req_memory_unknown": "Konak'ın ortamı çalışmıyor, boş bellek bilinmiyor.",
       "req_memory_ok": "Konak'ın ortamında {total} bellek var.",
-      "req_memory_low": "Konak'ın ortamında yalnızca {total} bellek var. Uygulama yavaş çalışabilir ya da açılmayabilir.",
+      "req_memory_low": "Konak'ın ortamında yalnızca {total} bellek var: bu uygulama için çok az, bu yüzden bu bilgisayara kurulamaz.",
       "req_network": "Ağ Özel olarak ayarlı",
       "req_network_ok": "Evdeki diğer cihazlar uygulamaya erişebilecek.",
       "req_network_public": "Bu ağ Ortak olarak ayarlı, evdeki diğer cihazlar henüz erişemez.",
@@ -458,6 +493,11 @@
         "mirrored": "WSL yansıtılmış (mirrored) ağ modunu kullanıyor. Konak bu modda çalışır.",
         "fallback_reserved": "WSL bu bilgisayarda {range} portlarını ayırıyor, bu yüzden Konak'ın yedek portları {ports} kullanılamıyor.",
         "unknown": "Konak, WSL'in ağ modunu okuyamadı."
+      },
+      "store": {
+        "not_mounted": "Konak'ın uygulama deposu bağlı değil, bu yüzden hiçbir uygulama başlayamaz.",
+        "read_only": "Konak'ın uygulama deposu değişiklik kabul etmeyi bıraktı; bunun nedeni genellikle Konak'ı barındıran sürücüde yerin bitmesidir.",
+        "ok": "Uygulama deposu bağlı ve değişiklik kabul ediyor."
       }
     },
     "diag_fix": {
@@ -492,6 +532,10 @@
       "wsl_networking": {
         "fallback_reserved": "80 numaralı port boş olduğu sürece yapılacak bir şey yok. Başka bir program 80'i alırsa, Konak kullanmaya devam edebilsin diye portu boşaltın.",
         "unknown": "Tanılamayı yeniden çalıştırın. Sürerse Konak'ı yeniden başlatın."
+      },
+      "store": {
+        "not_mounted": "Konak'tan sistem tepsisi simgesiyle çıkın ve yeniden başlatın. Sorun sürerse panelin üstündeki bildirim nedenini söyler.",
+        "read_only": "Konak'ı barındıran sürücüde yer açın, sonra bilgisayarı yeniden başlatın."
       }
     },
     "mcp": {
@@ -595,7 +639,7 @@
       "folder_unused": "Şu an kurulu hiçbir uygulama kullanmıyor.",
       "library_left_out": "{folder}: {apps} tarafından buraya kaydedilen dosyalar yedeklerinizde yok. Yedeklemek için işaretleyin.",
       "include_files": "Dosyalarınız",
-      "include_files_hint": "Uygulamaların ayarları ve veritabanları her zaman yedeklenir. Dosyalarınız yalnızca burada işaretlerseniz yedeklenir.",
+      "include_files_hint": "Yedeklere dahil her uygulamanın ayarları ve veritabanları her zaman yedeklenir. Dosyalarınız yalnızca burada işaretlerseniz yedeklenir.",
       "include_libraries": "Ortak klasörler",
       "include_content": "Her uygulamanın dosyaları",
       "include_content_hint": "Bir uygulamada tuttuğunuz, onun kendi klasöründeki dosyalar."
@@ -703,6 +747,7 @@
     },
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",
+      "backup_partial": "Son zamanlanmış yedekleme kaydedildi, ancak içinde olması gerekenlerden {count} tanesi dışarıda kaldı; örneğin sürücüsü bağlı olmayan bir klasör. Hangileri olduğunu görmek için yedekleme ayarlarını açın.",
       "backup_open": "Yedekleme ayarları"
     },
     "updates": {
@@ -716,14 +761,14 @@
       "available": "Güncelleme var: revizyon {from} → {to}",
       "badge": {
         "security": "Güvenlik düzeltmesi",
-        "breaking": "Uyumsuz değişiklik"
+        "breaking": "Uyumu bozan değişiklik"
       },
       "notes": "Yenilikler",
       "notes_none": "Bu revizyon için sürüm notu yok.",
       "button": "Revizyon {to} sürümüne güncelle",
       "stopped": "Güncellemek için uygulamayı başlatın: Konak her yeni revizyonun başlayıp çalıştığını denetler.",
       "skipped": "Konak bunu yeniden önermez; yine de buradan kurabilirsiniz.",
-      "unknown_version": "Konak bu uygulamanın hangi revizyonda çalıştığını bilmiyor; bu yüzden revizyon {to} güncellemesi tek adımdır ve uyumsuz değişiklik sayılır.",
+      "unknown_version": "Konak bu uygulamanın hangi revizyonda çalıştığını bilmiyor; bu yüzden revizyon {to} güncellemesi tek adımdır ve uyumu bozan değişiklik sayılır.",
       "no_path": "Buradan bir yol yok: bu uygulama revizyon {rev} ile çalışıyor ve bu Konak'ta ondan başlayan bir güncelleme yok. Uygulama çalışmaya devam eder; daha yeni bir Konak bir yol sunabilir.",
       "record_newer": "Bu uygulama daha yeni bir Konak ile kuruldu, bu yüzden bu sürüm onu güncellemez. Uygulama çalışmaya devam eder; güncellemelerini almak için Konak'ı güncelleyin.",
       "not_in_catalog": "Artık güncellenmiyor: bu uygulama artık Konak'ın kataloğunda değil. Çalışmaya devam eder; başlatma, durdurma, yedekleme ve kaldırma çalışır.",
@@ -761,9 +806,9 @@
         "title": "{app} güncellensin mi?",
         "intro": "{app}, revizyon {from} sürümünden {to} sürümüne adım adım güncellenir:",
         "steps": "Güncelleme adımları",
-        "snapshot": "Konak hiçbir şeyi değiştirmeden önce uygulamayı durdurur ve ayarlarının ve veritabanlarının şu anki hâlini kaydeder. Bir adım başarısız olursa o hâli geri koyar ve uygulama eskisi gibi çalışır. Dosya klasörlerinize hiç dokunulmaz.",
+        "snapshot": "Konak hiçbir şeyi değiştirmeden önce uygulamayı durdurur ve ayarlarının ve veritabanlarının şu anki hâlini kaydeder. Bir adım başarısız olursa o hâli geri koyar ve uygulama eskisi gibi çalışır. Konak dosyalarınızı tutan klasörleri değiştirmez, ancak yeni sürüm bu klasörlere yazabilir ve eski hâlin geri konması bu klasörleri geri sarmaz.",
         "undo": "Güncellemeyi {days} gün boyunca geri alabilirsiniz.",
-        "tick_all": "Güncellemek için her uyumsuz değişikliği işaretleyin.",
+        "tick_all": "Güncellemek için uyumu bozan her değişikliği işaretleyin.",
         "cancel": "Vazgeç",
         "confirm": "Güncelle"
       },
@@ -778,20 +823,144 @@
         "confirm": "Güncellemeyi geri al"
       },
       "skipped_heading": "Revizyon {from} → {to} (geri alındı)"
+    },
+    "wizard": {
+      "title": "{app} kurulumu",
+      "step": "Adım {n} / {total}",
+      "back": "Geri",
+      "next": "İleri",
+      "cancel": "Vazgeç",
+      "titles": {
+        "intro": "{app} ne yapar, neye ihtiyaç duyar",
+        "folder": "{app} dosyalarınızı nerede tutacak",
+        "library": "Konak'ın {folder} klasörü",
+        "address": "Uygulamayı açacağınız adres",
+        "backup": "Yedekler",
+        "summary": "Seçimlerinizi kontrol edin"
+      },
+      "intro": {
+        "memory_title": "Bellek",
+        "memory_ok": "{app} en az {need} bellek ister. Konak'taki uygulamalar bu bilgisayarın belleğinden {total} kullanabilir, bu yeterli.",
+        "memory_low": "{app} en az {need} bellek ister, ama Konak'taki uygulamalar bu bilgisayarın belleğinden yalnızca {total} kullanabilir. Daha az bellekle uygulama açılmaz ya da kullanırken durur. Kurulu uygulamalarınız bundan etkilenmez.",
+        "memory_unknown": "{app} en az {need} bellek ister. Konak'ın uygulamaları çalıştıran bölümü şu anda çalışmadığı için Konak bu bilgisayarın belleğini kontrol edemiyor. Yine de devam edebilirsiniz.",
+        "memory_checking": "Konak'taki uygulamaların bu bilgisayarın belleğinden ne kadarını kullanabileceği kontrol ediliyor…",
+        "refused": "{app} bu bilgisayara kurulamaz",
+        "setup_title": "Sonraki adımlarda neler ayarlanır",
+        "setup_address": "Ev ağınızda, {app} uygulamasını web tarayıcısında açacağınız bir adres (örneğin {name}.local).",
+        "setup_folder": "Bu bilgisayarda, {app} içinde tuttuğunuz dosyalar için bir klasör.",
+        "setup_library": "Konak'ın ortak {folder} klasörüne erişim.",
+        "nothing_yet": "Son adımdaki kurulum düğmesine basana kadar hiçbir şey kurulmaz. O zamana kadar geri dönüp her seçimi değiştirebilir ya da vazgeçebilirsiniz."
+      },
+      "folder": {
+        "what": "{app}, ona eklediğiniz dosyaları bu klasörde tutar.",
+        "yours": "Bunlar size ait, sıradan Windows dosyaları olarak kalır. Diğer klasörler gibi Dosya Gezgini'nde açabilir, kopyalayabilir ve yedekleyebilirsiniz.",
+        "safe": "{app} güncellemeleri ve bir güncellemenin geri alınması bu klasördeki dosyaları asla değiştirmez ya da silmez. {app} kaldırıldığında da silinmezler.",
+        "suggested": "Önerilen klasör",
+        "chosen": "Seçilen klasör",
+        "choose": "Başka bir klasör seç",
+        "use_suggested": "Önerilen klasörü kullan",
+        "pick_title": "{app} için bir klasör seçin",
+        "checking": "Klasör kontrol ediliyor…",
+        "check_failed": "Konak bu klasörü kontrol edemedi.",
+        "free": "Bu sürücüdeki boş alan: {free} / {total}.",
+        "exists": "Bu klasör zaten var. Konak onu olduğu gibi kullanır.",
+        "made": "Bu klasör henüz yok. Kurulum sırasında Konak oluşturur.",
+        "holds_files": "Bu klasörde zaten dosyalar var. {app} bunları okuyabilir ve değiştirebilir; bu dosyalar {app} için değilse boş bir klasör seçin. Konak'ın kendisi klasörü asla silmez ya da boşaltmaz.",
+        "later": "Dikkatli seçin: Konak bu klasörü kurulumdan sonra henüz değiştiremiyor. Klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
+        "size": "İçindeki dosyalar şu anda: {size}.",
+        "size_counting": "İçindeki dosyaların boyutu hesaplanıyor… Bu arada devam edebilirsiniz.",
+        "no_default": "Konak önerilen klasörü bulamadı. Bunun yerine bir klasör seçin.",
+        "kept_title": "Önceki dosyalarınızın olduğu klasör",
+        "kept_what": "{app} kaldırılırken ayarları ve verileri saklandı, dosyalarınız da bu klasörde kaldı. {app} yeniden kurulduğunda aynı klasörü kullanır; böylece her şeyi bıraktığınız gibi bulursunuz.",
+        "kept_fixed": "Bu klasör şimdi değiştirilemez. {app} uygulamasını başka bir klasörde sıfırdan başlatmak isterseniz: önce kurun, sonra uygulamanın sayfasında \"Uygulamanın verilerini de sil\" seçeneğiyle kaldırın (bu klasördeki dosyalar silinmez), ardından yeniden kurup yeni klasörü seçin. Bu klasörü taşımayın ya da adını değiştirmeyin; yoksa {app} açılmaz.",
+        "kept_missing": "Bu klasör artık yerinde değil, bu yüzden Konak {app} uygulamasını henüz yeniden kuramıyor. Klasörü bu konuma geri getirin, örneğin diskini yeniden bağlayın; sonra Yeniden kontrol et düğmesine tıklayın.",
+        "recheck": "Yeniden kontrol et"
+      },
+      "library": {
+        "names": {
+          "photos": "Fotoğraflar",
+          "media": "Medya"
+        },
+        "what_ro": "{app}, Konak'ın {folder} klasöründeki dosyaları okur ve size gösterir. Onları değiştirmez ya da silmez.",
+        "what_rw": "{app}, Konak'ın {folder} klasörüne dosya kaydeder ve içindeki dosyaları değiştirebilir.",
+        "where": "Nerede",
+        "access_ro": "{app} bu klasörü yalnızca okuyabilir.",
+        "access_rw": "{app} bu klasörü okuyabilir ve değiştirebilir.",
+        "shared": "Bu, Konak'ın ortak {folder} klasörüdür. Birden çok uygulama kullanabilir ve hiçbirine ait değildir; bu yüzden {app} kaldırıldığında silinmez.",
+        "add_files": "Sıradan bir Windows klasörüdür: dosyalarını Dosya Gezgini'nde ekleyebilir, açabilir ve kopyalayabilirsiniz.",
+        "fixed": "Konak her zaman bu klasörü kullanır; şimdilik değiştirilemez."
+      },
+      "address": {
+        "intro": "{app} uygulamasını web tarayıcısında bu adresten açarsınız. Yazması ve hatırlaması kolay, kısa bir ad seçin.",
+        "label": "Ad",
+        "hint": "Küçük harf, rakam ve kısa çizgi.",
+        "checking": "Ağınızda başka bir uygulamanın ya da cihazın bu adı kullanmadığı kontrol ediliyor…",
+        "free": "{url} kullanılabilir.",
+        "who_title": "Kimler açabilir",
+        "who_first": "Kurulumdan hemen sonra {app} uygulamasını yalnızca bu bilgisayar açabilir; böylece yönetici hesabını önce siz oluşturursunuz.",
+        "who_after": "Yönetici hesabını oluşturup uygulamanın sayfasında \"Tamam, ağda erişime aç\" düğmesine tıkladığınızda ev ağınızdaki her cihaz {app} uygulamasını bu adresten açabilir: telefonlar, tabletler ve diğer bilgisayarlar.",
+        "who_at_once": "Kurulumdan hemen sonra ev ağınızdaki her cihaz {app} uygulamasını bu adresten açabilir: telefonlar, tabletler ve diğer bilgisayarlar. {app} ilk ziyaretçisine özel bir yetki vermez; bu yüzden önce bu bilgisayarda bir yönetici hesabı oluşturmanız gerekmez.",
+        "who_private": "Bu yalnızca Windows ev ağınızı Özel ağ olarak gördüğü sürece çalışır. Ağ Ortak olarak ayarlıysa Konak sizi uyarır.",
+        "later": "Adı sonradan uygulamanın sayfasında değiştirebilirsiniz."
+      },
+      "backup": {
+        "include": "{app} dosyalarını Konak'ın yedeklerine ekle",
+        "size_now": "Klasörde şu anda {size} var; her yedek aşağı yukarı bu kadar büyür, dosya ekledikçe daha da büyür.",
+        "size_empty": "Klasör şu anda boş. Dosya ekledikçe her yedek büyür.",
+        "leave_off": "Bu dosyaların bir kopyasını zaten başka bir yerde tutuyorsanız bunu kapalı bırakın.",
+        "libraries": "Fotoğraflar ve Medya gibi Konak'ın ortak klasörleri Ayarlar › Yedekler bölümünde seçilir.",
+        "later": "Bunu sonradan Ayarlar › Yedekler bölümünde değiştirebilirsiniz.",
+        "state_none": "Konak'ın yedekleri henüz ayarlanmadı. Ayarlar › Yedekler bölümünde bir yedek klasörü ve parola seçin; o zamana kadar burada ne seçerseniz seçin hiçbir şey yedeklenmez.",
+        "state_some_in": "Konak'ın yedeklerine yalnızca Ayarlar › Yedekler'de seçtiğiniz uygulamalar dahil edilir ve {app} bunlardan biri; bu yüzden ayarları ve veritabanları yedeklerde olur. Burada yalnızca dosyalarının da eklenip eklenmeyeceğini seçersiniz.",
+        "state_all": "Konak'ın yedeklerine tüm kurulu uygulamalar dahil edilir; {app} uygulamasının ayarları ve veritabanları da her zaman dahil edilir. Burada yalnızca dosyalarının da eklenip eklenmeyeceğini seçersiniz.",
+        "state_some": "Konak'ın yedeklerine yalnızca Ayarlar › Yedekler bölümünde seçtiğiniz uygulamalar dahil edilir. Bu kutuyu işaretlerseniz {app} ayarları, veritabanları ve dosyalarıyla birlikte yedeklere eklenir. İşaretlemezseniz {app}, oraya eklenene kadar yedeklenmez.",
+        "state_unread": "Konak yedek ayarlarını şu anda okuyamadı, bu yüzden bu seçim burada yapılamıyor. Kurulum bu ayarı olduğu gibi bırakır. Bunu sonradan Ayarlar › Yedekler bölümünde seçebilirsiniz.",
+        "size_counting": "Klasörün boyutu hesaplanıyor…",
+        "before": "Kutu zaten işaretli: {app} kaldırılmadan önce dosyaları Konak'ın yedeklerindeydi ve bu seçim saklandı. Bundan sonra yedeklere girmesinler istiyorsanız işareti kaldırın."
+      },
+      "summary": {
+        "intro": "Konak bunları ayarlayacak. Bir şeyi değiştirmek için o adıma geri dönün.",
+        "folder": "{app} dosyalarının klasörü",
+        "library": "Konak'ın {folder} klasörü",
+        "reads": "yalnızca okur",
+        "reads_writes": "okur ve değiştirir",
+        "address": "Adres",
+        "backup": "Dosyaların yedeklenmesi",
+        "backup_yes": "Dahil",
+        "backup_no": "Dahil değil",
+        "backup_unchanged": "Değişmedi (bunu Ayarlar › Yedekler bölümünde seçebilirsiniz)",
+        "after": "Kurulum düğmesine bastığınızda Konak {app} uygulamasını indirir ve başlatır. Büyük uygulamalar birkaç dakika sürebilir. O sırada hâlâ Uygulama ekle sayfasındaysanız uygulamanın sayfası açılır.",
+        "installing": "Büyük uygulamaların indirilmesi birkaç dakika sürebilir. Bu pencereyi kapatabilirsiniz; kurulum sürer ve ilerlemesi Uygulama ekle sayfasında görünür."
+      }
     }
   },
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Filmlerinizi, dizilerinizi ve müziğinizi her cihazda izleyin."
+      "description": "Filmlerinizi, dizilerinizi ve müziğinizi her cihazda izleyin.",
+      "wizard": {
+        "library": {
+          "media": "Jellyfin filmlerinizi, dizilerinizi ve müziğinizi Konak'ın {folder} klasöründen okur ve kitaplığında listeler. Dosyalarınızı Dosya Gezgini ile bu klasöre kopyalayın; Jellyfin onları değiştirmez ya da silmez. Yeni dosyalar Jellyfin'in bir sonraki kitaplık taramasından sonra görünür."
+        }
+      }
     },
     "immich": {
       "name": "Immich",
-      "description": "Telefonunuzdaki fotoğraf ve videoları yedekleyin, hepsine tek yerden göz atın."
+      "description": "Telefonunuzdaki fotoğraf ve videoları yedekleyin, hepsine tek yerden göz atın.",
+      "wizard": {
+        "library": {
+          "photos": "Immich, telefonunuzdan yedeklediğiniz ya da web sayfasından yüklediğiniz fotoğraf ve videoları, kendi oluşturduğu alt klasörlerde Konak'ın {folder} klasörüne kaydeder. Onları orada değiştirebilir ve silebilir de; örneğin Immich'te bir fotoğrafı sildiğinizde."
+        }
+      }
     },
     "nextcloud": {
       "name": "Nextcloud",
-      "description": "Dosyalarınız, takviminiz ve kişileriniz için cihazlarınız arasında eşitlenen kendi bulutunuz."
+      "description": "Dosyalarınız, takviminiz ve kişileriniz için cihazlarınız arasında eşitlenen kendi bulutunuz.",
+      "wizard": {
+        "folder": {
+          "NC_FILES": "Nextcloud, telefonlarınızdan ve bilgisayarlarınızdan yüklediğiniz ya da eşitlediğiniz dosyaları bu klasörde tutar: bulutunuza koyduğunuz belgeler, fotoğraflar ve diğer her şey. Her Nextcloud hesabı burada kendi alt klasörünü alır. Dosyaları Nextcloud üzerinden ekleyin: Dosya Gezgini ile bu klasöre kopyaladığınız dosyalar Nextcloud'da kendiliğinden görünmez."
+        }
+      }
     },
     "vaultwarden": {
       "name": "Vaultwarden",

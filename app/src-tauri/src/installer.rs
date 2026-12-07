@@ -635,6 +635,12 @@ fn ensure_run(paths: &Paths, retry: bool) -> Result<(), String> {
     storage_result(&out)
 }
 
+/// Whether the last ensure found stray files under the store's mountpoint (`storage_stray_files`),
+/// so the next one mounts over them (`--retry`).
+fn retry_over_stray_files(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> bool {
+    matches!(&*lock_storage(cell), Some(Err(e)) if e == "storage_stray_files")
+}
+
 fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::sync::MutexGuard<'_, Option<Result<(), String>>> {
     cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -669,13 +675,14 @@ fn storage_gate(last: &Option<Result<(), String>>) -> Result<(), String> {
 
 /// storage.sh's exit 3 is a distro an older Konak set up (app folders, no store image), which this
 /// Konak refuses to run on; exit 4 is files written under the store's mountpoint while it was not
-/// mounted. Each needs its marker line too: bash itself exits 2 on a syntax error, and a command
-/// could exit 3 or 4 on its own.
+/// mounted; exit 9 is the store mounted read-only (btrfs after a write error). Each needs its marker
+/// line too: bash itself exits 2 on a syntax error, and a command could exit 3, 4 or 9 on its own.
 pub fn storage_result(out: &shell::Out) -> Result<(), String> {
     match out.code {
         _ if out.ok => Ok(()),
         Some(3) if out.text.contains("legacy layout") => Err("storage_legacy_layout".into()),
         Some(4) if out.text.contains("stray files") => Err("storage_stray_files".into()),
+        Some(9) if out.text.contains("storage_read_only: ") => Err("storage_read_only".into()),
         _ => Err(format!("app storage setup failed: {}", tail(&out.text, 5))),
     }
 }
@@ -754,7 +761,8 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             if !out.ok {
                 return Err(format!("container engine install failed: {}", tail(&out.text, 6)));
             }
-            storage_ensure(paths, false)?;
+            // The setup page's Retry after stray files were found is the panel's Retry: mount over them.
+            storage_ensure(paths, retry_over_stray_files(&STORAGE))?;
         }
         "network" => {
             let ip = lan_ip().ok_or("no LAN IP address")?;
@@ -798,6 +806,17 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    /// The setup page's Retry mounts over stray files only after an ensure found them.
+    #[test]
+    fn setup_retries_the_store_over_stray_files_only_after_they_were_found() {
+        let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
+        assert!(retry_over_stray_files(&cell(Some(Err("storage_stray_files".into())))));
+        assert!(!retry_over_stray_files(&cell(None)), "the first try");
+        assert!(!retry_over_stray_files(&cell(Some(Ok(())))));
+        assert!(!retry_over_stray_files(&cell(Some(Err("storage_legacy_layout".into())))));
+        assert!(!retry_over_stray_files(&cell(Some(Err("app storage setup failed: x".into())))));
+    }
+
     /// The gate runs `ensure` itself once when none ran in this process and setup is done; never
     /// before setup is done, never while the startup sequence's ensure is pending (it answers
     /// `storage_not_ready` then), and never again after a result (a failure waits for Retry).

@@ -120,6 +120,48 @@ impl Drop for RunMarker {
     }
 }
 
+/// While an app install runs in this process, `install-running.json` in the Konak home names it,
+/// so `--stop` and an uninstall wait for it as for a backup. Installs run beside each other and
+/// beside the run guard's operations, so they do not share `op-running.json`, whose markers nest
+/// last in, first out: the file stays while any install of this process runs.
+pub struct InstallMarker(PathBuf);
+
+static INSTALLS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+
+fn install_marker_file(paths: &Paths) -> PathBuf {
+    paths.home.join("install-running.json")
+}
+
+impl InstallMarker {
+    pub fn new(paths: &Paths) -> InstallMarker {
+        let file = install_marker_file(paths);
+        let mut running = INSTALLS.lock().unwrap_or_else(|e| e.into_inner());
+        match running.iter_mut().find(|(f, _)| *f == file) {
+            Some((_, n)) => *n += 1,
+            None => {
+                running.push((file.clone(), 1));
+                if let Err(e) = settings::write_atomic(&file, serde_json::json!({ "pid": std::process::id(), "op": "install" }).to_string().as_bytes()) {
+                    crate::log(paths, &format!("install: cannot write {}: {e}", file.display()));
+                }
+            }
+        }
+        InstallMarker(file)
+    }
+}
+
+impl Drop for InstallMarker {
+    fn drop(&mut self) {
+        let mut running = INSTALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = running.iter().position(|(f, _)| *f == self.0) {
+            running[i].1 -= 1;
+            if running[i].1 == 0 {
+                running.remove(i);
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+}
+
 // ---- Cancel and keep-awake ---------------------------------------------------------------------
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -141,12 +183,12 @@ fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
-/// A reader that fails with `CANCELLED` once a cancel was asked for.
-struct Cancellable<R>(R);
+/// A reader that fails with `CANCELLED` once its run's cancel flag is set.
+struct Cancellable<'a, R>(R, &'a AtomicBool);
 
-impl<R: std::io::Read> std::io::Read for Cancellable<R> {
+impl<R: std::io::Read> std::io::Read for Cancellable<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if cancelled() {
+        if self.1.load(Ordering::SeqCst) {
             return Err(std::io::Error::other(CANCELLED));
         }
         self.0.read(buf)
@@ -181,13 +223,17 @@ impl Drop for KeepAwake {
     }
 }
 
-/// The backup or restore another live process of `exe` runs: its pid and op (`backup`, `restore`).
+/// The backup, restore, update or app install another live process of `exe` runs: its pid and op
+/// (`backup`, `restore`, `install`, ...).
 pub fn running_elsewhere(paths: &Paths, exe: &Path) -> Option<(u32, String)> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(run_marker_file(paths)).ok()?).ok()?;
-    let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
-    let image = crate::diag::process_image(pid)?;
-    let same = |a: &Path, b: &Path| a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"));
-    (pid != std::process::id() && same(Path::new(&image), exe)).then(|| (pid, v["op"].as_str().unwrap_or("backup").to_string()))
+    let marked = |file: PathBuf| -> Option<(u32, String)> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
+        let image = crate::diag::process_image(pid)?;
+        let same = |a: &Path, b: &Path| a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"));
+        (pid != std::process::id() && same(Path::new(&image), exe)).then(|| (pid, v["op"].as_str().unwrap_or("backup").to_string()))
+    };
+    marked(run_marker_file(paths)).or_else(|| marked(install_marker_file(paths)))
 }
 
 // ---- What the engine needs from its caller ---------------------------------------------------------
@@ -919,13 +965,35 @@ fn fresh_install_id(paths: &Paths) -> (String, bool) {
 /// builds without an id, listed in this install's history) and whose manifest time is not in the
 /// future are counted, ranked by that time, and may be deleted. Any other file (another password,
 /// another install, planted, damaged, a future time) is neither counted nor deleted, with a log
-/// line. Returns the deleted names.
-pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, written: &Path) -> Vec<String> {
+/// line.
+///
+/// A run that left something out (a content folder on an unplugged drive, a busy app) is partial:
+/// for each installed app and each ticked folder, the newest file that holds it is kept even
+/// beyond `keep`, unless the written file (holding `written_apps`) holds it itself. Returns the
+/// deleted names.
+pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, written: &Path, written_apps: &[String]) -> Vec<String> {
     let written_name = written.file_name().map(|n| n.to_string_lossy().to_string());
     let limit = now() + FUTURE_SLACK;
     let ours = install_id(paths);
     let history = load_history(paths);
+    // What a file holds: its apps (the history's list, which leaves out the apps the run left out;
+    // the manifest's when the history has no entry), their content folders and the libraries.
+    let holds = |m: &Manifest, apps: Vec<String>| -> Vec<String> {
+        let content = m.content.keys().filter(|a| apps.contains(a)).map(|a| format!("content:{a}"));
+        let libraries = m.libraries.keys().map(|l| format!("library:{l}"));
+        apps.iter().map(|a| format!("app:{a}")).chain(content).chain(libraries).collect()
+    };
+    let s = settings::load(paths);
+    let wanted: Vec<String> = State::load(paths)
+        .apps
+        .iter()
+        .map(|a| format!("app:{}", a.id))
+        .chain(s.backup.include.content.iter().map(|a| format!("content:{a}")))
+        .chain(s.backup.include.libraries.iter().map(|l| format!("library:{l}")))
+        .collect();
+    let written_holds = fmt::open(written, password).map(|b| holds(&b.manifest, written_apps.to_vec())).unwrap_or_default();
     let mut counted = vec![];
+    let mut held: Vec<(String, u64, Vec<String>)> = vec![];
     for (name, _) in konak_files(dir) {
         if Some(&name) == written_name.as_ref() {
             continue;
@@ -937,12 +1005,24 @@ pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, wr
             Ok(b) if !(b.manifest.install_id.as_deref() == Some(ours.as_str()) || (b.manifest.install_id.is_none() && in_history())) => {
                 crate::log(paths, &format!("backup retention: {name} not counted, another Konak install made it"))
             }
-            Ok(b) => counted.push((name, b.manifest.created_unix)),
+            Ok(b) => {
+                let entry = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, &path.to_string_lossy()));
+                let apps = entry.map(|h| h.apps.clone()).unwrap_or_else(|| b.manifest.apps.iter().map(|a| a.id.clone()).collect());
+                held.push((name.clone(), b.manifest.created_unix, holds(&b.manifest, apps)));
+                counted.push((name, b.manifest.created_unix));
+            }
             Err(e) => crate::log(paths, &format!("backup retention: {name} not counted, it does not open with the current password ({})", e.code)),
         }
     }
+    // The newest file of each item the written one lacks.
+    held.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let kept: Vec<(String, &String)> = wanted.iter().filter(|w| !written_holds.contains(w)).filter_map(|w| held.iter().find(|(_, _, h)| h.contains(w)).map(|(n, _, _)| (n.clone(), w))).collect();
     let mut deleted = vec![];
     for name in prune_candidates(counted, keep.saturating_sub(1)) {
+        if let Some((_, w)) = kept.iter().find(|(n, _)| *n == name) {
+            crate::log(paths, &format!("backup retention: {name} is kept beyond the number to keep: it is the newest file that holds {w}"));
+            continue;
+        }
         match std::fs::remove_file(dir.join(&name)) {
             Ok(()) => deleted.push(name),
             Err(e) => crate::log(paths, &format!("backup retention: cannot delete {name}: {e}")),
@@ -1077,7 +1157,7 @@ fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&
     Ok(())
 }
 
-fn folder_size(root: &Path) -> u64 {
+pub(crate) fn folder_size(root: &Path) -> u64 {
     let mut total = 0;
     let _ = walk(root, &mut vec![], "", &mut |_, _, m| {
         total += m.len();
@@ -1103,11 +1183,16 @@ fn fail(step: &'static str, error: impl Into<String>) -> Failed {
 /// Progress events, at most twice a second for byte counts.
 struct Ctx<'a> {
     host: &'a dyn Host,
+    /// This run's cancel flag: `CANCEL` for a backup run (what `cancel` sets), its own for a copy.
+    cancel: &'a AtomicBool,
     total: Cell<u64>,
     last: Cell<Option<Instant>>,
 }
 
 impl Ctx<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
     fn step(&self, step: &'static str, app: Option<&str>, done: u64) {
         self.last.set(Some(Instant::now()));
         self.host.progress(&Progress { state: "running", step, app: app.map(String::from), done_bytes: Some(done.min(self.total.get())), total_bytes: Some(self.total.get()), error: None, detail: None, skipped: None, notes: None });
@@ -1272,7 +1357,7 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
     let t0 = Instant::now();
     let _marker = RunMarker::new(paths, "backup");
     let created = now();
-    let ctx = Ctx { host, total: Cell::new(0), last: Cell::new(None) };
+    let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
     let mut ids = vec![];
     let result = run_steps(paths, &ctx, apps, created, log_n, &mut partial, &mut ids);
@@ -1377,7 +1462,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
         log_n,
     };
     let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out)?;
-    prune(paths, &spec.dir, s.backup.keep as usize, &spec.passphrase, &final_path);
+    prune(paths, &spec.dir, s.backup.keep as usize, &spec.passphrase, &final_path, ids_out);
     Ok((final_path, left_out))
 }
 
@@ -1385,7 +1470,9 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
 /// listed in the backup history and never pruned. Fails unless every app is in it whole; a failure
 /// leaves no file. The manifest carries this install's `own_proof`, so a restore of it trusts its records.
 pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -> Result<PathBuf, Failed> {
-    let ctx = Ctx { host, total: Cell::new(0), last: Cell::new(None) };
+    // Nothing cancels a copy: the user's cancel is a backup run's (`CANCEL`).
+    let never = AtomicBool::new(false);
+    let ctx = Ctx { host, cancel: &never, total: Cell::new(0), last: Cell::new(None) };
     let created = now();
     let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
     let s = settings::load(paths);
@@ -1514,13 +1601,13 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             w.skip(format!("apps/{id} (left out: {why})"));
             absent.push(id.to_string());
         };
-        if cancelled() {
+        if ctx.cancelled() {
             return Err(app_fail(CANCELLED.into()));
         }
         ctx.step("app", Some(id), w.bytes());
         let deadline = Instant::now() + BUSY_WAIT;
         while !ctx.host.try_busy(id) {
-            if cancelled() {
+            if ctx.cancelled() {
                 return Err(app_fail(CANCELLED.into()));
             }
             if Instant::now() >= deadline {
@@ -1573,7 +1660,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         ctx.host.release(id, if user_cancel { &Ok(()) } else { &result });
         match result {
             Ok(()) => {}
-            Err(e) if cancelled() => return Err(app_fail(e)),
+            Err(e) if ctx.cancelled() => return Err(app_fail(e)),
             // Its data is all in the file; the app is reported failed through `release`.
             Err(e) if archived => {
                 let e = redact(&e);
@@ -1605,13 +1692,13 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         ctx.step(step, app, w.bytes());
         let mut skipped = vec![];
         walk(root, &mut skipped, label, &mut |rel, abs, meta| {
-            if cancelled() {
+            if ctx.cancelled() {
                 return Err(CANCELLED.into());
             }
             let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             match std::fs::File::open(abs) {
                 Ok(f) => {
-                    let r = std::io::BufReader::with_capacity(1 << 20, Cancellable(f));
+                    let r = std::io::BufReader::with_capacity(1 << 20, Cancellable(f, ctx.cancel));
                     let whole = w.add_reader(&format!("{label}/{rel}"), meta.len(), r, 0o644, mtime).map_err(write_error)?;
                     // A file still being written (an upload) grew or changed after its size was
                     // taken: what was archived is its start only. (One that shrank is flagged by
@@ -1646,7 +1733,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     ctx.step("verify", None, ctx.total.get());
     let b = fmt::open(&partial, pw).map_err(|e| fail("verify", e.to_string()))?;
     let read_back = b.manifest.clone();
-    b.for_each_entry(|_, _, _| if cancelled() { Err(CANCELLED.into()) } else { Ok(()) }).map_err(|e| fail("verify", e.to_string()))?;
+    b.for_each_entry(|_, _, _| if ctx.cancelled() { Err(CANCELLED.into()) } else { Ok(()) }).map_err(|e| fail("verify", e.to_string()))?;
     if read_back != manifest {
         return Err(fail("verify", "backup_damaged: the manifest read back differs"));
     }
@@ -1747,10 +1834,10 @@ fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppS
     if not_files.len() > NOT_FILES_NAMED {
         w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));
     }
-    apps.read_folder(id, snapshot, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
+    apps.read_folder(id, snapshot, &mut |out| w.add_stream(&format!("apps/{id}/folder"), Cancellable(out, ctx.cancel), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
         .map_err(|e| format!("archiving the folder of {id} failed: {e}"))?;
     for v in &z.volumes {
-        apps.read_volume(&v.podman_name, &mut |out| w.add_stream(&format!("apps/{id}/volumes/{}", v.name), Cancellable(out), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
+        apps.read_volume(&v.podman_name, &mut |out| w.add_stream(&format!("apps/{id}/volumes/{}", v.name), Cancellable(out, ctx.cancel), mtime, &mut |n| ctx.bytes("app", Some(id), n)).map(|_| ()).map_err(write_error))
             .map_err(|e| format!("exporting volume {} of {id} failed: {e}", v.podman_name))?;
     }
     Ok(())
@@ -2009,7 +2096,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("konak-20261102-030000.konakbackup"), b"not a backup").unwrap();
         std::fs::write(dir.join("holiday.jpg"), b"jpg").unwrap();
         std::fs::write(dir.join("konak-20261103-030000.konakbackup.old"), b"KONAK-BACKUP\n").unwrap();
-        let deleted = prune(&paths, &dir, 3, &pw(pw_now), &written);
+        let deleted = prune(&paths, &dir, 3, &pw(pw_now), &written, &[]);
         let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2021,6 +2108,48 @@ pub(crate) mod tests {
         assert!(left.contains(&"konak-20261104-030000.konakbackup".to_string()) && left.contains(&"konak-20261105-030000.konakbackup".to_string()));
         assert_eq!(prune_candidates(vec![("a".into(), 1), ("b".into(), 3), ("c".into(), 2)], 1), ["c", "a"]);
         assert!(prune_candidates(vec![("a".into(), 1)], 5).is_empty());
+    }
+
+    /// Newer runs that left something out (a folder on an unplugged drive, a busy app) never push
+    /// out the newest file that still holds it: each installed app and each ticked folder keeps one
+    /// file, beyond `keep` if need be.
+    #[test]
+    fn retention_keeps_the_newest_file_of_what_later_runs_left_out() {
+        use crate::backup_format::tests::{manifest, pw, write_sample};
+        let paths = crate::settings::tests::temp_paths("retention-partial");
+        let dir = temp_dir("retention-partial");
+        let (pw_now, t, day) = ("the backup password", now(), 86_400);
+        let mut st = State::default();
+        st.apps = ["nextcloud", "vaultwarden"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect();
+        st.save(&paths);
+        settings::update(&paths, |s| s.backup.include.content = vec!["nextcloud".into()]).unwrap();
+        let app = |id: &str| AppManifest { id: id.into(), ..manifest(0).apps[0].clone() };
+        let ours = |created: u64, apps: &[&str], content: bool| Manifest {
+            install_id: Some(install_id(&paths)),
+            apps: apps.iter().map(|a| app(a)).collect(),
+            content: if content { BTreeMap::from([("nextcloud".to_string(), 5)]) } else { BTreeMap::new() },
+            ..manifest(created)
+        };
+        let name = |d: u64| format!("konak-202611{d:02}-030000.konakbackup");
+        let entry = |file: &Path, created: u64, apps: &[&str], status: &str| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true };
+        // Day 10: everything. From day 11 on vaultwarden is busy, left out (its manifest lists it,
+        // its history does not); from day 12 on the content folder's drive is unplugged too.
+        let files = [(10, &["nextcloud", "vaultwarden"][..], true, "ok"), (11, &["nextcloud"][..], true, "partial"), (12, &["nextcloud"][..], false, "partial"), (13, &["nextcloud"][..], false, "partial")];
+        for (d, apps, content, status) in files {
+            let path = dir.join(name(d));
+            let listed = ["nextcloud", "vaultwarden"];
+            write_sample(&path, pw_now, &ours(t - (20 - d) * day, &listed, content), b"x");
+            record(&paths, entry(&path, t - (20 - d) * day, apps, status));
+        }
+        // Today: the drive is still unplugged.
+        let written = dir.join(name(14));
+        write_sample(&written, pw_now, &ours(t, &["nextcloud", "vaultwarden"], false), b"x");
+        let deleted = prune(&paths, &dir, 2, &pw(pw_now), &written, &["nextcloud".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        // keep 2: today's and day 13's; day 11 is the newest with the content folder and day 10
+        // the newest with vaultwarden, so both stay too.
+        assert_eq!(deleted, [name(12)]);
     }
 
     #[test]
@@ -2035,7 +2164,7 @@ pub(crate) mod tests {
         record(&paths, HistoryEntry { file: old.to_string_lossy().to_string(), created_unix: t - 100, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: false });
         let written = dir.join("konak-20261121-030000.konakbackup");
         write_sample(&written, "the backup password", &manifest(t), b"x");
-        let deleted = prune(&paths, &dir, 1, &pw("the backup password"), &written);
+        let deleted = prune(&paths, &dir, 1, &pw("the backup password"), &written, &[]);
         let written_left = written.is_file();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2146,7 +2275,7 @@ pub(crate) mod tests {
         }
         st.save(&paths);
         for id in ["vaultwarden", "nextcloud"] {
-            crate::apps::install(&paths, id).unwrap();
+            crate::apps::install(&paths, id, &crate::apps::InstallChoices::default()).unwrap();
             println!("{id} installed at {:.0} s", t.elapsed().as_secs_f64());
         }
         let mut s = settings::load(&paths);
@@ -2708,6 +2837,34 @@ pub(crate) mod tests {
         assert!(sums.skipped.is_empty());
     }
 
+    /// A copy is not a backup run: a cancel of the running backup (the run's flag) never stops it.
+    /// It was the cause of this module's flaky copy test (Q1-F1).
+    #[test]
+    fn a_copy_ignores_a_cancel_of_the_backup_run() {
+        let (paths, out) = konak_with_apps("copy-cancel", &["nextcloud"]);
+        let dir = temp_dir("copy-cancel-dir");
+        let mut apps = FakeApps::new(false);
+        apps.sizes = vec![size("nextcloud", &["db"])];
+        let spec = CopySpec {
+            dir: dir.clone(),
+            file_name: "nextcloud-7.konakbackup".into(),
+            passphrase: SecretString::from("copy key".to_string()),
+            apps: vec!["nextcloud".into()],
+            libraries: vec![],
+            content: vec![],
+            log_n: 10,
+        };
+        // Held so no backup run of another test sees this cancel.
+        let guard = test_guard();
+        CANCEL.store(true, Ordering::SeqCst);
+        let r = write(&paths, &fake_host(), &apps, &spec);
+        CANCEL.store(false, Ordering::SeqCst);
+        drop(guard);
+        cleanup(&paths, &out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
     #[test]
     fn run_markers_nest() {
         let paths = crate::settings::tests::temp_paths("marker-nest");
@@ -2736,6 +2893,11 @@ pub(crate) mod tests {
         let during = running_op();
         drop(g);
         assert_eq!(during.as_deref(), Some("backup"), "not `recover` before the run's marker is written");
+        // Another test may take the guard right after the drop; the op must clear once none holds it.
+        let t0 = Instant::now();
+        while running_op().is_some() && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(running_op(), None);
     }
 

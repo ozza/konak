@@ -328,6 +328,8 @@ struct Heartbeat<'a> {
 #[derive(Default)]
 struct Procs {
     keepalive: Option<Child>,
+    /// The keepalive's last start failed (its failure is logged once per streak).
+    keepalive_failing: bool,
     caddy: Option<Child>,
     mdns: Option<Child>,
     /// LAN IP, routes, HTTPS availability and web ports the running Caddy/mDNS were started with.
@@ -398,6 +400,24 @@ pub fn lan_ip() -> Option<String> {
     s.connect("192.0.2.1:9").ok()?;
     let ip = s.local_addr().ok()?.ip();
     (!ip.is_unspecified() && !ip.is_loopback()).then(|| ip.to_string())
+}
+
+/// Starts the process that keeps the distro running, and logs whether it started. A failure is
+/// logged once per streak (`failing` says one is under way), not at every tick.
+fn start_keepalive(paths: &Paths, failing: &mut bool) -> Option<Child> {
+    match shell::spawn_hidden("wsl.exe", &["-d", &paths.distro, "-u", "root", "--", "sleep", "infinity"], None) {
+        Ok(c) => {
+            *failing = false;
+            crate::log(paths, "supervisor: keepalive (re)started");
+            Some(c)
+        }
+        Err(e) => {
+            if !std::mem::replace(failing, true) {
+                crate::log(paths, &format!("supervisor: keepalive did not start: {e} (logged again only after it starts)"));
+            }
+            None
+        }
+    }
 }
 
 impl Supervisor {
@@ -664,8 +684,7 @@ impl Supervisor {
         let log_dir = self.paths.log_dir();
 
         if !alive(&mut p.keepalive) {
-            p.keepalive = shell::spawn_hidden("wsl.exe", &["-d", &self.paths.distro, "-u", "root", "--", "sleep", "infinity"], None).ok();
-            crate::log(&self.paths, "supervisor: keepalive (re)started");
+            p.keepalive = start_keepalive(&self.paths, &mut p.keepalive_failing);
         }
 
         // A state.json that cannot be read keeps the running config rather than dropping every app.
@@ -777,6 +796,27 @@ mod tests {
 
     fn route(name: &str, port: u16, https: bool) -> Route {
         Route { id: name.into(), name: name.into(), port, https }
+    }
+
+    /// A keepalive that cannot start is logged as such, once per streak of failed ticks (not every
+    /// 10 s), and again after a tick that started it.
+    #[test]
+    fn a_keepalive_that_cannot_start_is_logged_as_such() {
+        let paths = crate::settings::tests::temp_paths("keepalive-log");
+        let mut failing = false;
+        // Unit tests never start wsl.exe (shell::fake), so the spawn fails here.
+        let child = start_keepalive(&paths, &mut failing);
+        let _ = start_keepalive(&paths, &mut failing);
+        let _ = start_keepalive(&paths, &mut failing);
+        let streak = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        failing = false; // as after a tick that started it
+        let _ = start_keepalive(&paths, &mut failing);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(child.is_none() && failing);
+        assert_eq!(streak.matches("supervisor: keepalive did not start: ").count(), 1, "{streak}");
+        assert_eq!(log.matches("supervisor: keepalive did not start: ").count(), 2, "{log}");
+        assert!(!log.contains("(re)started"), "{log}");
     }
 
     #[test]

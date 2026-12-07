@@ -144,6 +144,16 @@ pub fn load(paths: &Paths) -> Settings {
     s
 }
 
+/// `Err` when settings.json is there but cannot be read: a save then replaces the user's settings
+/// with the defaults `load` gives. A missing file is fine.
+pub fn readable(paths: &Paths) -> Result<(), String> {
+    match std::fs::read_to_string(file(paths)) {
+        Ok(text) => serde_json::from_str::<Settings>(&text).map(|_| ()).map_err(|e| format!("settings.json is unreadable: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot read settings.json: {e}")),
+    }
+}
+
 /// Lower-case, backslash-separated, without a trailing separator or a verbatim prefix.
 fn norm(p: &Path) -> String {
     let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -173,7 +183,17 @@ pub fn wsl_path(p: &str) -> bool {
         let l = s.replace('/', "\\").to_lowercase();
         ["\\\\wsl$", "\\\\wsl.localhost"].iter().any(|h| l == *h || l.starts_with(&format!("{h}\\")))
     };
-    wsl(p) || wsl(&norm(Path::new(p)))
+    wsl(p) || wsl(&resolved(Path::new(p)))
+}
+
+/// `norm`: the path as Windows resolves it. Tests cannot make a link into a WSL distro without
+/// touching WSL: a path under one of `tests::leads_into_wsl`'s folders resolves there.
+fn resolved(p: &Path) -> String {
+    #[cfg(test)]
+    if tests::LEADS_INTO_WSL.with(|l| l.borrow().iter().any(|f| inside(p, f))) {
+        return r"\\wsl.localhost\konak\fake".into();
+    }
+    norm(p)
 }
 
 /// Checks a backup location: absolute, not inside a WSL distro, an existing folder, writable, and
@@ -208,11 +228,25 @@ pub fn check_location(paths: &Paths, location: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `check_location` for a location the user chooses now, which also must not hold Konak's content
+/// root or an app's content folder (installed, or kept by a removal): every install with a folder
+/// there would clash with it (`records::folder_conflict`), a kept-data reinstall included. Only
+/// when it is chosen: a backup run keeps writing to a location saved before this rule.
+pub fn check_new_location(paths: &Paths, location: &str) -> Result<(), String> {
+    check_location(paths, location)?;
+    let dir = Path::new(location);
+    let holds = |f: &Path| inside(f, dir);
+    if holds(&paths.data) || crate::records::apps_with_folders(paths).iter().any(|id| crate::backup::content_folders(paths, id).values().any(|f| holds(Path::new(f)))) {
+        return Err("settings_location_holds_app_files".into());
+    }
+    Ok(())
+}
+
 /// Validation of what the panel sends. Each error is a locale key under `errors.`.
 pub fn validate(paths: &Paths, s: &Settings) -> Result<(), String> {
     validate_fields(paths, s)?;
     if let Some(loc) = &s.backup.location {
-        check_location(paths, loc)?;
+        check_new_location(paths, loc)?;
     }
     Ok(())
 }
@@ -255,17 +289,25 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 /// changed: a stored folder that is unavailable now (an unplugged USB disk, a sleeping NAS) does
 /// not block the other settings; a backup run checks it again. Returns the settings as now stored.
 pub fn save(paths: &Paths, new: &Settings) -> Result<Settings, String> {
-    let mut new = new.clone();
+    update(paths, |s| *s = new.clone())
+}
+
+/// `save` of the stored settings with `change` made to them, all under the save lock, so a save
+/// in between can never be undone by a stale copy (a change Konak makes itself, such as an
+/// install's backup choice).
+pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old = load(paths);
+    let mut new = old.clone();
+    change(&mut new);
     new.backup.location = new.backup.location.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
     for list in [&mut new.backup.include.apps, &mut new.backup.include.libraries, &mut new.backup.include.content] {
         list.sort();
         list.dedup();
     }
     validate_fields(paths, &new)?;
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let old = load(paths);
     if let Some(loc) = new.backup.location.as_deref().filter(|l| old.backup.location.as_deref() != Some(*l)) {
-        check_location(paths, loc)?;
+        check_new_location(paths, loc)?;
     }
     if old.autostart != new.autostart {
         apply_autostart(new.autostart)?;
@@ -445,6 +487,16 @@ pub mod dpapi {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    thread_local! {
+        pub(super) static LEADS_INTO_WSL: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(vec![]) };
+    }
+
+    /// On this thread, `wsl_path` takes `dir` and every path under it for a link (a mapped drive,
+    /// a junction) into a WSL distro.
+    pub fn leads_into_wsl(dir: &std::path::Path) {
+        LEADS_INTO_WSL.with(|l| l.borrow_mut().push(dir.to_path_buf()));
+    }
+
     /// A key file that exists is never replaced, whatever the new one holds.
     #[test]
     fn link_new_never_replaces_a_file() {
@@ -481,6 +533,35 @@ pub(crate) mod tests {
         // Rename onto a file another thread holds open can still fail on Windows; a vanished temp
         // file (os error 2) must not happen any more.
         assert!(results.iter().all(|r| r.as_ref().map_err(|e| e.kind()) != Err(std::io::ErrorKind::NotFound)), "{results:?}");
+    }
+
+    /// Two changes to different fields at once: the one that started later waits for the other's
+    /// save, then changes what that saved, so neither is lost.
+    #[test]
+    fn update_never_loses_a_field_saved_meanwhile() {
+        let paths = temp_paths("update-interleave");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let install = {
+            let paths = paths.clone();
+            std::thread::spawn(move || {
+                update(&paths, |s| {
+                    ready_tx.send(()).unwrap();
+                    // The other change starts while this one has loaded and not saved yet.
+                    started_rx.recv().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    s.backup.include.content.push("nextcloud".into());
+                })
+            })
+        };
+        ready_rx.recv().unwrap();
+        started_tx.send(()).unwrap();
+        let other = update(&paths, |s| s.backup.keep = 20);
+        let first = install.join().unwrap();
+        let s = load(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(first.is_ok() && other.is_ok(), "{first:?} {other:?}");
+        assert_eq!((s.backup.keep, s.backup.include.content), (20, vec!["nextcloud".to_string()]));
     }
 
     pub fn temp_paths(tag: &str) -> Paths {
@@ -624,6 +705,34 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&files);
         assert_eq!(before_install, None, "only installed apps' folders count");
         assert_eq!(installed.as_deref(), Some("settings_location_in_app_files"));
+    }
+
+    /// A backup folder that holds Konak's content root, or an app's content folder (installed, or
+    /// kept by a removal), is refused: every install with a folder there would clash with it, a
+    /// kept-data reinstall included.
+    #[test]
+    fn a_location_that_holds_app_files_is_refused() {
+        let mut paths = temp_paths("location-holds");
+        let outside = std::env::temp_dir().join(format!("konak-settings-holds-{}", std::process::id()));
+        paths.data = outside.join("Konak").join("Data");
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let files = outside.join("Files").join("cloud");
+        std::fs::create_dir_all(&files).unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.storage_paths.insert("NC_FILES".into(), files.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let code = |p: &std::path::Path| check_new_location(&paths, &p.to_string_lossy()).err();
+        let (root, files_parent) = (code(&outside.join("Konak")), code(&outside.join("Files")));
+        // A backup run's check: a location saved before keeps working.
+        let saved_before = check_location(&paths, &outside.join("Konak").to_string_lossy()).err();
+        std::fs::create_dir_all(outside.join("Backups")).unwrap();
+        let fine = code(&outside.join("Backups"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&outside);
+        assert_eq!(root.as_deref(), Some("settings_location_holds_app_files"), "above the content root");
+        assert_eq!(files_parent.as_deref(), Some("settings_location_holds_app_files"), "above a kept app's folder");
+        assert_eq!(fine, None);
+        assert_eq!(saved_before, None);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 import { t, has } from "$lib/i18n";
 
 export type AppStatus = "running" | "starting" | "unhealthy" | "stopped" | "missing" | "unknown";
+/** One Windows folder of an installed app (`apps::AppFolder`); a folder two entries share is listed once. */
+export type AppFolder = { var: string; role: "content" | "library"; library: string | null; access: "ro" | "rw" | null; path: string };
 export type AppInfo = {
   id: string;
   name: string;
@@ -17,14 +19,21 @@ export type AppInfo = {
   stopped: boolean;
   status: AppStatus;
   containers: { name: string; state: string; health: string | null }[];
-  /** The Windows folders the app uses (content folders, then libraries); no removal deletes them. */
-  folders: string[];
+  /** The Windows folders the app uses (content folders, then libraries), each with its own catalog entry's role; no removal deletes them. */
+  folders: AppFolder[];
   /** Why the distro's last boot did not start the app (`storage_folder_missing: <folder>`), while it is not running. */
   blocked: string | null;
 };
-/** A catalog storage entry (`catalog::Storage`); only library entries matter to the panel. */
-export type Storage = { role: "state" | "cache" | "content" | "library"; library?: string; access?: "ro" | "rw" };
-export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; storage?: Record<string, Storage> };
+/** A content or library entry of a catalog app (`catalog::PanelStorage`): a Windows folder it uses. */
+export type Storage = { var: string; role: "content" | "library"; library?: string; access?: "ro" | "rw" };
+/** A catalog app as `list_catalog` gives it (`catalog::PanelApp`). */
+export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; claim_at_install: boolean; storage: Storage[] };
+
+/** What the install wizard sends with `install_app` (`apps::InstallChoices`): content variable -> Windows
+ *  folder (an entry left out keeps its default), the `.local` name, and whether the content goes in backups. */
+export type InstallChoices = { content: Record<string, string>; name: string | null; backup_content: boolean | null }; // false takes the app's files out of backups; null leaves them as they are
+/** `check_folder`: a folder chosen for a content entry; `problem` is an `errors.<code>` that blocks Install. */
+export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: number | null; total_bytes: number | null; problem: string | null };
 
 /** Konak's shared Windows folders (`catalog::LIBRARIES`); apps mount them as library storage, none owns them. */
 export type FolderKind = "photos" | "media";
@@ -32,12 +41,12 @@ export const LIBRARIES: FolderKind[] = ["photos", "media"];
 
 /** The apps among `ids` whose catalog entry writes to the `kind` folder (their files there cannot be had again). */
 export function folderWriters(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
-  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "library" && s.library === kind && s.access === "rw")).map((m) => m.id);
+  return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind && s.access === "rw")).map((m) => m.id);
 }
 
 /** The apps among `ids` with a content folder of their own. */
 export function contentApps(ids: string[], catalog: Manifest[]): string[] {
-  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "content")).map((m) => m.id);
+  return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "content")).map((m) => m.id);
 }
 
 /** `user_file_sizes`: bytes each user-file choice adds to a backup now; null when the folder does not exist. */
@@ -45,7 +54,7 @@ export type UserFileSizes = { libraries: Record<string, number | null>; content:
 
 /** The apps among `ids` whose catalog entry mounts the `kind` folder, in catalog order. */
 export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
-  return catalog.filter((m) => ids.includes(m.id) && Object.values(m.storage ?? {}).some((s) => s.role === "library" && s.library === kind)).map((m) => m.id);
+  return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind)).map((m) => m.id);
 }
 export type CaInfo = { path: string; fingerprint: string };
 export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
@@ -207,7 +216,7 @@ export function errorText(error: unknown): ErrorText {
   const e = String(error);
   if (has(`errors.${e}`)) return { message: t(`errors.${e}`), details: null };
   // A code with the folder it is about: `storage_folder_missing: C:\...`.
-  const m = /^(storage_folder_missing): (.+)$/s.exec(e);
+  const m = /^(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_conflict|install_folder_not_writable|install_folder_no_case): (.+)$/s.exec(e);
   if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
   // An update's failure that also says the state rewind's hook failed (`<reason>; update_after_state_rewind_failed`):
   // the reason as usual, then the note's text.

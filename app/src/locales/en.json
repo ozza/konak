@@ -21,7 +21,7 @@
     "reboot": "Restart Windows",
     "distro": "Create Konak's Linux environment",
     "systemd": "Configure the environment",
-    "engine": "Install the container engine",
+    "engine": "Install the container engine and the app storage",
     "network": "Make konak.local reachable on your network"
   },
   "state": {
@@ -63,8 +63,22 @@
     "storage_legacy_layout": "Konak's app storage changed, and this version cannot run the apps the previous one set up, nor restore their backups. To keep their data, use the previous Konak version and keep the backups it made.",
     "storage_failed": "Konak could not prepare its app storage, so no app was started. Try again. If it keeps failing, free up space on the drive that holds Konak's data, then run diagnostics on the This PC page.",
     "storage_stray_files": "Konak's app storage could not be mounted, and files were written in its place. Try again: Konak then mounts its storage over them (they are hidden, not deleted, and listed in Konak's log). If this keeps happening, run diagnostics on the This PC page.",
-    "storage_not_ready": "Konak is still preparing its app storage, or preparing it failed. See the notice at the top.",
+    "storage_not_ready": "Konak is still preparing its app storage. Wait a moment, then try again. If preparing it failed, a notice at the top of the panel says why.",
+    "storage_read_only": "Konak's app storage stopped accepting changes, usually because the drive that holds Konak ran out of space. Free up space on that drive, then restart the PC. Until then the apps cannot save anything.",
     "storage_folder_missing": "Konak could not open this app's folder {folder}. Check that the folder exists and its disk is connected, then try again.",
+    "storage_folder_invalid": "Konak cannot use this app's folder {folder}: it is not a folder on a drive of this PC, so Konak cannot connect it to the app. Konak cannot change an app's folder yet.",
+    "install_folder_invalid": "Konak cannot use {folder} for this app. Choose a folder on a drive of this PC, such as D:\\Files.",
+    "install_kept_folder": "This app was removed earlier with its data kept, and its files stayed in their folder. Installing it again uses that folder, so another folder cannot be chosen. Close this window and start the install again to see the folder.",
+    "install_folder_conflict": "{folder} overlaps a folder that is already in use: another folder of this app, the Media or Photos folder, Konak's own folder, the folder Konak's backups go to, or another app's folder. Choose a separate folder.",
+    "install_folder_not_writable": "The app cannot save files in {folder}. This often happens with a folder that a program running as administrator made, for example one directly on C:\\. Choose another folder, or make a new folder yourself, for example in your user folder.",
+    "install_folder_no_case": "Apps cannot keep their files in {folder}: the drive does not support the file names they need. This is common on USB drives and network drives. Choose a folder on another drive, or one in your user folder.",
+    "folder_not_local": "Konak can only use a folder on a drive of this PC, such as D:\\Files. Network folders and drives that are not connected cannot be used. Choose another folder.",
+    "folder_drive_root": "Konak cannot use a whole drive. Choose or create a folder on it, such as D:\\Files.",
+    "folder_conflict": "This folder overlaps a folder that is already in use: another folder of this app, the Media or Photos folder, Konak's own folder, the folder Konak's backups go to, or another app's folder. Choose a separate folder.",
+    "folder_conflict_backup": "This folder overlaps the folder where Konak saves its backups. Choose a separate folder, or first move the backups to another folder in Settings › Backups.",
+    "folder_not_writable": "Konak cannot write to this folder. Choose a folder you can save files in, such as one inside your user folder.",
+    "folder_no_case": "Apps cannot keep their files in this folder: the drive does not support the file names they need, or Windows does not allow it in this place. Choose a folder on another drive, or one in your user folder.",
+    "folder_is_file": "There is a file at this place, not a folder. Choose a folder.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",
     "unknown_app": "This app is not in the catalog.",
@@ -76,6 +90,7 @@
     "settings_weekday": "Choose a day of the week.",
     "settings_keep": "Keep between 1 and 100 backups.",
     "settings_location_in_app_files": "Choose a folder outside the folders where your apps keep your files.",
+    "settings_location_holds_app_files": "Backups cannot go in this folder: it contains folders where your apps keep your files. Choose a folder that does not contain them, for example one on another drive.",
     "settings_unknown_library": "One of the chosen folders is not a folder Konak knows.",
     "settings_unknown_app": "One of the chosen apps is not installed.",
     "settings_location_relative": "Choose a full folder path.",
@@ -89,7 +104,7 @@
     "password_current_required": "Enter the current password.",
     "password_current_wrong": "The current password is wrong.",
     "backup_running": "A backup is already running.",
-    "backup_not_set_up": "Choose a backup folder and set a password first.",
+    "backup_not_set_up": "Konak's setup has not finished yet. Finish it first, then try again.",
     "backup_no_location": "Choose a backup folder first.",
     "backup_no_password": "Set a backup password first.",
     "backup_no_space": "The backup folder does not have enough free space.",
@@ -104,6 +119,7 @@
     "restore_app_exists": "This app is already installed. To restore it over the current one, tick the box above that names it and start the restore again.",
     "restore_app_not_in_backup": "This app is not in the backup.",
     "restore_aside_exists": "An earlier restore of this app did not finish and could not be undone automatically. Restart Konak. If this message stays, the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "restore_rollback_pending": "Not restored: Konak could not put back an earlier app of this restore, so it stopped here to keep that app's data safe. Quit Konak from the tray icon and open it again to finish putting that app back, then restore this app again.",
     "restore_no_free_name": "No free name was found for this app on your network.",
     "restore_path_refused": "The backup contains a file path Konak will not write.",
     "restore_file_changed": "The backup file changed while it was being restored.",
@@ -135,6 +151,8 @@
     "update_not_installed": "This app is not installed.",
     "update_target_unknown": "This update is no longer offered. Reload the page, then try again.",
     "update_unfinished": "An earlier update did not finish and could not be put right automatically. Restart Konak. If this message stays, remove the app (its data is kept) and restore it from a backup; the log at %LOCALAPPDATA%\\Konak\\logs\\install.log says why.",
+    "restore_unfinished": "A restore of this app did not finish, and its earlier data is not back in place yet. Quit Konak from the tray icon and open it again: Konak then puts the earlier data back. Then try again. If this message comes back after that, remove the app and choose to delete its data, then restart Konak (if the app still shows, remove it once more). You can then restore it from a backup.",
+    "remove_update_unfinished": "An update of this app did not finish, so its data cannot be kept in its current state. Quit Konak from the tray icon and open it again: Konak then tries once more to put the app back as it was before the update. Or remove the app and choose to delete its data.",
     "update_up_to_date": "This app is already up to date.",
     "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again."
@@ -353,7 +371,8 @@
       "keepalive": "Environment stays awake",
       "port80_owner": "Port 80",
       "lan_adapter": "Right network adapter",
-      "wsl_networking": "WSL networking"
+      "wsl_networking": "WSL networking",
+      "store": "App storage"
     },
     "detail": {
       "recent_logs": "Recent logs",
@@ -379,7 +398,23 @@
       "col_state": "State",
       "col_health": "Health",
       "stopped_note": "The app is stopped. Its settings and data are kept, and Start brings it back. Other devices cannot reach it while it is stopped.",
-      "reach_none": "Nobody, while it is stopped"
+      "reach_none": "Nobody, while it is stopped",
+      "files": {
+        "title": "Files and backups",
+        "open": "Show in File Explorer",
+        "open_failed": "File Explorer could not open this folder. Check that it still exists.",
+        "content_fixed": "Konak cannot change this folder yet. Do not move or rename it, or {app} would not start.",
+        "backups": "Backups",
+        "backup_unknown": "Konak could not read the backup settings.",
+        "backup_none": "Konak's backups are not set up yet, so nothing is backed up.",
+        "backup_app_out": "{app} is not in Konak's backups.",
+        "backup_app_only": "{app}'s settings and databases are in Konak's backups.",
+        "backup_all": "{app}'s settings, databases and files are in Konak's backups.",
+        "backup_no_files": "{app}'s settings and databases are in Konak's backups. Its files are not.",
+        "backup_where": "You change this, and the shared folders in backups, in",
+        "backup_link": "Settings › Backups",
+        "address_where": "You change the address with Rename, at the top of this page."
+      }
     },
     "add": {
       "title": "Add an app",
@@ -396,7 +431,7 @@
       "req_memory": "Memory: needs {amount}",
       "req_memory_unknown": "Konak's environment is not running, so free memory is unknown.",
       "req_memory_ok": "Konak's environment has {total} of memory.",
-      "req_memory_low": "Konak's environment has only {total} of memory. The app may run slowly or fail.",
+      "req_memory_low": "Konak's environment has only {total} of memory: too little for this app, so it cannot be installed on this PC.",
       "req_network": "Network is Private",
       "req_network_ok": "Other devices at home will be able to reach it.",
       "req_network_public": "This network is Public, so other devices at home cannot reach it yet.",
@@ -458,6 +493,11 @@
         "mirrored": "WSL uses mirrored networking. Konak works in this mode.",
         "fallback_reserved": "WSL reserves ports {range} on this PC, so Konak's backup ports {ports} are not usable.",
         "unknown": "Konak could not read WSL's networking mode."
+      },
+      "store": {
+        "not_mounted": "Konak's app storage is not mounted, so no app can start.",
+        "read_only": "Konak's app storage stopped accepting changes, usually because the drive that holds Konak ran out of space.",
+        "ok": "The app storage is mounted and accepts changes."
       }
     },
     "diag_fix": {
@@ -492,6 +532,10 @@
       "wsl_networking": {
         "fallback_reserved": "Nothing to do while port 80 is free. If another program takes port 80, free it so Konak can keep using it.",
         "unknown": "Run the diagnostics again. If it stays, restart Konak."
+      },
+      "store": {
+        "not_mounted": "Quit Konak from the tray icon and start it again. If it stays, the notice at the top of the panel says why.",
+        "read_only": "Free up space on the drive that holds Konak, then restart the PC."
       }
     },
     "mcp": {
@@ -595,7 +639,7 @@
       "folder_unused": "No installed app uses it now.",
       "library_left_out": "{folder}: files saved there by {apps} are not in your backups. Tick it to back them up.",
       "include_files": "Your files",
-      "include_files_hint": "Apps' settings and databases are always backed up. Your files are backed up only if you tick them here.",
+      "include_files_hint": "For each app in the backups, its settings and databases are always included. Your files are backed up only if you tick them here.",
       "include_libraries": "Shared folders",
       "include_content": "Files of each app",
       "include_content_hint": "The files you keep in an app, in its own folder."
@@ -703,6 +747,7 @@
     },
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",
+      "backup_partial": "The last scheduled backup was saved, but {count} of the things it should hold were left out, for example a folder on a drive that was not connected. Open the backup settings to see which.",
       "backup_open": "Backup settings"
     },
     "updates": {
@@ -761,7 +806,7 @@
         "title": "Update {app}?",
         "intro": "{app} is updated from revision {from} to {to}, one step at a time:",
         "steps": "Update steps",
-        "snapshot": "Before it changes anything, Konak stops the app and saves the current state of its settings and databases. If a step fails, Konak puts that state back and the app runs as before. The folders that hold your files are never touched.",
+        "snapshot": "Before it changes anything, Konak stops the app and saves the current state of its settings and databases. If a step fails, Konak puts that state back and the app runs as before. Konak does not change the folders that hold your files, but the new version may write in them, and putting the old state back does not rewind them.",
         "undo": "You can undo the update for {days} days.",
         "tick_all": "Tick every breaking change to update.",
         "cancel": "Cancel",
@@ -778,20 +823,144 @@
         "confirm": "Undo update"
       },
       "skipped_heading": "Revision {from} → {to} (undone)"
+    },
+    "wizard": {
+      "title": "Install {app}",
+      "step": "Step {n} of {total}",
+      "back": "Back",
+      "next": "Next",
+      "cancel": "Cancel",
+      "titles": {
+        "intro": "What {app} does and what it needs",
+        "folder": "Where {app} keeps your files",
+        "library": "Konak's {folder} folder",
+        "address": "The address you open it at",
+        "backup": "Backups",
+        "summary": "Check your choices"
+      },
+      "intro": {
+        "memory_title": "Memory",
+        "memory_ok": "{app} needs at least {need} of memory. The apps in Konak can use {total} of this PC's memory, so that is enough.",
+        "memory_low": "{app} needs at least {need} of memory, but the apps in Konak can use only {total} of this PC's memory. With less, the app would not start, or would stop while you use it. The apps you have already installed are not affected.",
+        "memory_unknown": "{app} needs at least {need} of memory. Konak cannot check this PC's memory right now, because the part of Konak that runs the apps is not running. You can still go on.",
+        "memory_checking": "Checking how much of this PC's memory the apps in Konak can use…",
+        "refused": "{app} cannot be installed on this PC",
+        "setup_title": "What the next steps set up",
+        "setup_address": "An address on your home network, such as {name}.local, where you open {app} in a web browser.",
+        "setup_folder": "A folder on this PC for the files you keep in {app}.",
+        "setup_library": "Access to Konak's shared {folder} folder.",
+        "nothing_yet": "Nothing is installed until you click the install button on the last step. Until then you can go back and change any choice, or cancel."
+      },
+      "folder": {
+        "what": "{app} keeps the files you add to it in this folder.",
+        "yours": "They stay normal Windows files that belong to you. You can open, copy and back them up in File Explorer like any other folder.",
+        "safe": "Updates of {app}, and undoing an update, never change or delete the files in this folder. Removing {app} does not delete them either.",
+        "suggested": "Suggested folder",
+        "chosen": "Chosen folder",
+        "choose": "Choose another folder",
+        "use_suggested": "Use the suggested folder",
+        "pick_title": "Choose a folder for {app}",
+        "checking": "Checking the folder…",
+        "check_failed": "Konak could not check this folder.",
+        "free": "Free space on this drive: {free} of {total}.",
+        "exists": "This folder already exists. Konak uses it as it is.",
+        "made": "This folder does not exist yet. Konak creates it when you install.",
+        "holds_files": "This folder already holds files. {app} can read and change them, so choose an empty folder unless these files are meant for {app}. Konak itself never deletes or empties the folder.",
+        "later": "Choose with care: Konak cannot change this folder after the install yet. Do not move or rename it, or {app} will not start.",
+        "size": "Files in it now: {size}.",
+        "size_counting": "Counting the size of the files in it… You can go on meanwhile.",
+        "no_default": "Konak could not find the suggested folder. Choose a folder instead.",
+        "kept_title": "Folder with your earlier files",
+        "kept_what": "When {app} was removed, its settings and data were kept, and your files stayed in this folder. Installing {app} again uses this same folder, so you find everything as you left it.",
+        "kept_fixed": "This folder cannot be changed now. If you want {app} to start afresh in another folder: install it, remove it on its page with \"Also delete the app's data\" (the files in this folder are kept), then install it again and choose the new folder. Do not move or rename this folder, or {app} will not start.",
+        "kept_missing": "This folder is not there any more, so Konak cannot install {app} again yet. Put the folder back in this place, for example by connecting its disk again, then click Check again.",
+        "recheck": "Check again"
+      },
+      "library": {
+        "names": {
+          "photos": "Photos",
+          "media": "Media"
+        },
+        "what_ro": "{app} reads the files in Konak's {folder} folder and shows them to you. It does not change or delete them.",
+        "what_rw": "{app} saves files into Konak's {folder} folder and can change the files in it.",
+        "where": "Where it is",
+        "access_ro": "{app} can only read this folder.",
+        "access_rw": "{app} can read and change this folder.",
+        "shared": "This is Konak's shared {folder} folder. Several apps can use it and none of them owns it, so removing {app} does not delete it.",
+        "add_files": "It is a normal Windows folder: you can add, open and copy its files in File Explorer.",
+        "fixed": "Konak always uses this folder; it cannot be changed yet."
+      },
+      "address": {
+        "intro": "You open {app} in a web browser at this address. Choose a short name that is easy to type and remember.",
+        "label": "Name",
+        "hint": "Lower-case letters, digits and hyphens.",
+        "checking": "Checking that no other app or device on your network uses this name…",
+        "free": "{url} is free.",
+        "who_title": "Who can open it",
+        "who_first": "Right after the install, only this PC can open {app}, so that you create its admin account first.",
+        "who_after": "Once you have created the admin account and clicked \"Done, make it available\" on the app's page, every device on your home network can open {app} at this address: phones, tablets and other computers.",
+        "who_at_once": "Right after the install, every device on your home network can open {app} at this address: phones, tablets and other computers. {app} gives its first visitor no special rights, so there is no admin account to create on this PC first.",
+        "who_private": "This works only while Windows treats your home network as Private. Konak warns you when it is set to Public.",
+        "later": "You can rename it later on the app's page."
+      },
+      "backup": {
+        "include": "Include {app}'s files in Konak's backups",
+        "size_now": "The folder holds {size} now, so each backup grows by about that much, and by more as you add files.",
+        "size_empty": "The folder is empty now. Each backup grows as you add files to it.",
+        "leave_off": "Leave this off if you already keep a copy of these files somewhere else.",
+        "libraries": "Konak's shared folders, such as Photos and Media, are chosen in Settings › Backups.",
+        "later": "You can change this later in Settings › Backups.",
+        "state_none": "Konak's backups are not set up yet. Choose a backup folder and a password in Settings › Backups; until then nothing is backed up, whatever you choose here.",
+        "state_some_in": "Konak's backups include only the apps you picked in Settings › Backups, and {app} is one of them, so its settings and databases will be in them. You choose here only whether its files go in too.",
+        "state_all": "Konak's backups include every installed app, so {app}'s settings and databases will always be in them. You choose here only whether its files go in too.",
+        "state_some": "Konak's backups include only the apps you picked in Settings › Backups. Ticking this box adds {app} to them, with its settings, databases and files. Left unticked, {app} is not backed up until you add it there.",
+        "state_unread": "Konak could not read its backup settings just now, so this choice cannot be made here. The install leaves it as it is. You can choose it later in Settings › Backups.",
+        "size_counting": "Counting the folder's size…",
+        "before": "The box is already ticked: {app}'s files were in Konak's backups before {app} was removed, and that choice was kept. Untick it to leave them out from now on."
+      },
+      "summary": {
+        "intro": "This is what Konak will set up. To change something, go back to its step.",
+        "folder": "Folder for {app}'s files",
+        "library": "Konak's {folder} folder",
+        "reads": "reads only",
+        "reads_writes": "reads and changes",
+        "address": "Address",
+        "backup": "Files in backups",
+        "backup_yes": "Included",
+        "backup_no": "Not included",
+        "backup_unchanged": "Unchanged (you can choose this in Settings › Backups)",
+        "after": "When you click the install button, Konak downloads {app} and starts it. Large apps can take several minutes. If you are still on the Add an app page then, the app's page opens.",
+        "installing": "Large apps can take several minutes to download. You can close this window; the install goes on and its progress shows on the Add an app page."
+      }
     }
   },
   "apps": {
     "jellyfin": {
       "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device."
+      "description": "Watch your movies, shows and music on any device.",
+      "wizard": {
+        "library": {
+          "media": "Jellyfin reads your movies, shows and music from Konak's {folder} folder and lists them in its library. Copy your files into this folder in File Explorer; Jellyfin does not change or delete them. New files show up after Jellyfin's next library scan."
+        }
+      }
     },
     "immich": {
       "name": "Immich",
-      "description": "Back up the photos and videos from your phone and browse them in one place."
+      "description": "Back up the photos and videos from your phone and browse them in one place.",
+      "wizard": {
+        "library": {
+          "photos": "Immich saves the photos and videos you back up from your phone, or upload on its web page, into Konak's {folder} folder, in sub-folders it makes. It can also change and delete them there, for example when you delete a photo in Immich."
+        }
+      }
     },
     "nextcloud": {
       "name": "Nextcloud",
-      "description": "Your own cloud for files, calendars and contacts, synced across your devices."
+      "description": "Your own cloud for files, calendars and contacts, synced across your devices.",
+      "wizard": {
+        "folder": {
+          "NC_FILES": "Nextcloud keeps the files you upload or sync from your phones and computers in this folder: the documents, photos and anything else you put in your cloud. Each Nextcloud account gets its own sub-folder in it. Add files through Nextcloud: files you copy into this folder in File Explorer do not show up in Nextcloud on their own."
+        }
+      }
     },
     "vaultwarden": {
       "name": "Vaultwarden",

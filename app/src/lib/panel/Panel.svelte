@@ -145,6 +145,8 @@
   }
 
   let mainEl = $state<HTMLElement>();
+  /** The app the install wizard installs: its page opens once the install is done. */
+  let wizardInstall: string | null = null;
   /** The app the Add app page shows after an AI agent's install was approved. */
   let addFocus = $state<string | null>(null);
 
@@ -197,6 +199,13 @@
       // A run whose last `update-progress` event did not arrive ends here.
       if (run?.state === "running" && p.state !== "running") runs = patch(runs, p.id, p.state === "done" ? null : { ...run, state: "failed", failed: [...(run.failed ?? []), run.at] });
       if (p.state === "failed" && !(run && run.state !== "running")) failed = patch(failed, p.id, { op: p.op, ...errorText(p.error) });
+      if (p.op === "install" && p.state !== "running" && p.id === wizardInstall) {
+        wizardInstall = null;
+        // The wizard is on the Add app page; leaving it closes the wizard.
+        if (p.state === "done") refresh().then(() => {
+          if (view === "add") select(p.id);
+        });
+      }
       if (p.state !== "running") {
         versions = { ...versions, [p.id]: (versions[p.id] ?? 0) + 1 };
         refresh();
@@ -260,7 +269,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={lastScheduled?.status === "failed" && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp
@@ -273,7 +282,10 @@
           portSuffix={portSuffix(webPorts)}
           focus={addFocus}
           onfocused={() => (addFocus = null)}
-          oninstall={(id) => run(id, "install")}
+          oninstall={(id, choices) => {
+            wizardInstall = id;
+            return run(id, "install", { choices });
+          }}
           onopen={select}
           ondismiss={(id) => (failed = patch(failed, id, null))}
         />
@@ -302,6 +314,7 @@
           run={runs[current.id]}
           onupdate={(args) => runUpdate(current.id, "update", args)}
           onundo={() => runUpdate(current.id, "undo")}
+          onsettings={() => select("settings")}
         />
       {:else}
         <p class="text-sm text-muted" role="status">{t("panel.loading")}</p>

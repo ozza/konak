@@ -3,7 +3,7 @@
 //! Konak that does not understand its format, and never replaced when it cannot be read.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,13 @@ pub fn windows_folder_ok(p: &str) -> bool {
         && !p[3..].split('\\').any(|s| s == "." || s == "..")
 }
 
+/// The folder leads into a WSL distro (`settings::wsl_path`): itself, or the nearest folder on its
+/// way that exists (a mapped drive or a link to one), for a folder not made yet. Mounted into an
+/// app, it would give the app's containers the distro's files with root's rights.
+pub fn leads_into_wsl(p: &str) -> bool {
+    crate::settings::wsl_path(p) || Path::new(p).ancestors().find(|a| a.exists()).is_some_and(|a| crate::settings::wsl_path(&a.to_string_lossy()))
+}
+
 /// The Windows folder of each content entry: the one `saved` in the install record, else
 /// `<content root>\<default name>`.
 pub fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -135,6 +142,59 @@ fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
     folder.to_string_lossy().into_owned()
 }
 
+/// The first folder in `chosen` (content variable -> Windows folder picked for a new install of
+/// `m`) that another folder would share files with: the same folder, one inside it or one it is
+/// inside. The others are the app's other content folders (chosen or default), the libraries,
+/// Konak's home, the backup location (`settings::check_location` refuses it inside a content folder,
+/// and every backup run checks that again), the content folders of the other apps that are installed or removed with their
+/// data kept (their record), and every other catalog app's default folder `<data>\<default name>`
+/// (installed or not: its default install would land there). The content root itself, or a folder
+/// above it, is refused too; a folder of the app's own under it is not.
+pub fn folder_conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Option<String> {
+    conflict(paths, m, chosen, crate::settings::load(paths).backup.location)
+}
+
+/// `folder_conflict` finds a clash, and only with the backup location: the wizard names that cause.
+pub fn conflict_is_backup_only(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> bool {
+    folder_conflict(paths, m, chosen).is_some() && conflict(paths, m, chosen, None).is_none()
+}
+
+/// The apps whose content folders are taken: installed, and removed with their data kept (their
+/// record stays).
+pub fn apps_with_folders(paths: &Paths) -> Vec<String> {
+    let mut ids: Vec<String> = crate::installer::State::load(paths).apps.into_iter().map(|a| a.id).collect();
+    let kept = std::fs::read_dir(paths.records_dir()).into_iter().flatten().flatten();
+    ids.extend(kept.filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_string)));
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// `folder_conflict` with the backup location given (`None`: not checked).
+fn conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, backup: Option<String>) -> Option<String> {
+    use std::path::Path;
+    let overlap = |a: &str, b: &str| crate::settings::inside(Path::new(a), Path::new(b)) || crate::settings::inside(Path::new(b), Path::new(a));
+    let own = content_folders(paths, m, chosen);
+    let mut others = apps_with_folders(paths);
+    others.retain(|id| *id != m.id);
+    let defaults = crate::catalog::all().iter().filter(|c| c.id != m.id).map(|c| paths.data.join(&c.default_name));
+    let fixed: Vec<String> = crate::catalog::LIBRARIES
+        .iter()
+        .filter_map(|l| paths.library(l).cloned())
+        .chain([paths.home.clone()])
+        .chain(defaults)
+        .map(|p| p.to_string_lossy().into_owned())
+        .chain(backup)
+        .chain(others.iter().flat_map(|id| crate::backup::content_folders(paths, id).into_values()))
+        .collect();
+    chosen
+        .iter()
+        .find(|(var, folder)| {
+            crate::settings::inside(&paths.data, Path::new(folder.as_str())) || own.iter().any(|(v, f)| v != *var && overlap(folder, f)) || fixed.iter().any(|f| overlap(folder, f))
+        })
+        .map(|(_, folder)| folder.clone())
+}
+
 /// The content folders on this PC for definition `m` of an installed or restored app: the app's
 /// own record here when it has one (its folders kept), else this PC's defaults. Never another PC's.
 pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, String> {
@@ -143,6 +203,28 @@ pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, Stri
         _ => BTreeMap::new(),
     };
     content_folders(paths, m, &here)
+}
+
+/// The install wizard's folders of an app before its install.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct WizardFolders {
+    /// Content or library variable -> Windows folder.
+    pub folders: BTreeMap<String, String>,
+    /// The app was removed with its data kept: a reinstall uses its record's content folders, so the
+    /// wizard shows them fixed (`apps::install_definition` refuses another).
+    pub kept: bool,
+}
+
+/// The Windows folder of each content and library entry of `m` before an install, for the install
+/// wizard: content as `local_storage_paths` (a record kept after a removal wins, else the
+/// default), libraries as Konak's shared folders.
+pub fn wizard_folders(paths: &Paths, m: &Manifest) -> WizardFolders {
+    let libraries = m.storage.iter().filter_map(|(var, s)| match s {
+        crate::catalog::Storage::Library { library, .. } => Some((var.clone(), paths.library(library)?.to_string_lossy().into_owned())),
+        _ => None,
+    });
+    let kept = matches!(load(paths, &m.id), Ok(Loaded::Known(_)));
+    WizardFolders { folders: local_storage_paths(paths, m).into_iter().chain(libraries).collect(), kept }
 }
 
 impl InstallRecord {
@@ -779,5 +861,22 @@ mod tests {
         backfill_all(&paths, &|_| Ok("  
 ".into()));
         assert_eq!(load(&paths, &id), Ok(Loaded::Missing));
+    }
+
+    #[test]
+    fn wizard_folders_name_the_default_content_folder_and_the_libraries() {
+        let paths = temp_paths("rec-wizard-folders");
+        let (nextcloud, immich) = (crate::catalog::get("nextcloud").unwrap(), crate::catalog::get("immich").unwrap());
+        let (content, library) = (wizard_folders(&paths, nextcloud), wizard_folders(&paths, immich));
+        // Removed with its data kept: the record's folder, marked kept.
+        let mut rec = from_catalog(nextcloud);
+        rec.storage_paths = [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into();
+        save(&paths, &rec).unwrap();
+        let kept = wizard_folders(&paths, nextcloud);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let folder = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(content, WizardFolders { folders: [("NC_FILES".to_string(), folder(paths.data.join(&nextcloud.default_name)))].into(), kept: false });
+        assert_eq!(library, WizardFolders { folders: [("UPLOAD_LOCATION".to_string(), folder(paths.photos.clone()))].into(), kept: false });
+        assert_eq!(kept, WizardFolders { folders: [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into(), kept: true });
     }
 }

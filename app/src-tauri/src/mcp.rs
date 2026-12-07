@@ -88,10 +88,11 @@ fn update_request(args: UpdateArgs) -> Request {
 }
 
 /// Every installed app's update state (`updates::pending_apps`).
+/// Never measures an app's state (that runs a command in the distro, which would start it).
 fn pending_updates(paths: &Paths) -> Value {
     json!({
-        "apps": crate::updates::pending_apps(paths, &|_| false),
-        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is the free room the update needs on the disk that holds Konak's Linux system (null when there is no update). offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: the app's snapshot is kept; no_snapshot: none was taken); Konak tries again at its next start.",
+        "apps": crate::updates::pending_apps(paths, &|_| false, &|| false, &|_| None),
+        "note": "pending.kind steps: update_app with to = a step's to (normally the last) and accept_breaking = every breaking step up to it, after asking the person about each. unknown_version: Konak does not know the installed revision; its one step is breaking. no_path, not_in_catalog, record_newer: no update is possible here. estimate.downtime_s is an upper bound; estimate.disk_bytes is the least free room the update needs on the disk that holds Konak's Linux system (null when there is no update); the update also needs room for the app's current data, which it measures when it runs. offline: the app's route is closed after an update or Undo that did not finish (offline_cause update or undo: the app's snapshot is kept; no_snapshot: none was taken); Konak tries again at its next start.",
     })
 }
 
@@ -102,6 +103,11 @@ fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
     if let Some(to) = req.to {
         what["to"] = json!(to);
     }
+    reply_result(what, reply)
+}
+
+/// Konak's reply to the write request `what` as a tool result; an error carries no Windows folder.
+fn reply_result(what: Value, reply: pipe::Reply) -> Result<Value, String> {
     match reply.outcome {
         Outcome::Done => Ok(json!({"outcome": "done", "request": what})),
         Outcome::Running => Ok(json!({"outcome": "running", "request": what, "note": "approved and still running after 15 minutes; konak_status shows the result"})),
@@ -112,18 +118,18 @@ fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
 }
 
 /// An operation's error as an MCP client gets it: no Windows folder (its path holds the user name,
-/// and MCP output may reach a cloud model). `storage_folder_missing: <folder>` is the code alone; a
-/// folder Konak cannot mount names only its storage variable; any other `X:\...` is cut from the
-/// drive letter to the end of its line (a path may hold spaces, so nothing after it is kept).
+/// and MCP output may reach a cloud model). An error about one folder (`storage_folder_missing`,
+/// `storage_folder_invalid`, `install_folder_invalid`, `install_folder_conflict`, then `: <folder>`)
+/// keeps only its code, wherever it is in the message and whatever the folder looks like; any other
+/// drive path (`X:\...`), UNC path (`\\server\share...`) or `\\?\` path is cut from its start to the
+/// end of its line (a path may hold spaces, so nothing after it is kept).
 fn without_windows_paths(error: &str) -> String {
+    static CODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static UNUSABLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    if error.starts_with(apps::FOLDER_MISSING.trim_end_matches(' ')) {
-        return "storage_folder_missing".into();
-    }
-    let unusable = UNUSABLE.get_or_init(|| regex::Regex::new(r"storage ([A-Z][A-Z0-9_]*): .* is not a folder Konak can mount").unwrap());
-    let s = unusable.replace_all(error, "storage $1: the folder is not a folder Konak can mount");
-    let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*"#).unwrap());
+    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_conflict|install_folder_not_writable|install_folder_no_case): [^\r\n]*").unwrap());
+    let s = code.replace_all(error, "$1");
+    // A `\\?\C:\` path is a UNC-shaped one (server `?`), so the second form covers it.
+    let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*|\\\\[^\\\r\n"]+\\[^\r\n"]*"#).unwrap());
     path.replace_all(&s, "[folder]").into_owned()
 }
 
@@ -138,6 +144,24 @@ pub fn resolve_app(state: &State, app: &str) -> Result<String, String> {
         Some(a) => Ok(a.id.clone()),
         None if catalog::get(app).is_some() => Err(format!("not_installed: {app}")),
         None => Err(format!("unknown_app: {app}")),
+    }
+}
+
+/// Every tool's reply or error as the MCP client gets it: secrets masked (`redact_value`) and no
+/// Windows folder in any string (`without_windows_paths`; a container's log can print its mount
+/// source, and a check's evidence can name a program's path).
+fn tool_reply(r: &Redactor, result: Result<Value, String>) -> Result<String, String> {
+    fn paths_cut(v: Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(without_windows_paths(&s)),
+            Value::Array(a) => Value::Array(a.into_iter().map(paths_cut).collect()),
+            Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, paths_cut(v))).collect()),
+            other => other,
+        }
+    }
+    match result {
+        Ok(v) => Ok(paths_cut(redact_value(r, v)).to_string()),
+        Err(e) => Err(without_windows_paths(&r.apply(&e))),
     }
 }
 
@@ -208,24 +232,31 @@ fn logs(paths: &Paths, d: &Distro, args: LogsArgs) -> Result<Value, String> {
 }
 
 fn network(paths: &Paths) -> Result<Value, String> {
-    let n = diag::network(paths)?;
-    let firewall: Vec<Value> = n.facts.firewall.iter().map(|p| json!({"program": p.program, "private_allow": p.private_allow(), "rules": p.rules})).collect();
-    Ok(json!({
+    Ok(network_json(diag::network(paths)?))
+}
+
+/// The network check for MCP clients: programs named by their file name (`caddy.exe`,
+/// `httpd.exe (pid 4120)`), never by their path, which holds the user name.
+fn network_json(n: diag::Network) -> Value {
+    let file = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or(p).to_string();
+    let listeners = |l: &[diag::Listener]| l.iter().map(|l| json!({"address": l.address, "pid": l.pid, "image": l.image.as_deref().map(file)})).collect::<Vec<_>>();
+    let firewall: Vec<Value> = n.facts.firewall.iter().map(|p| json!({"program": file(&p.program), "private_allow": p.private_allow(), "rules": p.rules})).collect();
+    json!({
         "lan_ip": n.lan_ip,
         "adapter": n.facts.adapter,
         "adapter_virtual": n.facts.adapter.as_ref().map(diag::Adapter::is_virtual),
         "firewall": firewall,
-        "port80": {"listeners": n.facts.port80, "konak_caddy_owns": n.konak_owns_port80},
+        "port80": {"listeners": listeners(&n.facts.port80), "konak_caddy_owns": n.konak_owns_port80},
         // Konak moves to the fallback ports while another program holds port 80, and back by itself.
         "web_ports": {
             "http": n.web_ports.http,
             "https": n.web_ports.https,
             "fallback": n.web_ports.is_fallback(),
             "home_url": n.web_ports.url(false, HOME_NAME),
-            "port80_owner": n.port80_owner,
-            "fallback_http_listeners": n.facts.fallback_http,
+            "port80_owner": n.port80_owner.as_deref().map(file),
+            "fallback_http_listeners": listeners(&n.facts.fallback_http),
         },
-    }))
+    })
 }
 
 fn mdns(paths: &Paths, name: &str) -> Result<Value, String> {
@@ -284,18 +315,16 @@ impl Server {
         Server { paths, tool_router: Self::tool_router() }
     }
 
-    /// Runs blocking work off the async runtime and redacts the reply. The distro state is read
-    /// first so no tool starts a stopped distro (secret values are only read from a running one).
+    /// Runs blocking work off the async runtime and redacts the reply (`tool_reply`). The distro
+    /// state is read first so no tool starts a stopped distro (secret values are only read from a
+    /// running one).
     async fn run(&self, f: impl FnOnce(&Paths, &Distro) -> Result<Value, String> + Send + 'static) -> Result<String, String> {
         let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || {
             let d = diag::distro(&paths);
             let result = f(&paths, &d);
             let r = if d.running { Redactor::load(&paths) } else { Redactor::new(vec![]) };
-            match result {
-                Ok(v) => Ok(redact_value(&r, v).to_string()),
-                Err(e) => Err(r.apply(&e)),
-            }
+            tool_reply(&r, result)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -326,7 +355,7 @@ impl Server {
         self.run(|p, d| Ok(resources(p, d))).await
     }
 
-    #[tool(description = "Runs the known failure checks and reports ok/warn/fail with evidence and a one-line suggested fix each: shared-namespace FORWARD policy, stale netavark rules, distro keepalive, port 80 owner, LAN adapter choice, WSL networking mode (nat or mirrored) and its reserved port range. Never fixes anything.")]
+    #[tool(description = "Runs the known failure checks and reports ok/warn/fail with evidence and a one-line suggested fix each: shared-namespace FORWARD policy, stale netavark rules, distro keepalive, port 80 owner, LAN adapter choice, WSL networking mode (nat or mirrored) and its reserved port range, and the app store (mounted, btrfs, writable). Never fixes anything.")]
     async fn diagnose(&self) -> Result<String, String> {
         self.run(|p, _| Ok(json!({"checks": diag::diagnose(&diag::gather(p))}))).await
     }
@@ -419,14 +448,37 @@ mod tests {
     use super::*;
     use crate::installer::InstalledApp;
 
+    /// The write tools' error replies (failed, busy, invalid, denied with Konak's reason) carry no
+    /// Windows folder, whatever later layer also cuts them.
+    #[test]
+    fn write_tool_errors_carry_no_windows_folders() {
+        let what = json!({"op": "install", "app": "nextcloud"});
+        for outcome in [Outcome::Failed, Outcome::Busy, Outcome::Invalid, Outcome::Denied] {
+            let reply = pipe::Reply::new(outcome, Some(r"install_folder_conflict: C:\Users\Jane Doe\Files; see D:\Konak\log".into()));
+            let e = reply_result(what.clone(), reply).unwrap_err();
+            assert!(!e.contains("Jane") && !e.contains(r"D:\"), "{e}");
+            assert!(e.contains("install_folder_conflict"), "{e}");
+        }
+        assert_eq!(reply_result(what.clone(), pipe::Reply::new(Outcome::Done, None)).unwrap()["outcome"], "done");
+    }
+
     /// An operation's error never carries a Windows folder to the MCP client.
     #[test]
     fn operation_errors_carry_no_windows_folders() {
         assert_eq!(without_windows_paths(r"storage_folder_missing: C:\Users\Jane Doe\Konak\Data\nextcloud"), "storage_folder_missing");
-        assert_eq!(
-            without_windows_paths(r"storage NC_FILES: C:\Users\Jane Doe\x'y is not a folder Konak can mount (a drive path without quotes or . and .. steps)"),
-            "storage NC_FILES: the folder is not a folder Konak can mount (a drive path without quotes or . and .. steps)"
-        );
+        // A folder Konak cannot mount or that overlaps another: the code alone, also for a UNC path
+        // (which the drive-letter rule does not see).
+        for code in ["storage_folder_invalid", "install_folder_invalid", "install_folder_conflict", "install_folder_not_writable", "install_folder_no_case"] {
+            assert_eq!(without_windows_paths(&format!(r"{code}: \\nas\Jane Doe\Konak\Data\nextcloud")), code);
+            assert_eq!(without_windows_paths(&format!(r"{code}: C:\Users\Jane Doe\x'y")), code);
+            // Also in the middle of a message, and the next line stays.
+            assert_eq!(without_windows_paths(&format!("install of nextcloud failed: {code}: \\\\nas\\Jane Doe\\x\nnext")), format!("install of nextcloud failed: {code}\nnext"));
+        }
+        // UNC and `\\?\` paths are cut like drive paths; URLs are left alone.
+        assert_eq!(without_windows_paths(r"cannot open \\nas\Jane Doe\Konak\x"), "cannot open [folder]");
+        assert_eq!(without_windows_paths(r"cannot open \\?\C:\Users\Jane Doe\x"), "cannot open [folder]");
+        assert_eq!(without_windows_paths(r"cannot open \\?\UNC\nas\Jane Doe\x"), "cannot open [folder]");
+        assert_eq!(without_windows_paths("did not answer on http://localhost:17104/status.php"), "did not answer on http://localhost:17104/status.php");
         let other = without_windows_paths("install of jellyfin failed: cannot open D:\\Media Files\\x\nnext line stays");
         assert_eq!(other, "install of jellyfin failed: cannot open [folder]\nnext line stays");
         assert_eq!(without_windows_paths("start of jellyfin failed: exit 1 at 10:30"), "start of jellyfin failed: exit 1 at 10:30");
@@ -463,7 +515,7 @@ mod tests {
             stopped: false,
             status: "running",
             containers: vec![],
-            folders: vec![r"C:\Users\someone\Konak\Data\cloud".into()],
+            folders: vec![apps::AppFolder { var: "NC_FILES".into(), role: "content", library: None, access: None, path: r"C:\Users\someone\Konak\Data\cloud".into() }],
             blocked: Some(r"storage_folder_missing: C:\Users\someone\Konak\Data\cloud".into()),
         };
         let v = apps_json(vec![app]);
@@ -471,6 +523,29 @@ mod tests {
         assert!(v[0].get("folders").is_none(), "{v}");
         assert_eq!(v[0]["blocked"], "storage_folder_missing");
         assert!(!v.to_string().contains("someone"), "{v}");
+    }
+
+    /// The read-only tools' replies and errors carry no Windows folder either: every string goes
+    /// through the write tools' rule, and the network check names programs by their file name.
+    #[test]
+    fn read_only_tools_carry_no_windows_folders() {
+        let r = Redactor::new(vec![]);
+        let log = json!({"app": "jellyfin", "log": "jellyfin  | mounted C:\\134Users\\134Jane Doe\\134Media on /media\njellyfin  | ready"});
+        let ok = tool_reply(&r, Ok(log)).unwrap();
+        let err = tool_reply(&r, Err(r"mDNS responder not found at C:\Users\Jane Doe\AppData\Local\Konak\mdns-responder.exe".into())).unwrap_err();
+        assert!(!ok.contains("Jane") && ok.contains("ready"), "{ok}");
+        assert_eq!(err, "mDNS responder not found at [folder]");
+        let facts: diag::NetFacts = serde_json::from_value(json!({
+            "firewall": [{"program": r"C:\Users\Jane Doe\AppData\Local\Konak\caddy.exe", "rules": []}],
+            "port80": [{"address": "0.0.0.0", "pid": 4120, "image": r"C:\Users\Jane Doe\Apache\bin\httpd.exe"}],
+        }))
+        .unwrap();
+        let n = diag::Network { lan_ip: Some("192.168.1.5".into()), facts, konak_owns_port80: false, web_ports: crate::services::WebPorts::default(), port80_owner: Some(r"C:\Users\Jane Doe\Apache\bin\httpd.exe (pid 4120)".into()) };
+        let v = network_json(n);
+        assert!(!v.to_string().contains("Jane"), "{v}");
+        assert_eq!(v["firewall"][0]["program"], "caddy.exe");
+        assert_eq!(v["port80"]["listeners"][0]["image"], "httpd.exe");
+        assert_eq!(v["web_ports"]["port80_owner"], "httpd.exe (pid 4120)");
     }
 
     #[test]
@@ -622,7 +697,7 @@ mod tests {
                 "pending": {"kind": "unknown_version", "steps": [step]},
                 "last_update": null,
                 "skipped_revision": 7,
-                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::disk_needed()},
+                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::disk_needed(0)},
                 "offline": false,
                 "offline_cause": null,
             })

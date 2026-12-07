@@ -8,20 +8,27 @@
 // rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the restart of
 // the old app before a snapshot (offline, no snapshot), ?undofail fails an Undo there. ?offline starts with
 // Jellyfin offline after a failed update (as after a reload).
+// Install wizard (use ?empty to install any app): ?lowram (3 GB, too little for Immich), ?holdsfiles (the
+// suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
+// suggested name is taken on the LAN, so the wizard starts from <name>-2; any name "taken" is too), ?settingsfail (the settings
+// cannot be read: the backup page offers no choice), ?installfail (the install fails). A folder
+// picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
+// ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. ?keptdata: Nextcloud was removed
+// with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import type { AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
+import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
 
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const catalog: Manifest[] = [
-  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, storage: { MEDIA_DIR: { role: "library", library: "media" } } },
-  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, storage: { UPLOAD_LOCATION: { role: "library", library: "photos", access: "rw" } } },
-  { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256 },
-  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, storage: { NC_FILES: { role: "content" } } },
-  { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024 },
+  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
+  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
+  { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
+  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
+  { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024, claim_at_install: false, storage: [] },
 ];
 
 // Container names as compose shows them; health only where the image defines a check.
@@ -43,10 +50,14 @@ const containers: Record<string, AppInfo["containers"]> = {
 };
 
 const GB = 1024 ** 3;
+/** The content root: an app's suggested content folder is `<DATA><default name>`. */
+const DATA = "C:\\Users\\you\\Konak\\Data\\";
+/** Nextcloud's folder kept after a removal (?keptdata). */
+const KEPT = "D:\\Cloud";
 const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
-  memory: { used_bytes: 7.4 * GB, total_bytes: 64 * GB },
+  memory: q.has("lowram") ? { used_bytes: 1.1 * GB, total_bytes: 3 * GB } : { used_bytes: 7.4 * GB, total_bytes: 64 * GB },
   disk: { used_bytes: 118 * GB, total_bytes: 900 * GB },
   data_drive: { free_bytes: 412 * GB, total_bytes: 1863 * GB },
   network: { lan_ip: "192.168.1.20", adapter: "Ethernet", category: q.has("public") ? "Public" : "Private", firewall_ok: !firewallMissing, konak_owns_port80: true },
@@ -59,11 +70,19 @@ const checks = () => [
   { check: "lan_adapter", status: "ok", evidence: "LAN IP 192.168.1.20 on Ethernet (Intel Ethernet)", fix: "", code: "lan_adapter.ok", args: { ip: "192.168.1.20", adapter: "Ethernet" } },
 ];
 
+/** An app's Windows folders as `apps::windows_folders` lists them: content folders, then libraries (a shared one once). */
+function folderPaths(m: Manifest, name: string): AppFolder[] {
+  const library: Record<string, string> = { media: "C:\\Users\\you\\Konak\\Media", photos: "C:\\Users\\you\\Konak\\Photos" };
+  const content = m.storage.filter((s) => s.role === "content").map((s): AppFolder => ({ var: s.var, role: "content", library: null, access: null, path: `${DATA}${name}` }));
+  const libs = m.storage.filter((s) => s.role === "library").map((s): AppFolder => ({ var: s.var, role: "library", library: s.library!, access: s.access ?? "ro", path: library[s.library!] }));
+  return [...content, ...libs];
+}
+
 function info(id: string, name: string, status: AppInfo["status"], claimed = true): AppInfo {
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
   const local_url = `http://127.0.0.1:${m.port}`;
-  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: [`C:\\Users\\you\\Konak\\Data\\${name}`, "C:\\Users\\you\\Konak\\Media"], blocked: null };
+  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null };
 }
 
 let apps: AppInfo[] = q.has("empty")
@@ -150,13 +169,13 @@ const status = () => ({
 });
 
 let settings = {
-  language: "system",
+  language: q.get("lang") ?? "system",
   autostart: true,
   backup: {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",
     schedule: { kind: "daily", time: "03:00", weekday: 1 },
     keep: 7,
-    include: { apps: [] as string[], libraries: [] as string[], content: [] as string[] },
+    include: { apps: q.has("someapps") ? ["jellyfin"] : ([] as string[]), libraries: [] as string[], content: q.has("contentbackup") ? ["nextcloud"] : ([] as string[]) },
     password_set: !q.has("nobackup"),
   },
 };
@@ -215,11 +234,41 @@ export function installMock() {
           await wait(800);
           return null;
         case "install_app":
+          console.info("[mock] install", a.id, a.choices);
           return op(a.id, "install", () => {
+            if (q.has("installfail")) return "storage_folder_missing: D:\\Files\\Cloud";
             const m = catalog.find((c) => c.id === a.id)!;
-            apps = [...apps, info(a.id, m.default_name, "starting", false)];
+            apps = [...apps, info(a.id, a.choices?.name ?? m.default_name, "starting", false)];
             return null;
-          });
+          }, 3000);
+        case "default_folders": {
+          const m = catalog.find((c) => c.id === a.id)!;
+          const library: Record<string, string> = { media: "C:\\Users\\you\\Konak\\Media", photos: "C:\\Users\\you\\Konak\\Photos" };
+          const kept = m.id === "nextcloud" && (q.has("keptdata") || q.has("keptmissing"));
+          const folders = Object.fromEntries(m.storage.map((s) => [s.var, s.role === "library" ? library[s.library!] : kept ? KEPT : `${DATA}${m.default_name}`]));
+          return { folders, kept };
+        }
+        case "check_folder": {
+          await wait(500);
+          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: null };
+          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict" };
+          const picked = !a.path.startsWith(DATA);
+          const full = picked || q.has("holdsfiles");
+          const space = picked ? { free_bytes: 1210 * GB, total_bytes: 1863 * GB } : { free_bytes: 412 * GB, total_bytes: 953 * GB };
+          return { exists: full, holds_files: full, ...space, problem: null };
+        }
+        case "folder_size":
+          await wait(3000);
+          return a.path.startsWith(DATA) ? 830 * 1_048_576 : 12.4 * GB;
+        case "suggest_name": {
+          await wait(800);
+          const base = catalog.find((c) => c.id === a.id)?.default_name ?? null;
+          return base && q.has("nametaken") ? `${base}-2` : base;
+        }
+        case "check_name":
+          await wait(600);
+          if (a.name === "taken" || (q.has("nametaken") && catalog.some((c) => c.default_name === a.name))) throw "name_taken_on_lan";
+          return null;
         case "app_stats":
           return apps
             .filter((x) => x.status !== "stopped")
@@ -295,6 +344,7 @@ export function installMock() {
           await wait(300);
           return { libraries: { photos: 2.4 * GB, media: null }, content: { nextcloud: 830 * 1_048_576 } };
         case "get_settings":
+          if (q.has("settingsfail")) throw "settings.json is unreadable: expected value at line 1 column 1";
           return settings;
         case "save_settings":
           if (a.settings.backup.keep < 1 || a.settings.backup.keep > 100) throw "settings_keep";
@@ -349,6 +399,8 @@ export function installMock() {
           progress("restore-progress", (a.apps as string[]).map((id) => ["restore_app", id] as [string, string | null]), 3000);
           return null;
         case "plugin:dialog|open":
+          // The install wizard's picker title names the app ("... for Nextcloud" / "... için ...").
+          if (a.options?.directory && / (for|için) /.test(a.options.title ?? "")) return "D:\\Files\\Cloud";
           return a.options?.directory ? "E:\\KonakBackups" : "D:\\Backups\\Konak\\konak-20261125-030000.konakbackup";
         case "restart_app":
           return op(a.id, "restart", () => null);
@@ -362,6 +414,9 @@ export function installMock() {
             apps = apps.map((x) => (x.id === a.id ? info(x.id, a.name, x.status, x.claimed) : x));
             return null;
           });
+        case "plugin:opener|reveal_item_in_dir":
+          console.info("[mock] reveal", a.paths);
+          return null;
         case "plugin:opener|open_url":
           console.info("[mock] open", a.url);
           return null;

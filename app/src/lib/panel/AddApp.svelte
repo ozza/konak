@@ -1,10 +1,11 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appDescription, appName, CATEGORY, formatBytes, type AppInfo, type Failure, type HostInfo, type Manifest, type Op } from "./api";
+  import { appDescription, appName, CATEGORY, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type Manifest, type Op } from "./api";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
   import Icon from "./Icon.svelte";
+  import InstallWizard from "./wizard/InstallWizard.svelte";
 
   let {
     catalog,
@@ -31,7 +32,7 @@
     focus: string | null;
     /** Called once the focus was applied, so a later visit opens the page normally. */
     onfocused: () => void;
-    oninstall: (id: string) => void;
+    oninstall: (id: string, choices: InstallChoices) => Promise<void>;
     onopen: (id: string) => void;
     ondismiss: (id: string) => void;
   } = $props();
@@ -40,6 +41,8 @@
   let filter = $state("all");
   let picked = $state<string | null>(null);
   let aside = $state<HTMLElement>();
+  /** The app whose install wizard is open. */
+  let wizard = $state<Manifest | null>(null);
   // Show the focused app's install panel, scrolled into view: it wraps below the cards in a narrow window.
   $effect(() => {
     if (!focus) return;
@@ -150,7 +153,7 @@
         {:else if busy[pick.id] === "install"}
           <div role="status" class="flex flex-col gap-3">
             <p class="text-[13px]">{t("install.running")}</p>
-            <div class="h-1.5 overflow-hidden rounded-full bg-border"><div class="h-full w-1/3 animate-pulse rounded-full bg-accent"></div></div>
+            <div class="h-1.5 overflow-hidden rounded-full bg-border"><div class="h-full w-1/3 animate-pulse rounded-full motion-reduce:animate-none bg-accent"></div></div>
             <p class="text-xs text-muted">{t("panel.add.install_wait")}</p>
           </div>
         {:else}
@@ -179,7 +182,7 @@
             onclick={() => {
               // Keep this app in the panel after it stops being "the first one not installed".
               picked = pick.id;
-              oninstall(pick.id);
+              wizard = pick;
             }}
             >{t("panel.catalog.install_label", { name: appName(pick.id) })}</button
           >
@@ -188,3 +191,18 @@
     {/if}
   </div>
 </section>
+
+{#if wizard}
+  {@const id = wizard.id}
+  <InstallWizard
+    entry={wizard}
+    {apps}
+    {host}
+    {portSuffix}
+    busy={busy[id]}
+    failure={failed[id]}
+    oninstall={(choices) => oninstall(id, choices)}
+    ondismiss={() => ondismiss(id)}
+    onclose={() => (wizard = null)}
+  />
+{/if}

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-const INSTALL_SH: &str = include_str!("../scripts/app-install.sh");
+pub(crate) const INSTALL_SH: &str = concat!(include_str!("../scripts/app-lock.sh"), include_str!("../scripts/app-install.sh"));
 pub(crate) const REMOVE_SH: &str = include_str!("../scripts/app-remove.sh");
 pub const MAX_LOG_LINES: u32 = 1000;
 
@@ -41,6 +41,19 @@ pub struct Container {
     pub health: Option<String>,
 }
 
+/// One Windows folder an installed app uses, described by its entry in the installed definition.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct AppFolder {
+    /// The storage variable of the entry (a folder two entries share appears once, under the first).
+    pub var: String,
+    /// `content` or `library`.
+    pub role: &'static str,
+    /// The Konak library (`photos`, `media`) for a library entry.
+    pub library: Option<String>,
+    pub access: Option<catalog::Access>,
+    pub path: String,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct AppInfo {
     pub id: String,
@@ -61,7 +74,7 @@ pub struct AppInfo {
     pub status: &'static str,
     pub containers: Vec<Container>,
     /// The Windows folders the app uses (`windows_folders`), which no removal deletes.
-    pub folders: Vec<String>,
+    pub folders: Vec<AppFolder>,
     /// Why konak-boot did not start the app at the distro's last boot (`storage_folder_missing:
     /// <folder>`), while none of its containers runs; cleared once its mounts start.
     pub blocked: Option<String>,
@@ -291,8 +304,9 @@ fn blocked(a: &InstalledApp, status: &str, skipped: &HashMap<String, String>) ->
 }
 
 /// The Windows folders app `id` uses: its content folders (from its record, else this PC's
-/// defaults), then the libraries it mounts. Konak never deletes them, whatever the removal mode.
-pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<String> {
+/// defaults), then the libraries it mounts, each in variable order. A folder two entries share is
+/// listed once, under the first. Konak never deletes them, whatever the removal mode.
+pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<AppFolder> {
     let (m, saved) = match records::load(paths, id) {
         Ok(Loaded::Known(r)) => (r.definition, r.storage_paths),
         _ => match catalog::get(id) {
@@ -300,14 +314,16 @@ pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<String> {
             None => return vec![],
         },
     };
-    let content = records::content_folders(paths, &m, &saved);
-    let libraries = m.storage.values().filter_map(|s| match s {
-        Storage::Library { library, .. } => paths.library(library).map(|p| p.to_string_lossy().into_owned()),
+    let content = records::content_folders(paths, &m, &saved).into_iter().map(|(var, path)| AppFolder { var, role: "content", library: None, access: None, path });
+    let libraries = m.storage.iter().filter_map(|(var, s)| match s {
+        Storage::Library { library, access, .. } => paths
+            .library(library)
+            .map(|p| AppFolder { var: var.clone(), role: "library", library: Some(library.clone()), access: Some(*access), path: p.to_string_lossy().into_owned() }),
         _ => None,
     });
-    let mut folders: Vec<String> = vec![];
-    for f in content.into_values().chain(libraries) {
-        if !folders.contains(&f) {
+    let mut folders: Vec<AppFolder> = vec![];
+    for f in content.chain(libraries) {
+        if !folders.iter().any(|g| g.path == f.path) {
             folders.push(f);
         }
     }
@@ -451,26 +467,37 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
         .collect()
 }
 
-/// The record of a new install: the definition, and the content folders it gets.
-pub(crate) fn new_record(paths: &Paths, m: &Manifest) -> records::InstallRecord {
+/// The record of a new install: the definition, and the content folders it gets: the one `chosen`
+/// for an entry, else the default. A chosen folder must be a drive folder Konak can mount
+/// (`install_folder_invalid: <folder>`) that shares no files with another folder
+/// (`install_folder_conflict: <folder>`, `records::folder_conflict`).
+pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
+    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || records::leads_into_wsl(folder)) {
+        return Err(format!("install_folder_invalid: {folder}"));
+    }
+    if let Some(folder) = records::folder_conflict(paths, m, chosen) {
+        return Err(format!("install_folder_conflict: {folder}"));
+    }
     let mut rec = records::from_catalog(m);
-    rec.storage_paths = records::content_folders(paths, m, &BTreeMap::new());
-    rec
+    rec.storage_paths = records::content_folders(paths, m, chosen);
+    Ok(rec)
 }
 
 /// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
 /// ro|rw<TAB>folder" lines), each Windows folder checked first. Content folders come from `saved`
-/// (the install record) or the default; libraries from their folder on this PC. `saved` is `None`
+/// (the install record), else from `new` (a new install's folders, not saved yet), else the
+/// default; libraries from their folder on this PC. `saved` is `None`
 /// when no record is on disk before this operation (a new install, or a restore of an app new to
 /// this PC): every folder is made, also without `start` (a stopped restore), since the app's next
 /// start finds nothing else to make them. Otherwise only a content folder that has no saved path
 /// yet is made; any other missing folder is `storage_folder_missing: <folder>` (a deleted folder
 /// or a disk that is gone is never replaced by an empty one). Without `start`, an app with a record
 /// (a render of an app that is not started) gets its folders neither made nor checked: the units
-/// are only rewritten, and the next start checks them.
-pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, start: bool) -> Result<String, String> {
-    let none = BTreeMap::new();
-    let content = records::content_folders(paths, m, saved.unwrap_or(&none));
+/// are only rewritten, and the next start checks them. A folder Konak cannot mount is
+/// `install_folder_invalid: <folder>` for a new install's content folder (the user may choose
+/// another), else `storage_folder_invalid: <folder>` (a saved folder or a library: nothing to choose).
+pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, new: &BTreeMap<String, String>, start: bool) -> Result<String, String> {
+    let content = records::content_folders(paths, m, saved.unwrap_or(new));
     let mut spec = String::new();
     for (var, s) in &m.storage {
         let (folder, owner, mode, access, make) = match s {
@@ -481,14 +508,25 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             }
             Storage::State { .. } | Storage::Cache { .. } => continue,
         };
-        if !windows_folder_ok(&folder) {
-            return Err(format!("storage {var}: {folder} is not a folder Konak can mount (a drive path without quotes or . and .. steps)"));
+        // Also a folder that leads into a WSL distro (`records::leads_into_wsl`), as chosen or since.
+        if !windows_folder_ok(&folder) || records::leads_into_wsl(&folder) {
+            // Only a new install's content folder is one the user can still choose again.
+            let chosen = saved.is_none() && matches!(s, Storage::Content { .. });
+            return Err(format!("{}: {folder}", if chosen { "install_folder_invalid" } else { "storage_folder_invalid" }));
         }
         let missing = || format!("storage_folder_missing: {folder}");
         if make && (start || saved.is_none()) {
             // Made from Windows, so drvfs case=dir does not mark it: Konak does.
             let dir = std::path::Path::new(&folder);
+            // An empty content folder the user made for it (the picker's "New folder") is marked
+            // too; one holding files is left as it is (Windows refuses the flag there).
+            let empty = matches!(s, Storage::Content { .. }) && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
             let made = crate::paths::create_dirs_case_sensitive(dir, dir);
+            if empty {
+                if let Err(e) = crate::paths::set_case_sensitive(dir) {
+                    crate::log(paths, &format!("storage {var}: {e}; file names that differ only in case share one file there"));
+                }
+            }
             // Taken before an error returns, so it is never logged later under another name.
             if let Some(e) = crate::paths::take_case_flag_failure() {
                 crate::log(paths, &format!("storage {var}: {e}; file names that differ only in case share one file there"));
@@ -518,15 +556,15 @@ pub(crate) fn mounts_result(out: &shell::Out) -> Result<(), String> {
 }
 
 /// Writes the app's mount units from its definition and record (`mounts-write`) and, with `start`,
-/// starts them.
-fn write_mounts(paths: &Paths, m: &Manifest, start: bool) -> Result<(), String> {
+/// starts them. `new`: the content folders of a new install (no record yet), as `mount_spec`.
+fn write_mounts(paths: &Paths, m: &Manifest, start: bool, new: &BTreeMap<String, String>) -> Result<(), String> {
     // No record yet is a new install; any other record keeps the folders it has (none made again).
     let saved = match records::load(paths, &m.id) {
         Ok(Loaded::Missing) => None,
         Ok(Loaded::Known(r)) => Some(r.storage_paths),
         _ => Some(BTreeMap::new()),
     };
-    let spec = b64(&mount_spec(paths, m, saved.as_ref(), start)?);
+    let spec = b64(&mount_spec(paths, m, saved.as_ref(), new, start)?);
     let mut args = vec!["mounts-write", m.id.as_str(), spec.as_str()];
     if start {
         args.push("start");
@@ -542,7 +580,7 @@ fn write_mounts(paths: &Paths, m: &Manifest, start: bool) -> Result<(), String> 
 /// Nothing to do without a readable record (no units of Konak's own are then known).
 pub(crate) fn rewrite_mounts(paths: &Paths, id: &str) -> Result<(), String> {
     match records::load(paths, id) {
-        Ok(Loaded::Known(r)) => write_mounts(paths, &r.definition, false),
+        Ok(Loaded::Known(r)) => write_mounts(paths, &r.definition, false, &BTreeMap::new()),
         _ => Ok(()),
     }
 }
@@ -556,7 +594,12 @@ fn redacted(paths: &Paths, text: &str) -> String {
 /// stays stopped) and `hook` is not run.
 pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     // Mount units first: they are started before the containers, and a missing folder stops here.
-    write_mounts(paths, m, up)?;
+    write_mounts(paths, m, up, &BTreeMap::new())?;
+    render_app(paths, m, name, claimed, hook, ports, up)
+}
+
+/// `run_install` once the mount units are written.
+fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     let storage = storage_lines(m);
     let port = m.port.to_string();
     let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
@@ -766,41 +809,192 @@ fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
 /// The definition `install` renders `id` from, and the record to save once it is up (`None`: keep
 /// the record there is). A repair renders from the install record. An app removed with "keep data"
 /// still has its record: the reinstall renders from it (the kept data belongs to that definition)
-/// and keeps it. Otherwise a new install renders from the catalog. A record a newer Konak wrote
-/// (`record_newer`) or that cannot be read (`record_unreadable`) refuses the install before
-/// anything runs.
-fn install_definition(paths: &Paths, state: &State, id: &str) -> Result<(Manifest, Option<records::InstallRecord>), String> {
+/// and keeps it, with its content folders; a `chosen` folder that differs from them is refused
+/// (`install_kept_folder`), so the folder a user approved is never silently replaced. Otherwise a new install
+/// renders from the catalog, with the `chosen` content folders (`new_record`). A record a newer
+/// Konak wrote (`record_newer`) or that cannot be read (`record_unreadable`) refuses the install
+/// before anything runs.
+fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<String, String>) -> Result<(Manifest, Option<records::InstallRecord>), String> {
     if state.apps.iter().any(|a| a.id == id) {
         return Ok((definition(paths, id)?, None));
     }
     match records::load(paths, id)? {
-        Loaded::Known(rec) => Ok((rec.definition, None)),
+        Loaded::Known(rec) => {
+            let kept = records::content_folders(paths, &rec.definition, &rec.storage_paths);
+            if chosen.iter().any(|(var, folder)| kept.get(var) != Some(folder)) {
+                return Err("install_kept_folder".into());
+            }
+            Ok((rec.definition, None))
+        }
         Loaded::Newer { .. } => Err("record_newer".into()),
         Loaded::Legacy { .. } => Err("record_legacy".into()),
         Loaded::Missing => {
             let m = manifest(id)?.clone();
-            let rec = new_record(paths, &m);
+            let rec = new_record(paths, &m, chosen)?;
             Ok((m, Some(rec)))
         }
     }
 }
 
-/// Installs an app, or re-renders and restarts an installed one under its current name (repair).
-pub fn install(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
+/// What the user chose for a new install in the panel. The default is the install MCP and the
+/// startup re-render ask for: default content folders, the first free name, backups unchanged.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct InstallChoices {
+    /// Content storage variable -> the Windows folder chosen for it; an entry not named keeps its default.
+    pub content: BTreeMap<String, String>,
+    /// The app's name; `None` takes the first free one from its default name (`pick_name`).
+    pub name: Option<String>,
+    /// Whether the app's content folders are backed up (`settings.backup.include.content`) once it
+    /// is installed: `Some(true)` adds the app, `Some(false)` takes it out (a removal leaves it
+    /// there), `None` leaves the setting as it is.
+    pub backup_content: Option<bool>,
+}
+
+/// Installs an app with the user's `choices`, or re-renders and restarts an installed one under its
+/// current name (repair).
+pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<InstalledApp, String> {
+    // `--stop` (a Konak update) and an uninstall wait for it instead of cutting it in the middle.
+    let _marker = crate::backup::InstallMarker::new(paths);
     install_with(
         paths,
         id,
-        &|state, base| pick_name(paths, state, id, base),
-        &|m, name, claimed, ports| run_install(paths, m, name, claimed, None, ports, true),
+        choices,
+        &|state, name, exact| if exact { take_name(paths, id, name) } else { pick_name(paths, state, id, name) },
+        // The mounts are started, then written in as the app's user, before the containers start.
+        &|m, name, claimed, ports, folders| {
+            write_mounts(paths, m, true, folders)?;
+            probe_mounts(paths, m, folders, &|script, args| shell::distro_script(&paths.distro, script, args))?;
+            render_app(paths, m, name, claimed, None, ports, true)
+        },
         &|script, args| shell::distro_script(&paths.distro, script, args),
         &|m, h| run_hook(paths, &m.id, h),
     )
 }
 
-/// Picks and reserves a name from a base (`pick_name`, which asks the LAN).
-type PickName<'a> = dyn Fn(&State, &str) -> Result<(String, Reservation), String> + 'a;
-/// Renders and starts an app: definition, name, claimed, web ports (`run_install`).
-type Render<'a> = dyn Fn(&Manifest, &str, bool, WebPorts) -> Result<(), String> + 'a;
+/// Writes in each of app `$1`'s content mounts (`/mnt/konak/<id>/<var>`, vars `$4...`) as its user
+/// (uid `$2`, gid `$3`, no other group): a folder with a random name (mktemp), and in it two new
+/// files with random names that differ only in case, which must stay two; all removed again. A probe
+/// folder a killed run left (`.konak-write-test-*`, never a link) is removed first. Nothing is made
+/// through a link: the first file's name must not exist yet, the second's must not be a link, and
+/// both are made relative to the new folder with noclobber. Exit 7 with `not writable: <var>`, or `no case: <var>` when only the two names
+/// became one, for the first mount that fails. The Windows-side check runs with Konak's rights, the
+/// mount writes with the distro user's, so a folder an elevated program made can pass the one and
+/// fail the other. KONAK_MNT only exists so the script can be tested outside the distro.
+pub(crate) const PROBE_SH: &str = r#"set -euo pipefail
+id="$1" uid="$2" gid="$3"
+shift 3
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
+[[ "$uid" =~ ^[0-9]{1,9}$ && "$gid" =~ ^[0-9]{1,9}$ ]] || { echo "bad user: $uid:$gid" >&2; exit 2; }
+for v in "$@"; do [[ "$v" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "bad variable: $v" >&2; exit 2; }; done
+for v in "$@"; do
+  d="${KONAK_MNT:-/mnt/konak}/$id/$v"
+  rc=0
+  # coreutils' chroot into / only to switch user: setpriv is not in every Debian.
+  chroot --userspec="$uid:$gid" --groups="$gid" / bash -c '
+    set -eu
+    cd -- "$1"
+    for old in .konak-write-test-*; do
+      if [ -d "$old" ] && [ ! -L "$old" ]; then rm -rf -- "$old" 2>/dev/null || true; fi
+    done
+    t=$(mktemp -d ./.konak-write-test-XXXXXX)
+    trap "cd / && rm -rf -- \"$1/$t\"" EXIT
+    cd -- "$t"
+    n=$(od -An -N8 -tx1 /dev/urandom | tr -d " 
+")
+    set -o noclobber
+    if [ -e "k$n" ] || [ -L "k$n" ]; then echo "k$n is there already" >&2; exit 1; fi
+    : > "./k$n"
+    if [ -L "K$n" ]; then echo "K$n is a link" >&2; exit 1; fi
+    if [ ! -e "K$n" ]; then : > "./K$n"; fi
+    [ "$(ls -A | wc -l)" -eq 2 ] || { echo "two names that differ only in case are one file in $1" >&2; exit 3; }
+  ' probe "$d" </dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    echo "no case: $v"
+    exit 7
+  elif [ "$rc" -ne 0 ]; then
+    echo "not writable: $v"
+    exit 7
+  fi
+done
+echo writable
+"#;
+
+/// Runs `PROBE_SH` for definition `m`'s content mounts as its `runs_as` user, once they are
+/// started and before its containers are: `install_folder_not_writable: <folder>` (`folders`, the
+/// new install's, else its record's or the default) when the app could not write in one, and
+/// `install_folder_no_case: <folder>` when it could but two names that differ only in case became one.
+fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>, run: &Run) -> Result<(), String> {
+    let vars: Vec<String> = m.storage.iter().filter(|(_, s)| matches!(s, Storage::Content { .. })).map(|(v, _)| v.to_lowercase()).collect();
+    let Some((uid, gid)) = m.runs_as.filter(|_| !vars.is_empty()) else { return Ok(()) };
+    let (uid, gid) = (uid.to_string(), gid.to_string());
+    let mut args = vec![m.id.as_str(), uid.as_str(), gid.as_str()];
+    args.extend(vars.iter().map(String::as_str));
+    let out = run(PROBE_SH, &args);
+    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id, tail(&out.text, 3)));
+    if out.ok {
+        return Ok(());
+    }
+    let failed = out.text.lines().map(str::trim).find_map(|l| {
+        l.strip_prefix("not writable: ").map(|v| ("install_folder_not_writable", v)).or_else(|| l.strip_prefix("no case: ").map(|v| ("install_folder_no_case", v)))
+    });
+    let Some((code, var)) = failed.filter(|_| out.code == Some(7)) else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id, tail(&out.text, 4)))) };
+    let mut shown = records::local_storage_paths(paths, m);
+    shown.extend(folders.clone());
+    let folder = shown.into_iter().find(|(v, _)| v.to_lowercase() == var).map(|(_, f)| f).unwrap_or_else(|| var.to_string());
+    Err(format!("{code}: {folder}"))
+}
+
+/// Reserves `name` for app `id` when no other app or operation holds it (`reserve`) and no other
+/// device on the LAN answers to it (`name_taken_on_lan`).
+fn take_name(paths: &Paths, id: &str, name: &str) -> Result<(String, Reservation), String> {
+    let r = reserve(paths, id, name)?;
+    if !name_free_on_lan(paths, name)? {
+        return Err("name_taken_on_lan".into());
+    }
+    Ok((name.to_string(), r))
+}
+
+/// The install wizard's check of a name for a new app: the local checks against every installed
+/// app (`validate_name`), the names other operations hold, then the LAN (`name_free_on_lan`).
+/// Nothing is reserved; the install takes the name again (`take_name`).
+pub fn check_name(paths: &Paths, name: &str) -> Result<(), String> {
+    validate_name(&State::try_load(paths)?, "", name)?;
+    if reserved_by_other(&RESERVED.lock().unwrap_or_else(|e| e.into_inner()), "", name) {
+        return Err("name_in_use".into());
+    }
+    if !name_free_on_lan(paths, name)? {
+        return Err("name_taken_on_lan".into());
+    }
+    Ok(())
+}
+
+/// The install wizard's first name for a new app: the first of `base`, `base-2` ... `base-5` that
+/// `check_name` accepts, like `pick_name` but with nothing reserved. `None` when all are taken or
+/// a check fails for another reason (no LAN address): the wizard keeps the default name, and its
+/// own check of it then says why.
+pub fn suggest_name(paths: &Paths, base: &str) -> Option<String> {
+    suggest_name_with(base, &|n| check_name(paths, n))
+}
+
+fn suggest_name_with(base: &str, check: &dyn Fn(&str) -> Result<(), String>) -> Option<String> {
+    for i in 1..=5 {
+        let name = if i == 1 { base.to_string() } else { format!("{base}-{i}") };
+        match check(&name) {
+            Ok(()) => return Some(name),
+            Err(e) if matches!(e.as_str(), "name_in_use" | "name_taken_on_lan" | "name_reserved") => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+/// Reserves a name: with `exact`, that one (`take_name`), else the first free one from a base
+/// (`pick_name`); both ask the LAN.
+type PickName<'a> = dyn Fn(&State, &str, bool) -> Result<(String, Reservation), String> + 'a;
+/// Writes the mount units and renders and starts an app: definition, name, claimed, web ports, the
+/// content folders of a new install (`write_mounts`, `render_app`).
+type Render<'a> = dyn Fn(&Manifest, &str, bool, WebPorts, &BTreeMap<String, String>) -> Result<(), String> + 'a;
 /// Runs a script in the distro with its arguments (`shell::distro_script`).
 type Run<'a> = dyn Fn(&str, &[&str]) -> shell::Out + 'a;
 /// Runs a definition hook for an app that is up (`run_hook`).
@@ -813,19 +1007,30 @@ type Hook<'a> = dyn Fn(&Manifest, &str) -> Result<String, String> + 'a;
 /// repair keeps them. When a new install fails, what it made goes again: everything (containers,
 /// volumes, mount units, subvolume, cache) for a fresh app; for an app removed with its data kept,
 /// only what the reinstall started, so the kept data stays. A failed repair changes nothing.
-/// Windows folders are never deleted.
+/// Windows folders are never deleted, except a content folder this new install made that is
+/// still empty once its cleanup worked.
+///
+/// `choices` apply to a new install: its content folders (`new_record`; a reinstall over kept
+/// data keeps the record's), its name (checked like a rename, never another one) and whether its
+/// content goes in backups, saved only once the install succeeded.
 ///
 /// A repair brings a stopped app up like `start`: a pending `after_state_rewind` runs then
 /// (`start_with_pending_rewind`).
-fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: &Run, hook: &Hook) -> Result<InstalledApp, String> {
-    refuse_unfinished_update(paths, id)?;
+fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickName, render: &Render, run: &Run, hook: &Hook) -> Result<InstalledApp, String> {
+    refuse_unfinished(paths, id)?;
     let state = State::try_load(paths)?;
-    let (m, new_record) = install_definition(paths, &state, id)?;
+    let (m, new_record) = install_definition(paths, &state, id, &choices.content)?;
     let m = &m;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
         None => {
-            let (name, r) = pick(&state, &m.default_name)?;
+            let (name, r) = match choices.name.as_deref() {
+                Some(chosen) => {
+                    validate_name(&state, id, chosen)?;
+                    pick(&state, chosen, true)?
+                }
+                None => pick(&state, &m.default_name, false)?,
+            };
             (name, false, Some(r))
         }
     };
@@ -841,11 +1046,14 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: 
         }
         made_subvolume = out.text.lines().map(str::trim).any(|l| l == "created");
     }
+    // A new install's content folders, and those of them this install is about to make.
+    let folders = new_record.as_ref().map(|r| r.storage_paths.clone()).unwrap_or_default();
+    let absent: Vec<&String> = folders.values().filter(|f| !std::path::Path::new(f).exists()).collect();
     let rendered = match state.apps.iter().find(|a| a.id == id) {
-        Some(a) => start_with_pending_rewind(paths, a, &|m| render(m, &name, claimed, render_ports(paths)?), hook)
-            .and_then(|pending| if pending { Ok(()) } else { render(m, &name, claimed, render_ports(paths)?) }),
+        Some(a) => start_with_pending_rewind(paths, a, &|m| render(m, &name, claimed, render_ports(paths)?, &folders), hook)
+            .and_then(|pending| if pending { Ok(()) } else { render(m, &name, claimed, render_ports(paths)?, &folders) }),
         // Freeze the definition once the app is up, before it is listed as installed.
-        None => render(m, &name, claimed, render_ports(paths)?).and_then(|()| new_record.as_ref().map_or(Ok(()), |rec| records::save(paths, rec))),
+        None => render(m, &name, claimed, render_ports(paths)?, &folders).and_then(|()| new_record.as_ref().map_or(Ok(()), |rec| records::save(paths, rec))),
     };
     if let Err(e) = rendered {
         if !repair {
@@ -854,7 +1062,15 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: 
             // install made; a subvolume that was there before (kept data, a leftover) stays.
             let fresh = new_record.is_some() && made_subvolume;
             match run_remove_steps(paths, id, fresh, run, "failed install cleanup") {
-                Ok(()) => crate::log(paths, &format!("install of {id} failed; {}", if fresh { "what it made is removed" } else { "containers removed, kept data stays" })),
+                Ok(()) => {
+                    crate::log(paths, &format!("install of {id} failed; {}", if fresh { "what it made is removed" } else { "containers removed, kept data stays" }));
+                    // Only an empty one goes (`remove_dir` refuses any other): files put there stay.
+                    for f in &absent {
+                        if std::fs::remove_dir(f).is_ok() {
+                            crate::log(paths, &format!("install of {id} failed; the empty folder it made is removed: {f}"));
+                        }
+                    }
+                }
                 Err(c) => crate::log(paths, &format!("install of {id} failed, and so did its cleanup: {c}")),
             }
         }
@@ -880,6 +1096,34 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: 
         };
     })?;
     let app = result.ok_or_else(|| "not_installed".to_string())?;
+    if let Some(on) = choices.backup_content {
+        // The app is installed now: a settings file that cannot be saved does not undo that.
+        // Under the save lock: a panel save meanwhile is never undone (the lists are deduplicated).
+        // Content is backed up only with its app: a selection of apps (empty = all) gets this one too.
+        // Taken out, only its content goes: the app's settings and databases stay as they were.
+        let include = |s: &mut crate::settings::Settings| {
+            if on {
+                s.backup.include.content.push(id.to_string());
+                if !s.backup.include.apps.is_empty() {
+                    s.backup.include.apps.push(id.to_string());
+                }
+            } else {
+                s.backup.include.content.retain(|c| c != id);
+            }
+        };
+        // Written only when the choice changes them, and never over a file that cannot be read
+        // (saving would put the defaults in place of the user's settings).
+        let current = crate::settings::load(paths).backup.include;
+        let mut changed = crate::settings::Settings::default();
+        changed.backup.include = current.clone();
+        include(&mut changed);
+        let differs = |a: &[String], b: &[String]| a.iter().collect::<std::collections::BTreeSet<_>>() != b.iter().collect();
+        if differs(&changed.backup.include.content, &current.content) || differs(&changed.backup.include.apps, &current.apps) {
+            if let Err(e) = crate::settings::readable(paths).and_then(|()| crate::settings::update(paths, include).map(|_| ())) {
+                crate::log(paths, &format!("install {id}: its backup choice for its content folders was not saved: {e}"));
+            }
+        }
+    }
     if !repair && m.claim_at_install {
         // The same claim as the panel's, with its LAN name check; when it fails the app stays
         // unclaimed and the panel offers the claim again.
@@ -893,18 +1137,24 @@ fn install_with(paths: &Paths, id: &str, pick: &PickName, render: &Render, run: 
 
 /// `update_unfinished` while an update or Undo of the app did not finish (`update-inflight.json`
 /// names it): its recovery at the next start puts the pre-update copy back, which would overwrite
-/// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`). Panel
-/// and MCP both come through here.
-fn refuse_unfinished_update(paths: &Paths, id: &str) -> Result<(), String> {
-    match crate::update::inflight_app(paths) {
-        Some(i) if i == id => Err("update_unfinished".into()),
-        _ => Ok(()),
+/// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`).
+/// `restore_unfinished` while a restore of the app did not finish (`restore-inflight.json` names
+/// it; its rollback failed): the next start's rollback would replace whatever the app wrote
+/// meanwhile. Panel and MCP both come through here (install, start, restart, rename, claim).
+fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
+    if crate::update::inflight_app(paths).as_deref() == Some(id) {
+        return Err("update_unfinished".into());
     }
+    if crate::restore::inflight_app(paths).as_deref() == Some(id) {
+        return Err("restore_unfinished".into());
+    }
+    Ok(())
 }
 
 /// Removes the app's containers (`remove_steps`); `delete_data` also deletes its data in the distro.
 /// Windows folders (content and libraries) are never deleted. An update or Undo of the app that did not finish is cancelled
-/// once it is removed (`update::cancel_for_removal`): the way out when its recovery keeps failing.
+/// once it is removed with its data (`update::cancel_for_removal`): the way out when its recovery
+/// keeps failing. Keeping the data is refused meanwhile (`remove_update_unfinished`).
 /// The caller resumes its route.
 pub fn remove(paths: &Paths, id: &str, delete_data: bool) -> Result<(), String> {
     remove_with(paths, id, delete_data, &|script, args| shell::distro_script(&paths.distro, script, args))
@@ -944,6 +1194,12 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
     if catalog::get(id).is_none() && !State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
+    // An update or Undo of the app did not finish: its state may be half migrated (or missing, when
+    // Konak ended inside the revert) and its only good copy is the snapshot the cancel would leave
+    // to the prune. The way out is the rollback at the next start, or a removal with the data.
+    if !delete_data && crate::update::inflight_app(paths).as_deref() == Some(id) {
+        return Err("remove_update_unfinished".into());
+    }
     run_remove_steps(paths, id, delete_data, run, "remove")?;
     update_state(paths, |s| {
         s.apps.retain(|a| a.id != id);
@@ -966,6 +1222,7 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
 /// Renames an installed app: local checks, LAN conflict check, then re-renders its env (and runs the
 /// manifest's `post_rename` hook). On failure the old name is rendered back.
 pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     validate_name(&State::try_load(paths)?, id, new_name)?;
@@ -1008,6 +1265,7 @@ pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
 /// A web-port switch during the render (which can take minutes) re-renders only claimed apps, so it
 /// skips this one; the claim then renders it again for the ports Caddy serves on by now.
 pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     // The first render runs no hook; a follow-up for new ports is a re-render like a port switch's.
@@ -1186,12 +1444,13 @@ pub(crate) fn snapshot_name(kind: &str, unix: u64) -> String {
     format!("{kind}-{unix}")
 }
 
-/// storage.sh's answer to a snapshot command: exit 5 is the store not mounted, any other failure
-/// is the script's own message.
+/// storage.sh's answer to a snapshot command: exit 5 is the store not mounted, exit 9 (with its
+/// line) the store mounted read-only, any other failure is the script's own message.
 fn snapshot_result(what: &str, out: &shell::Out) -> Result<(), String> {
     match out.code {
         _ if out.ok => Ok(()),
         Some(5) => Err("storage_not_ready".into()),
+        Some(9) if out.text.contains("storage_read_only: ") => Err("storage_read_only".into()),
         _ => Err(format!("{what} failed: {}", tail(&out.text, 3))),
     }
 }
@@ -1222,7 +1481,15 @@ pub(crate) fn snapshots(paths: &Paths, id: &str) -> Result<Vec<String>, String> 
         out.read_to_string(&mut text).map_err(|e| e.to_string())?;
         Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
     })
-    .map_err(|e| if e.starts_with("exit Some(5)") { "storage_not_ready".to_string() } else { format!("snapshots of {id} failed: {e}") })
+    .map_err(|e| {
+        if e.starts_with("exit Some(5)") {
+            "storage_not_ready".to_string()
+        } else if e.starts_with("exit Some(9)") && e.contains("storage_read_only: ") {
+            "storage_read_only".to_string()
+        } else {
+            format!("snapshots of {id} failed: {e}")
+        }
+    })
 }
 
 /// Runs the docker-compose command `args` that starts app `id`'s containers (`up`, `start`,
@@ -1251,6 +1518,7 @@ fn redacted_unless_code(paths: &Paths, e: String) -> String {
 /// state went back in time while it was stopped (listed in `rewind`) is rendered and started with
 /// the health checks instead, and its `after_state_rewind` runs before it counts as running.
 pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     let a = installed(paths, id)?;
     // Never on empty mount points: a missing folder refuses the start with its name.
     mounts_start(paths, id).map_err(|e| redacted_unless_code(paths, if e.starts_with(FOLDER_MISSING) { e } else { format!("start of {id} failed: {e}") }))?;
@@ -1265,6 +1533,7 @@ pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
 /// run, and a silent no-op would leave it stopped. `compose restart` also starts exited containers
 /// (an app konak-boot skipped), so the mount units are started first.
 pub fn restart(paths: &Paths, id: &str) -> Result<(), String> {
+    refuse_unfinished(paths, id)?;
     if installed(paths, id)?.stopped {
         return start(paths, id);
     }
@@ -1426,30 +1695,30 @@ mod tests {
         // jellyfin was removed with its data kept.
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
         let p = &paths;
-        let pick = |id: &'static str| move |_: &State, base: &str| Ok((base.to_string(), reserve(p, id, base)?));
-        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> { Err("forgejo did not answer on / within 300 seconds".into()) };
-        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> { Ok(()) };
+        let pick = |id: &'static str| move |_: &State, base: &str, _: bool| Ok((base.to_string(), reserve(p, id, base)?));
+        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Err("forgejo did not answer on / within 300 seconds".into()) };
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Ok(()) };
         // app-create says whether it made the subvolume now.
         let run_ok = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "created\n".into() } } else { ran_ok() };
         let existed = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "existed\n".into() } } else { ran_ok() };
 
         let fresh = Calls::default();
-        let r_fresh = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&fresh, &run_ok), &no_hook);
+        let r_fresh = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &failing, &recorder(&fresh, &run_ok), &no_hook);
         let fresh_record = crate::records::load(&paths, "forgejo");
         // No record, but the subvolume was there before this install (a leftover): never deleted.
         let leftover = Calls::default();
-        let r_leftover = install_with(&paths, "forgejo", &pick("forgejo"), &failing, &recorder(&leftover, &existed), &no_hook);
+        let r_leftover = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &failing, &recorder(&leftover, &existed), &no_hook);
         let kept = Calls::default();
-        let r_kept = install_with(&paths, "jellyfin", &pick("jellyfin"), &failing, &recorder(&kept, &run_ok), &no_hook);
+        let r_kept = install_with(&paths, "jellyfin", &InstallChoices::default(), &pick("jellyfin"), &failing, &recorder(&kept, &run_ok), &no_hook);
         let kept_record = crate::records::load(&paths, "jellyfin");
         let repair = Calls::default();
-        let r_repair = install_with(&paths, "immich", &pick("immich"), &failing, &recorder(&repair, &run_ok), &no_hook);
+        let r_repair = install_with(&paths, "immich", &InstallChoices::default(), &pick("immich"), &failing, &recorder(&repair, &run_ok), &no_hook);
         // The subvolume cannot be made: nothing renders, nothing is deleted.
         let refused = Calls::default();
         let rendered = std::cell::Cell::new(false);
-        let r_refused = install_with(&paths, "vaultwarden", &pick("vaultwarden"), &|_, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted token=s3cr3t-value".into() }), &no_hook);
+        let r_refused = install_with(&paths, "vaultwarden", &InstallChoices::default(), &pick("vaultwarden"), &|_, _, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted token=s3cr3t-value".into() }), &no_hook);
         let good = Calls::default();
-        let r_good = install_with(&paths, "forgejo", &pick("forgejo"), &ok, &recorder(&good, &run_ok), &no_hook);
+        let r_good = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &ok, &recorder(&good, &run_ok), &no_hook);
         let listed: Vec<String> = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
 
@@ -1483,7 +1752,7 @@ mod tests {
     }
 
     /// The Windows folders an app uses, which a removal (any mode) keeps: its content folders from
-    /// the record and the libraries it mounts.
+    /// the record and the libraries it mounts, each described by its own entry.
     #[test]
     fn windows_folders_come_from_the_record_and_libraries() {
         let paths = crate::settings::tests::temp_paths("windows-folders");
@@ -1494,13 +1763,77 @@ mod tests {
         let got = windows_folders(&paths, "nextcloud");
         let none = windows_folders(&paths, "no-such-app");
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(got, [r"E:\Cloud".to_string(), paths.media.to_string_lossy().into_owned()]);
+        let content = AppFolder { var: "NC_FILES".into(), role: "content", library: None, access: None, path: r"E:\Cloud".into() };
+        let media = AppFolder { var: "MEDIA_DIR".into(), role: "library", library: Some("media".into()), access: Some(catalog::Access::Ro), path: paths.media.to_string_lossy().into_owned() };
+        assert_eq!(got, [content, media]);
         assert!(none.is_empty());
     }
 
+    /// Two content variables and two libraries, a library mounted by two variables and a content
+    /// folder that is a library's folder: content first, each in variable order, each path once, each
+    /// entry's own role and access (the panel pairs nothing by position).
+    #[test]
+    fn windows_folders_list_each_entry_once_in_variable_order() {
+        use catalog::{Access, Storage};
+        let paths = crate::settings::tests::temp_paths("windows-folders-many");
+        let mut m = catalog::get("nextcloud").unwrap().clone();
+        let lib = |library: &str, access| Storage::Library { library: library.into(), access, owner: 1000, mode: "0750".into() };
+        m.storage = [
+            ("B_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
+            ("A_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
+            ("Z_PHOTOS", lib("photos", Access::Rw)),
+            ("M_MEDIA", lib("media", Access::Ro)),
+            ("N_MEDIA", lib("media", Access::Rw)),
+            ("STATE_DIR", Storage::State { path: "state".into() }),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let mut rec = crate::records::from_catalog(&m);
+        // B_FILES is the Media folder itself: both Media entries then repeat it.
+        rec.storage_paths = [("B_FILES".to_string(), paths.media.to_string_lossy().into_owned())].into_iter().collect();
+        crate::records::save(&paths, &rec).unwrap();
+        let got = windows_folders(&paths, "nextcloud");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let seen: Vec<(&str, &str, Option<&str>)> = got.iter().map(|f| (f.var.as_str(), f.role, f.library.as_deref())).collect();
+        assert_eq!(seen, [("A_FILES", "content", None), ("B_FILES", "content", None), ("Z_PHOTOS", "library", Some("photos"))]);
+        assert_eq!(got[2].access, Some(Access::Rw));
+        assert_eq!(got[2].path, paths.library("photos").unwrap().to_string_lossy());
+    }
+
+    /// While a restore of the app did not finish (its rollback failed; the next start tries it again),
+    /// install, start, restart, rename and claim refuse it before anything runs: the rollback would
+    /// replace what they wrote. Other apps are not affected.
+    #[test]
+    fn an_unfinished_restore_refuses_the_apps_operations() {
+        let paths = crate::settings::tests::temp_paths("unfinished-restore");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        let ran = std::cell::Cell::new(0);
+        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
+            ran.set(ran.get() + 1);
+            Ok(())
+        };
+        let install = |id: &str| install_with(&paths, id, &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
+        let repaired = install("jellyfin");
+        let other = install("forgejo");
+        let ran_other = ran.get();
+        let refused = [start(&paths, "jellyfin"), restart(&paths, "jellyfin"), rename(&paths, "jellyfin", "films"), claim(&paths, "jellyfin")];
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(repaired.unwrap_err(), "restore_unfinished");
+        assert!(other.is_ok(), "{other:?}");
+        assert_eq!(ran_other, 1, "only the other app's install ran");
+        for r in refused {
+            assert_eq!(r.unwrap_err(), "restore_unfinished");
+        }
+    }
+
     /// While an update of the app did not finish, install (repair too) refuses before anything runs;
-    /// other apps are not affected. Removing the app cancels the unfinished update once the removal
-    /// worked (a failed removal leaves it); then the app installs again.
+    /// other apps are not affected. A removal that keeps the data is refused; removing it with its
+    /// data cancels the unfinished update once the removal worked (a failed removal leaves it); then
+    /// the app installs again.
     #[test]
     fn install_refuses_an_app_an_unfinished_update_names_and_remove_cancels_it() {
         let paths = crate::settings::tests::temp_paths("unfinished-update");
@@ -1511,23 +1844,34 @@ mod tests {
         let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "snapshot": "update-1", "old_record": null});
         std::fs::write(&inflight, serde_json::to_vec(&body).unwrap()).unwrap();
         let ran = std::cell::Cell::new(0);
-        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> {
+        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
             ran.set(ran.get() + 1);
             Ok(())
         };
-        let install = |id: &str| install_with(&paths, id, &|_, base| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
+        let install = |id: &str| install_with(&paths, id, &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
         let repaired = install("jellyfin");
         let other = install("forgejo");
         let ran_before_remove = ran.get();
-        let failed_remove = remove_with(&paths, "jellyfin", false, &|_, _| shell::Out { ok: false, code: Some(1), text: "no".into() });
+        // "Keep data" would keep the half-migrated state (or none, when Konak ended inside the
+        // revert) under the old record, and the prune would later delete the only good copy.
+        let kept_ran = std::cell::Cell::new(0);
+        let keep = remove_with(&paths, "jellyfin", false, &|_, _| {
+            kept_ran.set(kept_ran.get() + 1);
+            ran_ok()
+        });
+        let left_after_keep = inflight.is_file();
+        let still_installed = State::load(&paths).apps.iter().any(|a| a.id == "jellyfin");
+        let failed_remove = remove_with(&paths, "jellyfin", true, &|_, _| shell::Out { ok: false, code: Some(1), text: "no".into() });
         let left_after_failure = inflight.is_file();
-        let removed = remove_with(&paths, "jellyfin", false, &|_, _| ran_ok());
+        let removed = remove_with(&paths, "jellyfin", true, &|_, _| ran_ok());
         let left = inflight.is_file();
         let reinstalled = install("jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(repaired.unwrap_err(), "update_unfinished");
         assert!(other.is_ok(), "{other:?}");
         assert_eq!(ran_before_remove, 1, "only the other app's install ran");
+        assert_eq!(keep.unwrap_err(), "remove_update_unfinished");
+        assert!(left_after_keep && still_installed && kept_ran.get() == 0, "a refused removal runs and cancels nothing");
         assert!(failed_remove.is_err() && left_after_failure, "a failed removal cancels nothing");
         assert_eq!(removed, Ok(()));
         assert!(!left, "the update is cancelled");
@@ -1542,11 +1886,11 @@ mod tests {
         let mut kept = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
         kept.definition.compose.push_str("\n# kept\n");
         crate::records::save(&paths, &kept).unwrap();
-        let reinstall = install_definition(&paths, &state, "jellyfin");
-        let fresh = install_definition(&paths, &state, "forgejo");
+        let reinstall = install_definition(&paths, &state, "jellyfin", &BTreeMap::new());
+        let fresh = install_definition(&paths, &state, "forgejo", &BTreeMap::new());
         write_newer_record(&paths, "immich");
         write_record(&paths, "vaultwarden", "{oops");
-        let (newer, unreadable) = (install_definition(&paths, &state, "immich"), install_definition(&paths, &state, "vaultwarden"));
+        let (newer, unreadable) = (install_definition(&paths, &state, "immich", &BTreeMap::new()), install_definition(&paths, &state, "vaultwarden", &BTreeMap::new()));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(reinstall, Ok((kept.definition.clone(), None)), "rendered from the kept record, which is kept as it is");
         let cat = catalog::get("forgejo").unwrap();
@@ -1567,7 +1911,7 @@ mod tests {
         let file = paths.records_dir().join("jellyfin.json");
         let before = std::fs::read(&file).unwrap();
         let rendered = std::cell::RefCell::new(vec![]);
-        let r = install_with(&paths, "jellyfin", &|_, base| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &|m, name, _, _| {
+        let r = install_with(&paths, "jellyfin", &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &|m, name, _, _, _| {
             rendered.borrow_mut().push((m.compose.clone(), name.to_string()));
             Ok(())
         }, &|_, _| ran_ok(), &no_hook);
@@ -1579,6 +1923,443 @@ mod tests {
         assert_eq!(*rendered.borrow(), [(kept.definition.compose.clone(), "jellyfin".to_string())]);
         assert_eq!(after, before, "the kept record is not written again");
         assert!(!prev && listed);
+    }
+
+    /// A folder outside the Konak home (and the libraries) of `temp_paths`, as a user picks one.
+    fn outside(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("konak-chosen-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn content_choice(var: &str, folder: &std::path::Path) -> InstallChoices {
+        InstallChoices { content: [(var.to_string(), folder.to_string_lossy().into_owned())].into_iter().collect(), ..Default::default() }
+    }
+
+    /// The Konak home of a finished setup with no app installed.
+    fn set_up(tag: &str) -> Paths {
+        let paths = crate::settings::tests::temp_paths(tag);
+        let mut st = state_with(&[]);
+        st.done = true;
+        st.save(&paths);
+        paths
+    }
+
+    /// A name pick that takes the name it is given, without the LAN.
+    fn take<'a>(paths: &'a Paths, id: &'static str) -> impl Fn(&State, &str, bool) -> Result<(String, Reservation), String> + 'a {
+        move |_, name, _| Ok((name.to_string(), reserve(paths, id, name)?))
+    }
+
+    /// The distro scripts of a new install, all working; app-create makes the subvolume.
+    fn created(_: &str, args: &[&str]) -> shell::Out {
+        if args.first() == Some(&"app-create") {
+            shell::Out { ok: true, code: Some(0), text: "created\n".into() }
+        } else {
+            ran_ok()
+        }
+    }
+
+    #[test]
+    fn install_uses_the_chosen_content_folder() {
+        let paths = set_up("chosen-folder");
+        let chosen = outside("chosen-folder").join("Cloud files");
+        let folder = chosen.to_string_lossy().into_owned();
+        let seen = std::cell::RefCell::new(BTreeMap::new());
+        let r = install_with(&paths, "nextcloud", &content_choice("NC_FILES", &chosen), &take(&paths, "nextcloud"), &|_, _, _, _, f| {
+            *seen.borrow_mut() = f.clone();
+            Ok(())
+        }, &created, &no_hook);
+        let rec = records::load(&paths, "nextcloud");
+        // The mounts of a new install (no record on disk before it) use the folders it was given.
+        let spec = mount_spec(&paths, catalog::get("nextcloud").unwrap(), None, &seen.borrow(), true);
+        let made = chosen.is_dir();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
+        assert!(r.is_ok(), "{r:?}");
+        let want: BTreeMap<String, String> = [("NC_FILES".to_string(), folder.clone())].into_iter().collect();
+        let Ok(Loaded::Known(rec)) = rec else { panic!("no record: {rec:?}") };
+        assert_eq!(rec.storage_paths, want);
+        assert_eq!(*seen.borrow(), want);
+        assert_eq!(spec, Ok(format!("NC_FILES\t33\t0770\trw\t{folder}\n")));
+        assert!(made, "the install makes the chosen folder");
+    }
+
+    /// A reinstall over kept data mounts the record's folder: a chosen folder that differs is refused
+    /// (`install_kept_folder`) before anything runs, the same folder passes, and the chosen name and
+    /// backup choice still apply.
+    #[test]
+    fn a_kept_record_reinstall_keeps_its_folder_and_applies_name_and_backup() {
+        let paths = set_up("kept-choices");
+        let base = outside("kept-choices");
+        let folder = base.join("Kept").to_string_lossy().into_owned();
+        let mut kept = records::from_catalog(catalog::get("nextcloud").unwrap());
+        kept.storage_paths = [("NC_FILES".to_string(), folder.clone())].into_iter().collect();
+        records::save(&paths, &kept).unwrap();
+        let ran = std::cell::RefCell::new(vec![]);
+        let render = |_: &Manifest, _: &str, _: bool, _: WebPorts, f: &BTreeMap<String, String>| -> Result<(), String> {
+            ran.borrow_mut().push(f.clone());
+            Ok(())
+        };
+        let other = install_with(&paths, "nextcloud", &content_choice("NC_FILES", &base.join("Other")), &take(&paths, "nextcloud"), &render, &created, &no_hook);
+        let ran_after_refusal = ran.borrow().len();
+        let choices = InstallChoices { name: Some("my-cloud".into()), backup_content: Some(true), ..content_choice("NC_FILES", &base.join("Kept")) };
+        let same = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &render, &created, &no_hook);
+        let rec = records::load(&paths, "nextcloud");
+        let content = crate::settings::load(&paths).backup.include.content;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(other.map(|a| a.name), Err("install_kept_folder".to_string()));
+        assert_eq!(ran_after_refusal, 0, "refused before anything runs");
+        assert_eq!(same.map(|a| a.name), Ok("my-cloud".to_string()));
+        assert_eq!(*ran.borrow(), [BTreeMap::new()], "no new folders: the mounts come from the kept record");
+        assert_eq!(rec, Ok(Loaded::Known(kept)), "the kept record stays as it is");
+        assert_eq!(content, ["nextcloud"]);
+    }
+
+    #[test]
+    fn two_entries_on_one_folder_are_refused() {
+        let paths = crate::settings::tests::temp_paths("chosen-twice");
+        let mut m = with_all_roles();
+        m.storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        let base = outside("chosen-twice");
+        let folder = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let choose = |a: &std::path::Path, b: &std::path::Path| -> BTreeMap<String, String> { [("NC_FILES".to_string(), folder(a)), ("UPLOADS".to_string(), folder(b))].into_iter().collect() };
+        let same = new_record(&paths, &m, &choose(&base.join("Files"), &base.join("files")));
+        let nested = new_record(&paths, &m, &choose(&base.join("Files"), &base.join("Files").join("up")));
+        let apart = new_record(&paths, &m, &choose(&base.join("Files"), &base.join("Uploads")));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(same.map(|r| r.storage_paths), Err(format!("install_folder_conflict: {}", folder(&base.join("Files")))));
+        assert!(nested.as_ref().is_err_and(|e| e.starts_with("install_folder_conflict: ")), "{nested:?}");
+        assert_eq!(apart.map(|r| r.storage_paths), Ok(choose(&base.join("Files"), &base.join("Uploads"))));
+    }
+
+    #[test]
+    fn a_folder_inside_a_library_or_the_konak_home_is_refused() {
+        let mut paths = crate::settings::tests::temp_paths("chosen-overlap");
+        let base = outside("chosen-overlap");
+        paths.media = base.join("Media");
+        // Another installed app keeps its files in `<base>\Other`.
+        state_with(&[("forgejo", "git")]).save(&paths);
+        let mut other = records::from_catalog(catalog::get("forgejo").unwrap());
+        other.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
+        other.storage_paths = [("FILES".to_string(), base.join("Other").to_string_lossy().into_owned())].into_iter().collect();
+        records::save(&paths, &other).unwrap();
+        // Backups go to `<base>\Store\Backups`: a content folder holding them breaks every backup run.
+        let location = base.join("Store").join("Backups");
+        std::fs::create_dir_all(&location).unwrap();
+        crate::settings::update(&paths, |s| s.backup.location = Some(location.to_string_lossy().into_owned())).unwrap();
+        let m = with_all_roles();
+        let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
+        let conflict = |p: &std::path::Path| Err(format!("install_folder_conflict: {}", p.display()));
+        let cases = [
+            (location.clone(), "the backup location"),
+            (base.join("Store"), "above the backup location"),
+            (location.join("x"), "inside the backup location"),
+            (paths.media.join("Films"), "inside a library"),
+            (base.clone(), "above a library"),
+            (paths.home.join("files"), "inside Konak's home"),
+            (std::env::temp_dir(), "above Konak's home"),
+            (base.join("Other"), "another app's folder"),
+            (base.join("Other").join("sub"), "inside another app's folder"),
+        ];
+        let got: Vec<_> = cases.iter().map(|(p, why)| (try_folder(p), conflict(p), *why)).collect();
+        let fine = try_folder(&base.join("Cloud"));
+        let relative = new_record(&paths, &m, &[("NC_FILES".to_string(), r"Cloud\files".to_string())].into_iter().collect()).map(|_| ());
+        let not_content = new_record(&paths, &m, &content_choice("MEDIA_DIR", &base.join("Cloud")).content).map(|_| ());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for (got, want, why) in got {
+            assert_eq!(got, want, "{why}");
+        }
+        assert_eq!(fine, Ok(()));
+        assert_eq!(relative, Err(r"install_folder_invalid: Cloud\files".to_string()));
+        assert_eq!(not_content, Err(format!("install_folder_invalid: {}", base.join("Cloud").display())));
+    }
+
+    /// The content root itself, a folder above it, and another catalog app's default folder (or a
+    /// folder inside it) are refused, installed or not: that app's later default install would
+    /// share the files. A folder of its own under the root is fine, as is the app's own default.
+    #[test]
+    fn a_folder_on_the_content_root_or_another_apps_default_is_refused() {
+        let mut paths = crate::settings::tests::temp_paths("chosen-root");
+        let base = outside("chosen-root");
+        paths.data = base.join("Data");
+        let m = with_all_roles();
+        let other = paths.data.join(&catalog::get("forgejo").unwrap().default_name);
+        let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
+        let conflict = |p: &std::path::Path| Err(format!("install_folder_conflict: {}", p.display()));
+        let cases = [(paths.data.clone(), "the content root"), (base.clone(), "above the content root"), (other.clone(), "another app's default folder"), (other.join("sub"), "inside another app's default folder")];
+        let got: Vec<_> = cases.iter().map(|(p, why)| (try_folder(p), conflict(p), *why)).collect();
+        let own_name = try_folder(&paths.data.join("My Cloud"));
+        let own_default = try_folder(&paths.data.join("nextcloud"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for (got, want, why) in got {
+            assert_eq!(got, want, "{why}");
+        }
+        assert_eq!(own_name, Ok(()));
+        assert_eq!(own_default, Ok(()));
+    }
+
+    /// An app removed with its data kept is not installed, but its record keeps its folder, where
+    /// its files still are and where a reinstall mounts it again: no other app may get it.
+    #[test]
+    fn a_kept_apps_folder_is_refused() {
+        let paths = crate::settings::tests::temp_paths("chosen-kept");
+        let base = outside("chosen-kept");
+        let mut kept = records::from_catalog(catalog::get("forgejo").unwrap());
+        kept.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
+        kept.storage_paths = [("FILES".to_string(), base.join("Kept").to_string_lossy().into_owned())].into_iter().collect();
+        records::save(&paths, &kept).unwrap();
+        let m = with_all_roles();
+        let got = new_record(&paths, &m, &content_choice("NC_FILES", &base.join("Kept").join("x")).content).map(|_| ());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, Err(format!("install_folder_conflict: {}", base.join("Kept").join("x").display())));
+    }
+
+    /// The missing folders above a chosen one are the user's, made plainly; only the chosen folder
+    /// gets the case-sensitive flag (`create_dirs_case_sensitive` with the folder as its top).
+    /// A chosen folder that is already there and empty (the folder picker's "New folder") gets the
+    /// case-sensitive flag as well; one holding files is left as it is.
+    #[test]
+    fn an_existing_empty_chosen_folder_is_made_case_sensitive() {
+        let paths = crate::settings::tests::temp_paths("chosen-existing-empty");
+        let base = outside("chosen-existing-empty");
+        let (empty, used) = (base.join("New folder"), base.join("Used"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&used).unwrap();
+        std::fs::write(used.join("a.txt"), "user file").unwrap();
+        let m = with_all_roles();
+        std::fs::create_dir_all(&paths.media).unwrap();
+        let _ = crate::paths::take_case_flag_failure();
+        let spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &empty).content, true);
+        let used_spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &used).content, true);
+        // Settable here at all? A fresh folder tells (the dev PC's temp dir is NTFS).
+        let probe = base.join("probe");
+        std::fs::create_dir_all(&probe).unwrap();
+        let settable = crate::paths::set_case_sensitive(&probe);
+        let files = |dir: &std::path::Path| {
+            std::fs::write(dir.join("X"), "upper").unwrap();
+            std::fs::write(dir.join("x"), "lower").unwrap();
+            std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file() && e.file_name().len() == 1).count()
+        };
+        let (empty_files, used_files) = (files(&empty), files(&used));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(spec.is_ok() && used_spec.is_ok(), "{spec:?} {used_spec:?}");
+        if settable.is_ok() {
+            assert_eq!(empty_files, 2, "the empty chosen folder is case-sensitive");
+        } else {
+            eprintln!("case flag not settable here: {settable:?}");
+        }
+        assert_eq!(used_files, 1, "a folder holding files is left as it is");
+    }
+
+    #[test]
+    fn missing_parents_of_a_chosen_folder_are_made_plainly() {
+        let paths = crate::settings::tests::temp_paths("chosen-parents");
+        let base = outside("chosen-parents");
+        let chosen = base.join("New").join("Deep").join("Files");
+        let m = with_all_roles();
+        std::fs::create_dir_all(&paths.media).unwrap();
+        let _ = crate::paths::take_case_flag_failure();
+        let spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &chosen).content, true);
+        let failure = crate::paths::take_case_flag_failure();
+        let files = |dir: &std::path::Path| {
+            std::fs::write(dir.join("X"), "upper").unwrap();
+            std::fs::write(dir.join("x"), "lower").unwrap();
+            std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file()).count()
+        };
+        let (new, deep, leaf) = (files(&base.join("New")), files(&base.join("New").join("Deep")), files(&chosen));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(spec.is_ok(), "{spec:?}");
+        assert_eq!((new, deep), (1, 1), "parents are plain Windows folders");
+        if failure.is_none() {
+            assert_eq!(leaf, 2, "the chosen folder is case-sensitive");
+        } else {
+            eprintln!("case flag not settable here: {failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_name_is_validated_and_kept() {
+        let paths = set_up("chosen-name");
+        let asked = std::cell::RefCell::new(vec![]);
+        let pick = |_: &State, name: &str, exact: bool| {
+            asked.borrow_mut().push((name.to_string(), exact));
+            Ok((name.to_string(), reserve(&paths, "forgejo", name)?))
+        };
+        let named = |name: &str| InstallChoices { name: Some(name.into()), ..Default::default() };
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let bad = install_with(&paths, "forgejo", &named("Media-Box"), &pick, &ok, &created, &no_hook);
+        let reserved = install_with(&paths, "forgejo", &named("konak"), &pick, &ok, &created, &no_hook);
+        let kept = install_with(&paths, "forgejo", &named("media-box"), &pick, &ok, &created, &no_hook);
+        let listed = State::try_load(&paths).unwrap().apps;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(bad.map(|a| a.name), Err("invalid_name".to_string()));
+        assert_eq!(reserved.map(|a| a.name), Err("name_reserved".to_string()));
+        assert_eq!(kept.map(|a| a.name), Ok("media-box".to_string()));
+        assert_eq!(*asked.borrow(), [("media-box".to_string(), true)], "only a valid name is asked for, as it is");
+        assert_eq!(listed.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["media-box"]);
+    }
+
+    #[test]
+    fn backup_content_is_saved_only_after_success() {
+        let paths = set_up("chosen-backup");
+        let choices = InstallChoices { backup_content: Some(true), ..Default::default() };
+        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Err("nextcloud did not answer on / within 300 seconds".to_string());
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let failed = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &failing, &created, &no_hook);
+        let after_failure = paths.home.join("settings.json").exists();
+        let done = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let content = crate::settings::load(&paths).backup.include.content;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(failed.is_err());
+        assert!(!after_failure, "a failed install leaves the settings untouched");
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(content, ["nextcloud"]);
+    }
+
+    /// The wizard's box starts ticked when the app's files are already in backups (a removal leaves
+    /// the setting): unticked, they go out again, so the summary's "Not included" is true. No choice
+    /// (MCP, the startup re-render) leaves the setting as it is.
+    #[test]
+    fn backup_content_false_takes_the_app_out_and_none_leaves_it() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let run = |tag: &str, choice: Option<bool>| {
+            let paths = set_up(tag);
+            crate::settings::update(&paths, |s| s.backup.include.content = vec!["jellyfin".into(), "nextcloud".into()]).unwrap();
+            let done = install_with(&paths, "nextcloud", &InstallChoices { backup_content: choice, ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+            let content = crate::settings::load(&paths).backup.include.content;
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(done.is_ok(), "{done:?}");
+            content
+        };
+        assert_eq!(run("chosen-backup-off", Some(false)), ["jellyfin"]);
+        assert_eq!(run("chosen-backup-none", None), ["jellyfin", "nextcloud"]);
+    }
+
+    /// The install writes the settings only when its backup choice changes them, and never over a
+    /// settings file it cannot read: saving the defaults would lose the user's location, schedule
+    /// and selection, which could still be fixed by hand. The install itself succeeds.
+    #[test]
+    fn backup_content_writes_only_a_change_and_never_over_unreadable_settings() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let paths = set_up("chosen-backup-same");
+        let unchanged = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(false), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let written = paths.home.join("settings.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let paths = set_up("chosen-backup-damaged");
+        std::fs::write(paths.home.join("settings.json"), b"{\"backup\": {\"location\": \"D:\\\\Backups\"").unwrap();
+        let damaged = install_with(&paths, "nextcloud", &InstallChoices { backup_content: Some(true), ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+        let left = std::fs::read(paths.home.join("settings.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(unchanged.is_ok() && damaged.is_ok(), "{unchanged:?} {damaged:?}");
+        assert!(!written, "nothing to change, nothing written");
+        assert_eq!(left, b"{\"backup\": {\"location\": \"D:\\\\Backups\"", "the damaged file stays as it was");
+    }
+
+    /// Before the containers start, the install writes in each content folder as the app's user
+    /// (inside the distro, through its mount): a folder the app cannot write in (one an elevated
+    /// program made at C:\ root) stops the install with `install_folder_not_writable: <folder>`,
+    /// where the Windows-side check had said it was fine.
+    #[test]
+    fn a_content_folder_the_app_cannot_write_in_stops_the_install() {
+        let paths = set_up("probe-mounts");
+        let m = catalog::get("nextcloud").unwrap();
+        let chosen: BTreeMap<String, String> = [("NC_FILES".to_string(), r"C:\KonakTest".to_string())].into();
+        let calls = std::cell::RefCell::new(vec![]);
+        let answer = |ok: bool| {
+            let calls = &calls;
+            move |script: &str, args: &[&str]| {
+                calls.borrow_mut().push((script == PROBE_SH, args.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+                if ok { ran_ok() } else { shell::Out { ok: false, code: Some(7), text: "mkdir: Permission denied\nnot writable: nc_files\n".into() } }
+            }
+        };
+        let refused = probe_mounts(&paths, m, &chosen, &answer(false));
+        let fine = probe_mounts(&paths, m, &chosen, &answer(true));
+        // A drive that writes but keeps no case (exFAT, a share) is told apart.
+        let no_case = probe_mounts(&paths, m, &chosen, &|_: &str, _: &[&str]| shell::Out { ok: false, code: Some(7), text: "no case: nc_files
+".into() });
+        let no_content = probe_mounts(&paths, catalog::get("vaultwarden").unwrap(), &BTreeMap::new(), &answer(false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused, Err(r"install_folder_not_writable: C:\KonakTest".to_string()));
+        assert_eq!(fine, Ok(()));
+        assert_eq!(no_case, Err(r"install_folder_no_case: C:\KonakTest".to_string()));
+        assert_eq!(no_content, Ok(()), "nothing to probe");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].0);
+        assert_eq!(calls[0].1, ["nextcloud", "33", "33", "nc_files"]);
+    }
+
+    #[test]
+    fn backup_content_joins_a_selection_of_apps_but_leaves_all_apps_alone() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let choices = InstallChoices { backup_content: Some(true), ..Default::default() };
+        let run = |tag: &str, apps: &[&str]| {
+            let paths = set_up(tag);
+            crate::settings::update(&paths, |s| s.backup.include.apps = apps.iter().map(|a| a.to_string()).collect()).unwrap();
+            let done = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+            let include = crate::settings::load(&paths).backup.include;
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(done.is_ok(), "{done:?}");
+            (include.apps, include.content)
+        };
+        let (all, all_content) = run("chosen-backup-all", &[]);
+        let (some, some_content) = run("chosen-backup-some", &["jellyfin"]);
+        assert_eq!((all, all_content), (Vec::<String>::new(), vec!["nextcloud".to_string()]));
+        assert_eq!((some, some_content), (vec!["jellyfin".to_string(), "nextcloud".to_string()], vec!["nextcloud".to_string()]));
+    }
+
+    #[test]
+    fn a_failed_install_removes_only_an_empty_folder_it_made() {
+        let paths = set_up("chosen-cleanup");
+        let base = outside("chosen-cleanup");
+        let failing_with = |file: bool| {
+            move |_: &Manifest, _: &str, _: bool, _: WebPorts, f: &BTreeMap<String, String>| -> Result<(), String> {
+                // As `mount_spec` makes the folder; the app may write into it before it fails.
+                let dir = std::path::Path::new(&f["NC_FILES"]);
+                std::fs::create_dir_all(dir).unwrap();
+                if file {
+                    std::fs::write(dir.join("photo.jpg"), "user file").unwrap();
+                }
+                Err("nextcloud did not answer on / within 300 seconds".into())
+            }
+        };
+        let install = |folder: &std::path::Path, file: bool| install_with(&paths, "nextcloud", &content_choice("NC_FILES", folder), &take(&paths, "nextcloud"), &failing_with(file), &created, &no_hook);
+        let (empty, used, existing) = (base.join("Empty"), base.join("Used"), base.join("Existing"));
+        std::fs::create_dir_all(&existing).unwrap();
+        let results = [install(&empty, false), install(&used, true), install(&existing, false)];
+        let left = (empty.exists(), used.join("photo.jpg").is_file(), existing.is_dir());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert_eq!(left, (false, true, true), "only the empty folder it made goes; files and a folder that was there stay");
+    }
+
+    #[test]
+    fn defaults_without_choices_match_today() {
+        let paths = set_up("chosen-none");
+        let asked = std::cell::RefCell::new(vec![]);
+        let seen = std::cell::RefCell::new(BTreeMap::new());
+        let pick = |_: &State, name: &str, exact: bool| {
+            asked.borrow_mut().push((name.to_string(), exact));
+            Ok((name.to_string(), reserve(&paths, "nextcloud", name)?))
+        };
+        let r = install_with(&paths, "nextcloud", &InstallChoices::default(), &pick, &|_, _, _, _, f| {
+            *seen.borrow_mut() = f.clone();
+            Ok(())
+        }, &created, &no_hook);
+        let rec = records::load(&paths, "nextcloud");
+        let settings_written = paths.home.join("settings.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let default: BTreeMap<String, String> = [("NC_FILES".to_string(), paths.data.join("nextcloud").to_string_lossy().into_owned())].into_iter().collect();
+        assert_eq!(r.map(|a| a.name), Ok("nextcloud".to_string()));
+        assert_eq!(*asked.borrow(), [("nextcloud".to_string(), false)], "the first free name from the default one");
+        let Ok(Loaded::Known(rec)) = rec else { panic!("no record: {rec:?}") };
+        assert_eq!(rec.storage_paths, default);
+        assert_eq!(*seen.borrow(), default);
+        assert!(!settings_written);
     }
 
     #[test]
@@ -1658,6 +2439,33 @@ mod tests {
         for bad in ["", "Movies", "-a", "a-", "a.b", "a b", &"x".repeat(64)] {
             assert_eq!(validate_name(&s, "jellyfin", bad).unwrap_err(), "invalid_name", "{bad}");
         }
+    }
+
+    #[test]
+    fn check_name_refuses_an_installed_apps_name() {
+        let paths = crate::settings::tests::temp_paths("check-name");
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        let taken = check_name(&paths, "movies");
+        let invalid = check_name(&paths, "Movies");
+        let reserved = check_name(&paths, HOME_NAME);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(taken.unwrap_err(), "name_in_use");
+        assert_eq!(invalid.unwrap_err(), "invalid_name");
+        assert_eq!(reserved.unwrap_err(), "name_reserved");
+    }
+
+    #[test]
+    fn the_suggested_name_is_the_first_free_one() {
+        let taken = |n: &str| match n {
+            "cloud" => Err("name_taken_on_lan".to_string()),
+            "cloud-2" => Err("name_in_use".to_string()),
+            _ => Ok(()),
+        };
+        assert_eq!(suggest_name_with("cloud", &taken).as_deref(), Some("cloud-3"));
+        assert_eq!(suggest_name_with("git", &taken).as_deref(), Some("git"));
+        // All five taken, or the LAN cannot be asked: none (the wizard's check of the default says why).
+        assert_eq!(suggest_name_with("cloud", &|_| Err("name_taken_on_lan".into())), None);
+        assert_eq!(suggest_name_with("cloud", &|_| Err("no_lan_ip".into())), None);
     }
 
     #[test]
@@ -1982,7 +2790,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-live-{distro}"));
         let res = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
         let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let app = install(&paths, "forgejo").unwrap();
+        let app = install(&paths, "forgejo", &InstallChoices::default()).unwrap();
         println!("installed as {}", app.name);
         let script = "for n in $(podman inspect forgejo --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
         let net = shell::distro_script(&distro, script, &[]);
@@ -2217,7 +3025,7 @@ time="2026-11-24" level=warning msg="something""#;
         rec.definition.after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
-        let render = |m: &Manifest, _: &str, _: bool, _: WebPorts| -> Result<(), String> {
+        let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
             calls.borrow_mut().push(format!("up {}", m.id));
             Ok(())
         };
@@ -2225,7 +3033,7 @@ time="2026-11-24" level=warning msg="something""#;
             calls.borrow_mut().push(format!("hook {} {h}", m.id));
             Ok("done".into())
         };
-        let r = install_with(&paths, "forgejo", &|_, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
+        let r = install_with(&paths, "forgejo", &InstallChoices::default(), &|_, _, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
         let left = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{:?}", r.err());
@@ -2421,13 +3229,33 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(storage_lines(&m).lines().all(|l| l.split('\t').count() == 2), "no seed field without seeds");
     }
 
+    /// A chosen content folder, or a library, that leads into a WSL distro is refused before
+    /// anything is written: a new install's folder with `install_folder_invalid`, a library (or a
+    /// saved folder) at every mount with `storage_folder_invalid`.
+    #[test]
+    fn a_folder_that_leads_into_wsl_is_never_mounted() {
+        let paths = crate::settings::tests::temp_paths("wsl-folders");
+        let m = with_all_roles();
+        let link = std::env::temp_dir().join(format!("konak-wsl-link-{}", std::process::id()));
+        std::fs::create_dir_all(&link).unwrap();
+        crate::settings::tests::leads_into_wsl(&link);
+        let chosen: BTreeMap<String, String> = [("NC_FILES".to_string(), link.join("Files").to_string_lossy().to_string())].into();
+        let new = new_record(&paths, &m, &chosen).map(|_| ());
+        crate::settings::tests::leads_into_wsl(&paths.media);
+        let library = mount_spec(&paths, &m, None, &BTreeMap::new(), true);
+        let _ = std::fs::remove_dir_all(&link);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(new, Err(format!("install_folder_invalid: {}", chosen["NC_FILES"])));
+        assert_eq!(library, Err(format!("storage_folder_invalid: {}", paths.media.display())));
+    }
+
     /// A new install's record keeps the content folder it was given (`<content root>\<default
     /// name>`), so a rename or a moved content root never moves it; the mounts read it from there.
     #[test]
     fn storage_paths_saved_in_record() {
         let paths = crate::settings::tests::temp_paths("storage-paths");
         let m = with_all_roles();
-        let rec = new_record(&paths, &m);
+        let rec = new_record(&paths, &m, &BTreeMap::new()).unwrap();
         let default = paths.data.join("nextcloud").to_string_lossy().to_string();
         assert_eq!(rec.storage_paths, [("NC_FILES".to_string(), default.clone())].into_iter().collect());
         records::save(&paths, &rec).unwrap();
@@ -2435,28 +3263,28 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(loaded.storage_paths, rec.storage_paths);
         // A new install (no record yet) makes its folders.
         let media = paths.media.to_string_lossy().to_string();
-        let spec = mount_spec(&paths, &m, None, true).unwrap();
+        let spec = mount_spec(&paths, &m, None, &BTreeMap::new(), true).unwrap();
         assert_eq!(spec, format!("MEDIA_DIR\t1000\t0750\tro\t{media}\nNC_FILES\t33\t0770\trw\t{default}\n"));
         assert!(std::path::Path::new(&default).is_dir() && paths.media.is_dir(), "a new install makes the Windows folders");
         // The content root moves later: the app keeps its folder; libraries follow this PC's folders.
         let mut moved = paths.clone();
         moved.data = paths.home.join("elsewhere");
         moved.media = paths.home.join("Media2");
-        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths), true), Err(format!("storage_folder_missing: {}", moved.media.display())), "an installed app's folders are never made again");
+        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths), &BTreeMap::new(), true), Err(format!("storage_folder_missing: {}", moved.media.display())), "an installed app's folders are never made again");
         std::fs::create_dir_all(&moved.media).unwrap();
-        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths), true).unwrap();
+        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths), &BTreeMap::new(), true).unwrap();
         assert!(spec.ends_with(&format!("NC_FILES\t33\t0770\trw\t{default}\n")), "{spec}");
         // A content folder gone since: refused, not made empty.
         std::fs::remove_dir_all(&default).unwrap();
-        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths), true), Err(format!("storage_folder_missing: {default}")));
+        assert_eq!(mount_spec(&moved, &m, Some(&loaded.storage_paths), &BTreeMap::new(), true), Err(format!("storage_folder_missing: {default}")));
         assert!(!std::path::Path::new(&default).exists());
         // A render that does not start the app (a web-port re-render of a stopped app) only rewrites
         // the units: the missing folder neither fails it nor is made.
-        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths), false).unwrap();
+        let spec = mount_spec(&moved, &m, Some(&loaded.storage_paths), &BTreeMap::new(), false).unwrap();
         assert!(spec.ends_with(&format!("NC_FILES\t33\t0770\trw\t{default}\n")), "{spec}");
         assert!(!std::path::Path::new(&default).exists());
         // A content entry the record does not name yet (no saved path) gets the default under the current root.
-        let spec = mount_spec(&moved, &m, Some(&std::collections::BTreeMap::new()), true).unwrap();
+        let spec = mount_spec(&moved, &m, Some(&BTreeMap::new()), &BTreeMap::new(), true).unwrap();
         assert!(spec.contains(&format!("NC_FILES\t33\t0770\trw\t{}\n", moved.data.join("nextcloud").display())), "{spec}");
         let _ = std::fs::remove_dir_all(&paths.home);
     }
@@ -2514,7 +3342,7 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = crate::settings::tests::temp_paths("storage-paths-two");
         let mut m = with_all_roles();
         m.storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
-        let rec = new_record(&paths, &m);
+        let rec = new_record(&paths, &m, &BTreeMap::new()).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let app = paths.data.join("nextcloud");
         let want: BTreeMap<String, String> = [("NC_FILES", "nc_files"), ("UPLOADS", "uploads")].into_iter().map(|(v, f)| (v.to_string(), app.join(f).to_string_lossy().into_owned())).collect();
@@ -2534,7 +3362,12 @@ time="2026-11-24" level=warning msg="something""#;
         let m = with_all_roles();
         let saved = [("NC_FILES".to_string(), "C:\\a\"b".to_string())].into_iter().collect();
         std::fs::create_dir_all(&paths.media).unwrap();
-        assert!(mount_spec(&paths, &m, Some(&saved), true).unwrap_err().contains("NC_FILES"));
+        // A saved folder (start, restore, rename) has nothing to choose: a neutral code. Only a new
+        // install's folder asks the user to choose another.
+        let saved_bad = mount_spec(&paths, &m, Some(&saved), &BTreeMap::new(), true);
+        let new_bad = mount_spec(&paths, &m, None, &saved, true);
+        assert_eq!(saved_bad, Err("storage_folder_invalid: C:\\a\"b".to_string()));
+        assert_eq!(new_bad, Err("install_folder_invalid: C:\\a\"b".to_string()));
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 

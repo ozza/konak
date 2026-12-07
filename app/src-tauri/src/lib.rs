@@ -5,6 +5,7 @@ pub mod ca;
 pub mod catalog;
 pub mod confirm;
 pub mod diag;
+pub mod folder_check;
 pub mod installer;
 pub mod mcp;
 pub mod paths;
@@ -469,8 +470,8 @@ async fn blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&Paths) -> T
 }
 
 #[tauri::command]
-fn list_catalog() -> Vec<catalog::Manifest> {
-    catalog::all().to_vec()
+fn list_catalog() -> Vec<catalog::PanelApp> {
+    catalog::all().iter().map(catalog::PanelApp::from).collect()
 }
 
 #[tauri::command]
@@ -485,13 +486,14 @@ async fn app_stats(app: AppHandle) -> Result<Vec<apps::AppStats>, String> {
 }
 
 #[tauri::command]
-fn install_app(app: AppHandle, id: String) -> Result<(), String> {
+fn install_app(app: AppHandle, id: String, choices: Option<apps::InstallChoices>) -> Result<(), String> {
     // A repair of an installed app works from its install record, so the catalog need not have it.
     if catalog::get(&id).is_none() && !State::load(&app.state::<Konak>().paths).apps.iter().any(|a| a.id == id) {
         return Err("unknown_app".into());
     }
     let id2 = id.clone();
-    spawn_op(app, id, "install", move |p| apps::install(p, &id2).map(|_| ()))
+    let choices = choices.unwrap_or_default();
+    spawn_op(app, id, "install", move |p| apps::install(p, &id2, &choices).map(|_| ()))
 }
 
 #[tauri::command]
@@ -517,6 +519,39 @@ fn rename_app(app: AppHandle, id: String, name: String) -> Result<(), String> {
     apps::validate_name(&State::load(&app.state::<Konak>().paths), &id, &name)?;
     let id2 = id.clone();
     spawn_op(app, id, "rename", move |p| apps::rename(p, &id2, &name))
+}
+
+/// The install wizard's check of a folder chosen for content entry `var` of app `id`.
+#[tauri::command]
+async fn check_folder(app: AppHandle, id: String, var: String, path: String) -> Result<folder_check::FolderCheck, String> {
+    blocking(app, move |p| folder_check::check(p, &id, &var, &path)).await?
+}
+
+/// The install wizard's folders of catalog app `id` (content variable or library variable -> Windows
+/// folder), and whether they are those of data kept after a removal.
+#[tauri::command]
+async fn default_folders(app: AppHandle, id: String) -> Result<records::WizardFolders, String> {
+    let m = catalog::get(&id).ok_or("unknown_app")?;
+    blocking(app, move |p| records::wizard_folders(p, m)).await
+}
+
+/// The install wizard's size of a folder chosen for content (its own call: the walk may take long).
+#[tauri::command]
+async fn folder_size(app: AppHandle, path: String) -> Result<Option<u64>, String> {
+    blocking(app, move |_| folder_check::size(&path)).await
+}
+
+/// The install wizard's check of a `.local` name for a new app (it asks the LAN).
+#[tauri::command]
+async fn check_name(app: AppHandle, name: String) -> Result<(), String> {
+    blocking(app, move |p| apps::check_name(p, &name)).await?
+}
+
+/// The install wizard's first name for catalog app `id`: the first free one from its default name.
+#[tauri::command]
+async fn suggest_name(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    let base = catalog::get(&id).ok_or("unknown_app")?.default_name.clone();
+    blocking(app, move |p| apps::suggest_name(p, &base)).await
 }
 
 /// The user has created the admin account on this PC: publish the app's `.local` name.
@@ -658,8 +693,8 @@ impl confirm::Host for PipeHost<'_> {
         State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
     }
 
-    fn disk_bytes(&self, _id: &str) -> Option<u64> {
-        Some(update::disk_needed())
+    fn disk_bytes(&self, id: &str) -> Option<u64> {
+        update::state_bytes(&self.k.paths, id).ok().map(update::disk_needed)
     }
 
     fn busy(&self, id: &str) -> bool {
@@ -794,7 +829,7 @@ fn failure_redactor(paths: &Paths) -> redact::Redactor {
 fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), String>>) -> Result<(), String> {
     let (id, id2, op, done) = (a.id.clone(), a.id.clone(), a.op.as_str(), Some(done));
     match a.op {
-        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| apps::install(p, &id2).map(|_| ())),
+        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())),
         pipe::Op::Remove => {
             let work = remove_op(&app, id2, a.delete_data);
             spawn_op_notify(app, id, op, done, work)
@@ -1022,7 +1057,8 @@ fn held_reason(op: Option<&str>) -> &'static str {
 async fn pending_updates(app: AppHandle) -> Result<Vec<updates::PendingApp>, String> {
     let sup = app.state::<Konak>().sup.clone();
     blocking(app, move |p| {
-        updates::pending_apps(p, &|id| sup.route_paused(id))
+        // The state is measured only in a running distro (`wsl -l --running` never starts it).
+        updates::pending_apps(p, &|id| sup.route_paused(id), &|| diag::distro(p).running, &|id| update::state_bytes(p, id).ok())
     })
     .await
 }
@@ -1305,6 +1341,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
         if let Err(e) = &started {
             log(&paths, &format!("app storage: {e}; services not started"));
         }
+        // An earlier Konak's update copies (a Windows folder): after the recovery, which may name one.
+        update::remove_phase_b_copies(&paths);
         // Under the run guard, so an update (or a restore) started in the first seconds never has
         // its committed record overwritten by these. Without a recovery the guard is taken only
         // now, and only when they have something to do (a cheap look at the files, no distro call),
@@ -1336,7 +1374,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
         // Only once the app storage is ready, which these operations need.
         for id in State::load(&paths).rerender {
             let id2 = id.clone();
-            if let Err(e) = spawn_op(app.clone(), id.clone(), "install", move |p| apps::install(p, &id2).map(|_| ())) {
+            if let Err(e) = spawn_op(app.clone(), id.clone(), "install", move |p| apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())) {
                 log(&paths, &format!("re-render of {id} not started: {e}"));
             }
         }
@@ -1524,6 +1562,11 @@ pub fn run() {
             list_apps,
             app_stats,
             install_app,
+            check_folder,
+            check_name,
+            suggest_name,
+            default_folders,
+            folder_size,
             remove_app,
             rename_app,
             claim_app,
@@ -1666,7 +1709,8 @@ mod tests {
 
     /// Every error, note and step code the backend can send has a text in both locale files. Codes
     /// listed in `PENDING` are new and get their texts in the panel round; remove them from the
-    /// list then.
+    /// list then. The install wizard's families (`install_*`, `folder_*`, `name_*`, `remove_*`) are
+    /// in it too, from the files that make them.
     #[test]
     fn every_backend_code_has_a_text() {
         const PENDING: &[&str] = &[];
@@ -1680,6 +1724,10 @@ mod tests {
             include_str!("update.rs"),
             include_str!("updates.rs"),
             include_str!("installer.rs"),
+            include_str!("apps.rs"),
+            include_str!("records.rs"),
+            include_str!("folder_check.rs"),
+            include_str!("mcp.rs"),
         ];
         let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let has_text = |code: &str| {
@@ -1687,9 +1735,10 @@ mod tests {
                 [&l["errors"][code], &l["panel"]["restore"]["note"][code], &l["panel"]["backup"]["step"][code]].iter().any(|v| v.is_string())
             })
         };
-        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage)_[a-z_]+)""#).unwrap();
-        // Literals of that shape that are not codes (a settings field in tests).
-        const NOT_CODES: &[&str] = &["password_set"];
+        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
+        // Literals of that shape that are not codes (a settings field in tests, MCP tool names and
+        // fields).
+        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "remove_app", "update_app"];
         let mut missing: Vec<&str> = sources
             .iter()
             .flat_map(|s| re.captures_iter(s).map(|c| c.get(1).unwrap().as_str()))
@@ -1701,6 +1750,43 @@ mod tests {
         // Once the texts exist, the pending list must shrink with them.
         let stale: Vec<&&str> = PENDING.iter().filter(|c| has_text(c)).collect();
         assert!(stale.is_empty(), "remove from PENDING, they have texts now: {stale:?}");
+    }
+
+    /// Every code that carries a folder (`storage_folder_*`, `install_folder_*`, `restore_folder_*`,
+    /// then `: <folder>`) made anywhere in the backend or its scripts is one the MCP redaction keeps
+    /// as a code (`mcp::without_windows_paths`) and the panel shows with its text (`errorText`), and
+    /// it has a text in both locale files.
+    #[test]
+    fn every_folder_code_is_known_to_mcp_and_the_panel() {
+        let sources = [
+            include_str!("apps.rs"),
+            include_str!("records.rs"),
+            include_str!("folder_check.rs"),
+            include_str!("restore.rs"),
+            include_str!("update.rs"),
+            include_str!("installer.rs"),
+            include_str!("backup.rs"),
+            include_str!("lib.rs"),
+            include_str!("../scripts/storage.sh"),
+            include_str!("../scripts/app-restore.sh"),
+        ];
+        let code = regex::Regex::new(r"\b((?:storage|install|restore)_folder_[a-z_]+)\b").unwrap();
+        let mut codes: Vec<&str> = sources.iter().flat_map(|s| code.captures_iter(s).map(|c| c.get(1).unwrap().as_str())).collect();
+        codes.sort();
+        codes.dedup();
+        let listed = |src: &str, re: &str| -> Vec<String> {
+            let caps = regex::Regex::new(re).unwrap().captures(src).unwrap_or_else(|| panic!("no list for {re}"));
+            caps[1].split('|').map(str::to_string).collect()
+        };
+        let mcp = listed(include_str!("mcp.rs"), r#"Regex::new\(r"\\b\(([a-z_|]+)\): "#);
+        let panel = listed(include_str!("../../src/lib/panel/api.ts"), r"/\^\(([a-z_|]+)\): \(\.\+\)\$/s");
+        let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(codes.len() >= 6, "{codes:?}");
+        for c in codes {
+            assert!(mcp.iter().any(|m| m == c), "{c} is missing from mcp.rs's code list: {mcp:?}");
+            assert!(panel.iter().any(|m| m == c), "{c} is missing from api.ts errorText's list: {panel:?}");
+            assert!(locales.iter().all(|l| l["errors"][c].is_string()), "{c} has no text");
+        }
     }
 
     #[test]

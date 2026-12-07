@@ -78,6 +78,9 @@ if ! zone_ok "$tz"; then
   zone_ok "$tz" || tz=UTC
 fi
 
+# The app's lock (app-lock.sh, put before this script) until the script ends: a rewind or a restore
+# rollback at Konak's next start ends a render that outlived Konak's wsl.exe before it swaps state.
+hold_lock
 # The app folder is the app's subvolume in the state store; a plain folder made here would hold
 # state no snapshot covers.
 [ -d "$dir" ] || { echo "the app folder $dir does not exist (storage.sh app-create makes it)" >&2; exit 3; }

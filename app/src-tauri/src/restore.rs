@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// app-restore.sh after entry-rule.sh, the rule its extract shares with the backup.
-const RESTORE_SH: &str = concat!(include_str!("../scripts/entry-rule.sh"), include_str!("../scripts/app-restore.sh"));
+const RESTORE_SH: &str = concat!(include_str!("../scripts/entry-rule.sh"), include_str!("../scripts/app-lock.sh"), include_str!("../scripts/app-restore.sh"));
 /// Bytes free on the distro's disk (the VHDX's ext4, which holds /var/lib/konak).
 const FREE_SH: &str = "set -euo pipefail\ndf -B1 --output=avail /var/lib </dev/null | tail -n 1\n";
 /// Room kept free on the distro's disk beyond what a restore brings: the running apps' databases
@@ -390,9 +390,16 @@ pub trait Target {
 pub struct DistroTarget<'a>(pub &'a Paths);
 
 /// app-restore.sh's exit 8 with its marker: the state store is not mounted (the distro restarted
-/// under Konak, or the store failed to mount), which the panel words as `storage_not_ready`.
+/// under Konak, or the store failed to mount), which the panel words as `storage_not_ready`, or it
+/// is mounted read-only (`storage_read_only`).
 fn store_error(exit_8: bool, text: &str) -> Option<String> {
-    (exit_8 && text.contains("the state store is not mounted")).then(|| "storage_not_ready".to_string())
+    if !exit_8 {
+        return None;
+    }
+    if text.contains("storage_read_only: ") {
+        return Some("storage_read_only".to_string());
+    }
+    text.contains("the state store is not mounted").then(|| "storage_not_ready".to_string())
 }
 
 impl DistroTarget<'_> {
@@ -546,6 +553,13 @@ struct Inflight {
 
 fn inflight_file(paths: &Paths) -> PathBuf {
     paths.home.join("restore-inflight.json")
+}
+
+/// The app a restore turn that did not finish names (its rollback or commit is tried again at the
+/// next start), if any.
+pub fn inflight_app(paths: &Paths) -> Option<String> {
+    let body = std::fs::read(inflight_file(paths)).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["app"].as_str().map(String::from))
 }
 
 fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
@@ -1284,7 +1298,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = fmt::open(file, &pw).map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false };
+        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false };
         walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
@@ -1497,6 +1511,9 @@ struct Walk<'a> {
     summary: &'a mut Summary,
     /// A folder could not be marked case-sensitive and that is logged (once per restore).
     case_flag_logged: bool,
+    /// An app's rollback failed and its marker stays for the next start: no later app's turn may
+    /// begin (its marker would replace that one).
+    rollback_failed: bool,
 }
 
 impl Walk<'_> {
@@ -1602,6 +1619,11 @@ impl Walk<'_> {
         self.seen.push(id.to_string());
         let skip = Current::Skip(id.to_string());
         if !self.req.apps.iter().any(|a| a == id) {
+            return skip;
+        }
+        if self.rollback_failed {
+            log(self.ctx.paths, &format!("restore {id}: skipped, an earlier app's rollback failed and its marker stays for the next start"));
+            self.record_failure(id, "restore_rollback_pending".into());
             return skip;
         }
         if crate::update::inflight_app(self.ctx.paths).as_deref() == Some(id) {
@@ -1824,7 +1846,8 @@ impl Walk<'_> {
         // Before the rollback, which removes the containers and their logs.
         let saved_log = if t.up_tried { save_logs(self.ctx.paths, self.target, &id) } else { None };
         if let Err(e) = self.target.roll_back(&id, t.had_old) {
-            // The marker stays: the next start tries the rollback again.
+            // The marker stays: the next start tries the rollback again, and no later app begins.
+            self.rollback_failed = true;
             log(self.ctx.paths, &format!("restore {id}: rolling back failed, the set-aside data stays in the distro: {e}"));
             error = format!("{error}; rolling back failed: {e}");
         } else {
@@ -2827,9 +2850,9 @@ mod tests {
         });
         let new = DistroTarget(&paths).roll_back("jellyfin", false);
         let new_calls = std::mem::take(&mut *calls.borrow_mut());
-        let rec = apps::new_record(&paths, catalog::get("jellyfin").unwrap());
+        let rec = apps::new_record(&paths, catalog::get("jellyfin").unwrap(), &BTreeMap::new()).unwrap();
         crate::records::save(&paths, &rec).unwrap();
-        let spec = apps::mount_spec(&paths, &rec.definition, Some(&rec.storage_paths), false).unwrap();
+        let spec = apps::mount_spec(&paths, &rec.definition, Some(&rec.storage_paths), &BTreeMap::new(), false).unwrap();
         let old = DistroTarget(&paths).roll_back("jellyfin", true);
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -3443,6 +3466,22 @@ mod tests {
         assert!(kept);
         assert_eq!(ok.unwrap().restored.len(), 1);
         assert_eq!(target.calls.borrow()[0], "rollback vaultwarden false");
+    }
+
+    #[test]
+    fn a_failed_rollback_stops_the_later_apps_and_keeps_its_marker() {
+        let (paths, file) = setup("rollback-stops", &[("forgejo", "git-s", false)]);
+        write_backup(&file, &[app("forgejo", "git-s", false, &[]), app("vaultwarden", "vault-s", false, &[])], None, &[]);
+        let target = FakeTarget { fail_up: vec!["forgejo".into()], fail_rollback: true, ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["forgejo", "vaultwarden"], true, false)).unwrap();
+        let marker = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        // Forgejo's marker is what the next start's rollback needs: vaultwarden's turn would replace it.
+        assert_eq!(marker.map(|m| m.app), Some("forgejo".to_string()));
+        assert!(summary.restored.is_empty(), "{summary:?}");
+        let errors: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
+        assert_eq!(errors, [("forgejo", "restore_app_unhealthy"), ("vaultwarden", "restore_rollback_pending")]);
+        assert!(!target.calls.borrow().iter().any(|c| c.contains("vaultwarden")), "{:?}", target.calls.borrow());
     }
 
     #[test]
