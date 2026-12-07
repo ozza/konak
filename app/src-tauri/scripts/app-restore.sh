@@ -220,16 +220,16 @@ case "$cmd" in
     drop_staging
     if [ "$had_old" != 1 ]; then
       # Nothing of this app existed before the restore: the folder and volumes are the restored ones.
-      rm -rf --one-file-system "$dir"
+      delete_tree "$apps" "$id"
       for v in $(project_volumes); do podman volume rm -f "$v" </dev/null >/dev/null; done
     elif [ -d "$vaside" ]; then
       # `aside` ran: put back what it moved. Without the set-aside folder (aside stopped before it
       # moved it), $dir is still the app's own folder and stays.
       if [ -e "$aside" ]; then
-        rm -rf --one-file-system "$dir"
+        delete_tree "$apps" "$id"
         mv "$aside" "$dir"
       elif [ -e "$vaside/.no-folder" ]; then
-        rm -rf --one-file-system "$dir"
+        delete_tree "$apps" "$id"
       fi
       # Volumes the restore created, which the app did not have before. A recorded volume that
       # `aside` did not reach yet still holds its own content and stays as it is.
@@ -256,7 +256,9 @@ case "$cmd" in
     ;;
   commit)
     store_mounted
-    rm -rf --one-file-system "$aside" "$vaside" "$vaside.new"
+    # The app's old subvolume, with any subvolume its containers made inside (subvol.sh).
+    delete_tree "$apps" "$id.before-restore"
+    rm -rf --one-file-system "$vaside" "$vaside.new"
     echo committed
     ;;
   stop)

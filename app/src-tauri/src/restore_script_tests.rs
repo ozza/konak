@@ -112,10 +112,31 @@ fn restore_env(base: &Path) -> Vec<(&'static str, String)> {
     // FAKE_RO: the store is mounted read-only.
     std::fs::write(shim.join("findmnt"), "#!/bin/sh\n[ -z \"$FAKE_NO_STORE\" ] || exit 1\ncase \"$*\" in *OPTIONS*\"--mountpoint $KONAK_ROOT/apps\") if [ -n \"$FAKE_RO\" ]; then echo ro,noatime; else echo rw,noatime; fi ;; *\"--mountpoint $KONAK_ROOT/apps\") echo btrfs ;; *) exit 1 ;; esac\n").unwrap();
     // btrfs: a subvolume is a folder listed in `<base>/subvols`; every call is logged to
-    // `<base>/btrfs.log`.
+    // `<base>/btrfs.log`. `list -o` names the subvolumes right inside one (as paths in the store),
+    // and `delete` refuses one that holds another, as btrfs does.
     std::fs::write(
         shim.join("btrfs"),
-        "#!/bin/bash\nb=\"$KONAK_ROOT/..\"\necho \"btrfs $*\" >> \"$b/btrfs.log\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$b/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$b/subvols\" 2>/dev/null ;;\n  'subvolume delete') rm -rf \"$3\" ;;\n  *) exit 1 ;;\nesac\n",
+        r#"#!/bin/bash
+b="$KONAK_ROOT/.."
+echo "btrfs $*" >> "$b/btrfs.log"
+case "$1 $2" in
+  'subvolume create') mkdir "$3" && echo "$3" >> "$b/subvols" ;;
+  'subvolume show') grep -qxF "$3" "$b/subvols" 2>/dev/null ;;
+  'subvolume list')
+    p="${@: -1}"
+    while IFS= read -r q; do
+      [[ "$q" == "$p"/* ]] || continue
+      mid=0
+      while IFS= read -r o; do if [[ "$o" == "$p"/* && "$q" == "$o"/* ]]; then mid=1; fi; done < "$b/subvols"
+      [ $mid = 1 ] || echo "ID 300 gen 9 top level 256 path ${q#"$KONAK_ROOT/apps/"}"
+    done < "$b/subvols" 2>/dev/null ;;
+  'subvolume delete')
+    while IFS= read -r q; do [[ "$q" != "$3"/* ]] || { echo "ERROR: Could not destroy subvolume: Directory not empty" >&2; exit 1; }; done < "$b/subvols" 2>/dev/null
+    rm -rf "$3"
+    grep -vxF "$3" "$b/subvols" > "$b/s.tmp" 2>/dev/null; /usr/bin/mv "$b/s.tmp" "$b/subvols" ;;
+  *) exit 1 ;;
+esac
+"#,
     )
     .unwrap();
     std::fs::create_dir_all(base.join("run")).unwrap();
@@ -1001,6 +1022,36 @@ fn an_unreadable_app_folder_is_not_taken_for_empty() {
     let (code, out) = run(&bash, &base, RESTORE_SH, &["probe", "nextcloud"], &env, &[]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(code != 0 && out.contains("cannot read"), "{code} {out}");
+}
+
+/// The app's old subvolume a restore set aside may hold a subvolume its containers made: commit
+/// deletes that one first (btrfs refuses its parent otherwise), and a rollback without an old app
+/// does the same with the restored folder.
+#[test]
+fn commit_and_rollback_delete_nested_subvolumes_first() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let base = temp("nested-commit");
+    let env = fake_env(&base, "-");
+    let apps = base.join("root").join("apps");
+    let a = slash(&apps);
+    for rel in ["forgejo.before-restore/data/x", "nextcloud/data/y"] {
+        std::fs::create_dir_all(apps.join(rel)).unwrap();
+        std::fs::write(apps.join(rel).join("f"), "x").unwrap();
+    }
+    std::fs::write(base.join("subvols"), format!("{a}/forgejo.before-restore\n{a}/forgejo.before-restore/data/x\n{a}/nextcloud\n{a}/nextcloud/data/y\n")).unwrap();
+    let commit = run(&bash, &base, RESTORE_SH, &["commit", "forgejo"], &env, &[]);
+    let rollback = run(&bash, &base, RESTORE_SH, &["rollback", "nextcloud", "0"], &env, &[]);
+    let left = names(&apps);
+    let log = std::fs::read_to_string(base.join("btrfs.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(commit.0, 0, "{}", commit.1);
+    assert_eq!(rollback.0, 0, "{}", rollback.1);
+    assert!(left.is_empty(), "{left:?}");
+    let deletes: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).collect();
+    assert_eq!(deletes, [format!("{a}/forgejo.before-restore/data/x"), format!("{a}/forgejo.before-restore"), format!("{a}/nextcloud/data/y"), format!("{a}/nextcloud")], "{log}");
 }
 
 /// While the state store is not mounted at the apps folder, aside, extract, rollback and commit refuse

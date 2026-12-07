@@ -108,11 +108,10 @@ snap_lock() {
   exec 9> "$root/.storage.lock"
   flock 9
 }
-# Deletes the snapshot or subvolume $1; a link at that name is removed itself, never followed.
+# Deletes the snapshot or subvolume $1 (a path in the store) and the subvolumes a container made
+# inside it (subvol.sh); a link at that name is removed itself, never followed.
 delete_subvol() {
-  if [ -L "$1" ]; then rm -f -- "$1"; return; fi
-  [ -e "$1" ] || return 0
-  if btrfs subvolume show "$1" >/dev/null 2>&1; then btrfs subvolume delete "$1" >/dev/null; else rm -rf --one-file-system -- "$1"; fi
+  delete_tree "$apps" "${1#"$apps"/}"
 }
 # Deletes a restore's staging folder $1 (app-restore.sh extract) and the subvolume $2 in it.
 drop_staging() {
@@ -276,10 +275,7 @@ EOF
     is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
     need_writable
     for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.before-restore-volumes.new" "$apps/$id.revert-new"; do
-      # A link at that name is removed itself, never followed.
-      if [ -L "$s" ]; then rm -f -- "$s"; continue; fi
-      [ -e "$s" ] || continue
-      if btrfs subvolume show "$s" >/dev/null 2>&1; then btrfs subvolume delete "$s" >/dev/null; else rm -rf --one-file-system -- "$s"; fi
+      delete_subvol "$s"
     done
     drop_staging "$apps/.staging-$id" "$id"
     rm -rf -- "${root:?}/cache/$id"

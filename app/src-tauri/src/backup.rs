@@ -1226,9 +1226,12 @@ app_entries "$id@$snap" | tar --numeric-owner --xattrs --xattrs-include='*' --ac
 );
 
 /// The entries of the app's snapshot `$2` that `FOLDER_SH` leaves out, each path inside the folder
-/// ended by a NUL (a name may hold a newline: `split_not_files`).
+/// ended by a NUL (a name may hold a newline: `split_not_files`). Then the subvolumes a container
+/// made inside the app's live subvolume (subvol.sh), each marked with `NESTED_MARK`: the snapshot
+/// holds an empty folder in their place. A listing that fails names none.
 pub(crate) const NOT_FILES_SH: &str = concat!(
     include_str!("../scripts/entry-rule.sh"),
+    include_str!("../scripts/subvol.sh"),
     r#"set -euo pipefail
 id="$1" snap="$2"
 [[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "bad app id: $id" >&2; exit 2; }
@@ -1236,8 +1239,15 @@ id="$1" snap="$2"
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id@$snap" ] || { echo "no snapshot $snap of $id" >&2; exit 3; }
 not_app_entries "$id@$snap"
+{ nested_subvols "${KONAK_ROOT:-/var/lib/konak}/apps" "$id" || true; } | while IFS= read -r p; do printf '\001%s\0' "${p#"$id"/}"; done
 "#
 );
+
+/// Marks an entry of `NOT_FILES_SH` that is a subvolume inside the app's folder.
+pub(crate) const NESTED_MARK: char = '\u{1}';
+
+/// The end of the note for a subvolume inside an app's folder.
+pub(crate) const NESTED_NOTE: &str = " (a separate btrfs volume made inside the app's folder: its files are left out)";
 
 /// The end of the note for an entry of an app's state that entry-rule.sh leaves out.
 pub(crate) const NOT_FILE_NOTE: &str = " (a link that leaves the folder, or not a file or folder: left out)";
@@ -1829,7 +1839,10 @@ fn archive_app<W: Write>(apps: &dyn Apps, ctx: &Ctx, w: &mut Writer<W>, z: &AppS
     let id = z.id.as_str();
     let not_files = apps.not_files(id, snapshot)?;
     for entry in not_files.iter().take(NOT_FILES_NAMED) {
-        w.skip(format!("apps/{id}/{entry}{NOT_FILE_NOTE}"));
+        match entry.strip_prefix(NESTED_MARK) {
+            Some(nested) => w.skip(format!("apps/{id}/{nested}{NESTED_NOTE}")),
+            None => w.skip(format!("apps/{id}/{entry}{NOT_FILE_NOTE}")),
+        }
     }
     if not_files.len() > NOT_FILES_NAMED {
         w.skip(format!("apps/{id} ({} more entries that are not files or folders: left out)", not_files.len() - NOT_FILES_NAMED));
@@ -2628,6 +2641,43 @@ pub(crate) mod tests {
         assert!(!out.contains("live-only"), "read from the snapshot: {out}");
         assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
         assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
+    }
+
+    /// A subvolume a container made inside the app's folder is an empty folder in the snapshot, so
+    /// its files cannot be in the backup: `NOT_FILES_SH` names each (marked, deepest first, only
+    /// those inside this app's subvolume), and the backup notes it as left out.
+    #[test]
+    fn nested_subvolumes_are_noted_as_left_out() {
+        if let Some(bash) = crate::restore::script_tests::git_bash() {
+            use crate::restore::script_tests::{run, slash, temp};
+            let base = temp("nested-noted");
+            let root = base.join("root");
+            std::fs::create_dir_all(root.join("apps").join("nextcloud@backup-1").join("data").join("sub")).unwrap();
+            let apps = slash(&root.join("apps"));
+            // btrfs: the app's subvolume holds data/sub, which holds data/sub/deep; a listing line of
+            // another app's subvolume is never taken.
+            let fake = format!(
+                "btrfs() {{ case \"$1 $2 ${{@: -1}}\" in\n  'subvolume show {apps}/nextcloud'|'subvolume show {apps}/nextcloud/data/sub') return 0 ;;\n  'subvolume list {apps}/nextcloud') echo 'ID 300 gen 9 top level 256 path nextcloud/data/sub'; echo 'ID 301 gen 9 top level 256 path forgejo/x' ;;\n  'subvolume list {apps}/nextcloud/data/sub') echo 'ID 302 gen 9 top level 300 path <FS_TREE>/nextcloud/data/sub/deep' ;;\n  *) return 1 ;;\n  esac; }}\n"
+            );
+            std::fs::write(base.join("fake.sh"), fake).unwrap();
+            let env = [("KONAK_ROOT", slash(&root)), ("BASH_ENV", slash(&base.join("fake.sh")))];
+            let (code, out) = run(&bash, &base, NOT_FILES_SH, &["nextcloud", "backup-1"], &env, b"");
+            let _ = std::fs::remove_dir_all(&base);
+            assert_eq!(code, 0, "{out}");
+            assert_eq!(split_not_files(out.as_bytes()), [format!("{NESTED_MARK}data/sub/deep"), format!("{NESTED_MARK}data/sub")]);
+        }
+        let (paths, out) = konak_with_apps("run-nested", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.not_files = vec![format!("{NESTED_MARK}data/sub"), "run/db.sock".into()];
+        let host = fake_host();
+        let guard = test_guard();
+        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        drop(guard);
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        assert_eq!(history[0].status, "partial");
+        assert_eq!(history[0].notes, [format!("apps/nextcloud/data/sub{NESTED_NOTE}"), format!("apps/nextcloud/run/db.sock{NOT_FILE_NOTE}")]);
     }
 
     /// Content (per app) and libraries are in a backup only when ticked; they come after every app's

@@ -44,7 +44,7 @@ exit 0
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
     (
         "btrfs",
-        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
+        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume list') p=\"${@: -1}\"; while IFS= read -r q; do [[ \"$q\" == \"$p\"/* ]] || continue; mid=0; while IFS= read -r o; do if [[ \"$o\" == \"$p\"/* && \"$q\" == \"$o\"/* ]]; then mid=1; fi; done < \"$FAKE_STATE/subvols\"; [ $mid = 1 ] || echo \"ID 300 gen 9 top level 256 path ${q#\"$KONAK_ROOT/apps/\"}\"; done < \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; while IFS= read -r q; do [[ \"$q\" != \"$3\"/* ]] || { echo \"ERROR: Could not destroy subvolume: Directory not empty\" >&2; exit 1; }; done < \"$FAKE_STATE/subvols\"; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
     ),
     // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
@@ -1406,6 +1406,48 @@ fn ensure_removes_a_leftover_staging_subvolume() {
     assert_eq!(after_ensure, (false, false, true), "the app's own subvolume stays");
     assert_eq!(dcode, 0, "{dtext}");
     assert!(!after_delete);
+}
+
+/// Adds subvolumes (paths inside the store) to the fakes: a folder each, listed as a subvolume.
+fn nested(base: &Path, rels: &[&str]) {
+    let apps = base.join("root").join("apps");
+    let subvols = base.join("fake").join("subvols");
+    let mut list = std::fs::read_to_string(&subvols).unwrap_or_default();
+    for rel in rels {
+        std::fs::create_dir_all(apps.join(rel)).unwrap();
+        std::fs::write(apps.join(rel).join("f"), "x").unwrap();
+        list.push_str(&format!("{}/{rel}\n", slash(&apps)));
+    }
+    std::fs::write(&subvols, list).unwrap();
+}
+
+/// A container can make a btrfs subvolume inside its folder (no capability is needed), and btrfs
+/// never deletes a subvolume that holds one: app-delete and revert delete the nested ones first,
+/// deepest first. Only those inside the app's subvolume: another app's stay.
+#[test]
+fn app_delete_and_revert_delete_nested_subvolumes_first() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "nested");
+    assert_eq!(store(&bash, &base, &env, &["app-create", "ab"]).0, 0);
+    assert_eq!(store(&bash, &base, &env, &["snapshot", "a", "update-1"]).0, 0);
+    nested(&base, &["a/data/x", "a/data/x/y", "ab/data/z"]);
+    let (rcode, rtext) = store(&bash, &base, &env, &["revert", "a", "update-1"]);
+    let rlog = log(&base);
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    nested(&base, &["a/data/x"]);
+    let (dcode, dtext) = store(&bash, &base, &env, &["app-delete", "a"]);
+    let dlog = log(&base);
+    let (gone, other) = (!base.join("root").join("apps").join("a").exists(), base.join("root").join("apps").join("ab").join("data").join("z").join("f").is_file());
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(rcode, 0, "{rtext}");
+    let deletes = |log: &str| log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).map(|p| p.replace(&format!("{apps}/"), "")).collect::<Vec<_>>();
+    assert_eq!(deletes(&rlog), ["a/data/x/y", "a/data/x", "a"], "{rlog}");
+    assert_eq!(dcode, 0, "{dtext}");
+    assert_eq!(deletes(&dlog), ["a/data/x", "a", "a@update-1"], "{dlog}");
+    assert!(gone && other);
 }
 
 /// A staging folder whose extract still runs (an orphaned `app-restore.sh extract` holds the app's

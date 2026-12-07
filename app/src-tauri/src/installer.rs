@@ -18,7 +18,7 @@ const PREFLIGHT_PS1: &str = include_str!("../scripts/preflight.ps1");
 const ELEVATED_PS1: &str = include_str!("../scripts/elevated.ps1");
 const BASE_SH: &str = include_str!("../scripts/base.sh");
 const ENGINE_SH: &str = include_str!("../scripts/engine.sh");
-pub(crate) const STORAGE_SH: &str = concat!(include_str!("../scripts/app-lock.sh"), include_str!("../scripts/storage.sh"));
+pub(crate) const STORAGE_SH: &str = concat!(include_str!("../scripts/app-lock.sh"), include_str!("../scripts/subvol.sh"), include_str!("../scripts/storage.sh"));
 const BOOT_SH: &str = include_str!("../scripts/konak-boot.sh");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
