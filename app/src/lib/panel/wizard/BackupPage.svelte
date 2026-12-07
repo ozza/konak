@@ -9,11 +9,14 @@
   let {
     entry,
     checked = $bindable(),
+    before,
     settings,
     sizes,
   }: {
     entry: Manifest;
     checked: boolean;
+    /** The app's files were already in the backups before this install. */
+    before: boolean;
     /** Null while they are read, or when they cannot be. */
     settings: Settings["backup"] | null;
     /** Each content folder's size: undefined while counting, null when unknown. */
@@ -22,13 +25,21 @@
 
   const uid = $props.id();
   const app = $derived(appName(entry.id));
-  const backups = $derived(backupMode(settings));
+  // A selection that already names the app (kept after its removal) backs up its settings and databases.
+  const backups = $derived.by(() => {
+    const mode = backupMode(settings);
+    return mode === "some" && settings?.include.apps.includes(entry.id) ? "some_in" : mode;
+  });
   const counting = $derived(sizes.some((s) => s === undefined));
   const size = $derived(sizes.reduce<number>((sum, s) => sum + (s ?? 0), 0));
 </script>
 
 {#if backups}
   <p class="text-sm">{t(`panel.wizard.backup.state_${backups}`, { app })}</p>
+{/if}
+
+{#if before}
+  <p class="text-sm">{t("panel.wizard.backup.before", { app })}</p>
 {/if}
 
 <div class="flex items-start gap-3 rounded-md border border-border bg-surface p-3">

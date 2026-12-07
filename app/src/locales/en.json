@@ -888,9 +888,11 @@
         "libraries": "Konak's shared folders, such as Photos and Media, are chosen in Settings › Backups.",
         "later": "You can change this later in Settings › Backups.",
         "state_none": "Konak's backups are not set up yet. Choose a backup folder and a password in Settings › Backups; until then nothing is backed up, whatever you choose here.",
+        "state_some_in": "Konak's backups include only the apps you picked in Settings › Backups, and {app} is one of them, so its settings and databases will be in them. You choose here only whether its files go in too.",
         "state_all": "Konak's backups include every installed app, so {app}'s settings and databases will always be in them. You choose here only whether its files go in too.",
         "state_some": "Konak's backups include only the apps you picked in Settings › Backups. Ticking this box adds {app} to them, with its settings, databases and files. Left unticked, {app} is not backed up until you add it there.",
-        "size_counting": "Counting the folder's size…"
+        "size_counting": "Counting the folder's size…",
+        "before": "The box is already ticked: {app}'s files were in Konak's backups before {app} was removed, and that choice was kept. Untick it to leave them out from now on."
       },
       "summary": {
         "intro": "This is what Konak will set up. To change something, go back to its step.",

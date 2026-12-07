@@ -57,12 +57,17 @@
   // svelte-ignore state_referenced_locally
   let name = $state(entry.default_name);
   let nameResult = $state<NameResult | null>(null);
+  /** Starts ticked only when the app's files are already in the backups (a removal leaves that choice). */
   let backup = $state(false);
+  let backupBefore = $state(false);
   let starting = $state(false);
   const installing = $derived(starting || busy === "install");
 
   onMount(async () => {
-    invoke<Settings>("get_settings").then((s) => (backupSettings = s.backup), () => {});
+    invoke<Settings>("get_settings").then((s) => {
+      backupSettings = s.backup;
+      backup = backupBefore = s.backup.include.content.includes(entry.id);
+    }, () => {});
     try {
       ({ folders: defaults, kept } = await invoke<{ folders: Record<string, string>; kept: boolean }>("default_folders", { id: entry.id }));
     } catch (e) {
@@ -180,7 +185,7 @@
     {:else if page.kind === "address"}
       <AddressPage {entry} bind:name result={nameResult} {portSuffix} oncheck={checkName} />
     {:else if page.kind === "backup"}
-      <BackupPage {entry} bind:checked={backup} settings={backupSettings} sizes={Object.entries(checks).filter(([v, c]) => c.path === folders[v]).map(([, c]) => c.size)} />
+      <BackupPage {entry} bind:checked={backup} before={backupBefore} settings={backupSettings} sizes={Object.entries(checks).filter(([v, c]) => c.path === folders[v]).map(([, c]) => c.size)} />
     {:else}
       <SummaryPage {entry} {list} {folders} {name} {portSuffix} {backup} {installing} {failure} {ondismiss} />
     {/if}

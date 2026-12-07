@@ -31,7 +31,7 @@ export type Manifest = { id: string; default_name: string; port: number; https: 
 
 /** What the install wizard sends with `install_app` (`apps::InstallChoices`): content variable -> Windows
  *  folder (an entry left out keeps its default), the `.local` name, and whether the content goes in backups. */
-export type InstallChoices = { content: Record<string, string>; name: string | null; backup_content: boolean };
+export type InstallChoices = { content: Record<string, string>; name: string | null; backup_content: boolean }; // always sent: false takes the app's files out of backups
 /** `check_folder`: a folder chosen for a content entry; `problem` is an `errors.<code>` that blocks Install. */
 export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: number | null; total_bytes: number | null; problem: string | null };
 

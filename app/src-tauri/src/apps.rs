@@ -832,8 +832,10 @@ pub struct InstallChoices {
     pub content: BTreeMap<String, String>,
     /// The app's name; `None` takes the first free one from its default name (`pick_name`).
     pub name: Option<String>,
-    /// Back up the app's content folders (`settings.backup.include.content`) once it is installed.
-    pub backup_content: bool,
+    /// Whether the app's content folders are backed up (`settings.backup.include.content`) once it
+    /// is installed: `Some(true)` adds the app, `Some(false)` takes it out (a removal leaves it
+    /// there), `None` leaves the setting as it is.
+    pub backup_content: Option<bool>,
 }
 
 /// Installs an app with the user's `choices`, or re-renders and restarts an installed one under its
@@ -981,18 +983,23 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
         };
     })?;
     let app = result.ok_or_else(|| "not_installed".to_string())?;
-    if choices.backup_content {
+    if let Some(on) = choices.backup_content {
         // The app is installed now: a settings file that cannot be saved does not undo that.
         // Under the save lock: a panel save meanwhile is never undone (the lists are deduplicated).
         // Content is backed up only with its app: a selection of apps (empty = all) gets this one too.
+        // Taken out, only its content goes: the app's settings and databases stay as they were.
         let include = |s: &mut crate::settings::Settings| {
-            s.backup.include.content.push(id.to_string());
-            if !s.backup.include.apps.is_empty() {
-                s.backup.include.apps.push(id.to_string());
+            if on {
+                s.backup.include.content.push(id.to_string());
+                if !s.backup.include.apps.is_empty() {
+                    s.backup.include.apps.push(id.to_string());
+                }
+            } else {
+                s.backup.include.content.retain(|c| c != id);
             }
         };
         if let Err(e) = crate::settings::update(paths, include) {
-            crate::log(paths, &format!("install {id}: its content folders were not added to backups: {e}"));
+            crate::log(paths, &format!("install {id}: its backup choice for its content folders was not saved: {e}"));
         }
     }
     if !repair && m.claim_at_install {
@@ -1807,7 +1814,7 @@ mod tests {
         };
         let other = install_with(&paths, "nextcloud", &content_choice("NC_FILES", &base.join("Other")), &take(&paths, "nextcloud"), &render, &created, &no_hook);
         let ran_after_refusal = ran.borrow().len();
-        let choices = InstallChoices { name: Some("my-cloud".into()), backup_content: true, ..content_choice("NC_FILES", &base.join("Kept")) };
+        let choices = InstallChoices { name: Some("my-cloud".into()), backup_content: Some(true), ..content_choice("NC_FILES", &base.join("Kept")) };
         let same = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &render, &created, &no_hook);
         let rec = records::load(&paths, "nextcloud");
         let content = crate::settings::load(&paths).backup.include.content;
@@ -1974,7 +1981,7 @@ mod tests {
     #[test]
     fn backup_content_is_saved_only_after_success() {
         let paths = set_up("chosen-backup");
-        let choices = InstallChoices { backup_content: true, ..Default::default() };
+        let choices = InstallChoices { backup_content: Some(true), ..Default::default() };
         let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Err("nextcloud did not answer on / within 300 seconds".to_string());
         let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
         let failed = install_with(&paths, "nextcloud", &choices, &take(&paths, "nextcloud"), &failing, &created, &no_hook);
@@ -1988,10 +1995,29 @@ mod tests {
         assert_eq!(content, ["nextcloud"]);
     }
 
+    /// The wizard's box starts ticked when the app's files are already in backups (a removal leaves
+    /// the setting): unticked, they go out again, so the summary's "Not included" is true. No choice
+    /// (MCP, the startup re-render) leaves the setting as it is.
+    #[test]
+    fn backup_content_false_takes_the_app_out_and_none_leaves_it() {
+        let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
+        let run = |tag: &str, choice: Option<bool>| {
+            let paths = set_up(tag);
+            crate::settings::update(&paths, |s| s.backup.include.content = vec!["jellyfin".into(), "nextcloud".into()]).unwrap();
+            let done = install_with(&paths, "nextcloud", &InstallChoices { backup_content: choice, ..Default::default() }, &take(&paths, "nextcloud"), &ok, &created, &no_hook);
+            let content = crate::settings::load(&paths).backup.include.content;
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(done.is_ok(), "{done:?}");
+            content
+        };
+        assert_eq!(run("chosen-backup-off", Some(false)), ["jellyfin"]);
+        assert_eq!(run("chosen-backup-none", None), ["jellyfin", "nextcloud"]);
+    }
+
     #[test]
     fn backup_content_joins_a_selection_of_apps_but_leaves_all_apps_alone() {
         let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
-        let choices = InstallChoices { backup_content: true, ..Default::default() };
+        let choices = InstallChoices { backup_content: Some(true), ..Default::default() };
         let run = |tag: &str, apps: &[&str]| {
             let paths = set_up(tag);
             crate::settings::update(&paths, |s| s.backup.include.apps = apps.iter().map(|a| a.to_string()).collect()).unwrap();

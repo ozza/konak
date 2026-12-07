@@ -888,9 +888,11 @@
         "libraries": "Fotoğraflar ve Medya gibi Konak'ın ortak klasörleri Ayarlar › Yedekler bölümünde seçilir.",
         "later": "Bunu sonradan Ayarlar › Yedekler bölümünde değiştirebilirsiniz.",
         "state_none": "Konak'ın yedekleri henüz ayarlanmadı. Ayarlar › Yedekler bölümünde bir yedek klasörü ve parola seçin; o zamana kadar burada ne seçerseniz seçin hiçbir şey yedeklenmez.",
+        "state_some_in": "Konak'ın yedeklerine yalnızca Ayarlar › Yedekler'de seçtiğiniz uygulamalar dahil edilir ve {app} bunlardan biri; bu yüzden ayarları ve veritabanları yedeklerde olur. Burada yalnızca dosyalarının da eklenip eklenmeyeceğini seçersiniz.",
         "state_all": "Konak'ın yedeklerine tüm kurulu uygulamalar dahil edilir; {app} uygulamasının ayarları ve veritabanları da her zaman dahil edilir. Burada yalnızca dosyalarının da eklenip eklenmeyeceğini seçersiniz.",
         "state_some": "Konak'ın yedeklerine yalnızca Ayarlar › Yedekler bölümünde seçtiğiniz uygulamalar dahil edilir. Bu kutuyu işaretlerseniz {app} ayarları, veritabanları ve dosyalarıyla birlikte yedeklere eklenir. İşaretlemezseniz {app}, oraya eklenene kadar yedeklenmez.",
-        "size_counting": "Klasörün boyutu hesaplanıyor…"
+        "size_counting": "Klasörün boyutu hesaplanıyor…",
+        "before": "Kutu zaten işaretli: {app} kaldırılmadan önce dosyaları Konak'ın yedeklerindeydi ve bu seçim saklandı. Bundan sonra yedeklere girmesinler istiyorsanız işareti kaldırın."
       },
       "summary": {
         "intro": "Konak bunları ayarlayacak. Bir şeyi değiştirmek için o adıma geri dönün.",
