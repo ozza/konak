@@ -448,7 +448,6 @@ mod tests {
     use super::*;
     use crate::installer::InstalledApp;
 
-    /// An operation's error never carries a Windows folder to the MCP client.
     /// The write tools' error replies (failed, busy, invalid, denied with Konak's reason) carry no
     /// Windows folder, whatever later layer also cuts them.
     #[test]
@@ -463,6 +462,7 @@ mod tests {
         assert_eq!(reply_result(what.clone(), pipe::Reply::new(Outcome::Done, None)).unwrap()["outcome"], "done");
     }
 
+    /// An operation's error never carries a Windows folder to the MCP client.
     #[test]
     fn operation_errors_carry_no_windows_folders() {
         assert_eq!(without_windows_paths(r"storage_folder_missing: C:\Users\Jane Doe\Konak\Data\nextcloud"), "storage_folder_missing");

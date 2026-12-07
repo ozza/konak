@@ -806,9 +806,7 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
-    /// The gate runs `ensure` itself once when none ran in this process and setup is done; never
-    /// before setup is done, never while the startup sequence's ensure is pending (it answers
-    /// `storage_not_ready` then), and never again after a result (a failure waits for Retry).
+    /// The setup page's Retry mounts over stray files only after an ensure found them.
     #[test]
     fn setup_retries_the_store_over_stray_files_only_after_they_were_found() {
         let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
@@ -819,6 +817,9 @@ mod tests {
         assert!(!retry_over_stray_files(&cell(Some(Err("app storage setup failed: x".into())))));
     }
 
+    /// The gate runs `ensure` itself once when none ran in this process and setup is done; never
+    /// before setup is done, never while the startup sequence's ensure is pending (it answers
+    /// `storage_not_ready` then), and never again after a result (a failure waits for Retry).
     #[test]
     fn the_storage_gate_runs_ensure_once_when_none_ran() {
         use std::cell::Cell;
