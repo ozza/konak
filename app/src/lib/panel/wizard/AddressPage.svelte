@@ -49,7 +49,7 @@
     {#if shown?.checking}
       <p class="text-muted">{t("panel.wizard.address.checking")}</p>
     {:else if error}
-      <p role="alert" class="text-error">{error.message ?? error.details}</p>
+      <p class="text-error">{error.message ?? error.details}</p>
     {:else if shown}
       <p class="flex items-center gap-1.5 text-ok"><Icon name="check" />{t("panel.wizard.address.free", { url: `${shown.value}.local${portSuffix}` })}</p>
     {/if}
