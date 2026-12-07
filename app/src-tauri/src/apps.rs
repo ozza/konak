@@ -637,6 +637,18 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
     Ok(spec)
 }
 
+/// storage.sh's coded refusals of the state store: exit 5 with its `storage_not_ready:` line (the
+/// store is not mounted, as after a distro restart whose mount failed), exit 9 with its
+/// `storage_read_only:` line. Both need their line: a command could exit 5 or 9 on its own.
+pub(crate) fn store_code(out: &shell::Out) -> Option<&'static str> {
+    match out.code {
+        _ if out.ok => None,
+        Some(5) if out.text.contains("storage_not_ready: ") => Some("storage_not_ready"),
+        Some(9) if out.text.contains("storage_read_only: ") => Some("storage_read_only"),
+        _ => None,
+    }
+}
+
 /// The error of a start refused for a missing Windows folder starts with this (then the folder).
 pub(crate) const FOLDER_MISSING: &str = "storage_folder_missing: ";
 
@@ -1149,6 +1161,9 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
     if !repair {
         let out = run(crate::installer::STORAGE_SH, &["app-create", id]);
         crate::log(paths, &format!("install {id}: app storage: {}", redacted(paths, &tail(&out.text, 2))));
+        if let Some(code) = store_code(&out) {
+            return Err(code.into());
+        }
         if !out.ok {
             return Err(redacted(paths, &format!("install of {id} failed: its app storage could not be made: {}", tail(&out.text, 4))));
         }
@@ -1308,6 +1323,9 @@ fn run_remove_steps(paths: &Paths, id: &str, delete_data: bool, run: &Run, what:
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run(script, &args);
         crate::log(paths, &format!("{what} {id} ({}): {}", args.join(" "), redacted(paths, &tail(&out.text, 2))));
+        if let Some(code) = store_code(&out) {
+            return Err(code.into());
+        }
         if !out.ok {
             return Err(redacted(paths, &format!("{what} of {id} failed: {}", tail(&out.text, 6))));
         }
@@ -1880,6 +1898,8 @@ pub(crate) mod tests {
         let refused = Calls::default();
         let rendered = std::cell::Cell::new(false);
         let r_refused = install_with(&paths, "vaultwarden", &InstallChoices::default(), &pick("vaultwarden"), &|_, _, _, _, _| { rendered.set(true); Ok(()) }, &recorder(&refused, &|_, _| shell::Out { ok: false, code: Some(1), text: "the state store is not mounted token=s3cr3t-value".into() }), &no_hook);
+        // The store not mounted (storage.sh's exit 5 with its line) is the gate's code, for the panel.
+        let r_not_ready = install_with(&paths, "vaultwarden", &InstallChoices::default(), &pick("vaultwarden"), &|_, _, _, _, _| Ok(()), &|_, _| shell::Out { ok: false, code: Some(5), text: "storage_not_ready: the state store is not mounted at /var/lib/konak/apps".into() }, &no_hook);
         let good = Calls::default();
         let r_good = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &ok, &recorder(&good, &run_ok), &no_hook);
         let listed: Vec<String> = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect();
@@ -1909,6 +1929,7 @@ pub(crate) mod tests {
         assert!(r_refused.as_ref().is_err_and(|e| e.contains("not mounted") && !e.contains("s3cr3t-value")), "{r_refused:?}");
         assert!(!rendered.get());
         assert_eq!(*refused.borrow(), [call("storage", &["app-create", "vaultwarden"])]);
+        assert_eq!(r_not_ready.map(|_| ()), Err("storage_not_ready".to_string()));
         assert!(r_good.is_ok(), "{r_good:?}");
         assert_eq!(*good.borrow(), [call("storage", &["app-create", "forgejo"])]);
         assert_eq!(listed, ["immich", "forgejo"]);

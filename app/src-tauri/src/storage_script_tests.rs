@@ -327,7 +327,9 @@ fn app_create_and_delete() {
     let immich_kept = root.join("apps").join("immich").is_dir() && root.join("cache").join("immich").is_dir();
     let log = log(&base);
     let _ = std::fs::remove_dir_all(&base);
-    assert_ne!(early, 0, "{early_text}");
+    // The store not mounted (the distro restarted and its mount failed) is a code, not raw text.
+    assert_eq!(early, 5, "{early_text}");
+    assert!(early_text.contains("storage_not_ready: "), "{early_text}");
     assert!(!early_dir);
     assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
     assert!(created);
@@ -340,7 +342,8 @@ fn app_create_and_delete() {
     assert_eq!(left, ["immich"], "the other app is untouched");
     assert!(cache_gone);
     assert_eq!((bad, bad_del), (2, 2), "{bad_text}");
-    assert_eq!(unmounted_del, 1, "{unmounted_text}");
+    assert_eq!(unmounted_del, 5, "{unmounted_text}");
+    assert!(unmounted_text.contains("storage_not_ready: "), "{unmounted_text}");
     assert!(immich_kept);
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/immich")), 0, "{log}");
 }

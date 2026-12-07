@@ -15,7 +15,8 @@
 #                   leftover <id>.revert-new, a restore's leftover staging folder (.staging-<id>)
 #                   and its cache folder
 #   (ensure, app-create, app-delete and the snapshot commands refuse a store mounted read-only with
-#   exit 9 and a "storage_read_only: ..." line)
+#   exit 9 and a "storage_read_only: ..." line; app-create and app-delete refuse a store that is not
+#   mounted with exit 5 and a "storage_not_ready: ..." line)
 #   snapshot <id> <name>   a read-only snapshot of the app's subvolume at <id>@<name>; <name> is
 #                   update-<unix> or backup-<unix>. Exit 2 on a bad id or name, 5 when the store is
 #                   not mounted, 6 when the app has no subvolume or the snapshot exists.
@@ -266,7 +267,7 @@ EOF
     ;;
   app-create)
     id=$(app_id "${2:-}")
-    is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
+    is_store || { echo "storage_not_ready: the state store is not mounted at $apps" >&2; exit 5; }
     need_writable
     made=existed
     if ! btrfs subvolume show "$apps/$id" >/dev/null 2>&1; then
@@ -283,7 +284,7 @@ EOF
     ;;
   app-delete)
     id=$(app_id "${2:-}")
-    is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
+    is_store || { echo "storage_not_ready: the state store is not mounted at $apps" >&2; exit 5; }
     need_writable
     for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.before-restore-volumes.new" "$apps/$id.revert-new"; do
       delete_subvol "$s"

@@ -686,6 +686,11 @@ impl Supervisor {
         let log_dir = self.paths.log_dir();
 
         if !alive(&mut p.keepalive) {
+            // One that ran and ended: the distro stopped (or restarted), and the app store's mount
+            // with it, so the storage gate checks the store again before the next operation.
+            if p.keepalive.is_some() {
+                crate::installer::storage_forget_ready();
+            }
             p.keepalive = start_keepalive(&self.paths, &mut p.keepalive_failing);
         }
 

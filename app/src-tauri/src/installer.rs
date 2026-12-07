@@ -683,6 +683,19 @@ fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::syn
     cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The distro restarted (the supervisor saw its keepalive end): a "ready" result no longer says
+/// the store is mounted, so the gate's next check runs `ensure` again. A failure stays for Retry.
+pub fn storage_forget_ready() {
+    forget_ready_in(&STORAGE);
+}
+
+fn forget_ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>) {
+    let mut last = lock_storage(cell);
+    if matches!(*last, Some(Ok(()))) {
+        *last = None;
+    }
+}
+
 /// Whether the last `ensure` succeeded; never runs one (the supervisor's daily prune asks).
 pub fn storage_known_ready() -> bool {
     matches!(*lock_storage(&STORAGE), Some(Ok(())))
@@ -870,6 +883,24 @@ mod tests {
         assert_eq!(order(Some(Err("storage_read_only".into())), false), ["ensure"]);
         assert_eq!(order(Some(Err("storage_stray_files".into())), true), ["ensure"]);
         assert_eq!(order(None, true), ["ensure"]);
+    }
+
+    /// After a distro restart the gate checks the store again: a "ready" result is forgotten, so
+    /// the next operation runs `ensure`; a failure is kept for the panel's Retry.
+    #[test]
+    fn a_distro_restart_makes_the_gate_check_the_store_again() {
+        let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
+        let ready = cell(Some(Ok(())));
+        forget_ready_in(&ready);
+        let ensured = std::cell::Cell::new(0);
+        let r = ready_in(&ready, false, || true, || {
+            ensured.set(ensured.get() + 1);
+            Err("storage_not_ready".into())
+        });
+        assert_eq!((r, ensured.get()), (Err("storage_not_ready".to_string()), 1), "ensure ran again and its failure counts");
+        let failed = cell(Some(Err("storage_read_only".into())));
+        forget_ready_in(&failed);
+        assert_eq!(*lock_storage(&failed), Some(Err("storage_read_only".into())), "a failure waits for Retry");
     }
 
     /// The setup page's Retry mounts over stray files only after an ensure found them.
