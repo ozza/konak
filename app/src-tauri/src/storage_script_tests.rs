@@ -11,6 +11,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// A `find` whose `-inum 256` walk (subvol.sh) names the subvolumes listed in `$FAKE_STATE/subvols`
+/// right inside the folder it is given, whatever they are (a test lists a link there to check the
+/// script's own guards); every other find is the real one.
+pub(crate) const FAKE_FIND: &str = r#"case " $* " in *" -inum 256 "*) ;; *) exec /usr/bin/find "$@" ;; esac
+d=$1
+while IFS= read -r q; do
+  [[ "$q" == "$d"/* ]] || continue
+  mid=0
+  while IFS= read -r o; do if [[ "$o" == "$d"/* && "$q" == "$o"/* ]]; then mid=1; fi; done < "$FAKE_STATE/subvols"
+  if [ $mid = 0 ]; then printf '%s\0' "$q"; fi
+done < "$FAKE_STATE/subvols"
+"#;
+
 const FAKES: &[(&str, &str)] = &[
     ("modprobe", "echo \"modprobe $*\" >> \"$FAKE_LOG\"\n"),
     // FAKE_LOCK_BUSY: a lock asked for without waiting (`-n`) is held by another step.
@@ -44,8 +57,11 @@ exit 0
     ("losetup", "[ -f \"$FAKE_STATE/mounted\" ] && echo /dev/loop7\n[ -z \"${FAKE_LOOPS_AFTER:-}\" ] || for i in $(seq 1 \"$FAKE_LOOPS_AFTER\"); do echo /dev/loop$((i + 100)); done\nexit 0\n"),
     (
         "btrfs",
-        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume list') p=\"${@: -1}\"; while IFS= read -r q; do [[ \"$q\" == \"$p\"/* ]] || continue; mid=0; while IFS= read -r o; do if [[ \"$o\" == \"$p\"/* && \"$q\" == \"$o\"/* ]]; then mid=1; fi; done < \"$FAKE_STATE/subvols\"; [ $mid = 1 ] || echo \"ID 300 gen 9 top level 256 path ${q#\"$KONAK_ROOT/apps/\"}\"; done < \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; while IFS= read -r q; do [[ \"$q\" != \"$3\"/* ]] || { echo \"ERROR: Could not destroy subvolume: Directory not empty\" >&2; exit 1; }; done < \"$FAKE_STATE/subvols\"; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
+        "echo \"btrfs $*\" >> \"$FAKE_LOG\"\ncase \"$1 $2\" in\n  'subvolume create') mkdir \"$3\" && echo \"$3\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume show') grep -qxF \"$3\" \"$FAKE_STATE/subvols\" 2>/dev/null ;;\n  'subvolume snapshot') src=\"${@: -2:1}\"; dst=\"${@: -1}\"; [ -d \"$src\" ] && [ ! -e \"$dst\" ] && cp -r \"$src\" \"$dst\" && echo \"$dst\" >> \"$FAKE_STATE/subvols\" ;;\n  'subvolume delete') [ -z \"${FAKE_DELETE_FAIL:-}\" ] || { echo \"ERROR: Could not destroy subvolume: Device or resource busy\" >&2; exit 1; }; while IFS= read -r q; do [[ \"$q\" != \"$3\"/* ]] || { echo \"ERROR: Could not destroy subvolume: Directory not empty\" >&2; exit 1; }; done < \"$FAKE_STATE/subvols\"; rm -rf \"$3\"; grep -vxF \"$3\" \"$FAKE_STATE/subvols\" > \"$FAKE_STATE/s.tmp\"; mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\" ;;\n  *) exit 1 ;;\nesac\n",
     ),
+    // `find <dir> ... -inum 256`: the subvolumes right inside <dir> (a subvolume's top folder is
+    // inode 256 and -xdev stops there), NUL-ended; any other find is the real one.
+    ("find", FAKE_FIND),
     // `mountpoint -q <dir>` succeeds only for the folders named in FAKE_MOUNTED.
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
     // Logs, then moves for real; a moved subvolume is renamed in the fake's list too.
@@ -1419,6 +1435,39 @@ fn nested(base: &Path, rels: &[&str]) {
         list.push_str(&format!("{}/{rel}\n", slash(&apps)));
     }
     std::fs::write(&subvols, list).unwrap();
+}
+
+/// The container names its subvolumes and owns its folder: a name holding " path " and a link
+/// (a junction here) to another app's subvolume never lead a delete outside the app. Its own
+/// nested subvolume goes; the other app's stays whole. (A name holding a newline cannot be made on
+/// NTFS; nested_subvols never reads names from a listing, and passes paths NUL-ended.)
+#[test]
+fn nested_subvolume_names_and_links_never_lead_outside_the_app() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env, apps) = store_with_app(&bash, "nested-hostile");
+    assert_eq!(store(&bash, &base, &env, &["app-create", "ab"]).0, 0);
+    nested(&base, &["a/data/x path ab", "ab/data/z"]);
+    let root = base.join("root").join("apps");
+    let link = root.join("a").join("data").join("link");
+    let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(root.join("ab")).stdout(Stdio::null()).status().unwrap();
+    assert!(made.success(), "junction");
+    // As if the walk and `subvolume show` named the link: the script's own checks must drop it.
+    let subvols = base.join("fake").join("subvols");
+    let list = std::fs::read_to_string(&subvols).unwrap() + &format!("{apps}/a/data/link\n");
+    std::fs::write(&subvols, list).unwrap();
+    let (code, text) = store(&bash, &base, &env, &["app-delete", "a"]);
+    let log = log(&base);
+    let other = root.join("ab").join("data").join("z").join("f").is_file();
+    let _ = std::fs::remove_dir(&link);
+    let _ = std::fs::remove_dir_all(&base);
+    let deletes: Vec<String> = log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).map(|p| p.replace(&format!("{apps}/"), "")).collect();
+    assert!(deletes.iter().all(|d| d == "a" || d.starts_with("a/")), "{log}");
+    assert!(deletes.iter().any(|d| d == "a/data/x path ab"), "{log}");
+    assert!(!deletes.iter().any(|d| d.contains("link") || d.starts_with("ab")), "{log}");
+    assert!(other, "the other app's files stay: {text}");
 }
 
 /// A container can make a btrfs subvolume inside its folder (no capability is needed), and btrfs

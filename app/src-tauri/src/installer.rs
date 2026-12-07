@@ -1129,4 +1129,4 @@ some other line";
 
 #[cfg(test)]
 #[path = "storage_script_tests.rs"]
-mod storage_script_tests;
+pub(crate) mod storage_script_tests;

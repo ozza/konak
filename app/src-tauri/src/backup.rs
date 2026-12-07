@@ -1239,7 +1239,7 @@ id="$1" snap="$2"
 cd "${KONAK_ROOT:-/var/lib/konak}/apps"
 [ -d "$id@$snap" ] || { echo "no snapshot $snap of $id" >&2; exit 3; }
 not_app_entries "$id@$snap"
-{ nested_subvols "${KONAK_ROOT:-/var/lib/konak}/apps" "$id" || true; } | while IFS= read -r p; do printf '\001%s\0' "${p#"$id"/}"; done
+{ nested_subvols "${KONAK_ROOT:-/var/lib/konak}/apps" "$id" || true; } | while IFS= read -r -d '' p; do printf '\001%s\0' "${p#"$id"/}"; done
 "#
 );
 
@@ -2653,11 +2653,14 @@ pub(crate) mod tests {
             let base = temp("nested-noted");
             let root = base.join("root");
             std::fs::create_dir_all(root.join("apps").join("nextcloud@backup-1").join("data").join("sub")).unwrap();
+            for rel in ["nextcloud/data/sub/deep", "forgejo/x"] {
+                std::fs::create_dir_all(root.join("apps").join(rel)).unwrap();
+            }
             let apps = slash(&root.join("apps"));
-            // btrfs: the app's subvolume holds data/sub, which holds data/sub/deep; a listing line of
-            // another app's subvolume is never taken.
+            // The app's subvolume holds data/sub, which holds data/sub/deep (subvol.sh's walk:
+            // inode 256 folders); a path outside the app that the walk named is never taken.
             let fake = format!(
-                "btrfs() {{ case \"$1 $2 ${{@: -1}}\" in\n  'subvolume show {apps}/nextcloud'|'subvolume show {apps}/nextcloud/data/sub') return 0 ;;\n  'subvolume list {apps}/nextcloud') echo 'ID 300 gen 9 top level 256 path nextcloud/data/sub'; echo 'ID 301 gen 9 top level 256 path forgejo/x' ;;\n  'subvolume list {apps}/nextcloud/data/sub') echo 'ID 302 gen 9 top level 300 path <FS_TREE>/nextcloud/data/sub/deep' ;;\n  *) return 1 ;;\n  esac; }}\n"
+                "btrfs() {{ case \"$1 $2 ${{@: -1}}\" in\n  'subvolume show {apps}/nextcloud'|'subvolume show {apps}/nextcloud/data/sub'|'subvolume show {apps}/nextcloud/data/sub/deep'|'subvolume show {apps}/forgejo/x') return 0 ;;\n  *) return 1 ;;\n  esac; }}\nfind() {{ case \" $* \" in *' -inum 256 '*) ;; *) command find \"$@\"; return ;; esac\n  case \"$1\" in\n  {apps}/nextcloud) printf '%s\\0' {apps}/nextcloud/data/sub {apps}/forgejo/x ;;\n  {apps}/nextcloud/data/sub) printf '%s\\0' {apps}/nextcloud/data/sub/deep ;;\n  esac; }}\n"
             );
             std::fs::write(base.join("fake.sh"), fake).unwrap();
             let env = [("KONAK_ROOT", slash(&root)), ("BASH_ENV", slash(&base.join("fake.sh")))];

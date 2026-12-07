@@ -1034,7 +1034,11 @@ fn commit_and_rollback_delete_nested_subvolumes_first() {
         return;
     };
     let base = temp("nested-commit");
-    let env = fake_env(&base, "-");
+    let mut env = fake_env(&base, "-");
+    // The storage tests' `find` (subvol.sh's walk), first on PATH, reading `<base>/subvols`.
+    std::fs::write(base.join("shim").join("find"), format!("#!/bin/bash\n{}", crate::installer::storage_script_tests::FAKE_FIND)).unwrap();
+    std::fs::write(base.join("bash_env"), format!("export PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&base.join("shim")))).unwrap();
+    env.extend([("BASH_ENV", slash(&base.join("bash_env"))), ("FAKE_STATE", slash(&base))]);
     let apps = base.join("root").join("apps");
     let a = slash(&apps);
     for rel in ["forgejo.before-restore/data/x", "nextcloud/data/y"] {
