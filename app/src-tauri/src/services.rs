@@ -971,6 +971,7 @@ mod tests {
         let paths = crate::settings::tests::temp_paths("route-skipped");
         let sup = Supervisor::new(paths.clone());
         let all = vec![route("skip-test-a", 17101, false), route("skip-test-b", 17102, false)];
+        let _one = crate::apps::tests::BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::apps::note_boot_skipped(&["skip-test-a".to_string()]);
         let skipped: Vec<String> = sup.unpaused(all.clone()).into_iter().map(|r| r.id).collect();
         crate::apps::clear_boot_skipped("skip-test-a");

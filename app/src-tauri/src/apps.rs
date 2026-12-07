@@ -577,7 +577,8 @@ fn write_mounts(paths: &Paths, m: &Manifest, start: bool, new: &BTreeMap<String,
     }
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
     crate::log(paths, &format!("mounts of {}: {}", m.id, tail(&out.text, 2)));
-    mounts_result(&out)
+    // Started mounts clear a boot skip, as `mounts_start` does (storage.sh drops its reason file).
+    mounts_result(&out).inspect(|()| if start { clear_boot_skipped(&m.id) })
 }
 
 /// Rewrites app `id`'s mount units from its install record on disk (its definition and saved
@@ -1624,7 +1625,7 @@ pub fn last_lines(text: &str, n: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn state_with(apps: &[(&str, &str)]) -> State {
@@ -3437,6 +3438,32 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(calls[0], "mounts-write nextcloud", "the render writes the units without starting them");
         assert!(calls[1..].iter().all(|c| c == "mounts-start nextcloud"), "{calls:?}");
         assert_eq!(started, Ok(()));
+    }
+
+    /// Mounts written and started (`mounts-write ... start`: a rename, claim, update or restore
+    /// that brings the app up) clear a boot skip, as `mounts-start` does: its route comes back at
+    /// once, not only at the next app listing. Written without starting, the skip stays.
+    /// Held by the tests that change the process-wide boot-skip list.
+    pub(crate) static BOOT_SKIP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mounts_started_by_a_write_clear_a_boot_skip() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("mounts-write-skip");
+        let mut m = catalog::get("jellyfin").unwrap().clone();
+        m.id = "skip-write-test".into();
+        let fake = shell::fake::distro(|_, _| ran_ok());
+        BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(m.id.clone());
+        let written = write_mounts(&paths, &m, false, &BTreeMap::new());
+        let after_write = boot_skipped(&m.id);
+        let started = write_mounts(&paths, &m, true, &BTreeMap::new());
+        let after_start = boot_skipped(&m.id);
+        drop(fake);
+        clear_boot_skipped(&m.id);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((written, started), (Ok(()), Ok(())));
+        assert!(after_write, "units written without starting them leave the skip");
+        assert!(!after_start, "units started clear the skip");
     }
 
     /// With more than one content entry, each gets its own folder under the app's default one.
