@@ -114,16 +114,17 @@ fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
 /// An operation's error as an MCP client gets it: no Windows folder (its path holds the user name,
 /// and MCP output may reach a cloud model). An error about one folder (`storage_folder_missing`,
 /// `storage_folder_invalid`, `install_folder_invalid`, `install_folder_conflict`, then `: <folder>`)
-/// is the code alone, whatever the folder looks like (a UNC path too); any other `X:\...` is cut
-/// from the drive letter to the end of its line (a path may hold spaces, so nothing after it is kept).
+/// keeps only its code, wherever it is in the message and whatever the folder looks like; any other
+/// drive path (`X:\...`), UNC path (`\\server\share...`) or `\\?\` path is cut from its start to the
+/// end of its line (a path may hold spaces, so nothing after it is kept).
 fn without_windows_paths(error: &str) -> String {
+    static CODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    const FOLDER_CODES: [&str; 4] = ["storage_folder_missing", "storage_folder_invalid", "install_folder_invalid", "install_folder_conflict"];
-    if let Some(code) = FOLDER_CODES.iter().find(|c| error.starts_with(&format!("{c}:"))) {
-        return (*code).into();
-    }
-    let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*"#).unwrap());
-    path.replace_all(error, "[folder]").into_owned()
+    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_conflict): [^\r\n]*").unwrap());
+    let s = code.replace_all(error, "$1");
+    // A `\\?\C:\` path is a UNC-shaped one (server `?`), so the second form covers it.
+    let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*|\\\\[^\\\r\n"]+\\[^\r\n"]*"#).unwrap());
+    path.replace_all(&s, "[folder]").into_owned()
 }
 
 pub fn log_lines(lines: Option<u32>) -> u32 {
@@ -427,7 +428,14 @@ mod tests {
         for code in ["storage_folder_invalid", "install_folder_invalid", "install_folder_conflict"] {
             assert_eq!(without_windows_paths(&format!(r"{code}: \\nas\Jane Doe\Konak\Data\nextcloud")), code);
             assert_eq!(without_windows_paths(&format!(r"{code}: C:\Users\Jane Doe\x'y")), code);
+            // Also in the middle of a message, and the next line stays.
+            assert_eq!(without_windows_paths(&format!("install of nextcloud failed: {code}: \\\\nas\\Jane Doe\\x\nnext")), format!("install of nextcloud failed: {code}\nnext"));
         }
+        // UNC and `\\?\` paths are cut like drive paths; URLs are left alone.
+        assert_eq!(without_windows_paths(r"cannot open \\nas\Jane Doe\Konak\x"), "cannot open [folder]");
+        assert_eq!(without_windows_paths(r"cannot open \\?\C:\Users\Jane Doe\x"), "cannot open [folder]");
+        assert_eq!(without_windows_paths(r"cannot open \\?\UNC\nas\Jane Doe\x"), "cannot open [folder]");
+        assert_eq!(without_windows_paths("did not answer on http://localhost:17104/status.php"), "did not answer on http://localhost:17104/status.php");
         let other = without_windows_paths("install of jellyfin failed: cannot open D:\\Media Files\\x\nnext line stays");
         assert_eq!(other, "install of jellyfin failed: cannot open [folder]\nnext line stays");
         assert_eq!(without_windows_paths("start of jellyfin failed: exit 1 at 10:30"), "start of jellyfin failed: exit 1 at 10:30");
