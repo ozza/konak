@@ -2893,6 +2893,11 @@ pub(crate) mod tests {
         let during = running_op();
         drop(g);
         assert_eq!(during.as_deref(), Some("backup"), "not `recover` before the run's marker is written");
+        // Another test may take the guard right after the drop; the op must clear once none holds it.
+        let t0 = Instant::now();
+        while running_op().is_some() && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(running_op(), None);
     }
 
