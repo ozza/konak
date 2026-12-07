@@ -767,7 +767,8 @@
       "backup_failed": "The last scheduled backup failed: {reason}",
       "backup_partial": "The last scheduled backup was saved, but {count} of the things it should hold were left out, for example a folder on a drive that was not connected. Open the backup settings to see which.",
       "backup_open": "Backup settings",
-      "drive_low": "Only {free} is free on drive {drive}, which holds Konak. When it is full, every app stops being able to save anything. Free up space on that drive."
+      "drive_low": "Only {free} is free on drive {drive}, which holds Konak. When it is full, every app stops being able to save anything. Free up space on that drive.",
+      "backup_choice_not_saved": "{app} is installed, but Konak could not save your choice about backing up its files. Open the backup settings and check it there."
     },
     "updates": {
       "title": "Updates",

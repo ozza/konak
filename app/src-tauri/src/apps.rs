@@ -507,12 +507,12 @@ impl Drop for FolderClaim {
 }
 
 /// Holds `rec`'s content folders for its new install until the claim is dropped (after its record
-/// is saved, or its failure). Under one lock, the folders are checked again against the saved
+/// is saved, or its failure). Under one lock, the `chosen` folders are checked again against the saved
 /// records (`records::folder_conflict`: an install that finished meanwhile) and against the other
 /// installs still running: `install_folder_conflict: <folder>` when they share files.
-pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
+pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
     let mut running = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(folder) = records::folder_conflict(paths, m, &rec.storage_paths) {
+    if let Some(folder) = records::folder_conflict(paths, m, chosen) {
         return Err(format!("install_folder_conflict: {folder}"));
     }
     let overlap = |a: &str, b: &str| crate::settings::inside(std::path::Path::new(a), std::path::Path::new(b)) || crate::settings::inside(std::path::Path::new(b), std::path::Path::new(a));
@@ -911,7 +911,7 @@ pub struct InstallChoices {
 
 /// Installs an app with the user's `choices`, or re-renders and restarts an installed one under its
 /// current name (repair).
-pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<InstalledApp, String> {
+pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<Installed, String> {
     // `--stop` (a Konak update) and an uninstall wait for it instead of cutting it in the middle.
     let _marker = crate::backup::InstallMarker::new(paths);
     install_with(
@@ -1074,13 +1074,13 @@ type Hook<'a> = dyn Fn(&Manifest, &str) -> Result<String, String> + 'a;
 ///
 /// A repair brings a stopped app up like `start`: a pending `after_state_rewind` runs then
 /// (`start_with_pending_rewind`).
-fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickName, render: &Render, run: &Run, hook: &Hook) -> Result<InstalledApp, String> {
+fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickName, render: &Render, run: &Run, hook: &Hook) -> Result<Installed, String> {
     refuse_unfinished(paths, id)?;
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id, &choices.content)?;
     let m = &m;
     // Held until this function returns: past the record's save, or the failure's cleanup.
-    let _claim = new_record.as_ref().map(|rec| claim_folders(paths, m, rec)).transpose()?;
+    let _claim = new_record.as_ref().map(|rec| claim_folders(paths, m, &choices.content, rec)).transpose()?;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
         None => {
@@ -1163,6 +1163,7 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
         };
     })?;
     let app = result.ok_or_else(|| "not_installed".to_string())?;
+    let mut note = None;
     // A repair never applies it: the choice is the wizard's, for a new install.
     if let Some(on) = choices.backup_content.filter(|_| !repair) {
         // The app is installed now: a settings file that cannot be saved does not undo that.
@@ -1189,6 +1190,7 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
         if differs(&changed.backup.include.content, &current.content) || differs(&changed.backup.include.apps, &current.apps) {
             if let Err(e) = crate::settings::readable(paths).and_then(|()| crate::settings::update(paths, include).map(|_| ())) {
                 crate::log(paths, &format!("install {id}: its backup choice for its content folders was not saved: {e}"));
+                note = Some("install_backup_choice_not_saved".to_string());
             }
         }
     }
@@ -1196,11 +1198,19 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
         // The same claim as the panel's, with its LAN name check; when it fails the app stays
         // unclaimed and the panel offers the claim again.
         match claim(paths, id) {
-            Ok(()) => return installed(paths, id),
+            Ok(()) => return installed(paths, id).map(|app| Installed { app, note }),
             Err(e) => crate::log(paths, &format!("install {id}: claim at install failed, left unclaimed: {e}")),
         }
     }
-    Ok(app)
+    Ok(Installed { app, note })
+}
+
+/// What an install did: the app as listed, and a note when part of the user's choices was not
+/// applied (`install_backup_choice_not_saved`: the app is installed, its backup choice is not).
+#[derive(Debug, PartialEq)]
+pub struct Installed {
+    pub app: InstalledApp,
+    pub note: Option<String>,
 }
 
 /// `update_unfinished` while an update or Undo of the app did not finish (`update-inflight.json`
@@ -2119,9 +2129,9 @@ pub(crate) mod tests {
         let rec = records::load(&paths, "nextcloud");
         let content = crate::settings::load(&paths).backup.include.content;
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(other.map(|a| a.name), Err("install_kept_folder".to_string()));
+        assert_eq!(other.map(|a| a.app.name), Err("install_kept_folder".to_string()));
         assert_eq!(ran_after_refusal, 0, "refused before anything runs");
-        assert_eq!(same.map(|a| a.name), Ok("my-cloud".to_string()));
+        assert_eq!(same.map(|a| a.app.name), Ok("my-cloud".to_string()));
         assert_eq!(*ran.borrow(), [BTreeMap::new()], "no new folders: the mounts come from the kept record");
         assert_eq!(rec, Ok(Loaded::Known(kept)), "the kept record stays as it is");
         assert_eq!(content, ["nextcloud"]);
@@ -2287,10 +2297,11 @@ pub(crate) mod tests {
         other.id = "claims-other".into();
         let first = new_record(&paths, &m, &content_choice("NC_FILES", &base.join("Shared")).content).unwrap();
         let second = new_record(&paths, &other, &content_choice("NC_FILES", &base.join("Shared").join("inner")).content).unwrap();
-        let held = claim_folders(&paths, &m, &first).unwrap();
-        let clash = claim_folders(&paths, &other, &second).map(|_| ());
+        let (first_choice, second_choice) = (content_choice("NC_FILES", &base.join("Shared")).content, content_choice("NC_FILES", &base.join("Shared").join("inner")).content);
+        let held = claim_folders(&paths, &m, &first_choice, &first).unwrap();
+        let clash = claim_folders(&paths, &other, &second_choice, &second).map(|_| ());
         drop(held);
-        let free = claim_folders(&paths, &other, &second).map(|_| ());
+        let free = claim_folders(&paths, &other, &second_choice, &second).map(|_| ());
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(clash, Err(format!("install_folder_conflict: {}", base.join("Shared").join("inner").display())));
@@ -2365,9 +2376,9 @@ pub(crate) mod tests {
         let kept = install_with(&paths, "forgejo", &named("media-box"), &pick, &ok, &created, &no_hook);
         let listed = State::try_load(&paths).unwrap().apps;
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(bad.map(|a| a.name), Err("invalid_name".to_string()));
-        assert_eq!(reserved.map(|a| a.name), Err("name_reserved".to_string()));
-        assert_eq!(kept.map(|a| a.name), Ok("media-box".to_string()));
+        assert_eq!(bad.map(|a| a.app.name), Err("invalid_name".to_string()));
+        assert_eq!(reserved.map(|a| a.app.name), Err("name_reserved".to_string()));
+        assert_eq!(kept.map(|a| a.app.name), Ok("media-box".to_string()));
         assert_eq!(*asked.borrow(), [("media-box".to_string(), true)], "only a valid name is asked for, as it is");
         assert_eq!(listed.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["media-box"]);
     }
@@ -2461,7 +2472,7 @@ pub(crate) mod tests {
         perms.set_readonly(false);
         let _ = std::fs::set_permissions(&file, perms);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(done.map(|d| d.note), Ok(Some("install_backup_choice_not_saved".to_string())), "the install says the choice was not saved");
         assert_eq!(listed, ["nextcloud"]);
         assert_eq!(after, before, "the save failed, so the file is as it was");
     }
@@ -2566,7 +2577,7 @@ pub(crate) mod tests {
         let settings_written = paths.home.join("settings.json").exists();
         let _ = std::fs::remove_dir_all(&paths.home);
         let default: BTreeMap<String, String> = [("NC_FILES".to_string(), paths.data.join("nextcloud").to_string_lossy().into_owned())].into_iter().collect();
-        assert_eq!(r.map(|a| a.name), Ok("nextcloud".to_string()));
+        assert_eq!(r.map(|a| a.app.name), Ok("nextcloud".to_string()));
         assert_eq!(*asked.borrow(), [("nextcloud".to_string(), false)], "the first free name from the default one");
         let Ok(Loaded::Known(rec)) = rec else { panic!("no record: {rec:?}") };
         assert_eq!(rec.storage_paths, default);
@@ -3029,7 +3040,7 @@ backup-2
         let res = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
         let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let app = install(&paths, "forgejo", &InstallChoices::default()).unwrap();
-        println!("installed as {}", app.name);
+        println!("installed as {}", app.app.name);
         let script = "for n in $(podman inspect forgejo --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
         let net = shell::distro_script(&distro, script, &[]);
         println!("forgejo networks: {}", net.text.trim());

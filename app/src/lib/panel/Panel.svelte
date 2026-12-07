@@ -79,6 +79,8 @@
   }
   /** The newest run the schedule started, for the failed-backup notice. */
   let lastScheduled = $state<ScheduledRun | null>(null);
+  /** An app installed without its backup choice saved (`install-note`); cleared once the backup settings are opened. */
+  let backupChoiceLost = $state<string | null>(null);
   const loadScheduled = () => invoke<ScheduledRun | null>("last_scheduled_backup").then((r) => (lastScheduled = r)).catch(() => {});
   let logsFor = $state<AppInfo | null>(null);
   let removeFor = $state<AppInfo | null>(null);
@@ -154,6 +156,7 @@
     // Leaving the settings: a schedule turned off there clears the failed-schedule notice.
     if (view === "settings" && id !== "settings") loadScheduled();
     view = id;
+    if (id === "settings") backupChoiceLost = null;
     if (id === "updates") loadUpdates();
     // In the stacked (narrow) layout the detail sits below the sidebar: bring it into view.
     await tick();
@@ -228,9 +231,13 @@
       addFocus = p.op === "install" ? p.app : null;
       select(p.op === "install" ? "add" : p.app);
     });
+    const unlistenNote = listen<{ id: string; note: string }>("install-note", ({ payload: p }) => {
+      if (p.note === "install_backup_choice_not_saved") backupChoiceLost = p.id;
+    });
     const unlistenBackup = listen<{ state: string }>("backup-progress", ({ payload }) => payload.state !== "running" && loadScheduled());
     return () => {
       unlistenBackup.then((f) => f());
+      unlistenNote.then((f) => f());
       clearTimeout(diagTimer);
       clearInterval(diagRefresh);
       clearInterval(timer);
@@ -269,7 +276,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp

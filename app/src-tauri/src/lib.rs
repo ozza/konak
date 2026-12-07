@@ -493,7 +493,15 @@ fn install_app(app: AppHandle, id: String, choices: Option<apps::InstallChoices>
     }
     let id2 = id.clone();
     let choices = choices.unwrap_or_default();
-    spawn_op(app, id, "install", move |p| apps::install(p, &id2, &choices).map(|_| ()))
+    let handle = app.clone();
+    // Installed, but part of the choices not applied (`apps::Installed::note`): the panel says so.
+    spawn_op(app, id, "install", move |p| {
+        let done = apps::install(p, &id2, &choices)?;
+        if let Some(note) = done.note {
+            let _ = handle.emit("install-note", serde_json::json!({"id": id2, "note": note}));
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]

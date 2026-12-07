@@ -767,7 +767,8 @@
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",
       "backup_partial": "Son zamanlanmış yedekleme kaydedildi, ancak içinde olması gerekenlerden {count} tanesi dışarıda kaldı; örneğin sürücüsü bağlı olmayan bir klasör. Hangileri olduğunu görmek için yedekleme ayarlarını açın.",
       "backup_open": "Yedekleme ayarları",
-      "drive_low": "Konak'ı barındıran {drive} sürücüsünde yalnızca {free} boş yer kaldı. Dolduğunda hiçbir uygulama bir şey kaydedemez. O sürücüde yer açın."
+      "drive_low": "Konak'ı barındıran {drive} sürücüsünde yalnızca {free} boş yer kaldı. Dolduğunda hiçbir uygulama bir şey kaydedemez. O sürücüde yer açın.",
+      "backup_choice_not_saved": "{app} kuruldu, ancak Konak dosyalarının yedeklenmesiyle ilgili seçiminizi kaydedemedi. Yedekleme ayarlarını açıp oradan kontrol edin."
     },
     "updates": {
       "title": "Güncellemeler",
