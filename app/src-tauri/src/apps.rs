@@ -266,6 +266,10 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let ports = active_ports(paths);
     let ps = podman_ps(paths).map_err(|e| crate::log(paths, &e)).ok();
     let skipped = ps.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+    // Only from a listing that worked: a failed one says nothing about the skips.
+    if ps.is_some() {
+        note_boot_skipped(&skipped.keys().cloned().collect::<Vec<_>>());
+    }
     let ps = ps.map(|p| p.0);
     state
         .apps
@@ -1454,8 +1458,25 @@ pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
 
 /// Starts app `id`'s mount units (`storage.sh mounts-start`), so its containers never start on
 /// empty mount points: `storage_folder_missing: <folder>` when a Windows folder is missing.
+/// Its mounts up, konak-boot's reason for skipping the app is void (storage.sh removes it too).
 pub(crate) fn mounts_start(paths: &Paths, id: &str) -> Result<(), String> {
-    mounts_result(&shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id]))
+    mounts_result(&shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-start", id])).inspect(|()| clear_boot_skipped(id))
+}
+
+/// The apps konak-boot skipped at the distro's last boot, as `list` last read them: the supervisor
+/// leaves their routes out (nothing answers there) until their mounts start.
+static BOOT_SKIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn note_boot_skipped(ids: &[String]) {
+    *BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ids.to_vec();
+}
+
+pub(crate) fn clear_boot_skipped(id: &str) {
+    BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|s| s != id);
+}
+
+pub(crate) fn boot_skipped(id: &str) -> bool {
+    BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|s| s == id)
 }
 
 /// The name of a snapshot of an app's state: `<kind>-<unix>` (`update` or `backup`).
