@@ -391,7 +391,8 @@ fn which_links_stay_inside_the_app_folder() {
 }
 
 /// The extract rules Git's bash cannot exercise (symlinks, devices, setuid, xattrs), pinned as text;
-/// `extract_refuses_links_devices_and_setuid_in_a_distro` runs them.
+/// `extract_refuses_links_devices_and_setuid_in_a_distro` runs them. Each must be a whole line of
+/// its own, so a rule commented out (or merged into another line) fails here.
 #[test]
 fn the_extract_rules_stay_in_the_script() {
     for rule in [
@@ -401,7 +402,7 @@ fn the_extract_rules_stay_in_the_script() {
         "find \"$staging/$id\" -type f -perm /6000 -exec chmod ug-s {} + </dev/null",
         "[ -d \"$dir\" ] && [ ! -L \"$dir\" ] && [ -z \"$(ls -A -- \"$dir\")\" ] || { echo \"$dir is not the empty app folder storage.sh app-create makes\" >&2; exit 3; }",
     ] {
-        assert!(RESTORE_SH.contains(rule), "{rule}");
+        assert!(RESTORE_SH.lines().any(|l| l.trim() == rule), "not a line of its own: {rule}");
     }
 }
 
