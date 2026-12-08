@@ -1215,7 +1215,7 @@ type AppFolders = BTreeMap<String, BTreeMap<String, String>>;
 /// folders, and the files of an app restored without it go to the default its install will suggest.
 /// Each choice is checked as a new install's (`apps::new_record`: `install_folder_invalid`,
 /// `install_folder_sensitive`, `install_folder_conflict: <folder>`), against the other apps'
-/// choices in this restore, and held as a running install's folders are (`apps::claim_folders`),
+/// choices in this restore, and held as a running install's folders are (`apps::hold_for_restore`),
 /// so an install started during the restore cannot take them (`install_folder_conflict:
 /// <folder>`). The holds last until they are dropped, at the end of the run. An app whose
 /// definition cannot be used is left to the checks that refuse it.
@@ -1241,7 +1241,7 @@ fn chosen_folders(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> (App
             let taken: Vec<&String> = ok.values().flat_map(|o| o.values()).collect();
             match chosen.values().find(|f| taken.iter().any(|t| overlap(f, t))) {
                 Some(f) => Err(format!("install_folder_conflict: {f}")),
-                None => apps::claim_folders(paths, &def, chosen, &rec),
+                None => apps::hold_for_restore(paths, &def, chosen, &rec),
             }
         });
         match checked {
@@ -4274,6 +4274,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
         assert_eq!(summary.content.get("vaultwarden").map(|f| f.written), Some(1), "{summary:?}");
         assert_eq!(got, ("backup".to_string(), false));
+    }
+
+    /// The restore's hold on a chosen folder never collides with an install of the same app: an
+    /// install of that app choosing the folder before the app's turn is refused, and the restore's
+    /// hold is still there afterwards.
+    #[test]
+    fn an_install_of_the_same_app_cannot_take_or_drop_the_restores_hold() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("chosen-same-app", &[]);
+        let chosen = chosen_dir("same-app").join("Restored");
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-s", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+        let req = Request { content: vec!["vaultwarden".into()], content_folders: choice("vaultwarden", "FILES", &chosen), ..request(&file, &["vaultwarden"], false, false) };
+        let def: AppDef = serde_json::from_value::<InstallRecord>(app_with_content("vault-s", false).record.unwrap()).unwrap().definition;
+        let theirs: BTreeMap<String, String> = [("FILES".to_string(), chosen.to_string_lossy().into_owned())].into_iter().collect();
+        let mut rec = crate::records::from_catalog(&def);
+        rec.storage_paths = theirs.clone();
+        let during = Rc::new(RefCell::new(vec![]));
+        let (seen, p, d, t, r) = (during.clone(), paths.clone(), def.clone(), theirs.clone(), rec.clone());
+        let host = FakeHost {
+            on_progress: Some(Box::new(move |e: &Progress| {
+                if e.step == CONTENT {
+                    // An install of the same app, then a second one: the first's claim (and its drop)
+                    // must not have replaced or removed the restore's hold.
+                    let first = apps::claim_folders(&p, &d, &t, &r).map(|_| ());
+                    let second = apps::claim_folders(&p, &d, &t, &r).map(|_| ());
+                    seen.borrow_mut().push((first, second));
+                }
+            })),
+            ..FakeHost::default()
+        };
+        let target = FakeTarget::default();
+        let summary = restore(&paths, &host, &target, &req).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        let during = during.borrow().clone();
+        assert!(!during.is_empty());
+        let conflict = |r: &Result<(), String>| r.as_ref().is_err_and(|e| e.starts_with("install_folder_conflict: "));
+        assert!(during.iter().all(|(a, b)| conflict(a) && conflict(b)), "{during:?}");
     }
 
     /// A chosen folder is held from the restore's check to its end, as a running install's folders

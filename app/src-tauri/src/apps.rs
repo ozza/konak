@@ -559,8 +559,10 @@ pub fn memory_allows(paths: &Paths, id: &str) -> Result<(), String> {
     }
 }
 
-/// The content folders of the new installs that run now, by app: their records are saved only once
-/// they are up, so `records::folder_conflict` cannot see them yet.
+/// The content folders of the new installs that run now, by app, and of the apps a restore brings
+/// to this PC with chosen folders, by `restore:<app>` (`hold_for_restore`), so an install of the
+/// same app never replaces or drops a restore's hold: their records are saved only once they are
+/// up, so `records::folder_conflict` cannot see them yet.
 /// Each folder is kept with the place it led to when it was checked (`settings::norm`), which the
 /// install's mount must still find (`checked_place`).
 static INSTALLING: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>> = std::sync::Mutex::new(BTreeMap::new());
@@ -577,27 +579,41 @@ impl Drop for FolderClaim {
 /// Holds `rec`'s content folders for its new install until the claim is dropped (after its record
 /// is saved, or its failure). Under one lock, the `chosen` folders are checked again against the saved
 /// records (`records::folder_conflict`: an install that finished meanwhile) and against the other
-/// installs still running: `install_folder_conflict: <folder>` when they share files.
+/// installs still running and the restores' holds (of this app too): `install_folder_conflict:
+/// <folder>` when they share files.
 pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
+    claim_as(paths, m, chosen, rec, m.id.clone())
+}
+
+/// `claim_folders` for a restore of app `m` new to this PC with `chosen` folders, held under
+/// `restore:<id>` from the restore's check to its end.
+pub(crate) fn hold_for_restore(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
+    claim_as(paths, m, chosen, rec, format!("restore:{}", m.id))
+}
+
+/// `claim_folders` under `key`: every other key's folders count.
+fn claim_as(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord, key: String) -> Result<FolderClaim, String> {
     let mut running = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(folder) = records::folder_conflict(paths, m, chosen) {
         return Err(format!("install_folder_conflict: {folder}"));
     }
     let overlap = |a: &str, b: &str| crate::settings::inside(std::path::Path::new(a), std::path::Path::new(b)) || crate::settings::inside(std::path::Path::new(b), std::path::Path::new(a));
-    let others = running.iter().filter(|(id, _)| **id != m.id).flat_map(|(_, f)| f.iter().map(|(folder, _)| folder));
+    let others = running.iter().filter(|(k, _)| **k != key).flat_map(|(_, f)| f.iter().map(|(folder, _)| folder));
     let theirs: Vec<&String> = others.collect();
     if let Some(folder) = rec.storage_paths.values().find(|f| theirs.iter().any(|o| overlap(f, o))) {
         return Err(format!("install_folder_conflict: {folder}"));
     }
-    running.insert(m.id.clone(), rec.storage_paths.values().map(|f| (f.clone(), crate::settings::norm(std::path::Path::new(f)))).collect());
-    Ok(FolderClaim(m.id.clone()))
+    running.insert(key.clone(), rec.storage_paths.values().map(|f| (f.clone(), crate::settings::norm(std::path::Path::new(f)))).collect());
+    Ok(FolderClaim(key))
 }
 
-/// Where `folder` of app `id`'s running new install led when `claim_folders` checked it; `None`
-/// when no install of the app holds it.
+/// Where `folder` of app `id`'s running new install (else its restore's hold) led when it was
+/// checked; `None` when neither holds it.
 fn checked_place(id: &str, folder: &str) -> Option<String> {
     let running = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
-    running.get(id)?.iter().find(|(f, _)| f.eq_ignore_ascii_case(folder)).map(|(_, place)| place.clone())
+    [id.to_string(), format!("restore:{id}")]
+        .iter()
+        .find_map(|k| running.get(k)?.iter().find(|(f, _)| f.eq_ignore_ascii_case(folder)).map(|(_, place)| place.clone()))
 }
 
 /// storage.sh's mount spec for the app's content and library entries ("VAR<TAB>owner<TAB>mode<TAB>
