@@ -59,15 +59,16 @@ podman network reload --all >/dev/null || echo "konak-boot: podman network reloa
 # and neither netavark nor the reload removes the old port forwards: one to a container's old
 # address can come before the one to its new address, and the app is then unreachable. Deleted
 # by handle: only rules in netavark's table that forward one of Konak's app ports (17100-17199)
-# to an address in Konak's pool (10.234.0.0/16) that no running container has. Other tables,
-# subnets and ports belong to other distros that share the kernel, and are never touched. The
-# rules are listed before the addresses are read: a container started in between already has
+# to an address in Konak's pool (10.234.0.0/16) that no container has. Every container is asked
+# (`ps -a`): one that is starting has its forward before it counts as running, and a stopped one
+# has no address. Other tables, subnets and ports belong to other distros that share the kernel,
+# and are never touched. The rules are listed before the addresses are read: a container started in between already has
 # its address. Nothing is deleted when the addresses cannot be read.
 prune_stale_forwards() {
   local rules ids addrs a line chain port addr handle
   local -A current=()
   rules=$(nft -a list table inet netavark 2>/dev/null) || return 0
-  ids=$(podman ps -q) || { echo "konak-boot: podman ps failed: stale port forwards not checked"; return 0; }
+  ids=$(podman ps -aq) || { echo "konak-boot: podman ps failed: stale port forwards not checked"; return 0; }
   addrs=""
   if [ -n "$ids" ]; then
     # shellcheck disable=SC2086 # one argument per container id

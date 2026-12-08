@@ -48,7 +48,7 @@ exit 0
     // one "<container> <compose project>" line per container.
     (
         "podman",
-        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nif [ \"$1\" = inspect ]; then cat \"$FAKE_STATE/inspect\" 2>/dev/null; fi\nexit 0\n",
+        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*|*\" -aq \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nif [ \"$1\" = inspect ]; then cat \"$FAKE_STATE/inspect\" 2>/dev/null; fi\nexit 0\n",
     ),
     // FAKE_RO: the store is mounted read-only (btrfs after a write error).
     ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\n  *OPTIONS*) if [ -n \"${FAKE_RO:-}\" ]; then echo ro,noatime,discard=async; else echo rw,noatime,discard=async; fi ;;\nesac\n"),
@@ -1645,6 +1645,11 @@ fn boot_removes_port_forwards_to_old_container_addresses() {
     assert!(at("podman start") < at("nft -a list table inet netavark"), "{log}");
     assert!(at("podman network reload --all") < at("nft -a list table inet netavark"), "{log}");
     assert!(at("nft -a list table inet netavark") < at("podman inspect"), "{log}");
+    // Every container's address, not only the running ones: a container that is starting has its
+    // forward already, and that new rule must never go.
+    assert!(log.contains("podman ps -aq
+") && !log.contains("podman ps -q
+"), "{log}");
 }
 
 #[test]

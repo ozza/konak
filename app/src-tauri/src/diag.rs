@@ -438,7 +438,7 @@ if ids=$(podman network ls --no-trunc --format '{{.ID}}' 2>/dev/null); then echo
 if j=$(nft -j list table inet netavark 2>/dev/null) && [ "${j#\{}" != "$j" ]; then echo '## nft json'; printf '%s\n' "$j"
 elif t=$(nft -a list table inet netavark 2>/dev/null); then echo '## nft text'; printf '%s\n' "$t"; fi
 # After the rules, so a container started in between has its address listed (`stale_forwards`).
-if ids=$(podman ps -q 2>/dev/null); then
+if ids=$(podman ps -aq 2>/dev/null); then
   if [ -z "$ids" ]; then echo '## container addresses'
   elif a=$(podman inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' $ids 2>/dev/null); then echo '## container addresses'; printf '%s\n' "$a"; fi
 fi
@@ -1360,6 +1360,8 @@ port nextcloud-app-1 17103
         let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
         assert!(c.fix.contains(&format!("{chain} 31; {chain} 32; {chain} 33.")), "{c:?}");
         assert!(!c.fix.contains("handle 4") && !c.fix.contains("handle 51") && !c.fix.contains("delete table"), "{c:?}");
+        // Also a starting container's address (`ps -a`), so its new forward is never called stale.
+        assert!(NETAVARK_SH.contains("ids=$(podman ps -aq 2>/dev/null)"), "{NETAVARK_SH}");
         // Without the running containers' addresses nothing is called stale.
         f.netavark = Some(format!("{head}{nets}## nft text
 {N16_AFTER_TERMINATE}"));
