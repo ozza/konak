@@ -81,12 +81,16 @@ static CURRENT_OP: Mutex<Option<String>> = Mutex::new(None);
 /// own upkeep holds it (start-up recovery, the daily snapshot prune), `forget_running` while Start
 /// afresh deletes a kept app's data, else `backup_running`.
 pub fn busy_code() -> String {
-    match running_op().as_deref() {
+    busy_code_for(running_op().as_deref()).into()
+}
+
+/// `busy_code` for the op `op` that holds the run guard (a pure mapping, for tests).
+pub fn busy_code_for(op: Option<&str>) -> &'static str {
+    match op {
         Some("recover") => "backup_housekeeping",
         Some("forget") => "forget_running",
         _ => "backup_running",
     }
-    .into()
 }
 
 /// What holds the run guard: `backup`, `restore`, or `recover` (the startup recovery of an

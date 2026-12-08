@@ -1534,8 +1534,18 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
 pub fn forget_kept(paths: &Paths, id: &str) -> Result<(), String> {
     // A run like a backup, a restore or an update: never at the same time as one of them (a restore
     // fixes where a kept app's files go from its record at its start).
-    let _guard = crate::backup::Guard::acquire("forget").map_err(|_| "forget_run_running".to_string())?;
+    let _guard = crate::backup::Guard::acquire("forget").map_err(|_| forget_refusal(crate::backup::running_op().as_deref()).to_string())?;
     forget_kept_with(paths, id, &|script, args| shell::distro_script(&paths.distro, script, args))
+}
+
+/// Why Start afresh is refused while `op` holds the run guard: Konak's own upkeep
+/// (`backup_housekeeping`), else a backup, restore or update (`forget_run_running`).
+fn forget_refusal(op: Option<&str>) -> &'static str {
+    if op == Some("recover") {
+        "backup_housekeeping"
+    } else {
+        "forget_run_running"
+    }
 }
 
 /// An app removed with its data kept, for the panel's "Start afresh".
@@ -2476,6 +2486,10 @@ pub(crate) mod tests {
     /// guard (`forget_run_running`), and it holds the guard itself, so those refuse it meanwhile.
     #[test]
     fn start_afresh_is_refused_while_a_run_holds_the_guard() {
+        // Konak's own upkeep says so; any other run is a backup, restore or update.
+        assert_eq!(forget_refusal(Some("recover")), "backup_housekeeping");
+        assert_eq!(forget_refusal(Some("backup")), "forget_run_running");
+        assert_eq!(forget_refusal(Some("update")), "forget_run_running");
         let paths = set_up("forget-guard");
         let guard = crate::backup::tests::test_guard();
         let refused = forget_kept(&paths, "nextcloud");

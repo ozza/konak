@@ -1062,16 +1062,18 @@ fn quit_refused_key(op: &str) -> &'static str {
     match op {
         "backup" => "tray.quit_refused_backup",
         "update" => "tray.quit_refused_update",
+        "forget" => "tray.quit_refused_forget",
         _ => "tray.quit_refused_restore",
     }
 }
 
-/// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself.
+/// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself,
+/// the others as `backup::busy_code_for` does.
 fn held_reason(op: Option<&str>) -> String {
     if op == Some("update") {
         "update_running".into()
     } else {
-        backup::busy_code()
+        backup::busy_code_for(op).into()
     }
 }
 
@@ -1909,14 +1911,19 @@ mod tests {
         assert_eq!(quit_refused_key("update"), "tray.quit_refused_update");
         assert_eq!(quit_refused_key("restore"), "tray.quit_refused_restore");
         assert_eq!(quit_refused_key("recover"), "tray.quit_refused_restore");
-        for key in ["tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"] {
+        assert_eq!(quit_refused_key("forget"), "tray.quit_refused_forget");
+        for key in ["tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"] {
             for l in [LOCALE_EN, LOCALE_TR] {
                 let v: serde_json::Value = serde_json::from_str(l).unwrap();
                 assert!(key.split('.').try_fold(&v, |v, p| v.get(p)).is_some_and(|v| v.is_string()), "{key}");
             }
         }
+        // A pure mapping of the op it is given: never the process-wide guard other tests hold.
         assert_eq!(held_reason(Some("update")), "update_running");
         assert_eq!(held_reason(Some("backup")), "backup_running");
+        assert_eq!(held_reason(Some("restore")), "backup_running");
+        assert_eq!(held_reason(Some("recover")), "backup_housekeeping");
+        assert_eq!(held_reason(Some("forget")), "forget_running");
         assert_eq!(held_reason(None), "backup_running");
     }
 }

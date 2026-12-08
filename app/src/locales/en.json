@@ -178,7 +178,8 @@
     "quit": "Quit Konak",
     "quit_refused_backup": "A backup is running. Quitting now would leave an app stopped. Wait until it is done, or cancel it on the Settings page, then quit Konak.",
     "quit_refused_restore": "A restore is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak.",
-    "quit_refused_update": "An app update is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak."
+    "quit_refused_update": "An app update is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak.",
+    "quit_refused_forget": "Konak is deleting the data a removed app left behind (Start afresh). Quitting now would cut it in the middle. Wait a moment until it is done, then quit Konak."
   },
   "home": {
     "apps": "Apps",
@@ -731,7 +732,8 @@
       "left_out": "Left out:",
       "busy_restore": "A restore is running.",
       "busy_recover": "Konak is finishing an interrupted backup, restore or update.",
-      "busy_update": "An app update is running."
+      "busy_update": "An app update is running.",
+      "busy_forget": "Konak is deleting the data a removed app left behind (Start afresh)."
     },
     "restore": {
       "title": "Restore from a backup",

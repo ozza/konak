@@ -145,8 +145,8 @@ export type ScheduledRun = {
   detail: string | null;
   skipped: number;
 };
-/** What runs now (`backup_status`): "recover" is the startup recovery of an interrupted run. */
-export type BackupStatus = { running: "backup" | "restore" | "update" | "recover" | null };
+/** What runs now (`backup_status`): "recover" is the startup recovery of an interrupted run, "forget" is Start afresh. */
+export type BackupStatus = { running: "backup" | "restore" | "update" | "recover" | "forget" | null };
 export type BackupManifest = {
   format: number;
   konak_version: string;

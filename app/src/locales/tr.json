@@ -178,7 +178,8 @@
     "quit": "Konak'tan çık",
     "quit_refused_backup": "Bir yedekleme çalışıyor. Şimdi çıkmak bir uygulamayı durmuş bırakır. Bitmesini bekleyin ya da Ayarlar sayfasında iptal edin, sonra Konak'tan çıkın.",
     "quit_refused_restore": "Bir geri yükleme çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
-    "quit_refused_update": "Bir uygulama güncellemesi çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın."
+    "quit_refused_update": "Bir uygulama güncellemesi çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
+    "quit_refused_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat). Şimdi çıkmak bunu yarıda keser. Bitmesini biraz bekleyin, sonra Konak'tan çıkın."
   },
   "home": {
     "apps": "Uygulamalar",
@@ -731,7 +732,8 @@
       "left_out": "Dışarıda kalanlar:",
       "busy_restore": "Bir geri yükleme çalışıyor.",
       "busy_recover": "Konak yarım kalan bir yedeklemeyi, geri yüklemeyi ya da güncellemeyi tamamlıyor.",
-      "busy_update": "Bir uygulama güncellemesi çalışıyor."
+      "busy_update": "Bir uygulama güncellemesi çalışıyor.",
+      "busy_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat)."
     },
     "restore": {
       "title": "Yedekten geri yükle",
