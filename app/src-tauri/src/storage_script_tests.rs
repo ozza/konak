@@ -48,7 +48,7 @@ exit 0
     // one "<container> <compose project>" line per container.
     (
         "podman",
-        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nexit 0\n",
+        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nif [ \"$1\" = inspect ]; then cat \"$FAKE_STATE/inspect\" 2>/dev/null; fi\nexit 0\n",
     ),
     // FAKE_RO: the store is mounted read-only (btrfs after a write error).
     ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\n  *OPTIONS*) if [ -n \"${FAKE_RO:-}\" ]; then echo ro,noatime,discard=async; else echo rw,noatime,discard=async; fi ;;\nesac\n"),
@@ -66,6 +66,8 @@ exit 0
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
     // Logs, then moves for real; a moved subvolume is renamed in the fake's list too.
     ("mv", "echo \"mv $*\" >> \"$FAKE_LOG\"\n/usr/bin/mv \"$@\" || exit $?\nsrc=\"${@: -2:1}\"; dst=\"${@: -1}\"\nif grep -qxF \"$src\" \"$FAKE_STATE/subvols\" 2>/dev/null; then { grep -vxF \"$src\" \"$FAKE_STATE/subvols\"; echo \"$dst\"; } > \"$FAKE_STATE/s.tmp\"; /usr/bin/mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\"; fi\n"),
+    // `nft -a list ...` prints `<fake>/nft` (fails without it); every call is logged.
+    ("nft", "echo \"nft $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = -a ]; then cat \"$FAKE_STATE/nft\" 2>/dev/null || exit 1; fi\nexit 0\n"),
     // Runs the command after `--`, as nsenter does once it entered the namespace.
     ("nsenter", "echo \"nsenter $*\" >> \"$FAKE_LOG\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"),
 ];
@@ -1599,4 +1601,82 @@ fn a_read_only_store_is_refused() {
     }
     assert_eq!(count(&log, "btrfs subvolume"), 0, "{log}");
     assert_eq!(crate::installer::storage_result(&crate::shell::Out { ok: false, code: Some(9), text: "storage_read_only: the state store is read-only\n".into() }), Err("storage_read_only".into()));
+}
+
+/// N16-1 (VM round 16): after `wsl --terminate`, the VM kernel kept netavark's rules of the last
+/// run, and the port forward to a container's old address came before the one to its new address.
+/// konak-boot deletes, by handle, only the rules in netavark's table that forward one of Konak's app
+/// ports to an address in 10.234.0.0/16 that no running container has; it lists the rules before
+/// it reads the addresses.
+const NFT_AFTER_TERMINATE: &str = "table inet netavark { # handle 7
+\tchain NETAVARK-HOSTPORT-DNAT { # handle 4
+\t\tip daddr 127.0.0.1 tcp dport 17103 jump nv_a3e980c3_10_234_0_0_nm24_dnat # handle 20
+\t\ttcp dport 17104 jump nv_ff1513d2_10_89_0_0_nm24_dnat # handle 21
+\t}
+\tchain nv_a3e980c3_10_234_0_0_nm24_dnat { # handle 30
+\t\tip daddr 127.0.0.1 tcp dport 17103 dnat ip to 10.234.0.9:80 # handle 31
+\t\ttcp dport 17103 dnat ip to 10.234.0.9:80 # handle 32
+\t\tip daddr 127.0.0.1 tcp dport 17102 dnat ip to 10.234.0.55:2283 # handle 33
+\t\tip daddr 127.0.0.1 tcp dport 17103 dnat ip to 10.234.0.5:80 # handle 40
+\t\ttcp dport 17103 dnat ip to 10.234.0.5:80 # handle 41
+\t\ttcp dport 8080 dnat ip to 10.234.0.9:8080 # handle 42
+\t}
+\tchain nv_ff1513d2_10_89_0_0_nm24_dnat { # handle 50
+\t\ttcp dport 17104 dnat ip to 10.89.0.7:80 # handle 51
+\t}
+}
+";
+
+/// konak-boot with `NFT_AFTER_TERMINATE` in the kernel and 10.234.0.5 and 10.234.1.3 as the
+/// addresses of the running containers: exit code, output, fake log.
+fn boot_with_rules(tag: &str, extra: &[(&'static str, &str)]) -> (i32, String, String) {
+    let bash = git_bash().unwrap();
+    let (base, mut env) = setup(&bash, tag);
+    std::fs::write(base.join("fake").join("nft"), NFT_AFTER_TERMINATE).unwrap();
+    std::fs::write(base.join("fake").join("inspect"), "10.234.0.5 \n10.234.1.3 \n").unwrap();
+    std::fs::write(base.join("fake").join("ps"), "c1 nextcloud\nc2 immich\n").unwrap();
+    env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+    let (code, text) = run(&bash, &base, BOOT_SH, &[], &env, &[]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    (code, text, log)
+}
+
+fn deleted(log: &str) -> Vec<&str> {
+    log.lines().filter(|l| l.starts_with("nft delete")).collect()
+}
+
+#[test]
+fn boot_removes_port_forwards_to_old_container_addresses() {
+    if git_bash().is_none() {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    }
+    let (code, text, log) = boot_with_rules("boot-stale-dnat", &[("FAKE_RUNNING", "c1\nc2\n")]);
+    assert_eq!(code, 0, "{text}");
+    let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+    assert_eq!(deleted(&log), [31, 32, 33].map(|h| format!("{chain} {h}")), "{log}");
+    assert!(text.contains("konak-boot: removed a stale port forward: nv_a3e980c3_10_234_0_0_nm24_dnat: ip daddr 127.0.0.1 tcp dport 17103 dnat ip to 10.234.0.9:80\n"), "{text}");
+    // After the containers started and the reload; the rules are listed before the addresses.
+    let at = |p: &str| log.find(p).unwrap_or_else(|| panic!("{p}: {log}"));
+    assert!(at("podman start") < at("nft -a list table inet netavark"), "{log}");
+    assert!(at("podman network reload --all") < at("nft -a list table inet netavark"), "{log}");
+    assert!(at("nft -a list table inet netavark") < at("podman inspect"), "{log}");
+}
+
+#[test]
+fn boot_keeps_every_forward_when_the_addresses_are_unknown() {
+    if git_bash().is_none() {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    }
+    let (code, text, log) = boot_with_rules("boot-stale-dnat-ps-fails", &[("FAKE_RUNNING", "c1\n"), ("FAKE_PS_FAIL", "1")]);
+    assert_eq!(code, 0, "{text}");
+    assert!(deleted(&log).is_empty(), "{log}");
+    // No container runs: every forward of a Konak port into 10.234.0.0/16 is stale.
+    let (code, text, log) = boot_with_rules("boot-stale-dnat-none", &[]);
+    assert_eq!(code, 0, "{text}");
+    let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+    assert_eq!(deleted(&log), [31, 32, 33, 40, 41].map(|h| format!("{chain} {h}")), "{log}");
+    assert!(!log.contains("podman inspect"), "{log}");
 }
