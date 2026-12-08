@@ -1075,6 +1075,9 @@ fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<
             if chosen.iter().any(|(var, folder)| kept.get(var) != Some(folder)) {
                 return Err("install_kept_folder".into());
             }
+            // A kept folder that holds Windows or app secrets now (allowed before that rule) is never
+            // mounted again: the way out is Start afresh.
+            kept_folders_allowed(&kept)?;
             Ok((rec.definition, None))
         }
         Loaded::Newer { .. } => Err("record_newer".into()),
@@ -1085,6 +1088,20 @@ fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<
             Ok((m, Some(rec)))
         }
     }
+}
+
+/// `Ok` when none of an app's kept content `folders` holds Windows or app secrets
+/// (`records::sensitive_folder`): else `install_folder_sensitive: <folder>`, or
+/// `folder_sensitive_unknown` when those folders cannot be found.
+pub(crate) fn kept_folders_allowed(folders: &BTreeMap<String, String>) -> Result<(), String> {
+    for folder in folders.values() {
+        match records::sensitive_folder(folder) {
+            Some(false) => {}
+            Some(true) => return Err(format!("install_folder_sensitive: {folder}")),
+            None => return Err("folder_sensitive_unknown".into()),
+        }
+    }
+    Ok(())
 }
 
 /// What the user chose for a new install in the panel. The default is the install MCP and the
@@ -1268,6 +1285,11 @@ type Hook<'a> = dyn Fn(&Manifest, &str) -> Result<String, String> + 'a;
 /// A repair brings a stopped app up like `start`: a pending `after_state_rewind` runs then
 /// (`start_with_pending_rewind`).
 fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickName, render: &Render, run: &Run, hook: &Hook) -> Result<Installed, String> {
+    // The running restore brings this app (or its files) back: its turn would find it installed, and
+    // its files would land in a folder the installed app does not use.
+    if crate::restore::restoring_app(paths, id) {
+        return Err("restore_running_for_app".into());
+    }
     refuse_unfinished(paths, id)?;
     let state = State::try_load(paths)?;
     let (m, new_record) = install_definition(paths, &state, id, &choices.content)?;
@@ -1510,6 +1532,9 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
 /// on that data), and when settings.json cannot be read or saved (`forget_settings_failed: <why>`).
 /// A failed step stops the rest and keeps the record, so the user can try again.
 pub fn forget_kept(paths: &Paths, id: &str) -> Result<(), String> {
+    // A run like a backup, a restore or an update: never at the same time as one of them (a restore
+    // fixes where a kept app's files go from its record at its start).
+    let _guard = crate::backup::Guard::acquire("forget").map_err(|_| "forget_run_running".to_string())?;
     forget_kept_with(paths, id, &|script, args| shell::distro_script(&paths.distro, script, args))
 }
 
@@ -2415,11 +2440,85 @@ pub(crate) mod tests {
         assert!(made, "the install makes the chosen folder");
     }
 
+    /// A reinstall over kept data whose folder now holds Windows or app secrets is refused before
+    /// anything runs (`install_folder_sensitive: <folder>`), and when those folders cannot be found
+    /// (`folder_sensitive_unknown`): an approved agent install never mounts such a folder.
+    #[test]
+    fn a_kept_folder_that_holds_secrets_refuses_the_reinstall() {
+        let paths = set_up("kept-sensitive");
+        let base = outside("kept-sensitive");
+        let ssh = base.join("Users").join("me").join(".ssh");
+        let mut rec = records::from_catalog(catalog::get("nextcloud").unwrap());
+        rec.storage_paths.insert("NC_FILES".into(), ssh.to_string_lossy().into_owned());
+        records::save(&paths, &rec).unwrap();
+        let calls = std::cell::RefCell::new(0);
+        let try_install = || {
+            install_with(&paths, "nextcloud", &InstallChoices::default(), &take(&paths, "nextcloud"), &|_, _, _, _, _| {
+                *calls.borrow_mut() += 1;
+                Ok(())
+            }, &|s, a| {
+                *calls.borrow_mut() += 1;
+                created(s, a)
+            }, &no_hook)
+            .map(|_| ())
+        };
+        records::set_sensitive_places(records::tests::fake_windows(&base));
+        let refused = try_install();
+        records::set_sensitive_places(None);
+        let unknown = try_install();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused, Err(format!("install_folder_sensitive: {}", ssh.display())));
+        assert_eq!(unknown, Err("folder_sensitive_unknown".to_string()));
+        assert_eq!(*calls.borrow(), 0, "nothing ran");
+    }
+
+    /// Start afresh is a run like a backup, a restore or an update: refused while one holds the run
+    /// guard (`forget_run_running`), and it holds the guard itself, so those refuse it meanwhile.
+    #[test]
+    fn start_afresh_is_refused_while_a_run_holds_the_guard() {
+        let paths = set_up("forget-guard");
+        let guard = crate::backup::tests::test_guard();
+        let refused = forget_kept(&paths, "nextcloud");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused, Err("forget_run_running".to_string()));
+    }
+
+    /// An install of an app the running restore brings back (itself or its files) is refused
+    /// (`restore_running_for_app`) before anything runs; once the restore ends it is not.
+    #[test]
+    fn an_install_of_an_app_a_restore_is_bringing_back_is_refused() {
+        crate::records::tests::no_sensitive_folders();
+        let paths = set_up("install-during-restore");
+        let calls = std::cell::RefCell::new(0);
+        let try_install = || {
+            install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &|_, _, _, _, _| {
+                *calls.borrow_mut() += 1;
+                Ok(())
+            }, &|s, a| {
+                *calls.borrow_mut() += 1;
+                created(s, a)
+            }, &no_hook)
+            .map(|_| ())
+        };
+        let restoring = crate::restore::Restoring::new(&paths, &["forgejo".to_string()]);
+        let refused = try_install();
+        let ran_during = *calls.borrow();
+        drop(restoring);
+        let after = try_install();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused, Err("restore_running_for_app".to_string()));
+        assert_eq!(ran_during, 0, "nothing ran");
+        assert_ne!(after, Err("restore_running_for_app".to_string()));
+    }
+
     /// A reinstall over kept data mounts the record's folder: a chosen folder that differs is refused
     /// (`install_kept_folder`) before anything runs, the same folder passes, and the chosen name and
     /// backup choice still apply.
     #[test]
     fn a_kept_record_reinstall_keeps_its_folder_and_applies_name_and_backup() {
+        // Its kept folder lies in the temp folder (the local app data): not the rule tested here.
+        crate::records::tests::no_sensitive_folders();
         let paths = set_up("kept-choices");
         let base = outside("kept-choices");
         let folder = base.join("Kept").to_string_lossy().into_owned();
