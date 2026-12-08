@@ -1668,3 +1668,42 @@ fn boot_keeps_every_forward_when_the_addresses_are_unknown() {
     assert_eq!(deleted(&log), [31, 32, 33, 40, 41].map(|h| format!("{chain} {h}")), "{log}");
     assert!(!log.contains("podman inspect"), "{log}");
 }
+
+/// VM16 review I-2: the boot script and its unit are written again at every Konak start, each only
+/// when it differs, with a daemon-reload only then; nothing else is touched.
+#[test]
+fn boot_files_are_refreshed_only_when_they_differ() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "boot-files");
+    env.push(("KONAK_LIB", slash(&base.join("lib"))));
+    let b64 = |s: &str| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(s)
+    };
+    let script = base.join("lib").join("boot.sh");
+    let unit = base.join("etc").join("systemd").join("system").join("konak-boot.service");
+    // An older Konak's script and unit.
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&script, "#!/bin/bash\npodman network reload --all\nexit 0\n").unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=old\n").unwrap();
+    let (first, first_text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let first_log = log(&base);
+    let (script_now, unit_now) = (std::fs::read_to_string(&script).unwrap(), std::fs::read_to_string(&unit).unwrap());
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (again, again_text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let again_log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((first, again), (0, 0), "{first_text}\n{again_text}");
+    assert_eq!(script_now, BOOT_SH);
+    assert!(has_line(&unit_now, "ExecStart=/usr/local/lib/konak/boot.sh") && has_line(&unit_now, "RequiresMountsFor=/var/lib/konak/apps"), "{unit_now}");
+    assert_eq!(first_text.lines().filter(|l| l.starts_with("refreshed ")).count(), 2, "{first_text}");
+    assert!(first_log.contains("systemctl daemon-reload"), "{first_log}");
+    assert!(!again_text.contains("refreshed"), "{again_text}");
+    assert!(!again_log.contains("daemon-reload"), "{again_log}");
+    // Setup writes the same files: engine.sh runs this script too.
+    assert!(ENGINE_SH.contains(BOOT_FILES_SH));
+}

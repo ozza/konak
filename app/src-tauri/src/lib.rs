@@ -1325,6 +1325,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
             // The distro's config first: one an older Konak set up still mounts every drive.
             || {
                 installer::refresh_base_config(&paths);
+                // The boot script and its unit too: setup alone wrote them (VM16 review I-2).
+                installer::refresh_boot_files(&paths);
                 installer::storage_ensure(&paths, retry)
             },
             || {
@@ -1722,6 +1724,15 @@ mod tests {
 ").unwrap()];
         let (ready, refresh, rerender) = (body.find("if let Err(e) = started {"), body.find("apps::refresh_mounts(&paths, &id)"), body.find("for id in State::load(&paths).rerender"));
         assert!(ready.is_some() && ready < refresh && refresh < rerender, "{ready:?} {refresh:?} {rerender:?}");
+    }
+
+    /// Every start brings konak-boot's script and unit up to date before the services start.
+    #[test]
+    fn the_boot_files_are_refreshed_at_every_start() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let (refresh, start) = (body.find("installer::refresh_boot_files(&paths);"), body.find("sup.start()"));
+        assert!(refresh.is_some() && refresh < start, "{refresh:?} {start:?}");
     }
 
     /// The apps konak-boot skipped are read before the supervisor's first tick, so a tray-only

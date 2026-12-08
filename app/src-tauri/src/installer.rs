@@ -17,7 +17,9 @@ pub const STEPS: [&str; 7] = ["preflight", "admin", "reboot", "distro", "systemd
 const PREFLIGHT_PS1: &str = include_str!("../scripts/preflight.ps1");
 const ELEVATED_PS1: &str = include_str!("../scripts/elevated.ps1");
 const BASE_SH: &str = include_str!("../scripts/base.sh");
-const ENGINE_SH: &str = include_str!("../scripts/engine.sh");
+const ENGINE_SH: &str = concat!(include_str!("../scripts/engine.sh"), include_str!("../scripts/boot-files.sh"));
+/// Writes konak-boot.service and its script when they differ (also the end of `ENGINE_SH`).
+pub(crate) const BOOT_FILES_SH: &str = include_str!("../scripts/boot-files.sh");
 pub(crate) const STORAGE_SH: &str = concat!(include_str!("../scripts/app-lock.sh"), include_str!("../scripts/subvol.sh"), include_str!("../scripts/storage.sh"));
 const BOOT_SH: &str = include_str!("../scripts/konak-boot.sh");
 
@@ -637,6 +639,23 @@ pub fn refresh_base_config(paths: &Paths) {
         crate::log(paths, &format!("distro config not refreshed: {}", tail(&out.text, 3)));
     } else if out.text.lines().any(|l| l.trim() == "wsl.conf written") {
         crate::log(paths, "distro config updated (/etc/wsl.conf); it takes effect at the distro's next restart");
+    }
+}
+
+/// konak-boot.service and its script again at Konak's start, written only when they differ, so an
+/// install an older Konak set up gets the current ones (they run from the distro's next boot). A
+/// failure is only logged.
+pub fn refresh_boot_files(paths: &Paths) {
+    let boot = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(BOOT_SH)
+    };
+    let out = shell::distro_script(&paths.distro, BOOT_FILES_SH, &[&boot]);
+    let refreshed: Vec<&str> = out.text.lines().filter_map(|l| l.trim().strip_prefix("refreshed ")).collect();
+    if !out.ok {
+        crate::log(paths, &format!("boot files not refreshed: {}", tail(&out.text, 3)));
+    } else if !refreshed.is_empty() {
+        crate::log(paths, &format!("boot files refreshed (used from the distro's next boot): {}", refreshed.join(", ")));
     }
 }
 
