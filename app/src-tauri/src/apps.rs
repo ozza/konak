@@ -1480,6 +1480,81 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
     Ok(())
 }
 
+/// "Start afresh": deletes what Konak kept of app `id`, removed earlier with its data kept, so the
+/// next install is a new one with the default folders. It runs the delete-data removal steps
+/// (`remove_steps`: containers and volumes, mount units, the subvolume with its snapshots and
+/// leftovers, the cache), then deletes the install record, the pending rewind and the app's
+/// backup-include entries. Windows folders are never touched: every script gets the app id only.
+/// Refused for an installed app (`forget_installed`) and while an update or a restore of it did not
+/// finish (`forget_pending`: its recovery at the next start works on that data). A failed step stops
+/// the rest and keeps the record, so the user can try again.
+pub fn forget_kept(paths: &Paths, id: &str) -> Result<(), String> {
+    forget_kept_with(paths, id, &|script, args| shell::distro_script(&paths.distro, script, args))
+}
+
+/// An app removed with its data kept, for the panel's "Start afresh".
+#[derive(Serialize, Debug, PartialEq)]
+pub struct KeptApp {
+    pub id: String,
+    /// Its content folders in Windows, which stay; empty when its record cannot be read.
+    pub folders: Vec<String>,
+}
+
+/// Every app that is not installed but has an install record (removed with its data kept).
+pub fn kept_apps(paths: &Paths) -> Vec<KeptApp> {
+    let installed: Vec<String> = State::load(paths).apps.into_iter().map(|a| a.id).collect();
+    let Ok(dir) = std::fs::read_dir(paths.records_dir()) else { return vec![] };
+    let mut kept: Vec<KeptApp> = dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(String::from))
+        .filter(|id| catalog::valid_label(id) && !installed.contains(id))
+        .map(|id| {
+            let folders = match records::load(paths, &id) {
+                Ok(Loaded::Known(r)) => records::content_folders(paths, &r.definition, &r.storage_paths).into_values().collect(),
+                _ => vec![],
+            };
+            KeptApp { id, folders }
+        })
+        .collect();
+    kept.sort_by(|a, b| a.id.cmp(&b.id));
+    kept
+}
+
+/// `forget_kept` with the distro script runner passed in, so it is tested without a distro.
+pub(crate) fn forget_kept_with(paths: &Paths, id: &str, run: &Run) -> Result<(), String> {
+    let has_record = catalog::valid_label(id) && paths.records_dir().join(format!("{id}.json")).exists();
+    if !catalog::valid_label(id) || (catalog::get(id).is_none() && !has_record) {
+        return Err("unknown_app".into());
+    }
+    if State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
+        return Err("forget_installed".into());
+    }
+    if crate::update::inflight_app(paths).as_deref() == Some(id) || crate::restore::inflight_app(paths).as_deref() == Some(id) {
+        return Err("forget_pending".into());
+    }
+    run_remove_steps(paths, id, true, run, "forget")?;
+    update_state(paths, |s| {
+        s.rewind.retain(|r| r != id);
+        s.rerender.retain(|r| r != id);
+    })?;
+    records::remove(paths, id)?;
+    // The data is gone: a settings file that cannot be saved only leaves a harmless entry, logged.
+    // An app selection is never emptied by this (empty means every app).
+    let include = |s: &mut crate::settings::Settings| {
+        s.backup.include.content.retain(|c| c != id);
+        if s.backup.include.apps.iter().any(|a| a != id) {
+            s.backup.include.apps.retain(|a| a != id);
+        }
+    };
+    let current = crate::settings::load(paths).backup.include;
+    if current.content.iter().chain(&current.apps).any(|a| a == id) {
+        if let Err(e) = crate::settings::readable(paths).and_then(|()| crate::settings::update(paths, include).map(|_| ())) {
+            crate::log(paths, &format!("forget {id}: its backup choices were not taken out: {e}"));
+        }
+    }
+    Ok(())
+}
+
 /// Renames an installed app: local checks, LAN conflict check, then re-renders its env (and runs the
 /// manifest's `post_rename` hook). On failure the old name is rendered back.
 pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
@@ -4159,5 +4234,145 @@ time="2026-11-24" level=warning msg="something""#;
             let e = mounts_result(&out(false, code, text)).unwrap_err();
             assert!(e.starts_with("storage_mounts_failed: ") && e.ends_with(text), "a code, the output in the details: {e}");
         }
+    }
+
+    /// "Start afresh" works only on an app that is not installed: an installed one is refused
+    /// (`forget_installed`) before anything runs, and so is an unknown id.
+    #[test]
+    fn forget_installed() {
+        let paths = set_up("forget-installed");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
+        let calls = Calls::default();
+        let installed = forget_kept_with(&paths, "jellyfin", &recorder(&calls, &|_, _| ran_ok()));
+        let unknown = forget_kept_with(&paths, "no-such-app", &recorder(&calls, &|_, _| ran_ok()));
+        let bad = forget_kept_with(&paths, "../x", &recorder(&calls, &|_, _| ran_ok()));
+        let record = crate::records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(installed, Err("forget_installed".to_string()));
+        assert_eq!(unknown, Err("unknown_app".to_string()));
+        assert_eq!(bad, Err("unknown_app".to_string()));
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        assert!(matches!(record, Ok(Loaded::Known(_))));
+    }
+
+    /// While an update or a restore of the app did not finish, its recovery at the next start works
+    /// on that data: "Start afresh" is refused (`forget_pending`) before anything runs. Another
+    /// app's pending operation does not block it.
+    #[test]
+    fn forget_pending() {
+        for (file, body, refused) in [
+            ("update-inflight.json", r#"{"id":"forgejo"}"#, true),
+            ("restore-inflight.json", r#"{"app":"forgejo","had_old":false,"old":null,"phase":"restore"}"#, true),
+            ("restore-inflight.json", r#"{"app":"nextcloud","had_old":false,"old":null,"phase":"restore"}"#, false),
+        ] {
+            let paths = set_up("forget-pending");
+            crate::records::save(&paths, &crate::records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+            std::fs::write(paths.home.join(file), body).unwrap();
+            let calls = Calls::default();
+            let r = forget_kept_with(&paths, "forgejo", &recorder(&calls, &|_, _| ran_ok()));
+            let record = crate::records::load(&paths, "forgejo");
+            let _ = std::fs::remove_dir_all(&paths.home);
+            if refused {
+                assert_eq!(r, Err("forget_pending".to_string()), "{file}");
+                assert!(calls.borrow().is_empty(), "{file}: {:?}", calls.borrow());
+                assert!(matches!(record, Ok(Loaded::Known(_))), "{file}");
+            } else {
+                assert_eq!(r, Ok(()), "{body}");
+            }
+        }
+    }
+
+    /// "Start afresh" deletes what Konak kept of a removed app with the delete-data removal steps
+    /// (containers and volumes, mount units, the subvolume with every `<id>@*` and leftover, the
+    /// cache), then its record, its pending rewind and its backup-include entries. Every script gets
+    /// the app id only: nothing runs on a Windows path, and the kept Windows folder and its files
+    /// stay. The next install is a new one, with the default folders. A failed step stops the rest
+    /// and keeps the record.
+    #[test]
+    fn forget_kept_deletes_konaks_data_and_never_a_windows_folder() {
+        let paths = set_up("forget-kept");
+        let base = outside("forget-kept");
+        let folder = base.join("Kept");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("photo.jpg"), b"mine").unwrap();
+        let mut kept = records::from_catalog(catalog::get("nextcloud").unwrap());
+        kept.storage_paths = [("NC_FILES".to_string(), folder.to_string_lossy().into_owned())].into_iter().collect();
+        records::save(&paths, &kept).unwrap();
+        records::save(&paths, &kept).unwrap();
+        update_state(&paths, |s| s.rewind = vec!["nextcloud".into(), "forgejo".into()]).unwrap();
+        crate::settings::update(&paths, |s| {
+            s.backup.include.content = vec!["nextcloud".into(), "jellyfin".into()];
+            s.backup.include.apps = vec!["nextcloud".into(), "jellyfin".into()];
+        })
+        .unwrap();
+        // A failed step: nothing after it runs and the record stays, so the user can try again.
+        let failed_calls = Calls::default();
+        let fail = |name: &str, args: &[&str]| if name == "storage" && args[0] == "mounts-remove" { shell::Out { ok: false, code: Some(1), text: "busy".into() } } else { ran_ok() };
+        let failed = forget_kept_with(&paths, "nextcloud", &recorder(&failed_calls, &fail));
+        let after_failure = records::load(&paths, "nextcloud");
+        let calls = Calls::default();
+        let r = forget_kept_with(&paths, "nextcloud", &recorder(&calls, &|_, _| ran_ok()));
+        let record = records::load(&paths, "nextcloud");
+        let prev_left = paths.records_dir().join("nextcloud.json.prev").exists();
+        let rewind = State::load(&paths).rewind;
+        let include = crate::settings::load(&paths).backup.include;
+        let files_left = std::fs::read(folder.join("photo.jpg")).ok();
+        let fresh = install_definition(&paths, &State::load(&paths), "nextcloud", &BTreeMap::new());
+        let defaults = records::content_folders(&paths, &kept.definition, &BTreeMap::new());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(failed.as_ref().is_err_and(|e| e.contains("busy")), "{failed:?}");
+        assert!(!failed_calls.borrow().iter().any(|(_, a)| a[0] == "app-delete"), "{:?}", failed_calls.borrow());
+        assert!(matches!(after_failure, Ok(Loaded::Known(_))), "kept after a failed step");
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            *calls.borrow(),
+            [call("remove", &["nextcloud", "--delete-data"]), call("storage", &["mounts-remove", "nextcloud"]), call("storage", &["app-delete", "nextcloud"])]
+        );
+        assert!(calls.borrow().iter().flat_map(|(_, a)| a).all(|a| !a.contains('\\') && !a.contains(':')), "no Windows path: {:?}", calls.borrow());
+        assert_eq!(record, Ok(Loaded::Missing));
+        assert!(!prev_left);
+        assert_eq!(rewind, ["forgejo"]);
+        assert_eq!(include.content, ["jellyfin"]);
+        assert_eq!(include.apps, ["jellyfin"]);
+        assert_eq!(files_left.as_deref(), Some(&b"mine"[..]), "the Windows folder and its files stay");
+        let (_, rec) = fresh.unwrap();
+        assert_eq!(rec.map(|r| records::content_folders(&paths, &r.definition, &r.storage_paths)), Some(defaults), "a new record with the default folders");
+    }
+
+    /// The panel's list of apps with kept data: not installed, with a record; the content folders of
+    /// a readable record, none for one that cannot be read.
+    #[test]
+    fn kept_apps_lists_removed_apps_with_a_record() {
+        let paths = set_up("kept-apps");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        for id in ["jellyfin", "nextcloud"] {
+            records::save(&paths, &records::from_catalog(catalog::get(id).unwrap())).unwrap();
+        }
+        write_record(&paths, "forgejo", "not json");
+        let got = kept_apps(&paths);
+        let nextcloud = records::content_folders(&paths, catalog::get("nextcloud").unwrap(), &BTreeMap::new()).into_values().collect();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, [KeptApp { id: "forgejo".into(), folders: vec![] }, KeptApp { id: "nextcloud".into(), folders: nextcloud }]);
+    }
+
+    /// An app selection that names only this app is left as it is: taking it out would make the
+    /// selection empty, which means every app.
+    #[test]
+    fn forget_kept_never_turns_an_app_selection_into_all_apps() {
+        let paths = set_up("forget-selection");
+        records::save(&paths, &records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+        crate::settings::update(&paths, |s| {
+            s.backup.include.apps = vec!["forgejo".into()];
+            s.backup.include.content = vec!["forgejo".into()];
+        })
+        .unwrap();
+        let r = forget_kept_with(&paths, "forgejo", &|_, _| ran_ok());
+        let include = crate::settings::load(&paths).backup.include;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r, Ok(()));
+        assert_eq!(include.apps, ["forgejo"]);
+        assert!(include.content.is_empty());
     }
 }

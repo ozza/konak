@@ -521,6 +521,20 @@ fn remove_op(app: &AppHandle, id: String, delete_data: bool) -> impl FnOnce(&Pat
     }
 }
 
+/// "Start afresh": deletes what Konak kept of a removed app (`apps::forget_kept`), as an app
+/// operation (op `forget_kept`), so nothing else runs on that app meanwhile.
+#[tauri::command]
+fn forget_kept_app(app: AppHandle, id: String) -> Result<(), String> {
+    let id2 = id.clone();
+    spawn_op(app, id, "forget_kept", move |p| apps::forget_kept(p, &id2))
+}
+
+/// Apps removed with their data kept, with their Windows folders (for "Start afresh").
+#[tauri::command]
+async fn kept_apps(app: AppHandle) -> Result<Vec<apps::KeptApp>, String> {
+    blocking(app, apps::kept_apps).await
+}
+
 /// Local name checks answer at once; the LAN check and the re-render run on the thread.
 #[tauri::command]
 fn rename_app(app: AppHandle, id: String, name: String) -> Result<(), String> {
@@ -1606,6 +1620,8 @@ pub fn run() {
             default_folders,
             folder_size,
             remove_app,
+            forget_kept_app,
+            kept_apps,
             rename_app,
             claim_app,
             restart_app,
