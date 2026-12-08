@@ -126,6 +126,51 @@ pub fn leads_into_wsl(p: &str) -> bool {
     crate::settings::wsl_path(p) || Path::new(p).ancestors().find(|a| a.exists()).is_some_and(|a| crate::settings::wsl_path(&a.to_string_lossy()))
 }
 
+/// The folder holds Windows or app settings and secrets (`sensitive_places`), lies inside one, or
+/// holds one. Mounted into an app, its containers could read or change them. Compared as Windows
+/// resolves the path (`settings::norm`: case, separators, `\\?\`, links and junctions).
+pub fn sensitive_folder(folder: &str) -> bool {
+    #[cfg(not(test))]
+    let places = sensitive_places(&|k| std::env::var(k).ok());
+    #[cfg(test)]
+    let places = TEST_SENSITIVE_PLACES.with(|p| p.borrow().clone());
+    sensitive_in(folder, &places)
+}
+
+/// The places `sensitive_folder` guards, with whether a folder inside one is refused too: the
+/// Windows folder, `Program Files` (both), `ProgramData`, the profile's `AppData` (and the roaming and
+/// local app data, wherever they are) and its key and credential folders (`.ssh`, `.gnupg`, `.aws`,
+/// `.azure`, `.kube`, `.docker`), and the profile folder itself, whose own folders (Documents and the
+/// like) are the user's. `env` reads an environment variable; one not set is skipped.
+fn sensitive_places(env: &dyn Fn(&str) -> Option<String>) -> Vec<(PathBuf, bool)> {
+    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut places: Vec<(PathBuf, bool)> = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"].iter().filter_map(|k| var(k)).map(|p| (p, true)).collect();
+    if let Some(profile) = var("USERPROFILE") {
+        places.extend(["AppData", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"].iter().map(|d| (profile.join(d), true)));
+        places.push((profile, false));
+    }
+    places
+}
+
+/// `sensitive_folder` against the given places.
+fn sensitive_in(folder: &str, places: &[(PathBuf, bool)]) -> bool {
+    let folder = Path::new(folder);
+    places.iter().any(|(place, below)| crate::settings::inside(place, folder) || (*below && crate::settings::inside(folder, place)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The places `sensitive_folder` guards in this test thread: none unless a test sets them, as the
+    /// tests' temporary folders lie inside the real local app data.
+    static TEST_SENSITIVE_PLACES: std::cell::RefCell<Vec<(PathBuf, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Sets the places `sensitive_folder` guards for the calling test thread.
+#[cfg(test)]
+pub(crate) fn set_sensitive_places(places: Vec<(PathBuf, bool)>) {
+    TEST_SENSITIVE_PLACES.with(|p| *p.borrow_mut() = places);
+}
+
 /// The Windows folder of each content entry: the one `saved` in the install record, else
 /// `<content root>\<default name>`.
 pub fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -466,7 +511,7 @@ pub fn drop_places_file(paths: &Paths) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::settings::tests::temp_paths;
 
@@ -939,5 +984,80 @@ mod tests {
         let kept = wizard_folders(&paths, &newer);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(kept, WizardFolders { folders: [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into(), kept: true });
+    }
+
+    /// A made-up Windows layout under `base`: what `sensitive_places` reads from the environment.
+    pub(crate) fn fake_windows(base: &Path) -> Vec<(PathBuf, bool)> {
+        let profile = base.join("Users").join("me");
+        let env = |k: &str| {
+            let p = match k {
+                "SystemRoot" => base.join("Windows"),
+                "ProgramFiles" => base.join("Program Files"),
+                "ProgramFiles(x86)" => base.join("Program Files (x86)"),
+                "ProgramData" => base.join("ProgramData"),
+                "USERPROFILE" => profile.clone(),
+                "APPDATA" => profile.join("AppData").join("Roaming"),
+                "LOCALAPPDATA" => profile.join("AppData").join("Local"),
+                _ => return None,
+            };
+            Some(p.to_string_lossy().into_owned())
+        };
+        sensitive_places(&env)
+    }
+
+    /// Every listed folder, a folder inside one (except the profile, whose own folders are the
+    /// user's), and a folder holding one is refused; the user's own folders and other drives pass.
+    /// Case, a `\\?\` spelling and a junction into one change nothing.
+    #[test]
+    fn folders_that_hold_windows_or_app_secrets_are_sensitive() {
+        let base = std::env::temp_dir().join(format!("konak-sensitive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let profile = base.join("Users").join("me");
+        let roaming = profile.join("AppData").join("Roaming");
+        std::fs::create_dir_all(&roaming).unwrap();
+        std::fs::create_dir_all(profile.join("Documents")).unwrap();
+        let link = profile.join("Documents").join("Link");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&roaming).output().unwrap();
+        let places = fake_windows(&base);
+        let refused: Vec<PathBuf> = [
+            base.join("Windows"),
+            base.join("Windows").join("System32"),
+            base.join("Program Files"),
+            base.join("Program Files").join("App"),
+            base.join("Program Files (x86)"),
+            base.join("ProgramData").join("App"),
+            profile.clone(),
+            profile.join("AppData"),
+            profile.join("AppData").join("LocalLow").join("App"),
+            roaming.join("App"),
+            profile.join("AppData").join("Local").join("Konak"),
+            base.join("Users"),
+        ]
+        .into_iter()
+        .chain([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"].iter().flat_map(|d| [profile.join(d), profile.join(d).join("keys")]))
+        .collect();
+        let got: Vec<_> = refused.iter().filter(|p| !sensitive_in(&p.to_string_lossy(), &places)).collect();
+        let upper = sensitive_in(&roaming.join("App").to_string_lossy().to_uppercase(), &places);
+        let verbatim = sensitive_in(&format!(r"\\?\{}", roaming.join("App").display()), &places);
+        let through_link = sensitive_in(&link.join("App").to_string_lossy(), &places);
+        let fine = [profile.join("Documents").join("Cloud"), base.join("D").join("Files"), profile.join("Pictures")];
+        let passed: Vec<_> = fine.iter().filter(|p| sensitive_in(&p.to_string_lossy(), &places)).collect();
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "{made:?}");
+        assert!(got.is_empty(), "not refused: {got:?}");
+        assert!(upper && verbatim && through_link, "case {upper}, verbatim {verbatim}, junction {through_link}");
+        assert!(passed.is_empty(), "refused: {passed:?}");
+    }
+
+    /// The real places come from this PC's environment.
+    #[test]
+    fn this_pcs_secret_folders_are_sensitive() {
+        let places = sensitive_places(&|k| std::env::var(k).ok());
+        let var = |k: &str| PathBuf::from(std::env::var(k).unwrap());
+        for p in [var("APPDATA").join("x"), var("LOCALAPPDATA"), var("USERPROFILE").join(".ssh"), var("SystemRoot"), var("ProgramFiles").join("x"), var("ProgramData")] {
+            assert!(sensitive_in(&p.to_string_lossy(), &places), "{}", p.display());
+        }
+        assert!(!sensitive_in(&var("USERPROFILE").join("Documents").join("Cloud").to_string_lossy(), &places));
     }
 }

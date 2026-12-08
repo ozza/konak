@@ -497,13 +497,17 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
 
 /// The record of a new install: the definition, and the content folders it gets: the one `chosen`
 /// for an entry, else the default. A chosen folder must be a drive folder Konak can mount
-/// (`install_folder_invalid: <folder>`) that shares no files with another folder
+/// (`install_folder_invalid: <folder>`), holds no Windows or app secrets (`install_folder_sensitive:
+/// <folder>`, `records::sensitive_folder`) and shares no files with another folder
 /// (`install_folder_conflict: <folder>`, `records::folder_conflict`).
 pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
     // Not a drive root, and not a file or a path below one (the nearest existing step is a folder).
     let no_folder = |f: &str| f.trim_end_matches('\\').len() == 2 || std::path::Path::new(f).ancestors().find(|a| a.exists()).is_some_and(|a| !a.is_dir());
     if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
         return Err(format!("install_folder_invalid: {folder}"));
+    }
+    if let Some(folder) = chosen.values().find(|f| records::sensitive_folder(f)) {
+        return Err(format!("install_folder_sensitive: {folder}"));
     }
     if let Some(folder) = records::folder_conflict(paths, m, chosen) {
         return Err(format!("install_folder_conflict: {folder}"));
@@ -2328,6 +2332,25 @@ pub(crate) mod tests {
         assert_eq!(*ran.borrow(), [BTreeMap::new()], "no new folders: the mounts come from the kept record");
         assert_eq!(rec, Ok(Loaded::Known(kept)), "the kept record stays as it is");
         assert_eq!(content, ["nextcloud"]);
+    }
+
+    /// The install refuses a folder that holds Windows or app secrets, as the wizard does.
+    #[test]
+    fn a_folder_with_windows_or_app_secrets_is_refused_at_install() {
+        let paths = crate::settings::tests::temp_paths("chosen-sensitive");
+        let base = outside("chosen-sensitive");
+        let profile = base.join("Users").join("me");
+        std::fs::create_dir_all(profile.join("Documents")).unwrap();
+        records::set_sensitive_places(records::tests::fake_windows(&base));
+        let m = with_all_roles();
+        let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
+        let ssh = profile.join(".ssh");
+        let refused = try_folder(&ssh);
+        let fine = try_folder(&profile.join("Documents").join("Cloud"));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused, Err(format!("install_folder_sensitive: {}", ssh.display())));
+        assert_eq!(fine, Ok(()));
     }
 
     #[test]

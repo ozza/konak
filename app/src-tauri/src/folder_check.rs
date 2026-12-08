@@ -20,7 +20,8 @@ pub struct FolderCheck {
 
 /// Checks `path` as the folder of content entry `var` of catalog app `id`, in this order: a drive
 /// path of this PC (`folder_not_local`), not a drive root (`folder_drive_root`), not leading into a
-/// WSL distro (`folder_not_local`, `records::leads_into_wsl`), a folder or nothing
+/// WSL distro (`folder_not_local`, `records::leads_into_wsl`), not holding Windows or app secrets
+/// (`folder_sensitive`, `records::sensitive_folder`), a folder or nothing
 /// at the path (`folder_is_file`), no files shared with another folder (`folder_conflict`,
 /// `records::folder_conflict`; `folder_conflict_backup` when the backup location is the only
 /// clash), then a probe (`probe`). A folder that does not exist is probed on
@@ -39,6 +40,9 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     }
     if crate::records::leads_into_wsl(path) {
         return refused("folder_not_local");
+    }
+    if crate::records::sensitive_folder(path) {
+        return refused("folder_sensitive");
     }
     let dir = Path::new(path);
     // None: the drive itself is not there.
@@ -240,6 +244,24 @@ mod tests {
 
     fn entries(p: &Path) -> Vec<String> {
         std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// A folder that holds Windows or app settings and secrets, or one holding such a folder, is
+    /// refused; the user's own folders pass.
+    #[test]
+    fn a_folder_with_windows_or_app_secrets_is_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-sensitive");
+        let base = temp("sensitive");
+        let profile = base.join("Users").join("me");
+        std::fs::create_dir_all(profile.join("Documents")).unwrap();
+        crate::records::set_sensitive_places(crate::records::tests::fake_windows(&base));
+        let roaming = run(&paths, &profile.join("AppData").join("Roaming").join("App"));
+        let users = run(&paths, &base.join("Users"));
+        let own = run(&paths, &profile.join("Documents").join("Cloud"));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((roaming.problem.as_deref(), users.problem.as_deref()), (Some("folder_sensitive"), Some("folder_sensitive")));
+        assert_eq!(own.problem, None);
     }
 
     /// A reinstall over kept data checks the app's own kept folder: its own record is no conflict.

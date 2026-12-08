@@ -242,7 +242,7 @@ export function errorText(error: unknown): ErrorText {
   const e = String(error);
   if (has(`errors.${e}`)) return { message: t(`errors.${e}`), details: null };
   // A code with the folder it is about: `storage_folder_missing: C:\...`.
-  const m = /^(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_moved|install_folder_conflict|install_folder_not_writable|install_folder_no_case): (.+)$/s.exec(e);
+  const m = /^(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_moved|install_folder_conflict|install_folder_not_writable|install_folder_no_case|install_folder_sensitive): (.+)$/s.exec(e);
   if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
   // An update's failure that also says the state rewind's hook failed (`<reason>; update_after_state_rewind_failed`):
   // the reason as usual, then the note's text.
