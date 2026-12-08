@@ -41,8 +41,9 @@
     oninstall: (choices: InstallChoices) => Promise<void>;
     ondismiss: () => void;
     onclose: () => void;
-    /** "Start afresh" from a kept folder's page: delete the kept data instead of reinstalling over it. */
-    onafresh: () => void;
+    /** "Start afresh" from a kept folder's page: delete the kept data instead of reinstalling over it.
+     *  `folders`: the kept content folders this wizard knows, for the confirmation's list. */
+    onafresh: (folders: string[]) => void;
   } = $props();
 
   const uid = $props.id();
@@ -203,7 +204,7 @@
       <IntroPage {entry} {host} {hostFailed} />
     {:else if page.kind === "folder"}
       {@const v = page.storage.var}
-      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} {onafresh} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
+      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onafresh={() => onafresh(Object.entries(defaults).filter(([dv]) => list.some((p) => p.kind === "folder" && p.storage.var === dv)).map(([, f]) => f))} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
     {:else if page.kind === "library"}
       <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} {loaded} {loadError} />
     {:else if page.kind === "address"}

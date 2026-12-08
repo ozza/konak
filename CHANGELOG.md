@@ -26,13 +26,13 @@ Konak has no published release yet. Until the first one, every change goes under
   is chosen for an app's files.
 - **Start afresh after a removal that kept the data.** An app removed with its data kept can now be
   installed as new: "Start afresh…" on the Add app page (and on the install wizard's kept-folder page)
-  deletes the settings, databases, update copies and cache Konak kept for it, after a confirmation that
+  deletes the settings, databases, update copies, cache and backup choices Konak kept for it, after a confirmation that
   lists what goes and the Windows folders that stay untouched. This also frees an app whose kept folder
   is gone or no longer allowed.
 - **Restore into a chosen folder.** When a restore brings back an app that is new to this PC, the
   restore dialog shows where its files go (the folder from the backup when it exists here, else the
-  default) and lets you choose another, checked as the install wizard checks it. An installed app keeps
-  its own folder.
+  default) and lets you choose another, checked as the install wizard checks it. An installed app, or one
+  whose data was kept at its removal, keeps its own folder.
 
 ### Changed
 - **Storage model.** Every catalog app declares each folder it writes by role: settings and databases

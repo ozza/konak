@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { appsAfterToggle, contentApps, dataOnlyInKonak, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -120,5 +120,15 @@ describe("sharedFolderOwner (restore: two apps on one folder)", () => {
   it("ignores the app's own folders and folders that only share a name start", () => {
     expect(sharedFolderOwner(folders, "nextcloud", String.raw`D:\Files\Cloud`)).toBeNull();
     expect(sharedFolderOwner(folders, "vaultwarden", String.raw`D:\Files\Cloud2`)).toBeNull();
+  });
+});
+
+describe("restoreFolderChoices (restore: what is sent)", () => {
+  const folders = { nextcloud: { NC_FILES: String.raw`D:\Cloud`, OLD: String.raw`C:\Old` }, immich: { UPLOAD: String.raw`E:\Up` } };
+  it("sends the folders of the placed apps, without entries this Konak does not know", () => {
+    expect(restoreFolderChoices(["nextcloud"], folders, ["nextcloud/OLD"])).toEqual({ nextcloud: { NC_FILES: String.raw`D:\Cloud` } });
+  });
+  it("leaves out an app whose only entry is unknown", () => {
+    expect(restoreFolderChoices(["immich"], folders, ["immich/UPLOAD"])).toEqual({});
   });
 });

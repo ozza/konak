@@ -175,6 +175,17 @@ export function sharedFolderOwner(folders: Record<string, Record<string, string>
   return hit ? hit[0] : null;
 }
 
+/** The `content_folders` a restore sends: the folders of the `placed` apps, without the entries
+ *  (`app/var`) this Konak does not know (`folder_entry_unknown`), whose files go to the default. */
+export function restoreFolderChoices(placed: string[], folders: Record<string, Record<string, string>>, unknown: string[]): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  for (const a of placed) {
+    const known = Object.entries(folders[a] ?? {}).filter(([v]) => !unknown.includes(`${a}/${v}`));
+    if (known.length) out[a] = Object.fromEntries(known);
+  }
+  return out;
+}
+
 export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null };
 export type BackupProgress = {
   state: "running" | "done" | "failed" | "cancelled";

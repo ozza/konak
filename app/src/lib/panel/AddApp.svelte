@@ -71,10 +71,12 @@
 
   const isInstalled = (id: string) => apps.some((a) => a.id === id);
   const keptOf = (id: string) => (isInstalled(id) ? undefined : kept.find((k) => k.id === id));
-  /** From the card or the wizard's kept-folder page; the wizard closes so the dialog is on top. */
-  function askAfresh(id: string) {
+  /** From the card or the wizard's kept-folder page; the wizard closes so the dialog is on top. The
+   *  wizard's kept `folders` stand in when the kept list could not be read or is out of date. */
+  function askAfresh(id: string, folders: string[] = []) {
     wizard = null;
-    afreshFor = keptOf(id) ?? { id, folders: [], default_folders: [] };
+    const k = keptOf(id);
+    afreshFor = { id, folders: folders.length ? folders : (k?.folders ?? []), default_folders: k?.default_folders ?? [] };
   }
   let shown = $derived(catalog.filter((m) => filter === "all" || CATEGORY[m.id] === filter));
   // Until the user picks one, the first app that is not installed yet.
@@ -250,7 +252,7 @@
     oninstall={(choices) => oninstall(id, choices)}
     ondismiss={() => ondismiss(id)}
     onclose={() => (wizard = null)}
-    onafresh={() => askAfresh(id)}
+    onafresh={(folders) => askAfresh(id, folders)}
   />
 {/if}
 

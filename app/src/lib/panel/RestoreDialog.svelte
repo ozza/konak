@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { has, locale, t } from "$lib/i18n";
-  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, sharedFolderOwner, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
+  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, restoreFolderChoices, sharedFolderOwner, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreFolder from "./RestoreFolder.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
@@ -28,12 +28,15 @@
   // Where the files of each app new to this PC go (app -> content variable -> folder), from the
   // backup's suggestions; their checks by `app/var`, `n` telling a check from a newer one.
   let folders = $state<Record<string, Record<string, string>>>({});
-  let checks = $state<Record<string, { path: string; n: number; result: FolderCheck | null; error: ErrorText | null }>>({});
+  let checks = $state<Record<string, { path: string; n: number; result: FolderCheck | null; error: ErrorText | null; unknown?: boolean }>>({});
+  // Entries (`app/var`) of a backup's definition this Konak does not know (`folder_entry_unknown`):
+  // no folder can be chosen for them, their files go to the default, and they never block Restore.
+  let unknownEntries = $derived(Object.entries(checks).filter(([, c]) => c.unknown).map(([k]) => k));
   // The apps restored themselves that are new here: their record keeps the folder. An installed app,
   // or one whose data a removal kept, keeps its folder; files restored without their app go to the
   // default folder its install will suggest.
   let placed = $derived(Object.keys(manifest?.folders ?? {}).filter((a) => chosen.includes(a)));
-  let placedFolders = $derived(Object.fromEntries(placed.map((a) => [a, folders[a] ?? {}])));
+  let placedFolders = $derived(restoreFolderChoices(placed, folders, unknownEntries));
   const sharedWith = (a: string, path: string) => {
     const other = sharedFolderOwner(placedFolders, a, path);
     return other ? appName(other) : null;
@@ -42,6 +45,7 @@
     placed.every((a) =>
       Object.entries(folders[a] ?? {}).every(([v, path]) => {
         const c = checks[`${a}/${v}`];
+        if (c?.unknown) return true;
         return c?.path === path && !!c.result && !c.result.problem && !sharedWith(a, path);
       }),
     ),
@@ -148,7 +152,7 @@
       const result = await invoke<FolderCheck>("check_folder", { id: a, var: v, path });
       if (checks[key]?.n === n) checks[key] = { ...checks[key], result };
     } catch (e) {
-      if (checks[key]?.n === n) checks[key] = { ...checks[key], error: errorText(e) };
+      if (checks[key]?.n === n) checks[key] = String(e) === "folder_entry_unknown" ? { ...checks[key], unknown: true } : { ...checks[key], error: errorText(e) };
     }
   }
 
