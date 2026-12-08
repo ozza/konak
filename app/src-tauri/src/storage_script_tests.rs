@@ -1608,24 +1608,7 @@ fn a_read_only_store_is_refused() {
 /// konak-boot deletes, by handle, only the rules in netavark's table that forward one of Konak's app
 /// ports to an address in 10.234.0.0/16 that no running container has; it lists the rules before
 /// it reads the addresses.
-const NFT_AFTER_TERMINATE: &str = "table inet netavark { # handle 7
-\tchain NETAVARK-HOSTPORT-DNAT { # handle 4
-\t\tip daddr 127.0.0.1 tcp dport 17103 jump nv_a3e980c3_10_234_0_0_nm24_dnat # handle 20
-\t\ttcp dport 17104 jump nv_ff1513d2_10_89_0_0_nm24_dnat # handle 21
-\t}
-\tchain nv_a3e980c3_10_234_0_0_nm24_dnat { # handle 30
-\t\tip daddr 127.0.0.1 tcp dport 17103 dnat ip to 10.234.0.9:80 # handle 31
-\t\ttcp dport 17103 dnat ip to 10.234.0.9:80 # handle 32
-\t\tip daddr 127.0.0.1 tcp dport 17102 dnat ip to 10.234.0.55:2283 # handle 33
-\t\tip daddr 127.0.0.1 tcp dport 17103 dnat ip to 10.234.0.5:80 # handle 40
-\t\ttcp dport 17103 dnat ip to 10.234.0.5:80 # handle 41
-\t\ttcp dport 8080 dnat ip to 10.234.0.9:8080 # handle 42
-\t}
-\tchain nv_ff1513d2_10_89_0_0_nm24_dnat { # handle 50
-\t\ttcp dport 17104 dnat ip to 10.89.0.7:80 # handle 51
-\t}
-}
-";
+const NFT_AFTER_TERMINATE: &str = include_str!("testdata/nft-after-terminate.txt");
 
 /// konak-boot with `NFT_AFTER_TERMINATE` in the kernel and 10.234.0.5 and 10.234.1.3 as the
 /// addresses of the running containers: exit code, output, fake log.

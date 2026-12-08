@@ -480,6 +480,7 @@
       "stale_netavark": {
         "table_missing": "{containers} konteyner çalışıyor ama ağ kuralları eksik.",
         "foreign": "Silinmiş bir ortamdan kalan kurallar hâlâ {ports} numaralı portu tutuyor.",
+        "old_address": "Konak ortamı yeniden başlamadan önceki kurallar {ports} numaralı portu hâlâ eski bir adrese gönderiyor; uygulama yanıt vermeyebilir.",
         "closed": "Bu uygulama portları henüz yanıt vermiyor: {ports}. Bir uygulama hâlâ başlıyor olabilir.",
         "ok": "{containers} konteyner çalışıyor, {open} uygulama portu yanıt veriyor."
       },
@@ -531,6 +532,7 @@
       "stale_netavark": {
         "table_missing": "Bir dakika bekleyip tanılamayı yeniden çalıştırın. Sorun sürerse teknik ayrıntılar nasıl onarılacağını gösterir.",
         "foreign": "Bir dakika bekleyip tanılamayı yeniden çalıştırın. Sorun sürerse teknik ayrıntılar nasıl onarılacağını gösterir.",
+        "old_address": "Bu bilgisayarı yeniden başlatın ya da eski kuralları kaldırmak için teknik ayrıntılardaki adımları izleyin.",
         "closed": "Bir dakika bekleyip tanılamayı yeniden çalıştırın. Sorun sürerse teknik ayrıntılar nasıl onarılacağını gösterir."
       },
       "keepalive": {

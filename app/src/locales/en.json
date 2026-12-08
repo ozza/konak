@@ -480,6 +480,7 @@
       "stale_netavark": {
         "table_missing": "{containers} containers are running, but their network rules are missing.",
         "foreign": "Rules left by a removed environment still take port {ports}.",
+        "old_address": "Rules from before Konak's environment restarted still send port {ports} to an old address, so the app may not answer.",
         "closed": "These app ports do not answer yet: {ports}. An app may still be starting.",
         "ok": "{containers} containers running, {open} app ports answering."
       },
@@ -531,6 +532,7 @@
       "stale_netavark": {
         "table_missing": "Wait a minute and run the diagnostics again. If it stays, the technical details show how to repair it.",
         "foreign": "Wait a minute and run the diagnostics again. If it stays, the technical details show how to repair it.",
+        "old_address": "Restart this PC, or follow the technical details to remove the old rules.",
         "closed": "Wait a minute and run the diagnostics again. If it stays, the technical details show how to repair it."
       },
       "keepalive": {

@@ -437,6 +437,11 @@ done
 if ids=$(podman network ls --no-trunc --format '{{.ID}}' 2>/dev/null); then echo '## podman networks'; printf '%s\n' "$ids"; fi
 if j=$(nft -j list table inet netavark 2>/dev/null) && [ "${j#\{}" != "$j" ]; then echo '## nft json'; printf '%s\n' "$j"
 elif t=$(nft -a list table inet netavark 2>/dev/null); then echo '## nft text'; printf '%s\n' "$t"; fi
+# After the rules, so a container started in between has its address listed (`stale_forwards`).
+if ids=$(podman ps -q 2>/dev/null); then
+  if [ -z "$ids" ]; then echo '## container addresses'
+  elif a=$(podman inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' $ids 2>/dev/null); then echo '## container addresses'; printf '%s\n' "$a"; fi
+fi
 "#;
 
 /// The `port <name> <host port>` lines of `NETAVARK_SH` output, before its first `## ` section, for
@@ -500,6 +505,8 @@ pub struct NftRule {
     pub handle: Option<u64>,
     pub dports: Vec<u16>,
     pub jump: Option<String>,
+    /// The address a `dnat` rule forwards to, without its port.
+    pub dnat: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Default)]
@@ -533,7 +540,9 @@ pub fn parse_nft_text(text: &str) -> NftTable {
         let words: Vec<&str> = body.split_whitespace().collect();
         let dports = words.windows(2).filter(|w| w[0] == "dport").filter_map(|w| w[1].parse().ok()).collect();
         let jump = words.windows(2).find(|w| w[0] == "jump" || w[0] == "goto").map(|w| w[1].to_string());
-        t.rules.push(NftRule { chain: c.clone(), handle, dports, jump });
+        // `dnat ip to 10.234.0.9:80` (inet table), or `dnat to ...`.
+        let dnat = words.iter().position(|w| *w == "dnat").and_then(|i| words[i + 1..].iter().skip_while(|w| **w == "ip" || **w == "to").next()).map(|a| a.split(':').next().unwrap_or_default().to_string());
+        t.rules.push(NftRule { chain: c.clone(), handle, dports, jump, dnat });
     }
     t
 }
@@ -554,6 +563,9 @@ pub fn parse_nft_json(text: &str) -> Option<NftTable> {
             }
             if let Some(target) = e.get("jump").or(e.get("goto")).and_then(|j| j.get("target")).and_then(|t| t.as_str()) {
                 rule.jump = Some(target.to_string());
+            }
+            if let Some(addr) = e.pointer("/dnat/addr").and_then(|a| a.as_str()) {
+                rule.dnat = Some(addr.to_string());
             }
         }
         t.rules.push(rule);
@@ -609,6 +621,43 @@ pub fn own_dnat_ports(t: &NftTable, known: &[&str]) -> Vec<u16> {
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+/// A rule that forwards one of Konak's app ports to an address in Konak's pool (10.234.0.0/16) that
+/// no running container has: the WSL VM's kernel keeps netavark's rules when only the distro
+/// restarts, and the forward to a container's old address can come before the one to its new
+/// address (VM round 16, N16-1). konak-boot.sh deletes the same rules at each boot.
+#[derive(Debug, PartialEq)]
+pub struct StaleForward {
+    pub chain: String,
+    pub handle: Option<u64>,
+    pub port: u16,
+    pub addr: String,
+}
+
+/// The `StaleForward`s of `t`, given the addresses of the running containers.
+pub fn stale_forwards(t: &NftTable, current: &[&str]) -> Vec<StaleForward> {
+    let in_pool = |a: &str| a.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.octets()[..2] == [10, 234]);
+    t.rules
+        .iter()
+        .filter_map(|r| {
+            let addr = r.dnat.as_deref().filter(|a| in_pool(a) && !current.contains(a))?;
+            let port = r.dports.iter().copied().find(|p| crate::catalog::PORT_RANGE.contains(p))?;
+            Some(StaleForward { chain: r.chain.clone(), handle: r.handle, port, addr: addr.to_string() })
+        })
+        .collect()
+}
+
+/// Commands that delete only these rules.
+fn stale_forward_fix(stale: &[StaleForward]) -> String {
+    stale
+        .iter()
+        .map(|s| match s.handle {
+            Some(h) => format!("nft delete rule inet netavark {} handle {h}", s.chain),
+            None => format!("nft delete rule inet netavark {} handle <N> (N: the handle of its `dnat ip to {}` rule in `nft -a list chain inet netavark {}`)", s.chain, s.addr, s.chain),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Commands that delete only this network's jumps, then its chains.
@@ -823,7 +872,13 @@ pub fn stale_netavark(f: &Facts) -> Check {
         // the dump shows Konak forwards at all, so an unknown rule layout reports nothing.
         let own = table.as_ref().map(|t| own_dnat_ports(t, &known)).unwrap_or_default();
         let others: Vec<&PortProbe> = f.probes.iter().filter(|p| p.open && !own.is_empty() && !own.contains(&p.port)).collect();
-        if foreign.is_empty() && !others.is_empty() {
+        // Only with the running containers' addresses listed: otherwise every forward would look stale.
+        let current = section(all, "container addresses").map(|l| l.iter().flat_map(|l| l.split_whitespace()).collect::<Vec<&str>>());
+        let stale = match (&table, &current) {
+            (Some(t), Some(c)) => stale_forwards(t, c),
+            _ => vec![],
+        };
+        if foreign.is_empty() && stale.is_empty() && !others.is_empty() {
             let names: Vec<String> = others.iter().map(|p| format!("{}:{}", p.name, p.port)).collect();
             closed.extend(names.iter().cloned());
             return check("stale_netavark", "warn", format!("published ports answering on 127.0.0.1 from Windows, but with no port forward into Konak's networks, so another program answers: {}", names.join(", ")), FIX)
@@ -837,6 +892,21 @@ pub fn stale_netavark(f: &Facts) -> Check {
             );
             let ports = foreign.iter().flat_map(|n| n.ports.iter().map(u16::to_string)).collect::<Vec<_>>().join(", ");
             return Check { check: "stale_netavark", status: "fail", evidence, fix, code: "", args: BTreeMap::new() }.msg("stale_netavark.foreign", &[("ports", ports)]);
+        }
+        if !stale.is_empty() {
+            let evidence = format!(
+                "port forwards to addresses no running container has (left from before the distro restarted), which may take the app's port: {}",
+                stale.iter().map(|s| format!("{} -> {}", s.port, s.addr)).collect::<Vec<_>>().join(", ")
+            );
+            let fix = format!(
+                "In Konak's distro as root, delete only these rules: {}. konak-boot.service removes them at each boot of Konak's distro. Do not delete the shared `inet netavark` table.",
+                stale_forward_fix(&stale)
+            );
+            let mut ports: Vec<u16> = stale.iter().map(|s| s.port).collect();
+            ports.sort_unstable();
+            ports.dedup();
+            let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+            return Check { check: "stale_netavark", status: "fail", evidence, fix, code: "", args: BTreeMap::new() }.msg("stale_netavark.old_address", &[("ports", ports)]);
         }
     }
     if !closed.is_empty() {
@@ -1198,7 +1268,7 @@ mod tests {
         assert!(t.chains.contains(&"nv_872ecb86_10_234_0_0_nm24_dnat".to_string()));
         let dnat: Vec<&NftRule> = t.rules.iter().filter(|r| r.chain == "NETAVARK-HOSTPORT-DNAT").collect();
         assert_eq!(dnat.len(), 3);
-        assert_eq!(dnat[0], &NftRule { chain: "NETAVARK-HOSTPORT-DNAT".into(), handle: None, dports: vec![17105], jump: Some("nv_872ecb86_10_234_0_0_nm24_dnat".into()) });
+        assert_eq!(dnat[0], &NftRule { chain: "NETAVARK-HOSTPORT-DNAT".into(), handle: None, dports: vec![17105], jump: Some("nv_872ecb86_10_234_0_0_nm24_dnat".into()), dnat: None });
 
         let found = foreign_konak_dnat(&t, &[FORGEJO_NET, DEFAULT_NET]);
         assert_eq!(
@@ -1246,6 +1316,61 @@ mod tests {
             foreign_fix(&found[0]),
             "nft delete rule inet netavark NETAVARK-HOSTPORT-DNAT handle 105; nft delete rule inet netavark POSTROUTING handle 103; nft delete chain inet netavark nv_872ecb86_10_234_0_0_nm24; nft delete chain inet netavark nv_872ecb86_10_234_0_0_nm24_dnat"
         );
+    }
+
+    // VM round 16 (N16-1): after `wsl --terminate` the kernel kept the forwards to Nextcloud's and
+    // Immich's old addresses (10.234.0.9, 10.234.0.55) in front of the current ones.
+    const N16_AFTER_TERMINATE: &str = include_str!("testdata/nft-after-terminate.txt");
+    const NEXTCLOUD_NET: &str = "a3e980c3c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+    const OTHER_NET: &str = "ff1513d2c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+
+    #[test]
+    fn reads_dnat_targets_from_text_and_json() {
+        let t = parse_nft_text(N16_AFTER_TERMINATE);
+        let r = t.rules.iter().find(|r| r.handle == Some(31)).unwrap();
+        assert_eq!((r.dports.as_slice(), r.dnat.as_deref()), (&[17103][..], Some("10.234.0.9")));
+        assert_eq!(t.rules.iter().find(|r| r.handle == Some(20)).unwrap().dnat, None, "a jump forwards nowhere itself");
+        let json = r#"{"nftables": [{"rule": {"family": "inet", "table": "netavark", "chain": "nv_a3e980c3_10_234_0_0_nm24_dnat", "handle": 31, "expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 17103}},
+            {"dnat": {"family": "ip", "addr": "10.234.0.9", "port": 80}}]}}]}"#;
+        assert_eq!(parse_nft_json(json).unwrap().rules[0].dnat.as_deref(), Some("10.234.0.9"));
+    }
+
+    #[test]
+    fn stale_netavark_reports_a_forward_to_an_old_address() {
+        let mut f = facts();
+        let head = "table present
+container nextcloud-app-1
+port nextcloud-app-1 17103
+";
+        let nets = format!("## podman networks
+{NEXTCLOUD_NET}
+{OTHER_NET}
+");
+        let addrs = "## container addresses
+10.234.0.5 
+10.234.1.3 
+";
+        f.probes = vec![probe("nextcloud-app-1", 17103, false)];
+        f.netavark = Some(format!("{head}{nets}## nft text
+{N16_AFTER_TERMINATE}{addrs}"));
+        let c = stale_netavark(&f);
+        assert_eq!((c.status, c.code, c.args["ports"].as_str()), ("fail", "stale_netavark.old_address", "17102, 17103"), "{c:?}");
+        assert!(c.evidence.contains("10.234.0.9") && c.evidence.contains("10.234.0.55") && !c.evidence.contains("10.234.0.5,") && !c.evidence.contains("10.89."), "{c:?}");
+        let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+        assert!(c.fix.contains(&format!("{chain} 31; {chain} 32; {chain} 33.")), "{c:?}");
+        assert!(!c.fix.contains("handle 4") && !c.fix.contains("handle 51") && !c.fix.contains("delete table"), "{c:?}");
+        // Without the running containers' addresses nothing is called stale.
+        f.netavark = Some(format!("{head}{nets}## nft text
+{N16_AFTER_TERMINATE}"));
+        assert_eq!(stale_netavark(&f).code, "stale_netavark.closed");
+        // Once konak-boot removed them: ok.
+        let clean: String = N16_AFTER_TERMINATE.lines().filter(|l| !l.contains("10.234.0.9:") && !l.contains("10.234.0.55:")).map(|l| format!("{l}
+")).collect();
+        f.probes = vec![probe("nextcloud-app-1", 17103, true)];
+        f.netavark = Some(format!("{head}{nets}## nft text
+{clean}{addrs}"));
+        assert_eq!(stale_netavark(&f).status, "ok");
     }
 
     #[test]
