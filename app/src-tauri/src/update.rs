@@ -973,7 +973,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         put_back_record(self.0, old)?;
         // `post_rename` runs here on every rewind, even with the name unchanged: the state put back
         // may hold the address from before a later rename, and the hook is safe to run again.
-        crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up)?;
+        crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up, &std::collections::BTreeMap::new())?;
         // A stopped app's hook waits for its start (`rewind_to` lists it).
         let Some(hook) = old.definition.after_state_rewind.as_deref().filter(|_| up) else { return Ok(None) };
         match crate::apps::run_hook(self.0, &old.definition, hook) {

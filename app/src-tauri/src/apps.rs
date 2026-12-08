@@ -852,8 +852,12 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
 /// serves on now, so the settings that embed the app's own address follow this PC. With `up` it is
 /// started with the install's health checks and the `post_rename` hook, which points settings the
 /// app stored itself (Nextcloud's trusted domain) at `name`; without, only the files are written.
-pub(crate) fn render_restored(paths: &Paths, m: &Manifest, name: &str, claimed: bool, up: bool) -> Result<(), String> {
-    run_install(paths, m, name, claimed, m.post_rename.as_deref(), render_ports(paths)?, up)
+/// `new`: the content folders chosen for an app new to this PC (no record yet), mounted as a new
+/// install's (`mount_spec`); empty, the record's or the defaults.
+pub(crate) fn render_restored(paths: &Paths, m: &Manifest, name: &str, claimed: bool, up: bool, new: &BTreeMap<String, String>) -> Result<(), String> {
+    let ports = render_ports(paths)?;
+    write_mounts(paths, m, up, new)?;
+    render_app(paths, m, name, claimed, m.post_rename.as_deref(), ports, up)
 }
 
 /// Runs a definition hook (`after_state_rewind`) for an app that is up, the way app-install.sh runs
@@ -4133,7 +4137,7 @@ time="2026-11-24" level=warning msg="something""#;
             }
             ran_ok()
         });
-        let rendered = render_restored(&paths, &m, "cloud", true, false);
+        let rendered = render_restored(&paths, &m, "cloud", true, false, &BTreeMap::new());
         let made: Vec<bool> = folders.borrow().iter().map(|f| std::path::Path::new(f).is_dir()).collect();
         // The restore commits: the record names this PC's folders, the app is installed and stopped.
         let mut rec = crate::records::from_catalog(&m);
@@ -4151,6 +4155,37 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(calls[0], "mounts-write nextcloud", "the render writes the units without starting them");
         assert!(calls[1..].iter().all(|c| c == "mounts-start nextcloud"), "{calls:?}");
         assert_eq!(started, Ok(()));
+    }
+
+    /// A restored app new to this PC with a folder chosen for its content mounts that folder (the
+    /// spec storage.sh gets names it, and it is made), not the default.
+    #[test]
+    fn a_restored_new_app_mounts_its_chosen_folder() {
+        use base64::Engine;
+        let paths = crate::settings::tests::temp_paths("restore-chosen-mount");
+        let chosen = outside("restore-chosen-mount").join("Cloud");
+        let m = with_all_roles();
+        let specs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = specs.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            if script == crate::installer::STORAGE_SH && args[0] == "mounts-write" {
+                seen.borrow_mut().push(String::from_utf8(base64::engine::general_purpose::STANDARD.decode(args[2]).unwrap()).unwrap());
+            }
+            ran_ok()
+        });
+        let new: BTreeMap<String, String> = [("NC_FILES".to_string(), chosen.to_string_lossy().into_owned())].into_iter().collect();
+        let rendered = render_restored(&paths, &m, "cloud", true, false, &new);
+        drop(fake);
+        let made = chosen.is_dir();
+        let default_made = paths.data.join(&m.default_name).exists();
+        let specs = specs.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
+        assert_eq!(rendered, Ok(()));
+        let content: Vec<&str> = specs.iter().flat_map(|s| s.lines()).filter(|l| l.starts_with("NC_FILES\t")).collect();
+        assert_eq!(content.len(), 1, "{specs:?}");
+        assert!(content[0].ends_with(&format!("\t{}", chosen.display())), "{content:?}");
+        assert!(made && !default_made, "the chosen folder is made, the default is not");
     }
 
     /// Mounts written and started (`mounts-write ... start`: a rename, claim, update or restore
