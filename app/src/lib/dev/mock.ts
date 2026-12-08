@@ -57,6 +57,7 @@ const KEPT = "D:\\Cloud";
 const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
+  pc_memory_bytes: q.has("lowram") ? 4 * GB : 64 * GB,
   memory: q.has("lowram") ? { used_bytes: 1.1 * GB, total_bytes: 3 * GB } : { used_bytes: 7.4 * GB, total_bytes: 64 * GB },
   data_drive: { letter: "C:", free_bytes: 412 * GB, total_bytes: 953 * GB },
   folder_drives: [{ letter: "D:", free_bytes: 1210 * GB, total_bytes: 1863 * GB }],

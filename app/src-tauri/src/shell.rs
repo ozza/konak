@@ -71,6 +71,15 @@ pub fn run(program: &str, args: &[&str]) -> Out {
     }
 }
 
+/// wsl.exe's arguments for a command as root in `distro`, then `rest`. It starts at `/`: without
+/// `--cd`, wsl.exe would translate Konak's Windows working folder into `/mnt/<drive>/...`, which the
+/// distro does not mount (base.sh turns automount off).
+pub fn distro_args<'a>(distro: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["-d", distro, "-u", "root", "--cd", "/"];
+    args.extend_from_slice(rest);
+    args
+}
+
 /// Runs a bash script as root inside the distro, fed through stdin. `--exec` starts bash directly:
 /// with `--`, wsl.exe joins the arguments into one line for the login shell, which re-parses them.
 pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
@@ -80,7 +89,7 @@ pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
         // As `decode` does with real output: no NUL survives.
         return Out { text: out.text.replace('\0', ""), ..out };
     }
-    let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-s", "--"];
+    let mut full = distro_args(distro, &["--exec", "bash", "-s", "--"]);
     full.extend_from_slice(args);
     let child = hidden("wsl.exe")
         .args(&full)
@@ -125,7 +134,7 @@ pub fn distro_read_coded<T>(distro: &str, script: &str, args: &[&str], read: imp
         let value = read(&mut out.text.as_bytes()).map_err(|e| (None, e))?;
         return if out.ok { Ok(value) } else { Err((out.code, format!("exit {:?}: {}", out.code, tail(&out.text, 4)))) };
     }
-    let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-s", "--"];
+    let mut full = distro_args(distro, &["--exec", "bash", "-s", "--"]);
     full.extend_from_slice(args);
     let mut child = hidden("wsl.exe")
         .args(&full)
@@ -180,7 +189,7 @@ impl DistroWriter {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(script.replace("\r\n", "\n"));
         let command = writer_command();
-        let mut full = vec!["-d", distro, "-u", "root", "--exec", "bash", "-c", &command, "konak", &b64];
+        let mut full = distro_args(distro, &["--exec", "bash", "-c", &command, "konak", &b64]);
         full.extend_from_slice(args);
         let mut child = hidden("wsl.exe")
             .args(&full)
@@ -380,6 +389,14 @@ pub fn tail(text: &str, lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command Konak runs in its distro starts at `/`: wsl.exe never translates Konak's
+    /// Windows working folder into a `/mnt/<drive>` path, which the distro does not mount
+    /// (base.sh turns automount off).
+    #[test]
+    fn distro_commands_start_at_the_root_folder() {
+        assert_eq!(distro_args("konak", &["--exec", "bash"]), ["-d", "konak", "-u", "root", "--cd", "/", "--exec", "bash"]);
+    }
 
     /// Windows variables a user (or another program) listed in WSLENV would reach Konak's root
     /// scripts in the distro (a PATH, an LD_PRELOAD): no command Konak starts forwards any.

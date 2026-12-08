@@ -15,22 +15,28 @@
 #                   leftover <id>.revert-new, a restore's leftover staging folder (.staging-<id>)
 #                   and its cache folder
 #   (ensure, app-create, app-delete and the snapshot commands refuse a store mounted read-only with
-#   exit 9 and a "storage_read_only: ..." line)
+#   exit 9 and a "storage_read_only: ..." line; app-create and app-delete refuse a store that is not
+#   mounted with exit 5 and a "storage_not_ready: ..." line)
 #   snapshot <id> <name>   a read-only snapshot of the app's subvolume at <id>@<name>; <name> is
 #                   update-<unix> or backup-<unix>. Exit 2 on a bad id or name, 5 when the store is
 #                   not mounted, 6 when the app has no subvolume or the snapshot exists.
 #   revert <id> <name>     the app's subvolume replaced by a writable snapshot of <id>@<name>, which
 #                   stays; made as <id>.revert-new first, so a failure leaves the live state as it
-#                   was. Exit 6, nothing touched, when <id>@<name> is missing.
+#                   was. Exit 6, nothing touched, when <id>@<name> is missing. Prints one
+#                   "nested subvolume deleted with the replaced state: <path>" line per subvolume a
+#                   container made inside the replaced state.
 #   snapshot-delete <id> <name>  deletes <id>@<name>; a no-op when it is not there
 #   snapshots <id>  the names of the app's snapshots, one per line, sorted
 #   cache-delete <id> the app's cache folder only (rebuildable; a keep-data removal)
-#   mounts-write <id> <spec_b64> [start]
+#   mounts-write <id> <spec_b64> [start|check]
 #                   one oneshot unit per "VAR<TAB>owner<TAB>mode<TAB>ro|rw<TAB>C:\folder" line of the
 #                   spec, mounting the folder at /mnt/konak/<id>/<var lowercased> with that owner as uid
-#                   and gid and the umask the mode leaves, case-sensitive, nosuid and nodev; enabled
+#                   and gid and the umask the mode leaves, case-sensitive, nosuid, nodev and noexec; enabled
 #                   for boot. The app's units the spec
 #                   no longer names are stopped and removed. With `start`, then `mounts-start`.
+#                   With `check`, nothing is written: prints "units differ" when a write would
+#                   change a unit (its text, a missing one, one the spec no longer names), else
+#                   "units same".
 #   mounts-start <id> starts the app's mount units (restarts one still active whose folder is not
 #                   mounted); exit 5 with "storage_folder_missing: <folder>"
 #                   when one fails (its Windows folder is missing, or its disk is gone); once all
@@ -264,7 +270,7 @@ EOF
     ;;
   app-create)
     id=$(app_id "${2:-}")
-    is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
+    is_store || { echo "storage_not_ready: the state store is not mounted at $apps" >&2; exit 5; }
     need_writable
     made=existed
     if ! btrfs subvolume show "$apps/$id" >/dev/null 2>&1; then
@@ -281,7 +287,7 @@ EOF
     ;;
   app-delete)
     id=$(app_id "${2:-}")
-    is_store || { echo "the state store is not mounted at $apps" >&2; exit 1; }
+    is_store || { echo "storage_not_ready: the state store is not mounted at $apps" >&2; exit 5; }
     need_writable
     for s in "$apps/$id" "$apps/$id"@* "$apps/$id.before-restore" "$apps/$id.before-restore-volumes" "$apps/$id.before-restore-volumes.new" "$apps/$id.revert-new"; do
       delete_subvol "$s"
@@ -306,6 +312,11 @@ EOF
     # state untouched, and a leftover copy of an earlier failed revert goes first.
     delete_subvol "$apps/$id.revert-new"
     btrfs subvolume snapshot "$apps/$id@$name" "$apps/$id.revert-new" >/dev/null
+    # The subvolumes a container made inside the live state go with it: each is named for Konak's
+    # log (shell-quoted, one line each), so their loss is never silent.
+    while IFS= read -r -d '' p; do
+      printf 'nested subvolume deleted with the replaced state: %q\n' "${p#"$id"/}"
+    done < <(nested_subvols "$apps" "$id")
     delete_subvol "$apps/$id"
     mv -T -- "$apps/$id.revert-new" "$apps/$id"
     ;;
@@ -350,7 +361,7 @@ EOF
       esc=${esc//%/%%}
       esc=${esc//\$/\$\$}
       # case=dir: folders Linux makes are case-sensitive, so `A` and `a` stay two files.
-      opts=uid=$owner,gid=$owner,metadata,case=dir,nosuid,nodev,umask=$(printf '%03o' $((8#777 & ~8#$mode)))
+      opts=uid=$owner,gid=$owner,metadata,case=dir,nosuid,nodev,noexec,umask=$(printf '%03o' $((8#777 & ~8#$mode)))
       if [ "$access" = ro ]; then opts=$opts,ro; fi
       names+=("konak-mount-$id-$lc.service")
       texts+=("[Unit]
@@ -366,6 +377,17 @@ ExecStop=/bin/umount $point
 [Install]
 WantedBy=multi-user.target")
     done <<< "$spec"
+    if [ "${4:-}" = check ]; then
+      for i in "${!names[@]}"; do
+        f=$units/${names[$i]}
+        if ! [ -f "$f" ] || [ "$(cat -- "$f")" != "${texts[$i]}" ]; then echo "units differ"; exit 0; fi
+      done
+      for n in $(app_units "$id"); do
+        if [[ " ${names[*]} " != *" $n "* ]]; then echo "units differ"; exit 0; fi
+      done
+      echo "units same"
+      exit 0
+    fi
     mkdir -p "$units"
     changed=()
     for i in "${!names[@]}"; do
@@ -437,7 +459,7 @@ WantedBy=multi-user.target")
     echo "app storage removed"
     ;;
   *)
-    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | snapshot|revert|snapshot-delete <id> <name> | snapshots <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove|cache-delete <id> | uninstall" >&2
+    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | snapshot|revert|snapshot-delete <id> <name> | snapshots <id> | mounts-write <id> <spec_b64> [start|check] | mounts-start|mounts-disable|mounts-remove|cache-delete <id> | uninstall" >&2
     exit 64
     ;;
 esac

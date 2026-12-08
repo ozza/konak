@@ -83,6 +83,11 @@ pub struct Manifest {
     /// writable library.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_state_rewind: Option<String>,
+    /// How long `after_state_rewind` may run, in seconds: a rescan of a large content folder takes
+    /// a while (Nextcloud scanned about 300 files a second on the VM). Left out of the JSON at the
+    /// default, so the definitions without one keep their hash.
+    #[serde(default = "default_rewind_timeout_s", skip_serializing_if = "is_default_rewind_timeout_s")]
+    pub after_state_rewind_timeout_s: u32,
     pub min_ram_mb: u32,
     /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
     /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
@@ -118,6 +123,17 @@ pub struct Manifest {
 
 fn default_health_timeout_s() -> u32 {
     300
+}
+
+/// The hook time limit of a definition that names none.
+pub(crate) const DEFAULT_REWIND_TIMEOUT_S: u32 = 1800;
+
+fn default_rewind_timeout_s() -> u32 {
+    DEFAULT_REWIND_TIMEOUT_S
+}
+
+fn is_default_rewind_timeout_s(t: &u32) -> bool {
+    *t == DEFAULT_REWIND_TIMEOUT_S
 }
 
 /// Images whose data an update may have to migrate: a definition above revision 1 that runs one
@@ -183,6 +199,10 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     // app-install.sh's deadline for the health check and the migration probe.
     if !(1..=86400).contains(&m.health_timeout_s) {
         return err("health_timeout_s must be 1-86400");
+    }
+    // HOOK_SH (apps.rs) takes at most six digits.
+    if !(1..=86400).contains(&m.after_state_rewind_timeout_s) {
+        return err("after_state_rewind_timeout_s must be 1-86400");
     }
     // KONAK_* names are set by Konak itself; reserved ones would change the shells and tools.
     let mut names: Vec<&String> = m.secrets.iter().chain(m.storage.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
@@ -421,11 +441,16 @@ const SERVICE_KEYS: [&str; 28] = [
     "expose",
 ];
 
+/// Label key prefixes a catalog compose file may not set: compose's own (konak-boot, the install's
+/// `probe_target` and the removal scripts find an app's containers by `com.docker.compose.project`,
+/// which a spoofed label would point at another app) and Konak's namespace.
+const RESERVED_LABELS: [&str; 3] = ["com.docker.compose.", "konak.", "io.konak."];
+
 /// The bind sources of a compose file, read the way compose reads it (`parse_compose`): the source
 /// of every service `volumes` entry, short (`src:dst[:mode]`) or long (`type: bind`, `source:`).
 /// Fails closed: a top-level key other than `services`, `networks`, `name`, `version` and `x-*`; a
 /// network other than a plain bridge (`driver: bridge`, `external: false`; no `name`, which could
-/// join another app's network); a `sysctls` key outside `net.*`; a service key
+/// join another app's network); a `sysctls` key outside `net.*`; a label in `RESERVED_LABELS`; a service key
 /// outside `SERVICE_KEYS`; the `host` network; an `env_file` other than `.env`; a named, anonymous
 /// or image volume; and any item or key the walk does not know are errors.
 pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
@@ -470,6 +495,16 @@ pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
                     };
                     if let Some(bad) = names.iter().find(|n| !n.is_some_and(|n| n.starts_with("net."))) {
                         return Err(format!("service {name}: sysctl {bad:?} is not allowed (net.* only)"));
+                    }
+                }
+                "labels" => {
+                    let keys: Vec<Option<&str>> = match v {
+                        Yaml::Hash(h) => h.keys().map(Yaml::as_str).collect(),
+                        Yaml::Array(a) => a.iter().map(|e| e.as_str().map(|e| e.split('=').next().unwrap_or_default())).collect(),
+                        _ => vec![None],
+                    };
+                    if let Some(bad) = keys.iter().find(|k| !k.is_some_and(|k| !RESERVED_LABELS.iter().any(|r| k.starts_with(r)))) {
+                        return Err(format!("service {name}: label {bad:?} is not allowed (compose's and Konak's own labels are reserved)"));
                     }
                 }
                 "networks" => {
@@ -1240,6 +1275,29 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         }
     }
 
+    #[test]
+    fn validate_bounds_the_rewind_hook_timeout() {
+        let demo = testdata_catalog().get("demo").unwrap().clone();
+        assert_eq!(demo.after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S);
+        for (t, ok) in [(0, false), (1, true), (86400, true), (86401, false)] {
+            let mut m = demo.clone();
+            m.after_state_rewind_timeout_s = t;
+            assert_eq!(validate(&m).is_ok(), ok, "{t}: {:?}", validate(&m));
+        }
+    }
+
+    /// F38: Nextcloud's rescan ran ~300 files a second on the VM; 6 hours cover ~7M files. The
+    /// other apps keep the default, and the default stays out of the JSON (their hashes hold).
+    #[test]
+    fn nextcloud_gets_six_hours_for_its_rescan() {
+        assert_eq!(get("nextcloud").unwrap().after_state_rewind_timeout_s, 21600);
+        for id in ["immich", "jellyfin", "vaultwarden", "forgejo"] {
+            assert_eq!(get(id).unwrap().after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S, "{id}");
+        }
+        let v = serde_json::to_value(get("immich").unwrap()).unwrap();
+        assert!(v.get("after_state_rewind_timeout_s").is_none());
+    }
+
     const LOCK: &str = include_str!("../catalog/revisions.lock");
 
     /// `(id, revision, hash)` of every lock line; `#` lines and blank lines are comments.
@@ -1658,13 +1716,19 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             ("k8s-file logging", format!("{head}    logging:\n      driver: k8s-file\n      options:\n        path: /etc/x\n")),
             ("kernel sysctl", format!("{head}    sysctls:\n      kernel.core_pattern: \"|/tmp/x\"\n")),
             ("kernel sysctl in a list", format!("{head}    sysctls:\n      - kernel.core_pattern=|/tmp/x\n")),
+            // The project label konak-boot, probe_target and the removal scripts filter on.
+            ("compose project label", format!("{head}    labels:\n      com.docker.compose.project: nextcloud\n")),
+            ("compose label in a list", format!("{head}    labels:\n      - com.docker.compose.service=db\n")),
+            ("konak label", format!("{head}    labels:\n      konak.app: x\n")),
+            ("io.konak label", format!("{head}    labels:\n      - io.konak.role=x\n")),
+            ("labels not a list or mapping", format!("{head}    labels: x\n")),
         ];
         for (what, compose) in cases {
             let e = check_contract(&with_storage(STATE, "", &compose)).unwrap_err();
             assert!(e.contains("not allowed"), "{what}: {e}");
         }
         let fine = format!(
-            "networks:\n  n:\n    driver: bridge\n    external: false\n{head}    sysctls:\n      net.core.somaxconn: 1024\n    container_name: a\n    hostname: a\n    networks: [n]\n    restart: always\n    x-note: 1\n    shm_size: 128mb\n    stop_signal: SIGKILL\n    entrypoint: /x.sh\n"
+            "networks:\n  n:\n    driver: bridge\n    external: false\n{head}    sysctls:\n      net.core.somaxconn: 1024\n    container_name: a\n    hostname: a\n    networks: [n]\n    restart: always\n    x-note: 1\n    shm_size: 128mb\n    stop_signal: SIGKILL\n    entrypoint: /x.sh\n    labels:\n      org.example.role: web\n"
         );
         assert_eq!(check_contract(&with_storage(STATE, "", &fine)), Ok(()));
     }

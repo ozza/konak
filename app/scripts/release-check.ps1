@@ -73,7 +73,9 @@ function Invoke-Registry([string]$method, [string]$uri, [string]$acceptHeader, [
     if ($challenge) { $headers['Authorization'] = 'Bearer ' + (Get-Token $challenge) }
     try {
         $resp = Invoke-WebRequest -UseBasicParsing -Method $method -Uri $uri -Headers $headers -MaximumRedirection 0
-        return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content; Challenge = $challenge; Location = $resp.Headers['Location'] }
+        # The raw bytes too: a body is checked against its digest byte for byte.
+        $bytes = if ($resp.RawContentStream) { $resp.RawContentStream.ToArray() } else { $null }
+        return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content; Bytes = $bytes; Challenge = $challenge; Location = $resp.Headers['Location'] }
     } catch {
         $resp = $_.Exception.Response
         if ($null -eq $resp) { throw }
@@ -88,10 +90,29 @@ function Invoke-Registry([string]$method, [string]$uri, [string]$acceptHeader, [
     }
 }
 
+# Throws unless the SHA-256 of $bytes is $digest (`sha256:<hex>`): a registry or CDN that sends other
+# bytes than the digest names is never trusted.
+function Test-Digest([byte[]]$bytes, [string]$digest, [string]$what) {
+    if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "$what : not a sha256 digest: $digest" }
+    if ($null -eq $bytes) { throw "$what : no body to check against $digest" }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hex = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+    if ("sha256:$hex" -ne $digest) { throw "$what : body hashes to sha256:$hex, not $digest" }
+}
+
+# Self-test of the digest check: the SHA-256 of "abc", and a mismatch.
+$abc = [Text.Encoding]::ASCII.GetBytes('abc')
+Test-Digest $abc 'sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' 'self-test'
+$caught = $false
+try { Test-Digest $abc ('sha256:' + ('0' * 64)) 'self-test' } catch { $caught = $true }
+if (-not $caught) { throw 'Test-Digest self-test failed: a wrong digest passed' }
+
 function Get-ManifestJson($img, [string]$reference) {
     $uri = "https://$($img.Registry)/v2/$($img.Repo)/manifests/$reference"
     $r = Invoke-Registry 'GET' $uri $accept $null
     if ($r.Status -ne 200) { throw "manifest $reference returned $($r.Status)" }
+    # Fetched by digest (every caller here does): the body must be what the digest names.
+    if ($reference -like 'sha256:*') { Test-Digest $r.Bytes $reference "manifest $reference" }
     $text = if ($r.Body -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Body) } else { $r.Body }
     return @{ Json = ($text | ConvertFrom-Json); Challenge = $r.Challenge }
 }
@@ -109,9 +130,11 @@ function Get-ImageConfig($img, [string]$digest) {
     $r = Invoke-Registry 'GET' $blob $null $m.Challenge
     if ($r.Status -ge 300 -and $r.Status -lt 400) {
         # Registries redirect blobs to a CDN, which must not get the registry token.
-        $r = [pscustomobject]@{ Status = 200; Body = (Invoke-WebRequest -UseBasicParsing -Uri $r.Location).Content }
+        $cdn = Invoke-WebRequest -UseBasicParsing -Uri $r.Location
+        $r = [pscustomobject]@{ Status = 200; Body = $cdn.Content; Bytes = $cdn.RawContentStream.ToArray() }
     }
     if ($r.Status -ne 200) { throw "config blob returned $($r.Status)" }
+    Test-Digest $r.Bytes $doc.config.digest "config blob of $digest"
     $body = if ($r.Body -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Body) } else { $r.Body }
     return ($body | ConvertFrom-Json).config
 }

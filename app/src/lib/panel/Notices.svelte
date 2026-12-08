@@ -1,10 +1,12 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { t } from "$lib/i18n";
-  import { errorText, type ScheduledRun, type WebPorts } from "./api";
+  import { errorText, formatBytes, type Drive, type ScheduledRun, type WebPorts } from "./api";
   import Icon from "./Icon.svelte";
 
   let {
+    backupChoiceLost,
+    lowDrive,
     networkCategory,
     firewallMissing,
     repairing,
@@ -14,6 +16,10 @@
     backupFailure,
     onbackup,
   }: {
+    /** The name of an app just installed whose backup choice could not be saved; `null` otherwise. */
+    backupChoiceLost: string | null;
+    /** Konak's drive while it has little free space left; `null` otherwise. */
+    lowDrive: Drive | null;
     networkCategory: string | null;
     firewallMissing: boolean;
     repairing: boolean;
@@ -115,10 +121,24 @@
   </section>
 {/if}
 
+{#if lowDrive}
+  <p class="flex items-start gap-3 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-3.5 text-[13px] text-warn-text" role="status">
+    <span class="mt-0.5 text-warn-title"><Icon name="warn" /></span>{t("panel.notice.drive_low", { free: formatBytes(lowDrive.free_bytes), drive: lowDrive.letter ?? "" })}
+  </p>
+{/if}
+
 {#if networkCategory === "Public"}
   <p class="flex items-start gap-3 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-3.5 text-[13px] text-warn-text" role="status">
     <span class="mt-0.5 text-warn-title"><Icon name="warn" /></span>{t("panel.network.public")}
   </p>
+{/if}
+
+{#if backupChoiceLost}
+  <section class="flex flex-wrap items-start gap-4 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-4" aria-labelledby="backup-choice-title">
+    <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-warn-icon text-warn-title"><Icon name="warn" size={18} /></span>
+    <p id="backup-choice-title" class="min-w-0 flex-[1_1_320px] text-[13px] text-warn-text">{t("panel.notice.backup_choice_not_saved", { app: backupChoiceLost })}</p>
+    <button type="button" class="btn" onclick={onbackup}>{t("panel.notice.backup_open")}</button>
+  </section>
 {/if}
 
 {#if backupFailure}

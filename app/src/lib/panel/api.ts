@@ -47,6 +47,18 @@ export function folderWriters(kind: FolderKind, ids: string[], catalog: Manifest
   return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind && s.access === "rw")).map((m) => m.id);
 }
 
+/** Settings > Backups, "Only these apps": the chosen apps after a tick or untick; null when the
+ *  untick would empty the list, which means "all apps" (the user picks "All installed apps" instead). */
+export function appsAfterToggle(chosen: string[], id: string, on: boolean): string[] | null {
+  if (on) return [...new Set([...chosen, id])];
+  const rest = chosen.filter((a) => a !== id);
+  return rest.length ? rest : null;
+}
+
+/** Settings > Backups: the apps among `withContent` (in the backups, with a content folder) whose own
+ *  files are not ticked. */
+export const contentLeftOut = (withContent: string[], ticked: string[]) => withContent.filter((a) => !ticked.includes(a));
+
 /** The apps among `ids` with a content folder of their own. */
 export function contentApps(ids: string[], catalog: Manifest[]): string[] {
   return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "content")).map((m) => m.id);
@@ -64,13 +76,16 @@ export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" 
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */
-export type Drive = { letter: string | null; free_bytes: number; total_bytes: number };
+/** `low`: Konak's drive has under 10 GiB free (diag::LOW_DRIVE_BYTES). */
+export type Drive = { letter: string | null; free_bytes: number; total_bytes: number; low?: boolean };
 export type HostInfo = {
   /** The supervisor runs (fresh heartbeat with keepalive and Caddy up): diagnostics are meaningful. */
   ready?: boolean;
   distro: { name: string; running: boolean };
   /** Inside Konak's distro; null while it is not running. */
   memory: Usage | null;
+  /** The PC's own memory; an install is refused only when this is below the app's need. */
+  pc_memory_bytes?: number | null;
   /** Konak's drive, which holds the distro's disk: its real free room (not the disk's virtual size). */
   data_drive: Drive | null;
   /** Each other drive that holds a folder of an installed app. */
@@ -82,7 +97,11 @@ export type Check = { check: string; status: "ok" | "warn" | "fail"; evidence: s
 export type AppProgress = { id: string; op: Op; state: "running" | "done" | "failed"; error: string | null };
 /** A backend error: `message` when it is a known error code, otherwise `details` holds technical text. */
 export type ErrorText = { message: string | null; details: string | null };
-export type Failure = ErrorText & { op: Op };
+/** `repair`: an install of an app that was installed already (an AI agent's install re-renders it). */
+export type Failure = ErrorText & { op: Op | "repair" };
+
+/** The operation a failure is told as: an install of an app installed when it started is a repair. */
+export const failureOp = (op: Op, wasInstalled: boolean): Failure["op"] => (op === "install" && wasInstalled ? "repair" : op);
 
 // Settings and backups: the contract in .audit/plan-backup-settings.md.
 export type Language = "system" | "tr" | "en";
@@ -223,7 +242,7 @@ export function errorText(error: unknown): ErrorText {
   const e = String(error);
   if (has(`errors.${e}`)) return { message: t(`errors.${e}`), details: null };
   // A code with the folder it is about: `storage_folder_missing: C:\...`.
-  const m = /^(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_conflict|install_folder_not_writable|install_folder_no_case): (.+)$/s.exec(e);
+  const m = /^(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_moved|install_folder_conflict|install_folder_not_writable|install_folder_no_case): (.+)$/s.exec(e);
   if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
   // An update's failure that also says the state rewind's hook failed (`<reason>; update_after_state_rewind_failed`):
   // the reason as usual, then the note's text.

@@ -48,7 +48,7 @@ exit 0
     // one "<container> <compose project>" line per container.
     (
         "podman",
-        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nexit 0\n",
+        "echo \"podman $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = ps ]; then case \" $* \" in *\" -q \"*|*\" -aq \"*) [ -z \"${FAKE_PS_FAIL:-}\" ] || exit 1; printf '%s' \"${FAKE_RUNNING:-}\" ;; *) cat \"$FAKE_STATE/ps\" 2>/dev/null ;; esac; fi\nif [ \"$1\" = inspect ]; then cat \"$FAKE_STATE/inspect\" 2>/dev/null; fi\nexit 0\n",
     ),
     // FAKE_RO: the store is mounted read-only (btrfs after a write error).
     ("findmnt", "[ -f \"$FAKE_STATE/mounted\" ] || exit 1\ncase \"$*\" in\n  *FSTYPE*) echo btrfs ;;\n  *SOURCE*) echo \"${FAKE_SOURCE:-/dev/loop7}\" ;;\n  *OPTIONS*) if [ -n \"${FAKE_RO:-}\" ]; then echo ro,noatime,discard=async; else echo rw,noatime,discard=async; fi ;;\nesac\n"),
@@ -66,6 +66,8 @@ exit 0
     ("mountpoint", "case \" ${FAKE_MOUNTED:-} \" in *\" ${@: -1} \"*) exit 0 ;; *) exit 1 ;; esac\n"),
     // Logs, then moves for real; a moved subvolume is renamed in the fake's list too.
     ("mv", "echo \"mv $*\" >> \"$FAKE_LOG\"\n/usr/bin/mv \"$@\" || exit $?\nsrc=\"${@: -2:1}\"; dst=\"${@: -1}\"\nif grep -qxF \"$src\" \"$FAKE_STATE/subvols\" 2>/dev/null; then { grep -vxF \"$src\" \"$FAKE_STATE/subvols\"; echo \"$dst\"; } > \"$FAKE_STATE/s.tmp\"; /usr/bin/mv \"$FAKE_STATE/s.tmp\" \"$FAKE_STATE/subvols\"; fi\n"),
+    // `nft -a list ...` prints `<fake>/nft` (fails without it); every call is logged.
+    ("nft", "echo \"nft $*\" >> \"$FAKE_LOG\"\nif [ \"$1\" = -a ]; then cat \"$FAKE_STATE/nft\" 2>/dev/null || exit 1; fi\nexit 0\n"),
     // Runs the command after `--`, as nsenter does once it entered the namespace.
     ("nsenter", "echo \"nsenter $*\" >> \"$FAKE_LOG\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"),
 ];
@@ -327,7 +329,9 @@ fn app_create_and_delete() {
     let immich_kept = root.join("apps").join("immich").is_dir() && root.join("cache").join("immich").is_dir();
     let log = log(&base);
     let _ = std::fs::remove_dir_all(&base);
-    assert_ne!(early, 0, "{early_text}");
+    // The store not mounted (the distro restarted and its mount failed) is a code, not raw text.
+    assert_eq!(early, 5, "{early_text}");
+    assert!(early_text.contains("storage_not_ready: "), "{early_text}");
     assert!(!early_dir);
     assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
     assert!(created);
@@ -340,7 +344,8 @@ fn app_create_and_delete() {
     assert_eq!(left, ["immich"], "the other app is untouched");
     assert!(cache_gone);
     assert_eq!((bad, bad_del), (2, 2), "{bad_text}");
-    assert_eq!(unmounted_del, 1, "{unmounted_text}");
+    assert_eq!(unmounted_del, 5, "{unmounted_text}");
+    assert!(unmounted_text.contains("storage_not_ready: "), "{unmounted_text}");
     assert!(immich_kept);
     assert_eq!(count(&log, &format!("btrfs subvolume delete {apps}/immich")), 0, "{log}");
 }
@@ -496,14 +501,14 @@ fn mount_units_written_with_owner_mode_ro() {
         "Type=oneshot",
         "RemainAfterExit=yes",
         "ExecStartPre=/bin/mkdir -p /mnt/konak/nextcloud/files",
-        r#"ExecStart=/bin/mount -t drvfs "D:\\Konak Data\\100%%\\$$HOME\\it's" /mnt/konak/nextcloud/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,umask=007"#,
+        r#"ExecStart=/bin/mount -t drvfs "D:\\Konak Data\\100%%\\$$HOME\\it's" /mnt/konak/nextcloud/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,noexec,umask=007"#,
         "ExecStop=/bin/umount /mnt/konak/nextcloud/files",
         "WantedBy=multi-user.target",
         r"# Windows folder: D:\Konak Data\100%\$HOME\it's",
     ] {
         assert!(has_line(&files, line), "{line} in\n{files}");
     }
-    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "C:\\Users\\u\\Konak\\Media" /mnt/konak/nextcloud/media -o uid=1000,gid=1000,metadata,case=dir,nosuid,nodev,umask=022,ro"#), "{media}");
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "C:\\Users\\u\\Konak\\Media" /mnt/konak/nextcloud/media -o uid=1000,gid=1000,metadata,case=dir,nosuid,nodev,noexec,umask=022,ro"#), "{media}");
     assert!(log.contains("systemctl daemon-reload\n"), "{log}");
     assert!(log.contains("systemctl enable konak-mount-nextcloud-files.service konak-mount-nextcloud-media.service\n"), "{log}");
     assert!(!log.contains("systemctl start"), "written only: {log}");
@@ -572,8 +577,8 @@ fn same_folder_two_owners() {
     let log = log(&base);
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!((c1, c2, c3), (0, 0, 0), "{t1}\n{t2}\n{t3}");
-    assert!(has_line(&one, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,umask=007"#), "{one}");
-    assert!(has_line(&two, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app-two/files -o uid=999,gid=999,metadata,case=dir,nosuid,nodev,umask=007"#), "{two}");
+    assert!(has_line(&one, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app/files -o uid=33,gid=33,metadata,case=dir,nosuid,nodev,noexec,umask=007"#), "{one}");
+    assert!(has_line(&two, r#"ExecStart=/bin/mount -t drvfs "C:\\Shared" /mnt/konak/app-two/files -o uid=999,gid=999,metadata,case=dir,nosuid,nodev,noexec,umask=007"#), "{two}");
     assert!(!one_after);
     assert_eq!(two_after, two);
     assert!(log.contains("systemctl disable --now konak-mount-app-files.service\n"), "{log}");
@@ -941,7 +946,7 @@ fn changed_units_remount_while_stopped_and_unstoppable_units_stay() {
     assert!(!ps_failed_log.contains("try-restart") && pending_after_ps_fail, "{ps_failed_log}");
     assert_eq!((c1, c2, c3, c4), (0, 0, 0, 0), "{t1}\n{t2}\n{t3}\n{t4}");
     assert!(has_line(&media, "# Windows folder: E:"), "{media}");
-    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,case=dir,nosuid,nodev,umask=000,ro"#), "{media}");
+    assert!(has_line(&media, r#"ExecStart=/bin/mount -t drvfs "E:\\" /mnt/konak/app/media -o uid=0,gid=0,metadata,case=dir,nosuid,nodev,noexec,umask=000,ro"#), "{media}");
     assert!(stopped_log.contains("systemctl try-restart konak-mount-app-files.service\n"), "{stopped_log}");
     assert!(!running_log.contains("try-restart"), "{running_log}");
     assert!(t3.contains("applies at its next start: konak-mount-app-files.service"), "{t3}");
@@ -1520,6 +1525,9 @@ fn app_delete_and_revert_delete_nested_subvolumes_first() {
     assert_eq!(rcode, 0, "{rtext}");
     let deletes = |log: &str| log.lines().filter_map(|l| l.strip_prefix("btrfs subvolume delete ")).map(|p| p.replace(&format!("{apps}/"), "")).collect::<Vec<_>>();
     assert_eq!(deletes(&rlog), ["a/data/x/y", "a/data/x", "a"], "{rlog}");
+    // The revert says which nested subvolumes went with the state it replaced (Konak logs them).
+    let said: Vec<&str> = rtext.lines().filter_map(|l| l.strip_prefix(crate::apps::NESTED_DELETED)).collect();
+    assert_eq!(said, ["data/x/y", "data/x"], "{rtext}");
     assert_eq!(dcode, 0, "{dtext}");
     assert_eq!(deletes(&dlog), ["a/data/x", "a", "a@update-1"], "{dlog}");
     assert!(gone && other);
@@ -1593,4 +1601,141 @@ fn a_read_only_store_is_refused() {
     }
     assert_eq!(count(&log, "btrfs subvolume"), 0, "{log}");
     assert_eq!(crate::installer::storage_result(&crate::shell::Out { ok: false, code: Some(9), text: "storage_read_only: the state store is read-only\n".into() }), Err("storage_read_only".into()));
+}
+
+/// N16-1 (VM round 16): after `wsl --terminate`, the VM kernel kept netavark's rules of the last
+/// run, and the port forward to a container's old address came before the one to its new address.
+/// konak-boot deletes, by handle, only the rules in netavark's table that forward one of Konak's app
+/// ports to an address in 10.234.0.0/16 that no running container has; it lists the rules before
+/// it reads the addresses.
+const NFT_AFTER_TERMINATE: &str = include_str!("testdata/nft-after-terminate.txt");
+
+/// konak-boot with `NFT_AFTER_TERMINATE` in the kernel and 10.234.0.5 and 10.234.1.3 as the
+/// addresses of the running containers: exit code, output, fake log.
+fn boot_with_rules(tag: &str, extra: &[(&'static str, &str)]) -> (i32, String, String) {
+    let bash = git_bash().unwrap();
+    let (base, mut env) = setup(&bash, tag);
+    std::fs::write(base.join("fake").join("nft"), NFT_AFTER_TERMINATE).unwrap();
+    std::fs::write(base.join("fake").join("inspect"), "10.234.0.5 \n10.234.1.3 \n").unwrap();
+    std::fs::write(base.join("fake").join("ps"), "c1 nextcloud\nc2 immich\n").unwrap();
+    env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+    let (code, text) = run(&bash, &base, BOOT_SH, &[], &env, &[]);
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    (code, text, log)
+}
+
+fn deleted(log: &str) -> Vec<&str> {
+    log.lines().filter(|l| l.starts_with("nft delete")).collect()
+}
+
+#[test]
+fn boot_removes_port_forwards_to_old_container_addresses() {
+    if git_bash().is_none() {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    }
+    let (code, text, log) = boot_with_rules("boot-stale-dnat", &[("FAKE_RUNNING", "c1\nc2\n")]);
+    assert_eq!(code, 0, "{text}");
+    let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+    assert_eq!(deleted(&log), [31, 32, 33].map(|h| format!("{chain} {h}")), "{log}");
+    assert!(text.contains("konak-boot: removed a stale port forward: nv_a3e980c3_10_234_0_0_nm24_dnat: ip daddr 127.0.0.1 tcp dport 17103 dnat ip to 10.234.0.9:80\n"), "{text}");
+    // After the containers started and the reload; the rules are listed before the addresses.
+    let at = |p: &str| log.find(p).unwrap_or_else(|| panic!("{p}: {log}"));
+    assert!(at("podman start") < at("nft -a list table inet netavark"), "{log}");
+    assert!(at("podman network reload --all") < at("nft -a list table inet netavark"), "{log}");
+    assert!(at("nft -a list table inet netavark") < at("podman inspect"), "{log}");
+    // Every container's address, not only the running ones: a container that is starting has its
+    // forward already, and that new rule must never go.
+    assert!(log.contains("podman ps -aq
+") && !log.contains("podman ps -q
+"), "{log}");
+}
+
+#[test]
+fn boot_keeps_every_forward_when_the_addresses_are_unknown() {
+    if git_bash().is_none() {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    }
+    let (code, text, log) = boot_with_rules("boot-stale-dnat-ps-fails", &[("FAKE_RUNNING", "c1\n"), ("FAKE_PS_FAIL", "1")]);
+    assert_eq!(code, 0, "{text}");
+    assert!(deleted(&log).is_empty(), "{log}");
+    // No container runs: every forward of a Konak port into 10.234.0.0/16 is stale.
+    let (code, text, log) = boot_with_rules("boot-stale-dnat-none", &[]);
+    assert_eq!(code, 0, "{text}");
+    let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+    assert_eq!(deleted(&log), [31, 32, 33, 40, 41].map(|h| format!("{chain} {h}")), "{log}");
+    assert!(!log.contains("podman inspect"), "{log}");
+}
+
+/// VM16 review I-2: the boot script and its unit are written again at every Konak start, each only
+/// when it differs, with a daemon-reload only then; nothing else is touched.
+#[test]
+fn boot_files_are_refreshed_only_when_they_differ() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "boot-files");
+    env.push(("KONAK_LIB", slash(&base.join("lib"))));
+    let b64 = |s: &str| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(s)
+    };
+    let script = base.join("lib").join("boot.sh");
+    let unit = base.join("etc").join("systemd").join("system").join("konak-boot.service");
+    // An older Konak's script and unit.
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&script, "#!/bin/bash\npodman network reload --all\nexit 0\n").unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=old\n").unwrap();
+    let (first, first_text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let first_log = log(&base);
+    let (script_now, unit_now) = (std::fs::read_to_string(&script).unwrap(), std::fs::read_to_string(&unit).unwrap());
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (again, again_text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let again_log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((first, again), (0, 0), "{first_text}\n{again_text}");
+    assert_eq!(script_now, BOOT_SH);
+    assert!(has_line(&unit_now, "ExecStart=/usr/local/lib/konak/boot.sh") && has_line(&unit_now, "RequiresMountsFor=/var/lib/konak/apps"), "{unit_now}");
+    assert_eq!(first_text.lines().filter(|l| l.starts_with("refreshed ")).count(), 2, "{first_text}");
+    assert!(first_log.contains("systemctl daemon-reload"), "{first_log}");
+    assert!(!again_text.contains("refreshed"), "{again_text}");
+    assert!(!again_log.contains("daemon-reload"), "{again_log}");
+    // Setup writes the same files: engine.sh runs this script too.
+    assert!(ENGINE_SH.contains(BOOT_FILES_SH));
+}
+
+/// VM16 review M-2: `mounts-write ... check` tells whether a write would change the app's units
+/// (a unit's text, a missing unit, a unit the spec no longer names) and writes nothing.
+#[test]
+fn mounts_write_check_only_compares() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-mounts-check");
+    let spec = b64("FILES\t33\t0770\trw\tE:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n");
+    let check = |spec: &str| run(&bash, &base, STORAGE_SH, &["mounts-write", "app", spec, "check"], &env, &[]);
+    let before = check(&spec);
+    let (w, wt) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &spec], &env, &[]);
+    let units = base.join("etc").join("systemd").join("system");
+    let files = std::fs::read_to_string(units.join("konak-mount-app-files.service")).unwrap();
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let same = check(&spec);
+    let mode = check(&b64("FILES\t33\t0750\trw\tE:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n"));
+    let dropped = check(&b64("FILES\t33\t0770\trw\tE:\\Files\n"));
+    let files_after = std::fs::read_to_string(units.join("konak-mount-app-files.service")).unwrap();
+    let media_left = units.join("konak-mount-app-media.service").exists();
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(w, 0, "{wt}");
+    assert_eq!(before, (0, "units differ\n".to_string()), "no unit written yet");
+    assert_eq!(same, (0, "units same\n".to_string()));
+    assert_eq!(mode, (0, "units differ\n".to_string()));
+    assert_eq!(dropped, (0, "units differ\n".to_string()));
+    assert_eq!(files, files_after, "a check writes nothing");
+    assert!(media_left && log.is_empty(), "a check runs no systemctl: {log}");
 }

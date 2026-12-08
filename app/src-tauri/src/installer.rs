@@ -17,7 +17,9 @@ pub const STEPS: [&str; 7] = ["preflight", "admin", "reboot", "distro", "systemd
 const PREFLIGHT_PS1: &str = include_str!("../scripts/preflight.ps1");
 const ELEVATED_PS1: &str = include_str!("../scripts/elevated.ps1");
 const BASE_SH: &str = include_str!("../scripts/base.sh");
-const ENGINE_SH: &str = include_str!("../scripts/engine.sh");
+const ENGINE_SH: &str = concat!(include_str!("../scripts/engine.sh"), include_str!("../scripts/boot-files.sh"));
+/// Writes konak-boot.service and its script when they differ (also the end of `ENGINE_SH`).
+pub(crate) const BOOT_FILES_SH: &str = include_str!("../scripts/boot-files.sh");
 pub(crate) const STORAGE_SH: &str = concat!(include_str!("../scripts/app-lock.sh"), include_str!("../scripts/subvol.sh"), include_str!("../scripts/storage.sh"));
 const BOOT_SH: &str = include_str!("../scripts/konak-boot.sh");
 
@@ -628,6 +630,35 @@ pub fn storage_ensure_pending() -> PendingEnsure {
     PendingEnsure(())
 }
 
+/// base.sh again at Konak's start, so a distro an older Konak set up gets the current config (it
+/// takes effect at the distro's next restart). base.sh writes only a config that differs; a
+/// failure is only logged.
+pub fn refresh_base_config(paths: &Paths) {
+    let out = shell::distro_script(&paths.distro, BASE_SH, &[]);
+    if !out.ok {
+        crate::log(paths, &format!("distro config not refreshed: {}", tail(&out.text, 3)));
+    } else if out.text.lines().any(|l| l.trim() == "wsl.conf written") {
+        crate::log(paths, "distro config updated (/etc/wsl.conf); it takes effect at the distro's next restart");
+    }
+}
+
+/// konak-boot.service and its script again at Konak's start, written only when they differ, so an
+/// install an older Konak set up gets the current ones (they run from the distro's next boot). A
+/// failure is only logged.
+pub fn refresh_boot_files(paths: &Paths) {
+    let boot = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(BOOT_SH)
+    };
+    let out = shell::distro_script(&paths.distro, BOOT_FILES_SH, &[&boot]);
+    let refreshed: Vec<&str> = out.text.lines().filter_map(|l| l.trim().strip_prefix("refreshed ")).collect();
+    if !out.ok {
+        crate::log(paths, &format!("boot files not refreshed: {}", tail(&out.text, 3)));
+    } else if !refreshed.is_empty() {
+        crate::log(paths, &format!("boot files refreshed (used from the distro's next boot): {}", refreshed.join(", ")));
+    }
+}
+
 /// Clears the startup-ensure flag when dropped (`storage_ensure_pending`).
 pub struct PendingEnsure(());
 
@@ -640,11 +671,26 @@ impl Drop for PendingEnsure {
 /// Sets up the btrfs store that holds the app folders (`storage.sh ensure`), or checks it at a
 /// later start. Idempotent. The result opens or closes `storage_ready`. `retry` is the panel's
 /// Retry: the store is then mounted over stray files (hidden, not deleted), whose names are logged.
+/// After a read-only store, the Retry first stops Konak's own distro (as setup does), never another
+/// distro or the WSL VM: btrfs keeps the store read-only until it is mounted again.
 pub fn storage_ensure(paths: &Paths, retry: bool) -> Result<(), String> {
-    let r = ensure_run(paths, retry);
-    *lock_storage(&STORAGE) = Some(r.clone());
+    let terminate = || {
+        let out = shell::run("wsl.exe", &["--terminate", &paths.distro]);
+        crate::log(paths, &format!("storage: the store was read-only; Konak's distro is stopped before the retry: {}", tail(&out.text, 2)));
+    };
+    let r = ensure_in(&STORAGE, retry, terminate, || ensure_run(paths, retry));
     // After the result is in place: the gate reads this flag first, then the result.
     STARTUP_ENSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    r
+}
+
+/// `storage_ensure` over `cell` (the last result), with the distro's stop and the ensure passed in.
+fn ensure_in(cell: &std::sync::Mutex<Option<Result<(), String>>>, retry: bool, terminate: impl FnOnce(), ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if retry && matches!(&*lock_storage(cell), Some(Err(e)) if e == "storage_read_only") {
+        terminate();
+    }
+    let r = ensure();
+    *lock_storage(cell) = Some(r.clone());
     r
 }
 
@@ -666,6 +712,19 @@ fn retry_over_stray_files(cell: &std::sync::Mutex<Option<Result<(), String>>>) -
 
 fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::sync::MutexGuard<'_, Option<Result<(), String>>> {
     cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The distro restarted (the supervisor saw its keepalive end): a "ready" result no longer says
+/// the store is mounted, so the gate's next check runs `ensure` again. A failure stays for Retry.
+pub fn storage_forget_ready() {
+    forget_ready_in(&STORAGE);
+}
+
+fn forget_ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>) {
+    let mut last = lock_storage(cell);
+    if matches!(*last, Some(Ok(()))) {
+        *last = None;
+    }
 }
 
 /// Whether the last `ensure` succeeded; never runs one (the supervisor's daily prune asks).
@@ -773,7 +832,7 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             }
             // Only Konak's own distro is restarted; other distros and the WSL VM are untouched.
             shell::run("wsl.exe", &["--terminate", distro]);
-            let out = shell::run("wsl.exe", &["-d", distro, "-u", "root", "--", "systemctl", "is-system-running", "--wait"]);
+            let out = shell::run("wsl.exe", &shell::distro_args(distro, &["--", "systemctl", "is-system-running", "--wait"]));
             let st = out.text.trim().to_string();
             if !(st.contains("running") || st.contains("degraded")) {
                 return Err(format!("systemd did not start: {st}"));
@@ -834,6 +893,58 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    /// The distro mounts no Windows drive by itself: nothing in Konak needs `/mnt/<drive>` (the
+    /// app folders are its own drvfs units, data goes through wsl.exe's pipes), so an escape into
+    /// the distro does not get the whole C: drive. Interop stays off and systemd on.
+    #[test]
+    fn the_distro_config_turns_automount_off() {
+        for line in ["[boot]", "systemd=true", "[interop]", "enabled=false", "appendWindowsPath=false", "[automount]"] {
+            assert!(BASE_SH.contains(line), "{line}");
+        }
+        assert!(BASE_SH.contains(r"[automount]\nenabled=false\n"), "{BASE_SH}");
+    }
+
+    /// The panel's Retry after the store turned read-only stops Konak's own distro first (btrfs
+    /// keeps a store read-only until it is mounted again), then runs ensure; no other Retry or
+    /// first try stops anything.
+    #[test]
+    fn a_retry_after_a_read_only_store_restarts_only_konaks_distro_first() {
+        let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
+        let order = |last: Option<Result<(), String>>, retry: bool| {
+            let steps = std::cell::RefCell::new(vec![]);
+            let c = cell(last);
+            let r = ensure_in(&c, retry, || steps.borrow_mut().push("terminate"), || {
+                steps.borrow_mut().push("ensure");
+                Ok(())
+            });
+            assert_eq!(r, Ok(()));
+            assert_eq!(*lock_storage(&c), Some(Ok(())));
+            steps.into_inner()
+        };
+        assert_eq!(order(Some(Err("storage_read_only".into())), true), ["terminate", "ensure"]);
+        assert_eq!(order(Some(Err("storage_read_only".into())), false), ["ensure"]);
+        assert_eq!(order(Some(Err("storage_stray_files".into())), true), ["ensure"]);
+        assert_eq!(order(None, true), ["ensure"]);
+    }
+
+    /// After a distro restart the gate checks the store again: a "ready" result is forgotten, so
+    /// the next operation runs `ensure`; a failure is kept for the panel's Retry.
+    #[test]
+    fn a_distro_restart_makes_the_gate_check_the_store_again() {
+        let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
+        let ready = cell(Some(Ok(())));
+        forget_ready_in(&ready);
+        let ensured = std::cell::Cell::new(0);
+        let r = ready_in(&ready, false, || true, || {
+            ensured.set(ensured.get() + 1);
+            Err("storage_not_ready".into())
+        });
+        assert_eq!((r, ensured.get()), (Err("storage_not_ready".to_string()), 1), "ensure ran again and its failure counts");
+        let failed = cell(Some(Err("storage_read_only".into())));
+        forget_ready_in(&failed);
+        assert_eq!(*lock_storage(&failed), Some(Err("storage_read_only".into())), "a failure waits for Retry");
+    }
+
     /// The setup page's Retry mounts over stray files only after an ensure found them.
     #[test]
     fn setup_retries_the_store_over_stray_files_only_after_they_were_found() {

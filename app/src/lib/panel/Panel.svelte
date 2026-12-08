@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -79,6 +79,8 @@
   }
   /** The newest run the schedule started, for the failed-backup notice. */
   let lastScheduled = $state<ScheduledRun | null>(null);
+  /** An app installed without its backup choice saved (`install-note`); cleared once the backup settings are opened. */
+  let backupChoiceLost = $state<string | null>(null);
   const loadScheduled = () => invoke<ScheduledRun | null>("last_scheduled_backup").then((r) => (lastScheduled = r)).catch(() => {});
   let logsFor = $state<AppInfo | null>(null);
   let removeFor = $state<AppInfo | null>(null);
@@ -96,8 +98,15 @@
     stats = Object.fromEntries(s.map((x) => [x.id, x]));
   }
 
+  /** `host_info` failed before it ever answered: the wizard then stops saying it is checking memory. */
+  let hostFailed = $state(false);
   async function refreshHost() {
-    host = await invoke<HostInfo>("host_info").catch(() => host);
+    try {
+      host = await invoke<HostInfo>("host_info");
+      hostFailed = false;
+    } catch {
+      hostFailed = true;
+    }
   }
 
   /** After a repair: a supervisor tick (10 s) plus Caddy's start. */
@@ -144,6 +153,9 @@
     }
   }
 
+  /** Apps whose running install is a repair (they were installed when it started). */
+  const repairs = new Set<string>();
+
   let mainEl = $state<HTMLElement>();
   /** The app the install wizard installs: its page opens once the install is done. */
   let wizardInstall: string | null = null;
@@ -154,6 +166,7 @@
     // Leaving the settings: a schedule turned off there clears the failed-schedule notice.
     if (view === "settings" && id !== "settings") loadScheduled();
     view = id;
+    if (id === "settings") backupChoiceLost = null;
     if (id === "updates") loadUpdates();
     // In the stacked (narrow) layout the detail sits below the sidebar: bring it into view.
     await tick();
@@ -188,6 +201,11 @@
     const onVisible = () => visible() && (refresh(), refreshHost());
     document.addEventListener("visibilitychange", onVisible);
     const unlisten = listen<AppProgress>("app-progress", ({ payload: p }) => {
+      // An install of an app that is installed already is a repair; a failed one is told as such.
+      if (p.state === "running" && p.op === "install") {
+        if (apps?.some((a) => a.id === p.id)) repairs.add(p.id);
+        else repairs.delete(p.id);
+      }
       busy = patch(busy, p.id, p.state === "running" ? p.op : null);
       // An update or Undo is followed from the steps the app's chain takes (also when an AI agent
       // started it); its failure comes from `update-progress`, whose text is redacted.
@@ -198,7 +216,7 @@
       const run = isUpdateOp(p.op) ? runs[p.id] : undefined;
       // A run whose last `update-progress` event did not arrive ends here.
       if (run?.state === "running" && p.state !== "running") runs = patch(runs, p.id, p.state === "done" ? null : { ...run, state: "failed", failed: [...(run.failed ?? []), run.at] });
-      if (p.state === "failed" && !(run && run.state !== "running")) failed = patch(failed, p.id, { op: p.op, ...errorText(p.error) });
+      if (p.state === "failed" && !(run && run.state !== "running")) failed = patch(failed, p.id, { op: failureOp(p.op, repairs.has(p.id)), ...errorText(p.error) });
       if (p.op === "install" && p.state !== "running" && p.id === wizardInstall) {
         wizardInstall = null;
         // The wizard is on the Add app page; leaving it closes the wizard.
@@ -228,9 +246,13 @@
       addFocus = p.op === "install" ? p.app : null;
       select(p.op === "install" ? "add" : p.app);
     });
+    const unlistenNote = listen<{ id: string; note: string }>("install-note", ({ payload: p }) => {
+      if (p.note === "install_backup_choice_not_saved") backupChoiceLost = p.id;
+    });
     const unlistenBackup = listen<{ state: string }>("backup-progress", ({ payload }) => payload.state !== "running" && loadScheduled());
     return () => {
       unlistenBackup.then((f) => f());
+      unlistenNote.then((f) => f());
       clearTimeout(diagTimer);
       clearInterval(diagRefresh);
       clearInterval(timer);
@@ -269,7 +291,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp
@@ -278,6 +300,7 @@
           {busy}
           {failed}
           {host}
+          {hostFailed}
           {networkCategory}
           portSuffix={portSuffix(webPorts)}
           focus={addFocus}

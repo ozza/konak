@@ -230,6 +230,23 @@ impl Drop for KeepAwake {
     }
 }
 
+/// At the window's start: the run markers (`RunMarker`, `InstallMarker`) that name another process
+/// are removed. Only the window process writes them, and only one window runs (single instance),
+/// so another pid is a Konak that ended mid-run, whose pid may now belong to another konak.exe
+/// (`--mcp`) that `running_elsewhere` would take for a running operation and wait for.
+pub fn clear_stale_markers(paths: &Paths) {
+    for file in [run_marker_file(paths), install_marker_file(paths)] {
+        let Ok(body) = std::fs::read(&file) else { continue };
+        let pid = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["pid"].as_u64());
+        if pid != Some(u64::from(std::process::id())) {
+            match std::fs::remove_file(&file) {
+                Ok(()) => crate::log(paths, &format!("removed a stale run marker {} (pid {pid:?})", file.display())),
+                Err(e) => crate::log(paths, &format!("cannot remove the stale run marker {}: {e}", file.display())),
+            }
+        }
+    }
+}
+
 /// The backup, restore, update or app install another live process of `exe` runs: its pid and op
 /// (`backup`, `restore`, `install`, ...).
 pub fn running_elsewhere(paths: &Paths, exe: &Path) -> Option<(u32, String)> {
@@ -975,7 +992,7 @@ fn fresh_install_id(paths: &Paths) -> (String, bool) {
 /// line.
 ///
 /// A run that left something out (a content folder on an unplugged drive, a busy app) is partial:
-/// for each installed app and each ticked folder, the newest file that holds it is kept even
+/// for each installed app backups hold and each ticked folder, the newest file that holds it is kept even
 /// beyond `keep`, unless the written file (holding `written_apps`) holds it itself. Returns the
 /// deleted names.
 pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, written: &Path, written_apps: &[String]) -> Vec<String> {
@@ -994,6 +1011,8 @@ pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, wr
     let wanted: Vec<String> = State::load(paths)
         .apps
         .iter()
+        // Only the apps backups hold: a selection (empty = all) leaves the others out on purpose.
+        .filter(|a| s.backup.include.apps.is_empty() || s.backup.include.apps.contains(&a.id))
         .map(|a| format!("app:{}", a.id))
         .chain(s.backup.include.content.iter().map(|a| format!("content:{a}")))
         .chain(s.backup.include.libraries.iter().map(|l| format!("library:{l}")))
@@ -1165,12 +1184,22 @@ fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&
 }
 
 pub(crate) fn folder_size(root: &Path) -> u64 {
+    folder_size_while(root, &mut || true).unwrap_or(0)
+}
+
+/// `folder_size`, asking `go_on` before each file: `None` once it says no, and the walk ends there.
+pub(crate) fn folder_size_while(root: &Path, go_on: &mut dyn FnMut() -> bool) -> Option<u64> {
     let mut total = 0;
-    let _ = walk(root, &mut vec![], "", &mut |_, _, m| {
+    let stopped = walk(root, &mut vec![], "", &mut |_, _, m| {
+        if !go_on() {
+            // Ends the walk only; never shown (and no error code).
+            return Err(String::new());
+        }
         total += m.len();
         Ok(())
-    });
-    total
+    })
+    .is_err();
+    (!stopped).then_some(total)
 }
 
 // ---- The run ---------------------------------------------------------------------------------------
@@ -2203,6 +2232,37 @@ pub(crate) mod tests {
         assert_eq!(deleted, [name(12)]);
     }
 
+    /// An app the user took out of backups (a selection of apps that leaves it out) keeps no old file
+    /// beyond `keep`: only the apps backups hold count as left out.
+    #[test]
+    fn retention_keeps_nothing_for_an_app_taken_out_of_backups() {
+        use crate::backup_format::tests::{manifest, pw, write_sample};
+        let paths = crate::settings::tests::temp_paths("retention-taken-out");
+        let dir = temp_dir("retention-taken-out");
+        let (pw_now, t, day) = ("the backup password", now(), 86_400);
+        let mut st = State::default();
+        st.apps = ["nextcloud", "vaultwarden"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect();
+        st.save(&paths);
+        settings::update(&paths, |s| s.backup.include.apps = vec!["nextcloud".into()]).unwrap();
+        let app = |id: &str| AppManifest { id: id.into(), ..manifest(0).apps[0].clone() };
+        let ours = |created: u64, apps: &[&str]| Manifest { install_id: Some(install_id(&paths)), apps: apps.iter().map(|a| app(a)).collect(), ..manifest(created) };
+        let name = |d: u64| format!("konak-202611{d:02}-030000.konakbackup");
+        let entry = |file: &Path, created: u64, apps: &[&str]| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true };
+        // Day 10: both apps. Then vaultwarden was taken out of backups.
+        for (d, apps) in [(10, &["nextcloud", "vaultwarden"][..]), (11, &["nextcloud"][..]), (12, &["nextcloud"][..]), (13, &["nextcloud"][..])] {
+            let path = dir.join(name(d));
+            write_sample(&path, pw_now, &ours(t - (20 - d) * day, apps), b"x");
+            record(&paths, entry(&path, t - (20 - d) * day, apps));
+        }
+        let written = dir.join(name(14));
+        write_sample(&written, pw_now, &ours(t, &["nextcloud"]), b"x");
+        let mut deleted = prune(&paths, &dir, 2, &pw(pw_now), &written, &["nextcloud".to_string()]);
+        deleted.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(deleted, [name(10), name(11), name(12)]);
+    }
+
     #[test]
     fn retention_with_keep_one_keeps_only_the_written_file() {
         use crate::backup_format::tests::{manifest, pw, write_sample};
@@ -3016,6 +3076,25 @@ pub(crate) mod tests {
         cleanup(&paths, &out);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// At the window's start, markers another process left go (its pid may now be a `--mcp`
+    /// konak.exe that `--stop` would wait for); this process's own stay.
+    #[test]
+    fn markers_of_another_process_are_cleared_at_start() {
+        let paths = crate::settings::tests::temp_paths("marker-stale");
+        let parent = crate::diag::parent_pid(std::process::id()).unwrap();
+        std::fs::write(run_marker_file(&paths), format!(r#"{{"pid":{parent},"op":"backup"}}"#)).unwrap();
+        std::fs::write(install_marker_file(&paths), format!(r#"{{"pid":{parent},"op":"install"}}"#)).unwrap();
+        clear_stale_markers(&paths);
+        let gone = !run_marker_file(&paths).exists() && !install_marker_file(&paths).exists();
+        let own = RunMarker::new(&paths, "recover");
+        clear_stale_markers(&paths);
+        let kept = run_marker_file(&paths).exists();
+        drop(own);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(gone, "another process's markers go");
+        assert!(kept, "this process's own marker stays");
     }
 
     #[test]

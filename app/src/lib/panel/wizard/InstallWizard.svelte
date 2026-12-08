@@ -5,7 +5,7 @@
   import { t } from "$lib/i18n";
   import { appName, errorText, nameError, type AppInfo, type ErrorText, type Failure, type FolderCheck, type HostInfo, type InstallChoices, type Manifest, type Op, type Settings } from "../api";
   import Dialog from "../Dialog.svelte";
-  import { libraryName, memoryFits, pages } from "./pages";
+  import { backupContent, libraryName, memoryFits, pages } from "./pages";
   import IntroPage from "./IntroPage.svelte";
   import FolderPage from "./FolderPage.svelte";
   import LibraryPage from "./LibraryPage.svelte";
@@ -21,6 +21,7 @@
     entry,
     apps,
     host,
+    hostFailed,
     portSuffix,
     busy,
     failure,
@@ -31,6 +32,8 @@
     entry: Manifest;
     apps: AppInfo[];
     host: HostInfo | null;
+    /** `host_info` failed before it ever answered. */
+    hostFailed: boolean;
     portSuffix: string;
     busy: Op | undefined;
     failure: Failure | undefined;
@@ -156,7 +159,7 @@
     return !!c && c.path === folders[v] && !!c.result && !c.result.problem && (!kept || c.result.exists);
   };
   const canNext = $derived.by(() => {
-    if (page.kind === "intro") return memoryFits(entry, host?.memory?.total_bytes ?? null) !== false;
+    if (page.kind === "intro") return memoryFits(entry, host?.pc_memory_bytes ?? null, host?.memory?.total_bytes ?? null) !== "low";
     if (page.kind === "folder") return folderReady(page.storage.var);
     return true;
   });
@@ -176,8 +179,7 @@
     if (!last) return go(index + 1);
     const content = Object.fromEntries(Object.entries(folders).filter(([v, f]) => list.some((p) => p.kind === "folder" && p.storage.var === v) && f !== defaults[v]));
     starting = true;
-    // Without the settings, or without a backup page, the box says nothing: the choice stays as it is.
-    const backup_content = backupSettings && list.some((p) => p.kind === "backup") ? backup : null;
+    const backup_content = backupContent(backupSettings, list, backup);
     await oninstall({ content, name, backup_content }).finally(() => (starting = false));
   }
 
@@ -195,7 +197,7 @@
       <h3 id="{uid}-heading" tabindex="-1" class="text-base font-semibold outline-none">{title()}</h3>
     </div>
     {#if page.kind === "intro"}
-      <IntroPage {entry} {host} />
+      <IntroPage {entry} {host} {hostFailed} />
     {:else if page.kind === "folder"}
       {@const v = page.storage.var}
       <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />

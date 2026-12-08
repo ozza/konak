@@ -163,6 +163,7 @@ extern "system" {
     fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
     fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
 }
 
@@ -436,6 +437,11 @@ done
 if ids=$(podman network ls --no-trunc --format '{{.ID}}' 2>/dev/null); then echo '## podman networks'; printf '%s\n' "$ids"; fi
 if j=$(nft -j list table inet netavark 2>/dev/null) && [ "${j#\{}" != "$j" ]; then echo '## nft json'; printf '%s\n' "$j"
 elif t=$(nft -a list table inet netavark 2>/dev/null); then echo '## nft text'; printf '%s\n' "$t"; fi
+# After the rules, so a container started in between has its address listed (`stale_forwards`).
+if ids=$(podman ps -aq 2>/dev/null); then
+  if [ -z "$ids" ]; then echo '## container addresses'
+  elif a=$(podman inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' $ids 2>/dev/null); then echo '## container addresses'; printf '%s\n' "$a"; fi
+fi
 "#;
 
 /// The `port <name> <host port>` lines of `NETAVARK_SH` output, before its first `## ` section, for
@@ -499,6 +505,8 @@ pub struct NftRule {
     pub handle: Option<u64>,
     pub dports: Vec<u16>,
     pub jump: Option<String>,
+    /// The address a `dnat` rule forwards to, without its port.
+    pub dnat: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Default)]
@@ -532,7 +540,9 @@ pub fn parse_nft_text(text: &str) -> NftTable {
         let words: Vec<&str> = body.split_whitespace().collect();
         let dports = words.windows(2).filter(|w| w[0] == "dport").filter_map(|w| w[1].parse().ok()).collect();
         let jump = words.windows(2).find(|w| w[0] == "jump" || w[0] == "goto").map(|w| w[1].to_string());
-        t.rules.push(NftRule { chain: c.clone(), handle, dports, jump });
+        // `dnat ip to 10.234.0.9:80` (inet table), or `dnat to ...`.
+        let dnat = words.iter().position(|w| *w == "dnat").and_then(|i| words[i + 1..].iter().find(|w| **w != "ip" && **w != "to")).map(|a| a.split(':').next().unwrap_or_default().to_string());
+        t.rules.push(NftRule { chain: c.clone(), handle, dports, jump, dnat });
     }
     t
 }
@@ -553,6 +563,9 @@ pub fn parse_nft_json(text: &str) -> Option<NftTable> {
             }
             if let Some(target) = e.get("jump").or(e.get("goto")).and_then(|j| j.get("target")).and_then(|t| t.as_str()) {
                 rule.jump = Some(target.to_string());
+            }
+            if let Some(addr) = e.pointer("/dnat/addr").and_then(|a| a.as_str()) {
+                rule.dnat = Some(addr.to_string());
             }
         }
         t.rules.push(rule);
@@ -610,6 +623,43 @@ pub fn own_dnat_ports(t: &NftTable, known: &[&str]) -> Vec<u16> {
     ports
 }
 
+/// A rule that forwards one of Konak's app ports to an address in Konak's pool (10.234.0.0/16) that
+/// no running container has: the WSL VM's kernel keeps netavark's rules when only the distro
+/// restarts, and the forward to a container's old address can come before the one to its new
+/// address (VM round 16, N16-1). konak-boot.sh deletes the same rules at each boot.
+#[derive(Debug, PartialEq)]
+pub struct StaleForward {
+    pub chain: String,
+    pub handle: Option<u64>,
+    pub port: u16,
+    pub addr: String,
+}
+
+/// The `StaleForward`s of `t`, given the addresses of the running containers.
+pub fn stale_forwards(t: &NftTable, current: &[&str]) -> Vec<StaleForward> {
+    let in_pool = |a: &str| a.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.octets()[..2] == [10, 234]);
+    t.rules
+        .iter()
+        .filter_map(|r| {
+            let addr = r.dnat.as_deref().filter(|a| in_pool(a) && !current.contains(a))?;
+            let port = r.dports.iter().copied().find(|p| crate::catalog::PORT_RANGE.contains(p))?;
+            Some(StaleForward { chain: r.chain.clone(), handle: r.handle, port, addr: addr.to_string() })
+        })
+        .collect()
+}
+
+/// Commands that delete only these rules.
+fn stale_forward_fix(stale: &[StaleForward]) -> String {
+    stale
+        .iter()
+        .map(|s| match s.handle {
+            Some(h) => format!("nft delete rule inet netavark {} handle {h}", s.chain),
+            None => format!("nft delete rule inet netavark {} handle <N> (N: the handle of its `dnat ip to {}` rule in `nft -a list chain inet netavark {}`)", s.chain, s.addr, s.chain),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Commands that delete only this network's jumps, then its chains.
 fn foreign_fix(n: &ForeignNetwork) -> String {
     let mut cmds: Vec<String> = n
@@ -649,23 +699,34 @@ fn drive_letter(p: &str) -> Option<String> {
 }
 
 /// The drives other than Konak's (`konak`, the folder that holds the distro's disk) that hold one
-/// of `folders`, once each, in letter order.
-fn folder_drives(konak: &Path, folders: &[String]) -> Vec<String> {
+/// of `folders`, once each, in letter order. A network drive (`network`) is left out: asking an
+/// offline one for its free room can take seconds, on every poll of This PC.
+fn folder_drives(konak: &Path, folders: &[String], network: &dyn Fn(&str) -> bool) -> Vec<String> {
     let own = drive_letter(&konak.to_string_lossy());
     let mut letters: Vec<String> = folders.iter().filter_map(|f| drive_letter(f)).filter(|l| Some(l) != own.as_ref()).collect();
     letters.sort();
     letters.dedup();
+    letters.retain(|l| !network(l));
     letters
+}
+
+/// Whether drive `letter` (`D:`) is a mapped network drive. Windows answers from its own table,
+/// without asking the server.
+fn is_network_drive(letter: &str) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    let wide: Vec<u16> = format!("{letter}\\").encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated root path.
+    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOTE }
 }
 
 /// Free room on real drives, for This PC: Konak's drive (it holds the distro's disk, whose virtual
 /// size says nothing about the room left), then each other drive with a folder of an installed app.
 fn drives(paths: &Paths) -> (serde_json::Value, serde_json::Value) {
     use serde_json::json;
-    let space = |dir: &Path, letter: Option<String>| disk_space_bytes(dir).map(|(free, total)| json!({"letter": letter, "free_bytes": free, "total_bytes": total}));
+    let space = |dir: &Path, letter: Option<String>| disk_space_bytes(dir).map(|(free, total)| json!({"letter": letter, "free_bytes": free, "total_bytes": total, "low": drive_low(free)}));
     let konak = paths.distro_dir();
     let folders: Vec<String> = crate::installer::State::load(paths).apps.iter().flat_map(|a| crate::apps::windows_folders(paths, &a.id)).map(|f| f.path).collect();
-    let others: Vec<serde_json::Value> = folder_drives(&konak, &folders).into_iter().filter_map(|l| space(Path::new(&format!("{l}\\")), Some(l))).collect();
+    let others: Vec<serde_json::Value> = folder_drives(&konak, &folders, &is_network_drive).into_iter().filter_map(|l| space(Path::new(&format!("{l}\\")), Some(l))).collect();
     (space(&konak, drive_letter(&konak.to_string_lossy())).unwrap_or(serde_json::Value::Null), json!(others))
 }
 
@@ -686,6 +747,8 @@ pub fn host_info(paths: &Paths, category: Option<String>) -> serde_json::Value {
         "ready": ready,
         "distro": {"name": d.name, "running": d.running},
         "memory": used_total(mem),
+        // The PC's own memory: an install is refused only when this is short (`apps::memory_fit`).
+        "pc_memory_bytes": host_ram().map(|(_, total)| total * MB),
         "data_drive": konak_drive,
         "folder_drives": folder_drives,
         "network": {
@@ -742,6 +805,8 @@ pub struct Facts {
     pub wsl_net: Option<String>,
     /// Output of `STORE_SH`; `None` when the distro is not running.
     pub store: Option<String>,
+    /// (free, total) bytes of the drive that holds the distro's disk; `None` when it cannot be read.
+    pub konak_drive: Option<(u64, u64)>,
     /// The published ports of `netavark`, probed from Windows on 127.0.0.1.
     pub probes: Vec<PortProbe>,
     /// Whether port 80 on the LAN IP can be bound now; `None` without a LAN IP.
@@ -765,9 +830,10 @@ pub fn gather(paths: &Paths) -> Facts {
     let keepalive_image = heartbeat.as_ref().and_then(|h| h.pids.keepalive).and_then(process_image);
     let (forward, netavark, wsl_net) = (in_distro(paths, &distro, FORWARD_SH), in_distro(paths, &distro, NETAVARK_SH), in_distro(paths, &distro, WSLNET_SH));
     let store = in_distro(paths, &distro, STORE_SH);
+    let konak_drive = disk_space_bytes(&paths.distro_dir());
     let probes = probe_ports(&netavark.as_deref().map(published_ports).unwrap_or_default());
     let port80_bindable = lan_ip.as_deref().map(|ip| crate::services::can_bind(ip, WebPorts::STANDARD.http));
-    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, store, probes, port80_bindable }
+    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, store, konak_drive, probes, port80_bindable }
 }
 
 pub fn forward_policy(f: &Facts) -> Check {
@@ -806,7 +872,13 @@ pub fn stale_netavark(f: &Facts) -> Check {
         // the dump shows Konak forwards at all, so an unknown rule layout reports nothing.
         let own = table.as_ref().map(|t| own_dnat_ports(t, &known)).unwrap_or_default();
         let others: Vec<&PortProbe> = f.probes.iter().filter(|p| p.open && !own.is_empty() && !own.contains(&p.port)).collect();
-        if foreign.is_empty() && !others.is_empty() {
+        // Only with the running containers' addresses listed: otherwise every forward would look stale.
+        let current = section(all, "container addresses").map(|l| l.iter().flat_map(|l| l.split_whitespace()).collect::<Vec<&str>>());
+        let stale = match (&table, &current) {
+            (Some(t), Some(c)) => stale_forwards(t, c),
+            _ => vec![],
+        };
+        if foreign.is_empty() && stale.is_empty() && !others.is_empty() {
             let names: Vec<String> = others.iter().map(|p| format!("{}:{}", p.name, p.port)).collect();
             closed.extend(names.iter().cloned());
             return check("stale_netavark", "warn", format!("published ports answering on 127.0.0.1 from Windows, but with no port forward into Konak's networks, so another program answers: {}", names.join(", ")), FIX)
@@ -820,6 +892,21 @@ pub fn stale_netavark(f: &Facts) -> Check {
             );
             let ports = foreign.iter().flat_map(|n| n.ports.iter().map(u16::to_string)).collect::<Vec<_>>().join(", ");
             return Check { check: "stale_netavark", status: "fail", evidence, fix, code: "", args: BTreeMap::new() }.msg("stale_netavark.foreign", &[("ports", ports)]);
+        }
+        if !stale.is_empty() {
+            let evidence = format!(
+                "port forwards to addresses no running container has (left from before the distro restarted), which may take the app's port: {}",
+                stale.iter().map(|s| format!("{} -> {}", s.port, s.addr)).collect::<Vec<_>>().join(", ")
+            );
+            let fix = format!(
+                "In Konak's distro as root, delete only these rules: {}. konak-boot.service removes them at each boot of Konak's distro. Do not delete the shared `inet netavark` table.",
+                stale_forward_fix(&stale)
+            );
+            let mut ports: Vec<u16> = stale.iter().map(|s| s.port).collect();
+            ports.sort_unstable();
+            ports.dedup();
+            let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+            return Check { check: "stale_netavark", status: "fail", evidence, fix, code: "", args: BTreeMap::new() }.msg("stale_netavark.old_address", &[("ports", ports)]);
         }
     }
     if !closed.is_empty() {
@@ -975,8 +1062,30 @@ pub fn store(f: &Facts) -> Check {
     check("store", "ok", format!("/var/lib/konak/apps: {line}"), "").msg("store.ok", &[])
 }
 
+/// Free room on Konak's drive below which the panel and diagnose warn: once that drive is full,
+/// btrfs turns the app store, and with it every app's state, read-only.
+pub const LOW_DRIVE_BYTES: u64 = 10 * 1024 * MB;
+
+/// Whether `free` bytes on Konak's drive is low enough to warn (`LOW_DRIVE_BYTES`).
+pub fn drive_low(free: u64) -> bool {
+    free < LOW_DRIVE_BYTES
+}
+
+/// Konak's drive (the one that holds the distro's disk) before it fills, with its free room in GB.
+pub fn drive_space(f: &Facts) -> Check {
+    let Some((free, total)) = f.konak_drive else {
+        return check("disk_space", "warn", "the free space of the drive that holds Konak could not be read", "Run the check again.").msg("disk_space.unknown", &[]);
+    };
+    let gb = format!("{:.1}", free as f64 / (1024 * MB) as f64);
+    let evidence = format!("{gb} GB free of {:.1} GB on the drive that holds Konak", total as f64 / (1024 * MB) as f64);
+    if drive_low(free) {
+        return check("disk_space", "warn", evidence, "Free up space on that drive: when it is full, every app's storage turns read-only.").msg("disk_space.low", &[("free", gb)]);
+    }
+    check("disk_space", "ok", evidence, "").msg("disk_space.ok", &[("free", gb)])
+}
+
 pub fn diagnose(f: &Facts) -> Vec<Check> {
-    vec![forward_policy(f), stale_netavark(f), keepalive(f), port80(f), lan_adapter(f), wsl_networking(f), store(f)]
+    vec![forward_policy(f), stale_netavark(f), keepalive(f), port80(f), lan_adapter(f), wsl_networking(f), store(f), drive_space(f)]
 }
 
 #[cfg(test)]
@@ -989,7 +1098,11 @@ mod tests {
     #[test]
     fn the_folder_drives_are_the_other_drives_once() {
         let folders = [r"D:\Cloud", r"c:\Users\Jane\Pictures", r"d:\Films", r"E:\Photos\x", r"\\server\share", "relative"].map(String::from);
-        assert_eq!(folder_drives(Path::new(r"C:\Users\Jane\AppData\Local\Konak"), &folders), ["D:", "E:"]);
+        let konak = Path::new(r"C:\Users\Jane\AppData\Local\Konak");
+        assert_eq!(folder_drives(konak, &folders, &|_| false), ["D:", "E:"]);
+        // A network drive is left out: an offline one would hold up every This PC poll.
+        assert_eq!(folder_drives(konak, &folders, &|l| l == "E:"), ["D:"]);
+        assert!(!is_network_drive("C:"), "the system drive is local");
         let paths = crate::settings::tests::temp_paths("host-drives");
         let (konak, others) = drives(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -1053,6 +1166,7 @@ mod tests {
             netavark: Some("table present\ncontainer jellyfin\nport jellyfin 17101\n".into()),
             wsl_net: Some("mode nat\nrange 32768\t60999\n".into()),
             store: Some("btrfs rw,noatime,discard=async\n".into()),
+            konak_drive: Some((400 * 1024 * MB, 900 * 1024 * MB)),
             probes: vec![probe("jellyfin", 17101, true)],
             port80_bindable: Some(false),
         }
@@ -1070,9 +1184,9 @@ mod tests {
     fn healthy_facts_pass_every_check() {
         let f = facts();
         let checks = diagnose(&f);
-        assert_eq!(checks.iter().map(|c| c.check).collect::<Vec<_>>(), ["forward_policy", "stale_netavark", "keepalive", "port80_owner", "lan_adapter", "wsl_networking", "store"]);
+        assert_eq!(checks.iter().map(|c| c.check).collect::<Vec<_>>(), ["forward_policy", "stale_netavark", "keepalive", "port80_owner", "lan_adapter", "wsl_networking", "store", "disk_space"]);
         assert!(checks.iter().all(|c| c.status == "ok" && c.fix.is_empty()), "{checks:?}");
-        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.ok", "stale_netavark.ok", "keepalive.ok", "port80_owner.ok", "lan_adapter.ok", "wsl_networking.nat", "store.ok"]);
+        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.ok", "stale_netavark.ok", "keepalive.ok", "port80_owner.ok", "lan_adapter.ok", "wsl_networking.nat", "store.ok", "disk_space.ok"]);
     }
 
     /// The app store (the btrfs file mounted at the apps folder) is checked: mounted, btrfs and
@@ -1092,6 +1206,25 @@ mod tests {
         assert_eq!(code_of(None), ("warn", "distro_down"));
     }
 
+    /// Konak's drive is checked before it fills: under 10 GiB free is a warning (a full drive turns
+    /// every app's state read-only); a drive that cannot be read is a warning too.
+    #[test]
+    fn a_nearly_full_konak_drive_is_a_warning() {
+        let mut f = facts();
+        let mut code_of = |drive: Option<(u64, u64)>| {
+            f.konak_drive = drive;
+            let c = drive_space(&f);
+            (c.status, c.code, c.args.get("free").cloned(), c.fix.is_empty())
+        };
+        let gib = 1024 * MB;
+        assert_eq!(code_of(Some((50 * gib, 900 * gib))), ("ok", "disk_space.ok", Some("50.0".into()), true));
+        assert_eq!(code_of(Some((10 * gib, 900 * gib))), ("ok", "disk_space.ok", Some("10.0".into()), true));
+        assert_eq!(code_of(Some((10 * gib - 1, 900 * gib))), ("warn", "disk_space.low", Some("10.0".into()), false));
+        assert_eq!(code_of(Some((gib / 2, 60 * gib))), ("warn", "disk_space.low", Some("0.5".into()), false));
+        assert_eq!(code_of(None), ("warn", "disk_space.unknown", None, false));
+        assert!(drive_low(9 * gib) && !drive_low(11 * gib));
+    }
+
     #[test]
     fn problems_are_reported_with_a_fix() {
         let mut f = facts();
@@ -1107,7 +1240,7 @@ mod tests {
         assert!(checks[0].evidence.contains("-P FORWARD DROP"));
         assert!(checks[3].evidence.contains("httpd.exe"));
         assert!(checks[1].fix.contains("podman network reload --all") && !checks[1].fix.contains("nft delete"));
-        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.drop", "stale_netavark.table_missing", "keepalive.not_running", "port80_owner.taken", "lan_adapter.virtual", "wsl_networking.nat", "store.ok"]);
+        assert_eq!(checks.iter().map(|c| c.code).collect::<Vec<_>>(), ["forward_policy.drop", "stale_netavark.table_missing", "keepalive.not_running", "port80_owner.taken", "lan_adapter.virtual", "wsl_networking.nat", "store.ok", "disk_space.ok"]);
         assert_eq!(checks[3].args["owner"], "httpd.exe (pid 4)");
         assert_eq!(checks[4].args["adapter"], "vEthernet (WSL)");
         let nic = |alias: &str, description: &str| Adapter { alias: alias.into(), description: description.into(), index: 1, category: "Private".into() };
@@ -1135,7 +1268,7 @@ mod tests {
         assert!(t.chains.contains(&"nv_872ecb86_10_234_0_0_nm24_dnat".to_string()));
         let dnat: Vec<&NftRule> = t.rules.iter().filter(|r| r.chain == "NETAVARK-HOSTPORT-DNAT").collect();
         assert_eq!(dnat.len(), 3);
-        assert_eq!(dnat[0], &NftRule { chain: "NETAVARK-HOSTPORT-DNAT".into(), handle: None, dports: vec![17105], jump: Some("nv_872ecb86_10_234_0_0_nm24_dnat".into()) });
+        assert_eq!(dnat[0], &NftRule { chain: "NETAVARK-HOSTPORT-DNAT".into(), handle: None, dports: vec![17105], jump: Some("nv_872ecb86_10_234_0_0_nm24_dnat".into()), dnat: None });
 
         let found = foreign_konak_dnat(&t, &[FORGEJO_NET, DEFAULT_NET]);
         assert_eq!(
@@ -1183,6 +1316,63 @@ mod tests {
             foreign_fix(&found[0]),
             "nft delete rule inet netavark NETAVARK-HOSTPORT-DNAT handle 105; nft delete rule inet netavark POSTROUTING handle 103; nft delete chain inet netavark nv_872ecb86_10_234_0_0_nm24; nft delete chain inet netavark nv_872ecb86_10_234_0_0_nm24_dnat"
         );
+    }
+
+    // VM round 16 (N16-1): after `wsl --terminate` the kernel kept the forwards to Nextcloud's and
+    // Immich's old addresses (10.234.0.9, 10.234.0.55) in front of the current ones.
+    const N16_AFTER_TERMINATE: &str = include_str!("testdata/nft-after-terminate.txt");
+    const NEXTCLOUD_NET: &str = "a3e980c3c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+    const OTHER_NET: &str = "ff1513d2c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+
+    #[test]
+    fn reads_dnat_targets_from_text_and_json() {
+        let t = parse_nft_text(N16_AFTER_TERMINATE);
+        let r = t.rules.iter().find(|r| r.handle == Some(31)).unwrap();
+        assert_eq!((r.dports.as_slice(), r.dnat.as_deref()), (&[17103][..], Some("10.234.0.9")));
+        assert_eq!(t.rules.iter().find(|r| r.handle == Some(20)).unwrap().dnat, None, "a jump forwards nowhere itself");
+        let json = r#"{"nftables": [{"rule": {"family": "inet", "table": "netavark", "chain": "nv_a3e980c3_10_234_0_0_nm24_dnat", "handle": 31, "expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 17103}},
+            {"dnat": {"family": "ip", "addr": "10.234.0.9", "port": 80}}]}}]}"#;
+        assert_eq!(parse_nft_json(json).unwrap().rules[0].dnat.as_deref(), Some("10.234.0.9"));
+    }
+
+    #[test]
+    fn stale_netavark_reports_a_forward_to_an_old_address() {
+        let mut f = facts();
+        let head = "table present
+container nextcloud-app-1
+port nextcloud-app-1 17103
+";
+        let nets = format!("## podman networks
+{NEXTCLOUD_NET}
+{OTHER_NET}
+");
+        let addrs = "## container addresses
+10.234.0.5 
+10.234.1.3 
+";
+        f.probes = vec![probe("nextcloud-app-1", 17103, false)];
+        f.netavark = Some(format!("{head}{nets}## nft text
+{N16_AFTER_TERMINATE}{addrs}"));
+        let c = stale_netavark(&f);
+        assert_eq!((c.status, c.code, c.args["ports"].as_str()), ("fail", "stale_netavark.old_address", "17102, 17103"), "{c:?}");
+        assert!(c.evidence.contains("10.234.0.9") && c.evidence.contains("10.234.0.55") && !c.evidence.contains("10.234.0.5,") && !c.evidence.contains("10.89."), "{c:?}");
+        let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+        assert!(c.fix.contains(&format!("{chain} 31; {chain} 32; {chain} 33.")), "{c:?}");
+        assert!(!c.fix.contains("handle 4") && !c.fix.contains("handle 51") && !c.fix.contains("delete table"), "{c:?}");
+        // Also a starting container's address (`ps -a`), so its new forward is never called stale.
+        assert!(NETAVARK_SH.contains("ids=$(podman ps -aq 2>/dev/null)"), "{NETAVARK_SH}");
+        // Without the running containers' addresses nothing is called stale.
+        f.netavark = Some(format!("{head}{nets}## nft text
+{N16_AFTER_TERMINATE}"));
+        assert_eq!(stale_netavark(&f).code, "stale_netavark.closed");
+        // Once konak-boot removed them: ok.
+        let clean: String = N16_AFTER_TERMINATE.lines().filter(|l| !l.contains("10.234.0.9:") && !l.contains("10.234.0.55:")).map(|l| format!("{l}
+")).collect();
+        f.probes = vec![probe("nextcloud-app-1", 17103, true)];
+        f.netavark = Some(format!("{head}{nets}## nft text
+{clean}{addrs}"));
+        assert_eq!(stale_netavark(&f).status, "ok");
     }
 
     #[test]
@@ -1490,7 +1680,7 @@ mod tests {
         f.store = None;
         f.probes.clear();
         f.heartbeat.as_mut().unwrap().last_tick_unix = 900;
-        assert_eq!(statuses(&f), ["warn", "warn", "fail", "ok", "ok", "warn", "warn"]);
+        assert_eq!(statuses(&f), ["warn", "warn", "fail", "ok", "ok", "warn", "warn", "ok"]);
         assert_eq!(wsl_networking(&f).code, "distro_down");
         assert!(forward_policy(&f).evidence.starts_with("distro not running"));
         assert!(keepalive(&f).evidence.contains("100 s old"));
@@ -1500,7 +1690,7 @@ mod tests {
         f.lan_ip = Some("10.0.0.9".into());
         f.net.as_mut().unwrap().port80.clear();
         f.port80_bindable = Some(true);
-        assert_eq!(statuses(&f), ["ok", "ok", "warn", "warn", "ok", "ok", "ok"]);
+        assert_eq!(statuses(&f), ["ok", "ok", "warn", "warn", "ok", "ok", "ok", "ok"]);
 
         // Caddy keeps exiting: the port check says so.
         let mut f = facts();

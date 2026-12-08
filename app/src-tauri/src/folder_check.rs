@@ -3,6 +3,7 @@
 use crate::paths::Paths;
 use serde::Serialize;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What the wizard shows for a chosen folder. `problem` is an error code the panel explains
 /// (`errors.<code>`), `None` when the folder can be used.
@@ -56,7 +57,8 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     };
     Ok(FolderCheck {
         exists,
-        holds_files: exists && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()),
+        // A file at any depth; a folder that cannot be told (unreadable, a junction) counts as one.
+        holds_files: exists && crate::restore::holds_a_file(dir) != Some(false),
         free_bytes,
         total_bytes,
         problem: problem.map(str::to_string),
@@ -64,13 +66,67 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     })
 }
 
-/// Folders a cloud app syncs: OneDrive's (its own variables, personal and work), and the usual
-/// folders of other sync apps in the user's profile.
+/// Folders a cloud app syncs: OneDrive's (its own variables, personal and work), the usual folders
+/// of other sync apps in the user's profile, and every sync root registered with Windows.
 fn sync_roots() -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(std::env::var_os).map(Into::into).collect();
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         roots.extend(["Dropbox", "iCloudDrive", "Google Drive", "My Drive", "Box"].iter().map(|n| Path::new(&profile).join(n)));
     }
+    roots.extend(registry_sync_roots(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"));
+    roots
+}
+
+/// The folders under `key` laid out as Windows' SyncRootManager: one sub-key per sync root, whose
+/// `UserSyncRoots` sub-key holds a text value per user (the user's SID -> the folder). Every user's
+/// folder is taken; another user's lies in their own profile. Nothing when the key cannot be read.
+fn registry_sync_roots(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ};
+    const NO_MORE_ITEMS: u32 = 259;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let open = |parent: HKEY, sub: &str| {
+        let mut h: HKEY = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated name and a valid out pointer; the handle is closed by the caller.
+        (unsafe { RegOpenKeyExW(parent, wide(sub).as_ptr(), 0, KEY_READ, &mut h) } == 0).then_some(h)
+    };
+    let Some(manager) = open(root, key) else { return vec![] };
+    let mut roots = vec![];
+    for i in 0.. {
+        let mut name = [0u16; 512];
+        let mut len = name.len() as u32;
+        // SAFETY: the buffer and its length in characters; no class or time asked for.
+        match unsafe { RegEnumKeyExW(manager, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) } {
+            0 => {}
+            NO_MORE_ITEMS => break,
+            _ => continue,
+        }
+        let Some(users) = open(manager, &format!(r"{}\UserSyncRoots", String::from_utf16_lossy(&name[..len as usize]))) else { continue };
+        for j in 0.. {
+            let mut value = [0u16; 256];
+            let mut value_len = value.len() as u32;
+            let mut data = [0u16; 1024];
+            let mut data_bytes = std::mem::size_of_val(&data) as u32;
+            let mut kind = 0u32;
+            // SAFETY: both buffers with their sizes (characters for the name, bytes for the data).
+            match unsafe { RegEnumValueW(users, j, value.as_mut_ptr(), &mut value_len, std::ptr::null(), &mut kind, data.as_mut_ptr().cast(), &mut data_bytes) } {
+                0 => {}
+                NO_MORE_ITEMS => break,
+                // Too long for the buffers: not a folder Konak could be given anyway.
+                _ => continue,
+            }
+            if kind == REG_SZ || kind == REG_EXPAND_SZ {
+                let text = String::from_utf16_lossy(&data[..data_bytes as usize / 2]);
+                let text = text.trim_end_matches('\0');
+                if !text.is_empty() {
+                    roots.push(std::path::PathBuf::from(text));
+                }
+            }
+        }
+        // SAFETY: a handle opened above.
+        unsafe { RegCloseKey(users) };
+    }
+    // SAFETY: a handle opened above.
+    unsafe { RegCloseKey(manager) };
     roots
 }
 
@@ -82,12 +138,29 @@ fn in_sync_root(path: &str, roots: &[std::path::PathBuf]) -> bool {
     roots.iter().map(|r| norm(&r.to_string_lossy())).filter(|r| r.len() > 3).any(|r| path == r || path.starts_with(&format!("{r}\\")))
 }
 
+/// The size walks started so far: a walk gives up once a newer one starts (`size_walk`).
+static SIZE_WALKS: AtomicU64 = AtomicU64::new(0);
+
 /// Bytes of the files in the content folder `path` (what including it in backups costs now), `None`
-/// when it is not a folder on a drive of this PC. Separate from `check`: walking a large folder
-/// takes long, and the wizard does not wait for it.
+/// when it is not a folder on a drive of this PC, or when a newer size walk started meanwhile (the
+/// wizard only shows the newest one, so an older walk of a large folder stops reading the disk).
+/// Separate from `check`: walking a large folder takes long, and the wizard does not wait for it.
 pub fn size(path: &str) -> Option<u64> {
     let dir = Path::new(path);
-    (crate::records::windows_folder_ok(path) && dir.is_dir()).then(|| crate::backup::folder_size(dir))
+    if !(crate::records::windows_folder_ok(path) && dir.is_dir()) {
+        return None;
+    }
+    size_walk(dir, &SIZE_WALKS, &|| ())
+}
+
+/// The size of `dir` as walk number `walks + 1`; `None` once `walks` moved on. `each_file` runs before
+/// every file (a test starts a newer walk there).
+fn size_walk(dir: &Path, walks: &AtomicU64, each_file: &dyn Fn()) -> Option<u64> {
+    let mine = walks.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::backup::folder_size_while(dir, &mut || {
+        each_file();
+        walks.load(Ordering::SeqCst) == mine
+    })
 }
 
 /// Makes `<dir>\.konak-check-<random>` the way an install makes a content folder
@@ -373,5 +446,56 @@ mod tests {
         assert_eq!(verdict(&Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)), false), Some("folder_not_writable"));
         assert_eq!(verdict(&Ok(()), false), Some("folder_no_case"));
         assert_eq!(verdict(&Ok(()), true), None);
+    }
+
+    /// Sync apps that use Windows' cloud files (OneDrive, iCloud, Google Drive's mirror, and others)
+    /// list their folders under SyncRootManager: `<provider>\UserSyncRoots`, one value per user.
+    /// Read here from a test key in HKCU with the same layout.
+    #[test]
+    fn sync_roots_are_read_from_the_registry() {
+        let key = format!(r"Software\KonakTest-syncroots-{}", std::process::id());
+        let reg = |args: &[&str]| assert!(std::process::Command::new("reg").args(args).output().unwrap().status.success(), "{args:?}");
+        let full = format!(r"HKCU\{key}\SyncRootManager");
+        reg(&["add", &format!(r"{full}\GoogleDrive!S-1-5-21-1!Mirror\UserSyncRoots"), "/v", "S-1-5-21-1", "/d", r"D:\My Drive", "/f"]);
+        reg(&["add", &format!(r"{full}\GoogleDrive!S-1-5-21-1!Mirror\UserSyncRoots"), "/v", "count", "/t", "REG_DWORD", "/d", "1", "/f"]);
+        reg(&["add", &format!(r"{full}\Other!S-1-5-21-1!x"), "/v", "DisplayName", "/d", "no roots here", "/f"]);
+        let got = registry_sync_roots(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, &format!(r"{key}\SyncRootManager"));
+        let missing = registry_sync_roots(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, &format!(r"{key}\None"));
+        reg(&["delete", &format!(r"HKCU\{key}"), "/f"]);
+        assert_eq!(got, [PathBuf::from(r"D:\My Drive")]);
+        assert!(missing.is_empty());
+        assert!(in_sync_root(r"D:\My Drive\Konak\Cloud", &got));
+    }
+
+    /// Only a regular file at some depth counts: empty sub-folders are no files to warn about.
+    #[test]
+    fn a_folder_with_only_empty_sub_folders_holds_no_files() {
+        let paths = crate::settings::tests::temp_paths("fc-empty-subs");
+        let base = temp("empty-subs");
+        std::fs::create_dir_all(base.join("a").join("b")).unwrap();
+        std::fs::create_dir(base.join("c")).unwrap();
+        let subs = run(&paths, &base);
+        std::fs::write(base.join("a").join("b").join("notes.txt"), "x").unwrap();
+        let deep = run(&paths, &base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((subs.exists, subs.holds_files), (true, false));
+        assert!(deep.holds_files, "a file deep inside counts");
+    }
+
+    /// A newer size walk ends an older one: the older one gives up (None) instead of reading on.
+    #[test]
+    fn a_newer_size_walk_stops_an_older_one() {
+        let base = temp("size-gen");
+        std::fs::create_dir(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub").join("notes.txt"), "abc").unwrap();
+        std::fs::write(base.join("more.txt"), "de").unwrap();
+        let walks = std::sync::atomic::AtomicU64::new(0);
+        let current = size_walk(&base, &walks, &|| ());
+        let newer_started = size_walk(&base, &walks, &|| {
+            walks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((current, newer_started), (Some(5), None));
     }
 }

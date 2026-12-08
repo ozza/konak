@@ -1,0 +1,86 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { setLanguage, t } from "$lib/i18n";
+import tr from "../../locales/tr.json";
+import { appsAfterToggle, contentApps, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+
+beforeEach(() => setLanguage("en"));
+
+describe("errorText", () => {
+  it("a known code is its text, with no details", () => {
+    expect(errorText("folder_conflict")).toEqual({ message: t("errors.folder_conflict"), details: null });
+  });
+  it("a folder code puts the folder into the text", () => {
+    const r = errorText("storage_folder_missing: C:\Users\me\Photos");
+    expect(r.details).toBeNull();
+    expect(r.message).toContain("C:\Users\me\Photos");
+  });
+  it("another known code keeps what follows it as details", () => {
+    expect(errorText("storage_mounts_failed: mount: bad option\nline 2")).toEqual({
+      message: t("errors.storage_mounts_failed"),
+      details: "mount: bad option\nline 2",
+    });
+  });
+  it("an update failure with a failed rewind hook gives both texts", () => {
+    const r = errorText("folder_conflict; update_after_state_rewind_failed");
+    expect(r.message).toBe(`${t("errors.folder_conflict")} ${t("errors.update_after_state_rewind_failed")}`);
+    expect(r.details).toBeNull();
+  });
+  it("an unknown reason before the rewind note becomes the details", () => {
+    const r = errorText("podman exploded; update_after_state_rewind_failed");
+    expect(r).toEqual({ message: t("errors.update_after_state_rewind_failed"), details: "podman exploded" });
+  });
+  it("text that is not a code is only details", () => {
+    expect(errorText("something broke")).toEqual({ message: null, details: "something broke" });
+    expect(errorText("unknown_code: x")).toEqual({ message: null, details: "unknown_code: x" });
+  });
+  it("uses the Turkish text when the panel is in Turkish", () => {
+    setLanguage("tr");
+    expect(errorText("folder_conflict").message).toBe(tr.errors.folder_conflict);
+  });
+});
+
+describe("folderWriters, folderUsers, contentApps", () => {
+  const m = (id: string, storage: Manifest["storage"]): Manifest => ({ id, default_name: id, port: 17100, https: false, min_ram_mb: 0, claim_at_install: false, storage });
+  const catalog = [
+    m("writer", [{ var: "P", role: "library", library: "photos", access: "rw" }, { var: "D", role: "content" }]),
+    m("reader", [{ var: "P", role: "library", library: "photos", access: "ro" }]),
+    m("media", [{ var: "M", role: "library", library: "media", access: "rw" }]),
+  ];
+  it("folderWriters: only installed apps that write to that folder", () => {
+    expect(folderWriters("photos", ["writer", "reader", "media"], catalog)).toEqual(["writer"]);
+    expect(folderWriters("photos", ["reader"], catalog)).toEqual([]);
+    expect(folderWriters("media", ["writer", "media"], catalog)).toEqual(["media"]);
+  });
+  it("folderUsers: readers too, in catalog order", () => {
+    expect(folderUsers("photos", ["reader", "writer"], catalog)).toEqual(["writer", "reader"]);
+  });
+  it("contentApps: apps with a content folder of their own", () => {
+    expect(contentApps(["writer", "reader"], catalog)).toEqual(["writer"]);
+  });
+});
+
+describe("appsAfterToggle (Settings > Backups, Only these apps)", () => {
+  it("ticks and unticks an app", () => {
+    expect(appsAfterToggle(["a"], "b", true)).toEqual(["a", "b"]);
+    expect(appsAfterToggle(["a", "b"], "a", false)).toEqual(["b"]);
+    expect(appsAfterToggle(["a"], "a", true)).toEqual(["a"]);
+  });
+  it("refuses to untick the last chosen app (an empty list means every app)", () => {
+    expect(appsAfterToggle(["a"], "a", false)).toBeNull();
+  });
+});
+
+describe("contentLeftOut (Settings > Backups)", () => {
+  it("the apps in the backups whose own files are not ticked", () => {
+    expect(contentLeftOut(["a", "b", "c"], ["b"])).toEqual(["a", "c"]);
+    expect(contentLeftOut(["a"], ["a"])).toEqual([]);
+  });
+});
+
+describe("failureOp", () => {
+  it("a failed install of an app that was already installed is a failed repair", () => {
+    expect(failureOp("install", true)).toBe("repair");
+    expect(failureOp("install", false)).toBe("install");
+    expect(failureOp("start", true)).toBe("start");
+  });
+});

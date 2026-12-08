@@ -140,6 +140,24 @@ export DOCKER_HOST=unix:///run/podman/podman.sock
 # Only the compose.yml written above, never another compose file in the folder or one the
 # environment names (docker-compose would take a compose.yaml over it, or merge an override on top).
 unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR
+# A mount unit storage.sh rewrote while the app ran (a new owner or mode) is still pending: `up -d`
+# would bring the containers back on the old mount. They stop first, so nothing holds the old
+# mount, then each pending unit is mounted again; `up` then starts them on the new mounts.
+pending=${KONAK_ROOT:-/var/lib/konak}/mounts-pending
+remount=()
+for f in "$pending/konak-mount-$id-"*.service; do
+  [ -e "$f" ] || continue
+  # A variable name has no hyphen, so app `a` never takes the units of app `a-b`.
+  rest=${f##*/konak-mount-"$id"-} rest=${rest%.service}
+  if [[ "$rest" =~ ^[a-z][a-z0-9_]*$ ]]; then remount+=("${f##*/}"); fi
+done
+if [ "${#remount[@]}" -gt 0 ]; then
+  docker-compose -f compose.yml -p "$id" stop 2>&1
+  for n in "${remount[@]}"; do
+    systemctl try-restart "$n"
+    rm -f -- "$pending/$n"
+  done
+fi
 # Progress goes to stdout with the rest, so the success line at the end is the output's last line
 # (Konak reads stdout, then stderr).
 docker-compose -f compose.yml -p "$id" up -d --quiet-pull --remove-orphans 2>&1

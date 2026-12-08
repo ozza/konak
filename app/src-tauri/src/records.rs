@@ -105,8 +105,9 @@ pub fn from_catalog(m: &Manifest) -> InstallRecord {
 
 /// An absolute drive path (`C:\...`) without double quotes, `/`, control characters, characters
 /// Windows refuses in a name (`* ? < > |`, `:` after the drive, as in an `::$INDEX_ALLOCATION`
-/// spelling) or `.` and `..` steps: the only user text that reaches a mount unit (storage.sh escapes
-/// it for systemd and checks it again).
+/// spelling) or `.` and `..` steps, and no step ending in `.` or a space (Windows drops those, so
+/// `C:\Konak.` is `C:\Konak` while the text differs): the only user text that reaches a mount unit
+/// (storage.sh escapes it for systemd and checks it again).
 pub fn windows_folder_ok(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() >= 3
@@ -115,7 +116,7 @@ pub fn windows_folder_ok(p: &str) -> bool {
         && b[2] == b'\\'
         && !p.chars().any(|c| matches!(c, '"' | '/' | '*' | '?' | '<' | '>' | '|') || c.is_control())
         && !p[3..].contains(':')
-        && !p[3..].split('\\').any(|s| s == "." || s == "..")
+        && !p[3..].split('\\').any(|s| s == "." || s == ".." || s.ends_with('.') || s.ends_with(' '))
 }
 
 /// The folder leads into a WSL distro (`settings::wsl_path`): itself, or the nearest folder on its
@@ -204,7 +205,23 @@ pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, Stri
         Ok(Loaded::Known(r)) => r.storage_paths,
         _ => BTreeMap::new(),
     };
-    content_folders(paths, m, &here)
+    folders_keeping(paths, m, &here)
+}
+
+/// `content_folders` of `m` with the `saved` folders kept; a content entry `saved` lacks gets its
+/// default, except that a default inside a kept folder (the app's single-entry default
+/// `<data>\<app>` holds the several-entry defaults `<data>\<app>\<var>`) would let the kept entry's
+/// mount see the new one's files: it goes to the sibling `<data>\<app>-<var>` instead.
+fn folders_keeping(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut folders = content_folders(paths, m, saved);
+    let kept: Vec<String> = folders.iter().filter(|(var, _)| saved.contains_key(*var)).map(|(_, f)| f.trim_end_matches('\\').to_lowercase()).collect();
+    for (var, folder) in folders.iter_mut().filter(|(var, _)| !saved.contains_key(*var)) {
+        let low = folder.to_lowercase();
+        if kept.iter().any(|k| low.starts_with(&format!("{k}\\"))) {
+            *folder = paths.data.join(format!("{}-{}", m.default_name, var.to_lowercase())).to_string_lossy().into_owned();
+        }
+    }
+    folders
 }
 
 /// The install wizard's folders of an app before its install.
@@ -237,19 +254,9 @@ pub fn wizard_folders(paths: &Paths, m: &Manifest) -> WizardFolders {
 impl InstallRecord {
     /// This record with the content folders of `previous`, the app's record before it (an update
     /// never forgets where its content lives); a content entry `previous` lacks (a new revision
-    /// added it) gets its default. A default inside a kept folder (the app's single-entry default
-    /// `<data>\<app>` holds the several-entry defaults `<data>\<app>\<var>`) would let the kept
-    /// entry's mount see the new one's files: it goes to the sibling `<data>\<app>-<var>` instead.
+    /// added it) gets its default, beside a kept folder, never inside it (`folders_keeping`).
     pub fn keeping(mut self, paths: &Paths, previous: &InstallRecord) -> InstallRecord {
-        let mut folders = content_folders(paths, &self.definition, &previous.storage_paths);
-        let kept: Vec<String> = folders.iter().filter(|(var, _)| previous.storage_paths.contains_key(*var)).map(|(_, f)| f.trim_end_matches('\\').to_lowercase()).collect();
-        for (var, folder) in folders.iter_mut().filter(|(var, _)| !previous.storage_paths.contains_key(*var)) {
-            let low = folder.to_lowercase();
-            if kept.iter().any(|k| low.starts_with(&format!("{k}\\"))) {
-                *folder = paths.data.join(format!("{}-{}", self.definition.default_name, var.to_lowercase())).to_string_lossy().into_owned();
-            }
-        }
-        self.storage_paths = folders;
+        self.storage_paths = folders_keeping(paths, &self.definition, &previous.storage_paths);
         self
     }
 }
@@ -446,6 +453,18 @@ pub fn remove(paths: &Paths, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An earlier build kept where each app's content folders led (`folder-places.json`) and refused a
+/// start once one led elsewhere; that could lock an app out for good. The file is deleted at
+/// Konak's start, with a log line.
+pub fn drop_places_file(paths: &Paths) {
+    let file = paths.home.join("folder-places.json");
+    match std::fs::remove_file(&file) {
+        Ok(()) => crate::log(paths, &format!("removed {}: content folders are no longer pinned to where they led", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::log(paths, &format!("cannot remove {}: {e}", file.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +570,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let sibling = paths.data.join(format!("{}-uploads", newer.default_name)).to_string_lossy().into_owned();
         assert_eq!(kept.storage_paths, [("FILES".to_string(), app.to_string_lossy().into_owned()), ("UPLOADS".to_string(), sibling)].into_iter().collect());
+    }
+
+    /// The folders of a newer definition restored over a kept record follow the same rule: an entry
+    /// the record lacks never lands inside the single-entry default the record kept.
+    #[test]
+    fn local_storage_paths_put_a_new_entry_beside_the_kept_default() {
+        use crate::catalog::Storage;
+        let paths = temp_paths("rec-local-sibling");
+        let mut old_def = rec(1).definition;
+        old_def.storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        let old = from_catalog(&old_def).keeping(&paths, &InstallRecord { storage_paths: BTreeMap::new(), ..rec(1) });
+        save(&paths, &old).unwrap();
+        let mut newer = old_def.clone();
+        newer.storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        let local = local_storage_paths(&paths, &newer);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let app = paths.data.join(&old_def.default_name).to_string_lossy().into_owned();
+        let sibling = paths.data.join(format!("{}-uploads", newer.default_name)).to_string_lossy().into_owned();
+        assert_eq!(local, [("FILES".to_string(), app), ("UPLOADS".to_string(), sibling)].into_iter().collect());
     }
 
     #[test]

@@ -493,7 +493,15 @@ fn install_app(app: AppHandle, id: String, choices: Option<apps::InstallChoices>
     }
     let id2 = id.clone();
     let choices = choices.unwrap_or_default();
-    spawn_op(app, id, "install", move |p| apps::install(p, &id2, &choices).map(|_| ()))
+    let handle = app.clone();
+    // Installed, but part of the choices not applied (`apps::Installed::note`): the panel says so.
+    spawn_op(app, id, "install", move |p| {
+        let done = apps::install(p, &id2, &choices)?;
+        if let Some(note) = done.note {
+            let _ = handle.emit("install-note", serde_json::json!({"id": id2, "note": note}));
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -829,7 +837,10 @@ fn failure_redactor(paths: &Paths) -> redact::Redactor {
 fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), String>>) -> Result<(), String> {
     let (id, id2, op, done) = (a.id.clone(), a.id.clone(), a.op.as_str(), Some(done));
     match a.op {
-        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())),
+        pipe::Op::Install => spawn_op_notify(app, id, op, done, move |p| {
+            apps::memory_allows(p, &id2)?;
+            apps::install(p, &id2, &apps::InstallChoices::default()).map(|_| ())
+        }),
         pipe::Op::Remove => {
             let work = remove_op(&app, id2, a.delete_data);
             spawn_op_notify(app, id, op, done, work)
@@ -1311,7 +1322,13 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 r => log(&paths, &format!("leftover processes: {r:?}")),
             },
             // App folders must be on the btrfs store before any app, backup or update touches them.
-            || installer::storage_ensure(&paths, retry),
+            // The distro's config first: one an older Konak set up still mounts every drive.
+            || {
+                installer::refresh_base_config(&paths);
+                // The boot script and its unit too: setup alone wrote them (VM16 review I-2).
+                installer::refresh_boot_files(&paths);
+                installer::storage_ensure(&paths, retry)
+            },
             || {
                 // Without Konak's firewall rules (a reinstall that kept the data, a moved install),
                 // Caddy and mDNS wait for Repair instead of triggering Windows' firewall prompt.
@@ -1320,6 +1337,8 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 if let Some(id) = update::inflight_app(&paths) {
                     sup.pause_route(&id);
                 }
+                // An app konak-boot skipped (its folder missing) gets no route from the first tick.
+                apps::note_skips(&paths);
                 sup.start()
             },
             || {
@@ -1369,6 +1388,11 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
             emit(&app);
             return;
         }
+        // Mount units an older Konak wrote get the current options (N16-2): only the apps whose
+        // units differ, each held busy meanwhile; an app re-rendered below gets them from that install.
+        let rerender = State::load(&paths).rerender;
+        let ids: Vec<String> = State::load(&paths).apps.iter().filter(|a| !rerender.contains(&a.id)).map(|a| a.id.clone()).collect();
+        apps::refresh_changed_mounts(&paths, &ids, &k.busy);
         // Apps from before the catalog layout are re-rendered once (new port, env), as ordinary
         // operations: the panel sees them as busy and cannot start another one on the same app.
         // Only once the app storage is ready, which these operations need.
@@ -1468,6 +1492,10 @@ pub fn run() {
                     });
                 }
             });
+            // Only this window process writes run markers: one another process left is stale.
+            backup::clear_stale_markers(&paths);
+            // An earlier build pinned content folders to where they led; that file goes.
+            records::drop_places_file(&paths);
             // A damaged state.json is left alone: nothing starts, and the window shows the error.
             let mut state = State::try_load(&paths).unwrap_or_default();
 
@@ -1668,6 +1696,51 @@ mod tests {
 ").unwrap()];
             assert!(body.contains("installer::storage_ready(&app.state::<Konak>().paths)?"), "{f} does not check the storage");
         }
+    }
+
+    /// Every start brings the distro's config up to date (automount off) before the store is
+    /// checked, also on an install an older Konak set up.
+    #[test]
+    fn the_distro_config_is_refreshed_at_every_start() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let (refresh, ensure) = (body.find("installer::refresh_base_config(&paths);"), body.find("installer::storage_ensure(&paths, retry)"));
+        assert!(refresh.is_some() && refresh < ensure, "{refresh:?} {ensure:?}");
+    }
+
+    /// N16-2: once the app storage is ready, every start writes each installed app's mount units
+    /// again, before the one-time re-renders.
+    #[test]
+    fn mount_units_are_refreshed_at_every_start() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let body = &body[..body.find("
+}
+").unwrap()];
+        let (ready, refresh, rerender) = (body.find("if let Err(e) = started {"), body.find("apps::refresh_changed_mounts(&paths, &ids, &k.busy)"), body.find("for id in State::load(&paths).rerender"));
+        assert!(ready.is_some() && ready < refresh && refresh < rerender, "{ready:?} {refresh:?} {rerender:?}");
+    }
+
+    /// Every start brings konak-boot's script and unit up to date before the services start.
+    #[test]
+    fn the_boot_files_are_refreshed_at_every_start() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let (refresh, start) = (body.find("installer::refresh_boot_files(&paths);"), body.find("sup.start()"));
+        assert!(refresh.is_some() && refresh < start, "{refresh:?} {start:?}");
+    }
+
+    /// The apps konak-boot skipped are read before the supervisor's first tick, so a tray-only
+    /// Konak (no panel or MCP listing) never routes the LAN to an app that is not running.
+    #[test]
+    fn boot_skips_are_read_before_the_supervisor_starts() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let body = &body[..body.find("
+}
+").unwrap()];
+        let (skips, start) = (body.find("apps::note_skips(&paths);"), body.find("sup.start()"));
+        assert!(skips.is_some() && skips < start, "note_skips before sup.start(): {skips:?} {start:?}");
     }
 
     /// App folders outside the btrfs store (an older Konak's distro): nothing starts, and the

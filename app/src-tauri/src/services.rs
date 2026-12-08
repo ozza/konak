@@ -406,7 +406,7 @@ pub fn lan_ip() -> Option<String> {
 /// Starts the process that keeps the distro running, and logs whether it started. A failure is
 /// logged once per streak (`failing` says one is under way), not at every tick.
 fn start_keepalive(paths: &Paths, failing: &mut bool) -> Option<Child> {
-    match shell::spawn_hidden("wsl.exe", &["-d", &paths.distro, "-u", "root", "--", "sleep", "infinity"], None) {
+    match shell::spawn_hidden("wsl.exe", &shell::distro_args(&paths.distro, &["--", "sleep", "infinity"]), None) {
         Ok(c) => {
             *failing = false;
             crate::log(paths, "supervisor: keepalive (re)started");
@@ -686,6 +686,11 @@ impl Supervisor {
         let log_dir = self.paths.log_dir();
 
         if !alive(&mut p.keepalive) {
+            // One that ran and ended: the distro stopped (or restarted), and the app store's mount
+            // with it, so the storage gate checks the store again before the next operation.
+            if p.keepalive.is_some() {
+                crate::installer::storage_forget_ready();
+            }
             p.keepalive = start_keepalive(&self.paths, &mut p.keepalive_failing);
         }
 

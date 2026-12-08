@@ -121,15 +121,16 @@ fn reply_result(what: Value, reply: pipe::Reply) -> Result<Value, String> {
 /// and MCP output may reach a cloud model). An error about one folder (`storage_folder_missing`,
 /// `storage_folder_invalid`, `install_folder_invalid`, `install_folder_conflict`, then `: <folder>`)
 /// keeps only its code, wherever it is in the message and whatever the folder looks like; any other
-/// drive path (`X:\...`), UNC path (`\\server\share...`) or `\\?\` path is cut from its start to the
+/// drive path (`X:\...`), UNC path (`\\server\share...`), `\\?\` path or WSL drive path (`/mnt/x/...`) is cut from its start to the
 /// end of its line (a path may hold spaces, so nothing after it is kept).
 fn without_windows_paths(error: &str) -> String {
     static CODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_conflict|install_folder_not_writable|install_folder_no_case): [^\r\n]*").unwrap());
+    let code = CODE.get_or_init(|| regex::Regex::new(r"\b(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_moved|install_folder_conflict|install_folder_not_writable|install_folder_no_case): [^\r\n]*").unwrap());
     let s = code.replace_all(error, "$1");
     // A `\\?\C:\` path is a UNC-shaped one (server `?`), so the second form covers it.
-    let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*|\\\\[^\\\r\n"]+\\[^\r\n"]*"#).unwrap());
+    // A drive as WSL names it (`/mnt/c/...`) is a Windows folder too; `/mnt/konak/...` is not.
+    let path = PATH.get_or_init(|| regex::Regex::new(r#"(?i)\b[a-z]:[\\/][^\r\n"]*|\\\\[^\\\r\n"]+\\[^\r\n"]*|/mnt/[a-z](?:/[^\r\n"]*|\b)"#).unwrap());
     path.replace_all(&s, "[folder]").into_owned()
 }
 
@@ -482,6 +483,10 @@ mod tests {
         let other = without_windows_paths("install of jellyfin failed: cannot open D:\\Media Files\\x\nnext line stays");
         assert_eq!(other, "install of jellyfin failed: cannot open [folder]\nnext line stays");
         assert_eq!(without_windows_paths("start of jellyfin failed: exit 1 at 10:30"), "start of jellyfin failed: exit 1 at 10:30");
+        // The same folders as WSL names them (`/mnt/<drive>/...`); Konak's own mount points stay.
+        assert_eq!(without_windows_paths("cannot read /mnt/c/Users/Jane Doe/Konak/x\nnext"), "cannot read [folder]\nnext");
+        assert_eq!(without_windows_paths("mount of /mnt/d failed"), "mount of [folder] failed");
+        assert_eq!(without_windows_paths("unit for /mnt/konak/nextcloud/nc_files"), "unit for /mnt/konak/nextcloud/nc_files");
         for e in [r"x C:\a", r"x d:/b c", r"storage_folder_missing: E:\"] {
             assert!(!without_windows_paths(e).contains(":\\") && !without_windows_paths(e).contains(":/"), "{e}");
         }

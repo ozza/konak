@@ -2,7 +2,7 @@
   import { t } from "$lib/i18n";
   import { appName, formatBytes, type ErrorText, type FolderCheck, type Manifest, type Storage } from "../api";
   import Icon from "../Icon.svelte";
-  import { appText } from "./pages";
+  import { appText, folderProblemKey } from "./pages";
 
   let {
     entry,
@@ -66,8 +66,12 @@
     {:else if result?.problem}
       <p class="flex items-start gap-2 text-error">
         <span class="mt-0.5 shrink-0"><Icon name="warn" /></span>
-        <span>{t(`errors.${result.problem}`)}</span>
+        <span>{t(folderProblemKey(result.problem, kept), { app })}</span>
       </p>
+      {#if kept}
+        <!-- A kept folder cannot be changed here: what clashes is put right elsewhere, then checked again. -->
+        <button type="button" class="btn self-start" onclick={onrecheck}>{t("panel.wizard.folder.recheck")}</button>
+      {/if}
     {:else if result}
       {#if result.free_bytes !== null && result.total_bytes !== null}
         <p class="text-text-2">{t("panel.wizard.folder.free", { free: formatBytes(result.free_bytes), total: formatBytes(result.total_bytes) })}</p>

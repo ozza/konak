@@ -1,6 +1,6 @@
 # Container engine: Podman with its API socket, plus the official docker-compose binary (pinned and
-# checksum-verified), plus Konak's boot unit that restarts containers and rebuilds their netavark rules.
-# Args: boot_b64, the boot unit's script (konak-boot.sh).
+# checksum-verified). Konak's boot unit and its script (boot-files.sh) run after this file, in the
+# same call (installer.rs ENGINE_SH). Args: boot_b64, the boot unit's script (konak-boot.sh).
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 COMPOSE_VERSION=v5.7.1
@@ -30,24 +30,6 @@ echo "$(cut -d' ' -f1 docker-compose.sha256)  docker-compose" | sha256sum -c - >
 install -m 0755 docker-compose /usr/local/bin/docker-compose
 rm -f docker-compose docker-compose.sha256
 
-mkdir -p /usr/local/lib/konak
-printf '%s' "$1" | base64 -d > /usr/local/lib/konak/boot.sh.tmp
-chmod 755 /usr/local/lib/konak/boot.sh.tmp
-mv -fT /usr/local/lib/konak/boot.sh.tmp /usr/local/lib/konak/boot.sh
-cat > /etc/systemd/system/konak-boot.service <<'EOF'
-[Unit]
-Description=Konak: start restartable containers of apps whose folders are mounted, then rebuild their netavark rules
-After=network-online.target podman.socket
-# App folders live on the btrfs state store (storage.sh); never start containers on the bare mountpoint.
-RequiresMountsFor=/var/lib/konak/apps
-[Service]
-Type=oneshot
-RemainAfterExit=true
-ExecStart=/usr/local/lib/konak/boot.sh
-[Install]
-WantedBy=default.target
-EOF
 systemctl disable podman-restart.service >/dev/null 2>&1 || true
-systemctl enable konak-boot.service >/dev/null 2>&1
 podman --version
 DOCKER_HOST=unix:///run/podman/podman.sock docker-compose version --short

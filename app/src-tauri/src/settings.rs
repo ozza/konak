@@ -154,9 +154,25 @@ pub fn readable(paths: &Paths) -> Result<(), String> {
     }
 }
 
-/// Lower-case, backslash-separated, without a trailing separator or a verbatim prefix.
-fn norm(p: &Path) -> String {
-    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+/// Lower-case, backslash-separated, without a trailing separator or a verbatim prefix, as Windows
+/// resolves it: the nearest existing folder on the way is canonicalized (junctions, links, subst
+/// drives and 8.3 short names resolved) and the missing rest added, so a folder not made yet behind
+/// a junction compares as the place it would land in.
+pub(crate) fn norm(p: &Path) -> String {
+    let mut rest = vec![];
+    let mut at = p;
+    let p = loop {
+        if let Ok(c) = std::fs::canonicalize(at) {
+            break rest.iter().rev().fold(c, |acc: std::path::PathBuf, part| acc.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => break p.to_path_buf(),
+        }
+    };
     let s = p.to_string_lossy().replace('/', "\\");
     let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
     s.trim_end_matches('\\').to_lowercase()
@@ -569,6 +585,23 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("Media"), photos: home.join("Photos"), data: home.join("Data") }
+    }
+
+    /// A folder not made yet behind a junction is inside the junction's target, so the overlap check
+    /// and the purge guard see a content folder that would land in the Konak home.
+    #[test]
+    fn a_missing_folder_behind_a_junction_is_inside_its_target() {
+        let base = std::env::temp_dir().join(format!("konak-norm-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (target, j) = (base.join("home"), base.join("j"));
+        std::fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&j).arg(&target).output().unwrap();
+        let through = inside(&j.join("not-yet").join("deeper"), &target);
+        let same = norm(&j.join("x")) == norm(&target.join("X"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.status.success(), "{made:?}");
+        assert!(through, "a missing folder behind the junction is inside its target");
+        assert!(same, "the same place compares equal");
     }
 
     #[test]
