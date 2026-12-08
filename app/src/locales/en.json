@@ -166,7 +166,8 @@
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again.",
     "install_memory_low": "This PC has less memory than the app needs, so Konak did not install it.",
     "forget_installed": "This app is installed. Start afresh is only for an app that was removed with its data kept.",
-    "forget_pending": "An update or a restore of this app has not finished yet. Quit Konak from the tray icon and open it again so Konak can finish it, then try again."
+    "forget_pending": "An update or a restore of this app has not finished yet. Quit Konak from the tray icon and open it again so Konak can finish it, then try again.",
+    "forget_settings_failed": "Konak could not read or save its settings file, so it stopped before finishing. Nothing in your Windows folders was touched. You can try again."
   },
   "tray": {
     "open": "Open Konak",
@@ -238,7 +239,7 @@
       "restore": "Restore of this app failed.",
       "update": "Update failed.",
       "undo": "Undo failed.",
-      "forget_kept": "Konak could not delete all of the kept data. Nothing in your Windows folders was touched. You can try again."
+      "forget_kept": "Konak did not delete all of the kept data. Nothing in your Windows folders was touched. You can try again."
     },
     "dismiss": "Dismiss",
     "actions": {
@@ -462,7 +463,9 @@
       "req_https_detail": "Each device needs Konak's certificate once. See This PC.",
       "kept_badge": "Earlier data kept",
       "kept_note": "{name} was removed earlier and its data was kept. Installing it again brings back its settings and data. To install it as new instead, start afresh.",
-      "afresh": "Start afresh…"
+      "afresh": "Start afresh…",
+      "kept_failed": "Konak could not check which apps still have data kept from an earlier removal.",
+      "kept_retry": "Try again"
     },
     "category": {
       "all": "All",
@@ -986,15 +989,18 @@
     "afresh": {
       "title": "Start {name} afresh?",
       "body": "Konak permanently deletes what it kept of {name} when it was removed:",
-      "deleted_data": "Its settings, accounts, passwords and database inside Konak",
+      "deleted_data": "Everything {name} saved inside Konak: its settings, accounts, passwords, database and any files it kept there",
       "deleted_copies": "The copies Konak saved before its updates",
-      "deleted_rest": "Its temporary files, and whether its files are in your backups",
+      "deleted_rest": "Its temporary files and its backup choices",
       "warning": "This cannot be undone. Backups you made earlier are not deleted, so you can still restore {name} from them.",
       "folders": "These Windows folders stay where they are, with everything in them:",
       "no_folders": "Nothing in your Windows folders is deleted.",
       "after": "Afterwards you install {name} as new and choose its folder again.",
       "confirm": "Delete kept data",
-      "cancel": "Cancel"
+      "cancel": "Cancel",
+      "own_data": "{name} keeps everything you made in it inside Konak, not in a Windows folder: accounts, repositories, entries, stored items and the files you added. All of it is deleted for good.",
+      "same_folder": "A new install suggests the same folder again, and your earlier files are still in it. To start with an empty folder, choose another one during the install.",
+      "after_no_folder": "Afterwards you install {name} as new."
     }
   },
   "apps": {

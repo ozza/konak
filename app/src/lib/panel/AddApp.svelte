@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appDescription, appName, CATEGORY, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type KeptApp, type Manifest, type Op } from "./api";
+  import { appDescription, appName, CATEGORY, dataOnlyInKonak, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type KeptApp, type Manifest, type Op } from "./api";
   import AfreshDialog from "./AfreshDialog.svelte";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
@@ -13,6 +13,8 @@
     catalog,
     apps,
     kept,
+    keptFailed,
+    onretrykept,
     busy,
     failed,
     host,
@@ -30,6 +32,9 @@
     apps: AppInfo[];
     /** Apps removed with their data kept (`kept_apps`). */
     kept: KeptApp[];
+    /** `kept_apps` failed: the cards cannot tell which apps have data kept. */
+    keptFailed: boolean;
+    onretrykept: () => void;
     busy: Record<string, Op>;
     failed: Record<string, Failure>;
     host: HostInfo | null;
@@ -69,7 +74,7 @@
   /** From the card or the wizard's kept-folder page; the wizard closes so the dialog is on top. */
   function askAfresh(id: string) {
     wizard = null;
-    afreshFor = keptOf(id) ?? { id, folders: [] };
+    afreshFor = keptOf(id) ?? { id, folders: [], default_folders: [] };
   }
   let shown = $derived(catalog.filter((m) => filter === "all" || CATEGORY[m.id] === filter));
   // Until the user picks one, the first app that is not installed yet.
@@ -106,6 +111,13 @@
     <h1 id="add-title" class="text-[26px] font-bold tracking-tight">{t("panel.add.title")}</h1>
     <p class="max-w-[640px] text-muted">{t("panel.add.intro")}</p>
   </div>
+
+  {#if keptFailed}
+    <div role="alert" class="flex flex-wrap items-center gap-3 rounded-md border border-error-border bg-error-bg px-3.5 py-2.5 text-sm">
+      <span class="flex-1">{t("panel.add.kept_failed")}</span>
+      <button type="button" class="btn" onclick={onretrykept}>{t("panel.add.kept_retry")}</button>
+    </div>
+  {/if}
 
   <div role="group" aria-label={t("panel.add.filter")} class="flex flex-wrap gap-2">
     {#each categories as c (c)}
@@ -245,6 +257,7 @@
 <AfreshDialog
   kept={afreshFor}
   name={afreshFor ? appName(afreshFor.id) : ""}
+  ownData={dataOnlyInKonak(catalog.find((m) => m.id === afreshFor?.id))}
   onclose={() => (afreshFor = null)}
   onconfirm={() => {
     if (afreshFor) onforget(afreshFor.id);

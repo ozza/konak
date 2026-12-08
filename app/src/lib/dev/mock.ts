@@ -15,7 +15,9 @@
 // picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
 // ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. ?keptdata: Nextcloud was removed
 // with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone; ?keptsensitive: that folder is now
-// refused as one holding secrets). "Start afresh…" deletes the kept data (?forgetfail: refused, an update is pending). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
+// refused as one holding secrets). "Start afresh…" deletes the kept data (?forgetfail: refused, an update is pending;
+// ?keptdefault: the kept folder is the default one; ?keptgit: Forgejo, whose data is all inside Konak, kept too;
+// ?keptlistfail: the list of kept apps cannot be read). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
@@ -57,6 +59,9 @@ const DATA = "C:\\Users\\you\\Konak\\Data\\";
 const KEPT = "D:\\Cloud";
 /** Nextcloud was removed with its data kept, until "Start afresh" deletes it. */
 let keptData = q.has("keptdata") || q.has("keptmissing") || q.has("keptsensitive");
+/** ?keptdefault: Nextcloud's kept folder is its default one; ?keptgit: Forgejo (no Windows folder) was removed with its data kept. */
+let keptDefault = q.has("keptdefault");
+let keptGit = q.has("keptgit");
 const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
@@ -411,9 +416,19 @@ export function installMock() {
         case "claim_app":
           return op(a.id, "claim", () => ((apps = apps.map((x) => (x.id === a.id ? { ...x, claimed: true } : x))), null));
         case "kept_apps":
-          return keptData && !apps.some((x) => x.id === "nextcloud") ? [{ id: "nextcloud", folders: [KEPT] }] : [];
+          if (q.has("keptlistfail")) throw "kept_apps failed";
+          return [
+            ...(keptData && !apps.some((x) => x.id === "nextcloud") ? [{ id: "nextcloud", folders: [KEPT], default_folders: [] }] : []),
+            ...(keptDefault && !apps.some((x) => x.id === "nextcloud") ? [{ id: "nextcloud", folders: [`${DATA}cloud`], default_folders: [`${DATA}cloud`] }] : []),
+            ...(keptGit && !apps.some((x) => x.id === "forgejo") ? [{ id: "forgejo", folders: [], default_folders: [] }] : []),
+          ];
         case "forget_kept_app":
-          return op(a.id, "forget_kept", () => (q.has("forgetfail") ? "forget_pending" : ((keptData = false), null)));
+          return op(a.id, "forget_kept", () => {
+            if (q.has("forgetfail")) return "forget_pending";
+            if (a.id === "forgejo") keptGit = false;
+            else keptData = keptDefault = false;
+            return null;
+          });
         case "remove_app":
           return op(a.id, "remove", () => ((apps = apps.filter((x) => x.id !== a.id)), null));
         case "rename_app":

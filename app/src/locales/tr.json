@@ -166,7 +166,8 @@
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın.",
     "install_memory_low": "Bu bilgisayarın belleği uygulamanın istediğinden az, bu yüzden Konak onu kurmadı.",
     "forget_installed": "Bu uygulama kurulu. Sıfırdan başlatma yalnızca verileri saklanarak kaldırılmış bir uygulama için kullanılabilir.",
-    "forget_pending": "Bu uygulamanın bir güncellemesi ya da geri yüklemesi henüz bitmedi. Konak'ın bunu tamamlayabilmesi için sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın, sonra yeniden deneyin."
+    "forget_pending": "Bu uygulamanın bir güncellemesi ya da geri yüklemesi henüz bitmedi. Konak'ın bunu tamamlayabilmesi için sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın, sonra yeniden deneyin.",
+    "forget_settings_failed": "Konak ayar dosyasını okuyamadı ya da kaydedemedi, bu yüzden işi bitirmeden durdu. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -238,7 +239,7 @@
       "restore": "Bu uygulamanın geri yüklemesi başarısız oldu.",
       "update": "Güncelleme başarısız oldu.",
       "undo": "Geri alma başarısız oldu.",
-      "forget_kept": "Konak saklanan verilerin hepsini silemedi. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."
+      "forget_kept": "Konak saklanan verilerin hepsini silmedi. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."
     },
     "dismiss": "Kapat",
     "actions": {
@@ -462,7 +463,9 @@
       "req_https_detail": "Her cihaza Konak sertifikasını bir kez kurmak gerekir. Bu bilgisayar sayfasına bakın.",
       "kept_badge": "Önceki verileri saklı",
       "kept_note": "{name} daha önce kaldırıldı ve verileri saklandı. Yeniden kurduğunuzda ayarları ve verileri geri gelir. Bunun yerine yepyeni bir kurulum isterseniz sıfırdan başlatın.",
-      "afresh": "Sıfırdan başlat…"
+      "afresh": "Sıfırdan başlat…",
+      "kept_failed": "Konak, daha önce verileri saklanarak kaldırılan uygulamaları kontrol edemedi.",
+      "kept_retry": "Yeniden dene"
     },
     "category": {
       "all": "Tümü",
@@ -985,16 +988,19 @@
     },
     "afresh": {
       "title": "{name} sıfırdan başlatılsın mı?",
-      "body": "Konak, {name} kaldırılırken sakladıklarını kalıcı olarak siler:",
-      "deleted_data": "Konak içindeki ayarları, hesapları, parolaları ve veritabanı",
+      "body": "Konak, {name} uygulaması kaldırılırken sakladıklarını kalıcı olarak siler:",
+      "deleted_data": "{name} uygulamasının Konak içinde kaydettiği her şeyi: ayarlarını, hesaplarını, parolalarını, veritabanını ve orada tuttuğu dosyaları",
       "deleted_copies": "Konak'ın güncellemelerden önce kaydettiği kopyaları",
-      "deleted_rest": "Geçici dosyaları ve dosyalarının yedeklere alınıp alınmadığı seçimi",
+      "deleted_rest": "Geçici dosyalarını ve yedekleme seçimlerini",
       "warning": "Bu işlem geri alınamaz. Daha önce aldığınız yedekler silinmez; {name} uygulamasını yine onlardan geri yükleyebilirsiniz.",
       "folders": "Şu Windows klasörleri içindekilerle birlikte yerinde kalır:",
       "no_folders": "Windows klasörlerinizdeki hiçbir şey silinmez.",
       "after": "Ardından {name} uygulamasını yeni bir uygulama gibi kurar ve klasörünü yeniden seçersiniz.",
       "confirm": "Saklanan verileri sil",
-      "cancel": "Vazgeç"
+      "cancel": "Vazgeç",
+      "own_data": "{name}, içinde oluşturduğunuz her şeyi bir Windows klasöründe değil, Konak içinde tutar: hesaplar, depolar, kayıtlar, saklanan öğeler ve eklediğiniz dosyalar. Bunların hepsi kalıcı olarak silinir.",
+      "same_folder": "Yeni kurulum aynı klasörü yeniden önerir ve önceki dosyalarınız hâlâ içindedir. Boş bir klasörle başlamak için kurulum sırasında başka bir klasör seçin.",
+      "after_no_folder": "Ardından {name} uygulamasını yeni bir uygulama gibi kurarsınız."
     }
   },
   "apps": {

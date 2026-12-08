@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { appsAfterToggle, contentApps, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { appsAfterToggle, contentApps, dataOnlyInKonak, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -88,5 +88,24 @@ describe("failureOp", () => {
     expect(failureOp("install", true)).toBe("repair");
     expect(failureOp("install", false)).toBe("install");
     expect(failureOp("start", true)).toBe("start");
+  });
+});
+
+describe("dataOnlyInKonak", () => {
+  const app = (storage: Manifest["storage"]) => ({ id: "x", default_name: "x", port: 1, https: false, min_ram_mb: 1, claim_at_install: false, storage }) as Manifest;
+  it("an app without a content folder keeps everything the user made inside Konak", () => {
+    expect(dataOnlyInKonak(app([]))).toBe(true);
+    expect(dataOnlyInKonak(app([{ var: "M", role: "library", library: "media", access: "ro" }]))).toBe(true);
+  });
+  it("an app with a content folder keeps the user's files in Windows", () => {
+    expect(dataOnlyInKonak(app([{ var: "F", role: "content" }]))).toBe(false);
+  });
+  it("an app the catalog does not know is told as the worst case", () => {
+    expect(dataOnlyInKonak(undefined)).toBe(true);
+  });
+  it("a forget failure that is a settings problem has its own text and the reason in the details", () => {
+    const r = errorText("forget_settings_failed: settings.json is unreadable");
+    expect(r.message).toBe(t("errors.forget_settings_failed"));
+    expect(r.details).toBe("settings.json is unreadable");
   });
 });

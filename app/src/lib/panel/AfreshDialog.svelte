@@ -4,22 +4,32 @@
   import Dialog from "./Dialog.svelte";
 
   // "Start afresh": what Konak deletes of an app removed with its data kept, and the Windows
-  // folders that stay. Nothing runs until the user confirms.
-  let { kept, name, onclose, onconfirm }: { kept: KeptApp | null; name: string; onclose: () => void; onconfirm: () => void } = $props();
+  // folders that stay. Nothing runs until the user confirms. `ownData`: the app keeps everything the
+  // user made in it inside Konak (`dataOnlyInKonak`), so all of that is deleted too, and said plainly.
+  let {
+    kept,
+    name,
+    ownData,
+    onclose,
+    onconfirm,
+  }: { kept: KeptApp | null; name: string; ownData: boolean; onclose: () => void; onconfirm: () => void } = $props();
 </script>
 
 <Dialog open={!!kept} title={t("panel.afresh.title", { name })} {onclose}>
   <div class="text-sm">
     <p>{t("panel.afresh.body", { name })}</p>
     <ul class="mt-1 list-disc pl-5">
-      <li>{t("panel.afresh.deleted_data")}</li>
+      <li>{t("panel.afresh.deleted_data", { name })}</li>
       <li>{t("panel.afresh.deleted_copies")}</li>
       <li>{t("panel.afresh.deleted_rest")}</li>
     </ul>
   </div>
-  <p class="rounded-md border border-error-border bg-error-bg p-3 text-sm">
-    <span aria-hidden="true" class="mr-1">⚠</span>{t("panel.afresh.warning", { name })}
-  </p>
+  <div class="flex flex-col gap-2 rounded-md border border-error-border bg-error-bg p-3 text-sm">
+    {#if ownData}
+      <p class="font-semibold"><span aria-hidden="true" class="mr-1">⚠</span>{t("panel.afresh.own_data", { name })}</p>
+    {/if}
+    <p>{#if !ownData}<span aria-hidden="true" class="mr-1">⚠</span>{/if}{t("panel.afresh.warning", { name })}</p>
+  </div>
   {#if kept?.folders.length}
     <div class="text-sm">
       <p>{t("panel.afresh.folders")}</p>
@@ -30,7 +40,10 @@
   {:else}
     <p class="text-sm">{t("panel.afresh.no_folders")}</p>
   {/if}
-  <p class="text-sm text-muted">{t("panel.afresh.after", { name })}</p>
+  <p class="text-sm text-muted">{t(ownData ? "panel.afresh.after_no_folder" : "panel.afresh.after", { name })}</p>
+  {#if kept?.default_folders.length}
+    <p class="text-sm text-muted">{t("panel.afresh.same_folder")}</p>
+  {/if}
   {#snippet actions()}
     <!-- svelte-ignore a11y_autofocus -->
     <button type="button" class="btn" autofocus onclick={onclose}>{t("panel.afresh.cancel")}</button>

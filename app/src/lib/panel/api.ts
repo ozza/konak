@@ -72,8 +72,13 @@ export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]
   return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind)).map((m) => m.id);
 }
 export type CaInfo = { path: string; fingerprint: string };
-/** `kept_apps`: an app removed with its data kept, and its Windows content folders (which stay). */
-export type KeptApp = { id: string; folders: string[] };
+/** `kept_apps`: an app removed with its data kept, and its Windows content folders (which stay);
+ *  `default_folders`: those a new install suggests again, with the earlier files still in them. */
+export type KeptApp = { id: string; folders: string[]; default_folders: string[] };
+
+/** The app keeps everything the user made in it inside Konak (no content folder in Windows), so
+ *  deleting its kept data deletes that too. An app the catalog does not know is told as this worst case. */
+export const dataOnlyInKonak = (m: Manifest | undefined): boolean => !m?.storage.some((s) => s.role === "content");
 export type Op = "install" | "remove" | "forget_kept" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };

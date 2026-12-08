@@ -48,10 +48,11 @@
   let catalog = $state<Manifest[]>([]);
   /** Apps removed with their data kept, for "Start afresh" on the Add app page. */
   let kept = $state<KeptApp[]>([]);
+  let keptFailed = $state(false);
   const loadKept = () =>
     invoke<KeptApp[]>("kept_apps")
-      .then((k) => (kept = k))
-      .catch(() => {});
+      .then((k) => ((kept = k), (keptFailed = false)))
+      .catch(() => (keptFailed = true));
   let stats = $state<Record<string, AppStats>>({});
   let host = $state<HostInfo | null>(null);
   let checks = $state<Check[] | null>(null);
@@ -306,6 +307,8 @@
           {catalog}
           apps={apps ?? []}
           {kept}
+          {keptFailed}
+          onretrykept={loadKept}
           {busy}
           {failed}
           {host}

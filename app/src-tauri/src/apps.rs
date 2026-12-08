@@ -1483,11 +1483,12 @@ pub(crate) fn remove_with(paths: &Paths, id: &str, delete_data: bool, run: &Run)
 /// "Start afresh": deletes what Konak kept of app `id`, removed earlier with its data kept, so the
 /// next install is a new one with the default folders. It runs the delete-data removal steps
 /// (`remove_steps`: containers and volumes, mount units, the subvolume with its snapshots and
-/// leftovers, the cache), then deletes the install record, the pending rewind and the app's
-/// backup-include entries. Windows folders are never touched: every script gets the app id only.
-/// Refused for an installed app (`forget_installed`) and while an update or a restore of it did not
-/// finish (`forget_pending`: its recovery at the next start works on that data). A failed step stops
-/// the rest and keeps the record, so the user can try again.
+/// leftovers, the cache), then deletes the pending rewind, the app's backup-include entries and,
+/// last, the install record. Windows folders are never touched: every script gets the app id only.
+/// Refused for an installed app (`forget_installed`), while an update or a restore of it did not
+/// finish or a marker of one cannot be read (`forget_pending`: its recovery at the next start works
+/// on that data), and when settings.json cannot be read or saved (`forget_settings_failed: <why>`).
+/// A failed step stops the rest and keeps the record, so the user can try again.
 pub fn forget_kept(paths: &Paths, id: &str) -> Result<(), String> {
     forget_kept_with(paths, id, &|script, args| shell::distro_script(&paths.distro, script, args))
 }
@@ -1498,6 +1499,9 @@ pub struct KeptApp {
     pub id: String,
     /// Its content folders in Windows, which stay; empty when its record cannot be read.
     pub folders: Vec<String>,
+    /// Those of `folders` that a new install suggests again (they are its default), with the earlier
+    /// files still in them.
+    pub default_folders: Vec<String>,
 }
 
 /// Every app that is not installed but has an install record (removed with its data kept).
@@ -1509,11 +1513,17 @@ pub fn kept_apps(paths: &Paths) -> Vec<KeptApp> {
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(String::from))
         .filter(|id| catalog::valid_label(id) && !installed.contains(id))
         .map(|id| {
-            let folders = match records::load(paths, &id) {
-                Ok(Loaded::Known(r)) => records::content_folders(paths, &r.definition, &r.storage_paths).into_values().collect(),
-                _ => vec![],
+            let (folders, default_folders) = match records::load(paths, &id) {
+                Ok(Loaded::Known(r)) => {
+                    let kept = records::content_folders(paths, &r.definition, &r.storage_paths);
+                    // A new install suggests the catalog's defaults (`wizard_folders`).
+                    let fresh = records::content_folders(paths, catalog::get(&id).unwrap_or(&r.definition), &BTreeMap::new());
+                    let again = kept.iter().filter(|(var, f)| fresh.get(*var) == Some(*f)).map(|(_, f)| f.clone()).collect();
+                    (kept.into_values().collect(), again)
+                }
+                _ => (vec![], vec![]),
             };
-            KeptApp { id, folders }
+            KeptApp { id, folders, default_folders }
         })
         .collect();
     kept.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1529,16 +1539,20 @@ pub(crate) fn forget_kept_with(paths: &Paths, id: &str, run: &Run) -> Result<(),
     if State::try_load(paths)?.apps.iter().any(|a| a.id == id) {
         return Err("forget_installed".into());
     }
-    if crate::update::inflight_app(paths).as_deref() == Some(id) || crate::restore::inflight_app(paths).as_deref() == Some(id) {
+    // A marker that cannot be read may name this app: refused too (fail closed).
+    let pending = |marker: &str, app: Option<String>| app.as_deref() == Some(id) || (app.is_none() && paths.home.join(marker).exists());
+    if pending("update-inflight.json", crate::update::inflight_app(paths)) || pending("restore-inflight.json", crate::restore::inflight_app(paths)) {
         return Err("forget_pending".into());
     }
+    // The confirmation says the backup choices go: settings that cannot be read refuse before
+    // anything is deleted, and one that cannot be saved fails the run while the record stays (retryable).
+    let settings_failed = |e: String| format!("forget_settings_failed: {e}");
+    crate::settings::readable(paths).map_err(settings_failed)?;
     run_remove_steps(paths, id, true, run, "forget")?;
     update_state(paths, |s| {
         s.rewind.retain(|r| r != id);
         s.rerender.retain(|r| r != id);
     })?;
-    records::remove(paths, id)?;
-    // The data is gone: a settings file that cannot be saved only leaves a harmless entry, logged.
     // An app selection is never emptied by this (empty means every app).
     let include = |s: &mut crate::settings::Settings| {
         s.backup.include.content.retain(|c| c != id);
@@ -1548,11 +1562,9 @@ pub(crate) fn forget_kept_with(paths: &Paths, id: &str, run: &Run) -> Result<(),
     };
     let current = crate::settings::load(paths).backup.include;
     if current.content.iter().chain(&current.apps).any(|a| a == id) {
-        if let Err(e) = crate::settings::readable(paths).and_then(|()| crate::settings::update(paths, include).map(|_| ())) {
-            crate::log(paths, &format!("forget {id}: its backup choices were not taken out: {e}"));
-        }
+        crate::settings::readable(paths).and_then(|()| crate::settings::update(paths, include)).map_err(settings_failed)?;
     }
-    Ok(())
+    records::remove(paths, id)
 }
 
 /// Renames an installed app: local checks, LAN conflict check, then re-renders its env (and runs the
@@ -4265,6 +4277,9 @@ time="2026-11-24" level=warning msg="something""#;
             ("update-inflight.json", r#"{"id":"forgejo"}"#, true),
             ("restore-inflight.json", r#"{"app":"forgejo","had_old":false,"old":null,"phase":"restore"}"#, true),
             ("restore-inflight.json", r#"{"app":"nextcloud","had_old":false,"old":null,"phase":"restore"}"#, false),
+            // A marker that cannot be read may name this app: refused, fail closed.
+            ("update-inflight.json", "not json", true),
+            ("restore-inflight.json", "", true),
         ] {
             let paths = set_up("forget-pending");
             crate::records::save(&paths, &crate::records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
@@ -4352,9 +4367,38 @@ time="2026-11-24" level=warning msg="something""#;
         }
         write_record(&paths, "forgejo", "not json");
         let got = kept_apps(&paths);
-        let nextcloud = records::content_folders(&paths, catalog::get("nextcloud").unwrap(), &BTreeMap::new()).into_values().collect();
+        let nextcloud: Vec<String> = records::content_folders(&paths, catalog::get("nextcloud").unwrap(), &BTreeMap::new()).into_values().collect();
+        let mut moved = records::from_catalog(catalog::get("nextcloud").unwrap());
+        moved.storage_paths = [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into_iter().collect();
+        records::save(&paths, &moved).unwrap();
+        let elsewhere = kept_apps(&paths).pop();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(got, [KeptApp { id: "forgejo".into(), folders: vec![] }, KeptApp { id: "nextcloud".into(), folders: nextcloud }]);
+        assert_eq!(elsewhere, Some(KeptApp { id: "nextcloud".into(), folders: vec![r"D:\Cloud".into()], default_folders: vec![] }));
+        assert_eq!(
+            got,
+            [KeptApp { id: "forgejo".into(), folders: vec![], default_folders: vec![] }, KeptApp { id: "nextcloud".into(), folders: nextcloud.clone(), default_folders: nextcloud }],
+            "a kept folder that is the default is suggested again by a new install"
+        );
+    }
+
+    /// A settings file that cannot be read refuses before anything runs (`forget_settings_failed`),
+    /// so the dialog's "its backup choices go" stays true; the record stays and a retry works.
+    #[test]
+    fn forget_kept_with_unreadable_settings_is_refused_and_retryable() {
+        let paths = set_up("forget-settings");
+        records::save(&paths, &records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+        let settings = paths.home.join("settings.json");
+        std::fs::write(&settings, "not json").unwrap();
+        let calls = Calls::default();
+        let refused = forget_kept_with(&paths, "forgejo", &recorder(&calls, &|_, _| ran_ok()));
+        let record = records::load(&paths, "forgejo");
+        std::fs::remove_file(&settings).unwrap();
+        let retried = forget_kept_with(&paths, "forgejo", &|_, _| ran_ok());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(refused.as_ref().is_err_and(|e| e.starts_with("forget_settings_failed: ")), "{refused:?}");
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        assert!(matches!(record, Ok(Loaded::Known(_))));
+        assert_eq!(retried, Ok(()));
     }
 
     /// An app selection that names only this app is left as it is: taking it out would make the
