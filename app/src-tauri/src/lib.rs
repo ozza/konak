@@ -1229,7 +1229,9 @@ async fn user_file_sizes(app: AppHandle) -> Result<backup::UserFileSizes, String
 /// Starts a restore; progress arrives as `restore-progress` events, the last one with a summary.
 /// An empty `password` uses the stored one. `libraries` and `content` (app ids): the user files to
 /// restore, merged unless named in `replace_libraries` / `replace_content`. `ca` (default false):
-/// also restore the backup's root CA, only on a Konak with no apps.
+/// also restore the backup's root CA, only on a Konak with no apps. `content_folders` (app ->
+/// content variable -> Windows folder): where an app new to this PC gets its user files
+/// (`restore::Request::content_folders`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn restore_backup(
@@ -1243,11 +1245,12 @@ fn restore_backup(
     replace_libraries: Vec<String>,
     replace_content: Vec<String>,
     ca: Option<bool>,
+    content_folders: Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
 ) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
-    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false) };
+    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), content_folders: content_folders.unwrap_or_default() };
     restore::precheck(&paths, &req)?;
     let guard = backup::Guard::acquire("restore")?;
     log(&paths, &format!("restore of {} starting", req.path));
