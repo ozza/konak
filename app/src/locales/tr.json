@@ -785,7 +785,12 @@
       "running_elsewhere": "Bir geri yükleme çalışıyor. İlerlemesi geri yükleme penceresinde.",
       "needs_photos": "{apps} dosyaları Fotoğraflar klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz ya da başlamayabilir.",
       "needs_media": "{apps} dosyaları Medya klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz.",
-      "older_than_installed": "Bu yedekte {app} uygulamasının daha eski bir sürümü var. Verisi o sürüme döner; ardından güncelleme önerilir."
+      "older_than_installed": "Bu yedekte {app} uygulamasının daha eski bir sürümü var. Verisi o sürüme döner; ardından güncelleme önerilir.",
+      "where": "{app} dosyalarının gideceği yer",
+      "where_n": "{app} dosyalarının gideceği yer ({n}/{total})",
+      "where_made": "Bu klasör henüz yok. Geri yükleme sırasında Konak oluşturur.",
+      "where_shared": "Bu klasör bu geri yüklemede zaten {other} için seçildi. Ayrı bir klasör seçin.",
+      "where_hint": "{app} bu bilgisayarda yeni, bu yüzden dosyalarının nereye gideceğini seçebilirsiniz. Konak bu klasörü {app} için hatırlar."
     },
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",

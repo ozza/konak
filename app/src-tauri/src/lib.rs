@@ -1838,9 +1838,9 @@ mod tests {
             })
         };
         let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
-        // Literals of that shape that are not codes (a settings field in tests, MCP tool names and
+        // Literals of that shape that are not codes (a settings field in tests, a record field, MCP tool names and
         // fields).
-        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "remove_app", "update_app"];
+        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app"];
         let mut missing: Vec<&str> = sources
             .iter()
             .flat_map(|s| re.captures_iter(s).map(|c| c.get(1).unwrap().as_str()))

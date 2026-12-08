@@ -161,7 +161,20 @@ export type BackupManifest = {
   /** SHA-256 of the backup root certificate, when it has one; `ca_valid`: it passes the restore check. */
   ca_fingerprint: string | null;
   ca_valid: boolean;
+  /** App -> content variable -> the folder suggested for each app new to this PC; the user may choose another. */
+  folders: Record<string, Record<string, string>>;
 };
+
+/** The other app in `folders` (app -> variable -> folder) with a folder that is `path`, lies inside it
+ *  or holds it (Windows paths: case and a trailing `\` do not count); null when none. */
+export function sharedFolderOwner(folders: Record<string, Record<string, string>>, app: string, path: string): string | null {
+  const norm = (p: string) => p.replace(/\\+$/, "").toLowerCase();
+  const a = norm(path);
+  const overlap = (b: string) => a === b || a.startsWith(`${b}\\`) || b.startsWith(`${a}\\`);
+  const hit = Object.entries(folders).find(([other, f]) => other !== app && Object.values(f).some((p) => overlap(norm(p))));
+  return hit ? hit[0] : null;
+}
+
 export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null };
 export type BackupProgress = {
   state: "running" | "done" | "failed" | "cancelled";

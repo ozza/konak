@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { appsAfterToggle, contentApps, dataOnlyInKonak, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { appsAfterToggle, contentApps, dataOnlyInKonak, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -107,5 +107,18 @@ describe("dataOnlyInKonak", () => {
     const r = errorText("forget_settings_failed: settings.json is unreadable");
     expect(r.message).toBe(t("errors.forget_settings_failed"));
     expect(r.details).toBe("settings.json is unreadable");
+  });
+});
+
+describe("sharedFolderOwner (restore: two apps on one folder)", () => {
+  const folders = { nextcloud: { NC_FILES: String.raw`D:\Files\Cloud` }, immich: { UPLOAD: String.raw`E:\Photos` } };
+  it("names the other app whose folder is the same, inside or around this one", () => {
+    expect(sharedFolderOwner(folders, "vaultwarden", "d:\\files\\cloud\\")).toBe("nextcloud");
+    expect(sharedFolderOwner(folders, "vaultwarden", String.raw`D:\Files\Cloud\Vault`)).toBe("nextcloud");
+    expect(sharedFolderOwner(folders, "vaultwarden", String.raw`D:\Files`)).toBe("nextcloud");
+  });
+  it("ignores the app's own folders and folders that only share a name start", () => {
+    expect(sharedFolderOwner(folders, "nextcloud", String.raw`D:\Files\Cloud`)).toBeNull();
+    expect(sharedFolderOwner(folders, "vaultwarden", String.raw`D:\Files\Cloud2`)).toBeNull();
   });
 });

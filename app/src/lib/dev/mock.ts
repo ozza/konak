@@ -396,9 +396,11 @@ export function installMock() {
             konak_files: ["ca/root.crt", "ca/root.key", "state.json", "settings.json"],
             ca_fingerprint: "3F:9A:12:C4:7B:E0:55:A1:9D:2C:44:6E:B8:01:7F:93:AA:5D:0C:E2:71:48:B6:3E:9F:22:D0:6A:85:1B:C7:E4",
             ca_valid: true,
+            // An app new to this PC gets a folder row in the restore dialog (`?empty`: none is installed).
+            folders: apps.some((x) => x.id === "nextcloud") ? {} : { nextcloud: { NC_FILES: `${DATA}cloud` } },
           };
         case "restore_backup":
-          console.info("[mock] restore", a.apps, "replace", a.replace);
+          console.info("[mock] restore", a.apps, "replace", a.replace, "folders", a.contentFolders);
           // ?restorerefuse: Vaultwarden has data a removal kept; refused unless Replace names it.
           if (new URLSearchParams(location.search).has("restorerefuse") && (a.apps as string[]).includes("vaultwarden") && !(a.replace as string[]).includes("vaultwarden")) {
             const failed = [{ id: "vaultwarden", error: "restore_app_data_left", detail: null, log: null }];
