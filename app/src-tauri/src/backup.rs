@@ -78,9 +78,15 @@ pub fn running() -> bool {
 static CURRENT_OP: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why "Back up now" cannot start while the run guard is held: `backup_housekeeping` while Konak's
-/// own upkeep holds it (start-up recovery, the daily snapshot prune), else `backup_running`.
+/// own upkeep holds it (start-up recovery, the daily snapshot prune), `forget_running` while Start
+/// afresh deletes a kept app's data, else `backup_running`.
 pub fn busy_code() -> String {
-    if running_op().as_deref() == Some("recover") { "backup_housekeeping" } else { "backup_running" }.into()
+    match running_op().as_deref() {
+        Some("recover") => "backup_housekeeping",
+        Some("forget") => "forget_running",
+        _ => "backup_running",
+    }
+    .into()
 }
 
 /// What holds the run guard: `backup`, `restore`, or `recover` (the startup recovery of an

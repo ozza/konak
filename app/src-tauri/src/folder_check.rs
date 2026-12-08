@@ -30,7 +30,8 @@ pub struct FolderCheck {
 pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderCheck, String> {
     let m = crate::catalog::get(id).ok_or("unknown_app")?;
     if !matches!(m.storage.get(var), Some(crate::catalog::Storage::Content { .. })) {
-        return Err(format!("{var} is not a content folder of {id}"));
+        // A backup of a revision that had it: the restore puts its files in the default folder.
+        return Err("folder_entry_unknown".into());
     }
     let refused = |code: &str| Ok(FolderCheck { problem: Some(code.to_string()), ..FolderCheck::default() });
     if !crate::records::windows_folder_ok(path) {
@@ -232,6 +233,16 @@ fn verdict(made: &std::io::Result<()>, case_sensitive: bool) -> Option<&'static 
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A content entry the catalog does not know (a backup of a revision that had it) is a code the
+    /// panel words, not a sentence.
+    #[test]
+    fn an_unknown_content_entry_is_a_code() {
+        let paths = crate::settings::tests::temp_paths("check-unknown-entry");
+        let got = check(&paths, "nextcloud", "OLD_FILES", r"D:\Files");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, Err("folder_entry_unknown".to_string()));
+    }
 
     /// An empty test folder in the dev PC's temp dir (NTFS), outside Konak's home.
     fn temp(tag: &str) -> PathBuf {

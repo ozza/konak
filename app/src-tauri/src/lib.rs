@@ -1067,11 +1067,11 @@ fn quit_refused_key(op: &str) -> &'static str {
 }
 
 /// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself.
-fn held_reason(op: Option<&str>) -> &'static str {
+fn held_reason(op: Option<&str>) -> String {
     if op == Some("update") {
-        "update_running"
+        "update_running".into()
     } else {
-        "backup_running"
+        backup::busy_code()
     }
 }
 
@@ -1252,7 +1252,7 @@ fn restore_backup(
     let paths = app.state::<Konak>().paths.clone();
     let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), content_folders: content_folders.unwrap_or_default() };
     restore::precheck(&paths, &req)?;
-    let guard = backup::Guard::acquire("restore")?;
+    let guard = backup::Guard::acquire("restore").map_err(|_| held_reason(backup::running_op().as_deref()))?;
     log(&paths, &format!("restore of {} starting", req.path));
     std::thread::spawn(move || {
         let _awake = backup::KeepAwake::new();

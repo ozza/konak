@@ -49,6 +49,10 @@
     "mb": "{n} MB"
   },
   "errors": {
+    "forget_run_running": "A backup, restore or update is running. Use Start afresh again when it is done.",
+    "forget_running": "Konak is deleting the data a removed app left behind. Try again when it is done.",
+    "restore_running_for_app": "A restore is bringing this app back right now. Install it after the restore, if it is still needed.",
+    "folder_entry_unknown": "This version of Konak no longer has this place for the app's files, so no folder can be chosen for it. Its files go to Konak's default folder for the app.",
     "title": "Something went wrong",
     "uac_declined": "Administrator permission was declined. Konak needs it once to set up WSL and the firewall.",
     "virtualization_off": "Virtualization is turned off in this PC's firmware (BIOS/UEFI). Turn it on, then try again.",

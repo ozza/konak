@@ -49,6 +49,10 @@
     "mb": "{n} MB"
   },
   "errors": {
+    "forget_run_running": "Şu anda bir yedekleme, geri yükleme ya da güncelleme sürüyor. Bittiğinde Sıfırdan başlat'ı yeniden kullanın.",
+    "forget_running": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor. Bittiğinde yeniden deneyin.",
+    "restore_running_for_app": "Bu uygulama şu anda bir yedekten geri yükleniyor. Hâlâ gerekiyorsa geri yükleme bittikten sonra kurun.",
+    "folder_entry_unknown": "Konak'ın bu sürümünde uygulamanın dosyaları için bu yer artık yok, bu yüzden onun için klasör seçilemez. Dosyaları Konak'ın bu uygulama için varsayılan klasörüne gider.",
     "title": "Bir sorun oluştu",
     "uac_declined": "Yönetici izni reddedildi. Konak'ın WSL'i ve güvenlik duvarını kurmak için bu izne bir kez ihtiyacı var.",
     "virtualization_off": "Bu bilgisayarın donanım ayarlarında (BIOS/UEFI) sanallaştırma kapalı. Açıp tekrar deneyin.",
