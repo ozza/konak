@@ -1386,6 +1386,16 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
             emit(&app);
             return;
         }
+        // Mount units an older Konak wrote get the current options (N16-2), each app held busy
+        // meanwhile; an app re-rendered below gets them from that install.
+        let rerender = State::load(&paths).rerender;
+        let ids: Vec<(String, &'static str)> = State::load(&paths).apps.iter().filter(|a| !rerender.contains(&a.id)).map(|a| (a.id.clone(), "start")).collect();
+        for (id, _) in hold_busy(&k.busy, &ids) {
+            if let Err(e) = apps::refresh_mounts(&paths, &id) {
+                log(&paths, &format!("mounts of {id} not refreshed: {e}"));
+            }
+            k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+        }
         // Apps from before the catalog layout are re-rendered once (new port, env), as ordinary
         // operations: the panel sees them as busy and cannot start another one on the same app.
         // Only once the app storage is ready, which these operations need.
@@ -1699,6 +1709,19 @@ mod tests {
         let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
         let (refresh, ensure) = (body.find("installer::refresh_base_config(&paths);"), body.find("installer::storage_ensure(&paths, retry)"));
         assert!(refresh.is_some() && refresh < ensure, "{refresh:?} {ensure:?}");
+    }
+
+    /// N16-2: once the app storage is ready, every start writes each installed app's mount units
+    /// again, before the one-time re-renders.
+    #[test]
+    fn mount_units_are_refreshed_at_every_start() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let body = &body[..body.find("
+}
+").unwrap()];
+        let (ready, refresh, rerender) = (body.find("if let Err(e) = started {"), body.find("apps::refresh_mounts(&paths, &id)"), body.find("for id in State::load(&paths).rerender"));
+        assert!(ready.is_some() && ready < refresh && refresh < rerender, "{ready:?} {refresh:?} {rerender:?}");
     }
 
     /// The apps konak-boot skipped are read before the supervisor's first tick, so a tray-only

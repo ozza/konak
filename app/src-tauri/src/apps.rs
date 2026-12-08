@@ -719,6 +719,30 @@ pub(crate) fn rewrite_mounts(paths: &Paths, id: &str) -> Result<(), String> {
     }
 }
 
+/// What storage.sh's `mounts-write` says of a unit it rewrote while the app runs.
+const REMOUNT_PENDING: &str = "applies at its next start";
+
+/// At Konak's start: app `id`'s mount units written again from its install record, without
+/// starting them, so an install made before the unit options changed (F24's `noexec`) gets the
+/// current ones (N16-2). storage.sh leaves an unchanged unit alone. A unit that changed while the
+/// app runs is applied the way an install does it (F3): the containers stop, the units are mounted
+/// again (`mounts-start`), and the containers start. Nothing to do without a readable record.
+pub(crate) fn refresh_mounts(paths: &Paths, id: &str) -> Result<(), String> {
+    let Ok(Loaded::Known(r)) = records::load(paths, id) else { return Ok(()) };
+    let spec = b64(&mount_spec(paths, &r.definition, Some(&r.storage_paths), &BTreeMap::new(), false)?);
+    let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-write", id, &spec]);
+    mounts_result(&out)?;
+    if !out.text.contains(REMOUNT_PENDING) {
+        return Ok(());
+    }
+    crate::log(paths, &format!("mounts of {id} changed while it runs: stopped, mounted again and started"));
+    let stop = compose(paths, id, "stop");
+    if !stop.ok {
+        return Err(redacted(paths, &format!("stop of {id} failed: {}", tail(&stop.text, 6))));
+    }
+    compose_start(paths, id, "start", "start").map_err(|e| redacted_unless_code(paths, e))
+}
+
 fn redacted(paths: &Paths, text: &str) -> String {
     Redactor::load(paths).apply(text)
 }
@@ -3295,6 +3319,47 @@ c");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((long, short), (Ok(String::new()), Ok(String::new())));
         assert_eq!(*seen.borrow(), ["21600", "60"]);
+    }
+
+    /// N16-2: at Konak's start every installed app's mount units are written again from its record
+    /// (without starting them). A unit that changed while the app runs is applied the F3 way:
+    /// containers stopped, units mounted again, containers started; otherwise nothing else runs.
+    #[test]
+    fn mounts_are_written_again_at_start_and_a_running_app_is_remounted() {
+        let paths = crate::settings::tests::temp_paths("refresh-mounts");
+        crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
+        let run = |changed: bool, id: &str| {
+            let calls: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+            let c = calls.clone();
+            let fake = shell::fake::distro(move |script, args| {
+                let what = if script == crate::installer::STORAGE_SH {
+                    format!("storage {}", args[0])
+                } else if script == compose_script("stop") {
+                    "compose stop".into()
+                } else if script == compose_script("start") {
+                    "compose start".into()
+                } else {
+                    "other".into()
+                };
+                c.borrow_mut().push(format!("{what} {}", args.get(1).or(args.first()).copied().unwrap_or_default()));
+                let text = if changed && args[0] == "mounts-write" { "changed while jellyfin runs, applies at its next start: konak-mount-jellyfin-media.service
+" } else { "" };
+                assert!(args[0] != "mounts-write" || args.len() == 3, "written without `start`: {args:?}");
+                shell::Out { ok: true, code: Some(0), text: text.into() }
+            });
+            let r = refresh_mounts(&paths, id);
+            drop(fake);
+            let calls = calls.borrow().clone();
+            (r, calls)
+        };
+        let unchanged = run(false, "jellyfin");
+        let changed = run(true, "jellyfin");
+        let no_record = run(false, "immich");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(unchanged, (Ok(()), vec!["storage mounts-write jellyfin".to_string()]));
+        assert_eq!(changed, (Ok(()), ["storage mounts-write jellyfin", "compose stop jellyfin", "storage mounts-start jellyfin", "compose start jellyfin"].map(String::from).to_vec()));
+        assert_eq!(no_record, (Ok(()), vec![]));
+        assert!(crate::installer::STORAGE_SH.contains(&format!("changed while $id runs, {REMOUNT_PENDING}")));
     }
 
     #[test]
