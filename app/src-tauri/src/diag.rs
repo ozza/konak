@@ -541,7 +541,7 @@ pub fn parse_nft_text(text: &str) -> NftTable {
         let dports = words.windows(2).filter(|w| w[0] == "dport").filter_map(|w| w[1].parse().ok()).collect();
         let jump = words.windows(2).find(|w| w[0] == "jump" || w[0] == "goto").map(|w| w[1].to_string());
         // `dnat ip to 10.234.0.9:80` (inet table), or `dnat to ...`.
-        let dnat = words.iter().position(|w| *w == "dnat").and_then(|i| words[i + 1..].iter().skip_while(|w| **w == "ip" || **w == "to").next()).map(|a| a.split(':').next().unwrap_or_default().to_string());
+        let dnat = words.iter().position(|w| *w == "dnat").and_then(|i| words[i + 1..].iter().find(|w| **w != "ip" && **w != "to")).map(|a| a.split(':').next().unwrap_or_default().to_string());
         t.rules.push(NftRule { chain: c.clone(), handle, dports, jump, dnat });
     }
     t
