@@ -390,6 +390,8 @@ export function installMock() {
             apps: [
               { id: "jellyfin", name: "movies", claimed: true, stopped: false, size_bytes: 120 * 1_048_576 },
               { id: "vaultwarden", name: "vault", claimed: true, stopped: false, size_bytes: 3 * 1_048_576, older_than_installed: true },
+              // `?empty`: Nextcloud is new here, so the dialog shows where its files go.
+              ...(apps.some((x) => x.id === "nextcloud") ? [] : [{ id: "nextcloud", name: "cloud", claimed: true, stopped: false, size_bytes: 40 * 1_048_576 }]),
             ],
             libraries: { photos: 2.4 * GB },
             content: { nextcloud: 830 * 1_048_576 },

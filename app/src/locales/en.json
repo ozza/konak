@@ -790,7 +790,8 @@
       "where_n": "Where the {app} files go ({n} of {total})",
       "where_made": "This folder does not exist yet. Konak creates it during the restore.",
       "where_shared": "This folder is already chosen for {other} in this restore. Choose a separate folder.",
-      "where_hint": "{app} is new on this PC, so you can choose where its files go. Konak remembers this folder for {app}."
+      "where_hint": "{app} is new on this PC, so you can choose where its files go. Konak remembers this folder for {app}.",
+      "where_holds_files": "This folder already holds files, and {app} can read and change them. Konak adds the backed-up files and deletes none: a file here with the same name stays, and the backed-up one goes next to it as \"name (restored)\". With \"Replace files that have the same name\", the backed-up one takes its place and the one here is kept as \"name (before restore)\". These files stay as they are even if restoring {app} fails."
     },
     "notice": {
       "backup_failed": "The last scheduled backup failed: {reason}",

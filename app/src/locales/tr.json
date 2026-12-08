@@ -790,7 +790,8 @@
       "where_n": "{app} dosyalarının gideceği yer ({n}/{total})",
       "where_made": "Bu klasör henüz yok. Geri yükleme sırasında Konak oluşturur.",
       "where_shared": "Bu klasör bu geri yüklemede zaten {other} için seçildi. Ayrı bir klasör seçin.",
-      "where_hint": "{app} bu bilgisayarda yeni, bu yüzden dosyalarının nereye gideceğini seçebilirsiniz. Konak bu klasörü {app} için hatırlar."
+      "where_hint": "{app} bu bilgisayarda yeni, bu yüzden dosyalarının nereye gideceğini seçebilirsiniz. Konak bu klasörü {app} için hatırlar.",
+      "where_holds_files": "Bu klasörde zaten dosyalar var ve {app} bunları okuyabilir, değiştirebilir. Konak yedekteki dosyaları ekler, hiçbir dosyayı silmez: buradaki aynı adlı dosya yerinde kalır, yedekteki dosya adının sonuna İngilizce \"(restored)\" eki getirilerek yanına konur. \"Aynı adlı dosyaları yedektekiyle değiştir\" seçiliyse yedekteki dosya onun yerini alır, buradaki dosya \"(before restore)\" ekiyle saklanır. {app} geri yüklenemese bile bu dosyalar böyle kalır."
     },
     "notice": {
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",

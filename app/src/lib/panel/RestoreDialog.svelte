@@ -29,9 +29,10 @@
   // backup's suggestions; their checks by `app/var`, `n` telling a check from a newer one.
   let folders = $state<Record<string, Record<string, string>>>({});
   let checks = $state<Record<string, { path: string; n: number; result: FolderCheck | null; error: ErrorText | null }>>({});
-  // The apps chosen (themselves or their files) that are new here: an installed app, or one whose data
-  // a removal kept, keeps its folder.
-  let placed = $derived(Object.keys(manifest?.folders ?? {}).filter((a) => chosen.includes(a) || content.includes(a)));
+  // The apps restored themselves that are new here: their record keeps the folder. An installed app,
+  // or one whose data a removal kept, keeps its folder; files restored without their app go to the
+  // default folder its install will suggest.
+  let placed = $derived(Object.keys(manifest?.folders ?? {}).filter((a) => chosen.includes(a)));
   let placedFolders = $derived(Object.fromEntries(placed.map((a) => [a, folders[a] ?? {}])));
   const sharedWith = (a: string, path: string) => {
     const other = sharedFolderOwner(placedFolders, a, path);
@@ -252,6 +253,7 @@
             path={folders[a][v]}
             isDefault={folders[a][v] === manifest.folders[a]?.[v]}
             check={checks[`${a}/${v}`] ?? null}
+            restoringFiles={content.includes(a)}
             sharedWith={sharedWith(a, folders[a][v])}
             disabled={running}
             onchoose={() => chooseFolder(a, v)}

@@ -13,6 +13,7 @@
     isDefault,
     check,
     sharedWith,
+    restoringFiles,
     disabled,
     onchoose,
     onreset,
@@ -26,6 +27,8 @@
     check: { result: FolderCheck | null; error: ErrorText | null } | null;
     /** Another app of this restore whose chosen folder overlaps this one. */
     sharedWith: string | null;
+    /** The app's backed-up files go into this folder too. */
+    restoringFiles: boolean;
     disabled: boolean;
     onchoose: () => void;
     onreset: () => void;
@@ -74,7 +77,7 @@
       {#if result.holds_files}
         <p class="flex items-start gap-2 rounded-md bg-warn/15 px-2.5 py-2 text-text">
           <span class="mt-0.5 shrink-0 text-warn"><Icon name="warn" /></span>
-          <span>{t("panel.wizard.folder.holds_files", { app })}</span>
+          <span>{restoringFiles ? t("panel.restore.where_holds_files", { app }) : t("panel.wizard.folder.holds_files", { app })}</span>
         </p>
       {/if}
     {/if}
