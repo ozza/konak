@@ -126,49 +126,132 @@ pub fn leads_into_wsl(p: &str) -> bool {
     crate::settings::wsl_path(p) || Path::new(p).ancestors().find(|a| a.exists()).is_some_and(|a| crate::settings::wsl_path(&a.to_string_lossy()))
 }
 
-/// The folder holds Windows or app settings and secrets (`sensitive_places`), lies inside one, or
-/// holds one. Mounted into an app, its containers could read or change them. Compared as Windows
-/// resolves the path (`settings::norm`: case, separators, `\\?\`, links and junctions).
-pub fn sensitive_folder(folder: &str) -> bool {
-    #[cfg(not(test))]
-    let places = sensitive_places(&|k| std::env::var(k).ok());
-    #[cfg(test)]
-    let places = TEST_SENSITIVE_PLACES.with(|p| p.borrow().clone());
-    sensitive_in(folder, &places)
+/// A Windows folder the sensitive rule is built from (`sensitive_places`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Known {
+    Windows,
+    ProgramFiles,
+    ProgramFilesX86,
+    ProgramData,
+    Profile,
+    RoamingAppData,
+    LocalAppData,
 }
 
-/// The places `sensitive_folder` guards, with whether a folder inside one is refused too: the
-/// Windows folder, `Program Files` (both), `ProgramData`, the profile's `AppData` (and the roaming and
-/// local app data, wherever they are) and its key and credential folders (`.ssh`, `.gnupg`, `.aws`,
-/// `.azure`, `.kube`, `.docker`), and the profile folder itself, whose own folders (Documents and the
-/// like) are the user's. `env` reads an environment variable; one not set is skipped.
-fn sensitive_places(env: &dyn Fn(&str) -> Option<String>) -> Vec<(PathBuf, bool)> {
-    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let mut places: Vec<(PathBuf, bool)> = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"].iter().filter_map(|k| var(k)).map(|p| (p, true)).collect();
-    if let Some(profile) = var("USERPROFILE") {
-        places.extend(["AppData", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"].iter().map(|d| (profile.join(d), true)));
-        places.push((profile, false));
+/// Folders that hold Windows or app settings and secrets (`sensitive_places`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sensitive {
+    /// Refused themselves, with anything inside them and any folder holding them.
+    places: Vec<PathBuf>,
+    /// The folder of the user profiles: refused with any folder holding it, and so is every profile
+    /// in it (`<users>\<name>`, this user's or another's) and each profile's app data and key folders
+    /// (`PROFILE_SECRETS`) with anything inside them. A profile's other folders (Documents and the
+    /// like) are the user's. `None` only for tests that opt out of the rule.
+    users: Option<PathBuf>,
+}
+
+/// The folders of a profile that hold app settings and secrets, lower-case.
+const PROFILE_SECRETS: [&str; 7] = ["appdata", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"];
+
+impl Sensitive {
+    /// `folder` is one of the places, lies inside one, or holds one. Compared as Windows resolves
+    /// the path (`settings::norm`: case, separators, `\\?\`, links and junctions).
+    fn holds(&self, folder: &str) -> bool {
+        use crate::settings::{inside, norm};
+        let f = Path::new(folder);
+        if self.places.iter().any(|p| inside(p, f) || inside(f, p)) {
+            return true;
+        }
+        let Some(users) = &self.users else { return false };
+        if inside(users, f) {
+            return true;
+        }
+        let (f, users) = (norm(f), norm(users));
+        let Some(rest) = f.strip_prefix(&format!("{users}\\")) else { return false };
+        // `<name>` is a profile root; `<name>\<folder>\...` is refused when `<folder>` holds secrets.
+        rest.split('\\').nth(1).is_none_or(|d| PROFILE_SECRETS.contains(&d))
     }
-    places
 }
 
-/// `sensitive_folder` against the given places.
-fn sensitive_in(folder: &str, places: &[(PathBuf, bool)]) -> bool {
-    let folder = Path::new(folder);
-    places.iter().any(|(place, below)| crate::settings::inside(place, folder) || (*below && crate::settings::inside(folder, place)))
+/// Whether `folder` holds Windows or app settings and secrets (`Sensitive::holds`) on this PC:
+/// mounted into an app, its containers could read or change them. `None` when the folders cannot be
+/// found at all (`sensitive_places`): the caller refuses then, as the rule cannot be checked.
+pub fn sensitive_folder(folder: &str) -> Option<bool> {
+    current_places().map(|s| s.holds(folder))
+}
+
+/// This PC's places (`locate`). A test thread may set others (`set_sensitive_places`); unset, it
+/// gets this PC's too, so a test that forgets refuses its temporary folders (they lie in the local
+/// app data) instead of passing without the rule.
+fn current_places() -> Option<Sensitive> {
+    #[cfg(test)]
+    if let Some(set) = TEST_SENSITIVE_PLACES.with(|p| p.borrow().clone()) {
+        return set;
+    }
+    sensitive_places(&locate)
+}
+
+/// The places from where `locate` finds each `Known` folder: the Windows folder, both `Program
+/// Files`, `ProgramData`, the roaming and local app data (wherever they are), and the folder of the
+/// profiles (the profile's parent). `None` when any of them is not found.
+pub fn sensitive_places(locate: &dyn Fn(Known) -> Option<PathBuf>) -> Option<Sensitive> {
+    use Known::*;
+    let places = [Windows, ProgramFiles, ProgramFilesX86, ProgramData, RoamingAppData, LocalAppData].iter().map(|k| locate(*k)).collect::<Option<Vec<_>>>()?;
+    let users = locate(Profile)?.parent()?.to_path_buf();
+    Some(Sensitive { places, users: Some(users) })
+}
+
+/// Where Windows keeps `k`: its known-folder answer, else the environment variable of the same folder.
+fn locate(k: Known) -> Option<PathBuf> {
+    let var = match k {
+        Known::Windows => "SystemRoot",
+        Known::ProgramFiles => "ProgramFiles",
+        Known::ProgramFilesX86 => "ProgramFiles(x86)",
+        Known::ProgramData => "ProgramData",
+        Known::Profile => "USERPROFILE",
+        Known::RoamingAppData => "APPDATA",
+        Known::LocalAppData => "LOCALAPPDATA",
+    };
+    known_folder(k).or_else(|| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from))
+}
+
+/// `SHGetKnownFolderPath` for `k` (the folder need not exist), `None` when Windows gives no answer.
+fn known_folder(k: Known) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Shell::*;
+    let id = match k {
+        Known::Windows => FOLDERID_Windows,
+        Known::ProgramFiles => FOLDERID_ProgramFiles,
+        Known::ProgramFilesX86 => FOLDERID_ProgramFilesX86,
+        Known::ProgramData => FOLDERID_ProgramData,
+        Known::Profile => FOLDERID_Profile,
+        Known::RoamingAppData => FOLDERID_RoamingAppData,
+        Known::LocalAppData => FOLDERID_LocalAppData,
+    };
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: a valid folder id and out pointer; the current user (no token).
+    let hr = unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut p) };
+    let path = (hr >= 0 && !p.is_null()).then(|| {
+        // SAFETY: Windows returned a NUL-terminated string.
+        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+        // SAFETY: `len` characters before the NUL.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    });
+    // SAFETY: the buffer is freed whatever the answer, as the API asks.
+    unsafe { windows_sys::Win32::System::Com::CoTaskMemFree(p.cast()) };
+    path.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The places `sensitive_folder` guards in this test thread: none unless a test sets them, as the
-    /// tests' temporary folders lie inside the real local app data.
-    static TEST_SENSITIVE_PLACES: std::cell::RefCell<Vec<(PathBuf, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The places `sensitive_folder` uses in this test thread when set (`Some`): `Some(None)` is
+    /// "cannot be found". Unset, this PC's.
+    static TEST_SENSITIVE_PLACES: std::cell::RefCell<Option<Option<Sensitive>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Sets the places `sensitive_folder` guards for the calling test thread.
+/// Sets the places `sensitive_folder` uses on the calling test thread (`None`: cannot be found).
 #[cfg(test)]
-pub(crate) fn set_sensitive_places(places: Vec<(PathBuf, bool)>) {
-    TEST_SENSITIVE_PLACES.with(|p| *p.borrow_mut() = places);
+pub(crate) fn set_sensitive_places(places: Option<Sensitive>) {
+    TEST_SENSITIVE_PLACES.with(|p| *p.borrow_mut() = Some(places));
 }
 
 /// The Windows folder of each content entry: the one `saved` in the install record, else
@@ -986,39 +1069,43 @@ pub(crate) mod tests {
         assert_eq!(kept, WizardFolders { folders: [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into(), kept: true });
     }
 
-    /// A made-up Windows layout under `base`: what `sensitive_places` reads from the environment.
-    pub(crate) fn fake_windows(base: &Path) -> Vec<(PathBuf, bool)> {
+    /// A made-up Windows layout under `base`, as a locator finds it (`sensitive_places`).
+    pub(crate) fn fake_windows(base: &Path) -> Option<Sensitive> {
         let profile = base.join("Users").join("me");
-        let env = |k: &str| {
-            let p = match k {
-                "SystemRoot" => base.join("Windows"),
-                "ProgramFiles" => base.join("Program Files"),
-                "ProgramFiles(x86)" => base.join("Program Files (x86)"),
-                "ProgramData" => base.join("ProgramData"),
-                "USERPROFILE" => profile.clone(),
-                "APPDATA" => profile.join("AppData").join("Roaming"),
-                "LOCALAPPDATA" => profile.join("AppData").join("Local"),
-                _ => return None,
-            };
-            Some(p.to_string_lossy().into_owned())
-        };
-        sensitive_places(&env)
+        sensitive_places(&|k| {
+            Some(match k {
+                Known::Windows => base.join("Windows"),
+                Known::ProgramFiles => base.join("Program Files"),
+                Known::ProgramFilesX86 => base.join("Program Files (x86)"),
+                Known::ProgramData => base.join("ProgramData"),
+                Known::Profile => profile.clone(),
+                Known::RoamingAppData => profile.join("AppData").join("Roaming"),
+                Known::LocalAppData => profile.join("AppData").join("Local"),
+            })
+        })
     }
 
-    /// Every listed folder, a folder inside one (except the profile, whose own folders are the
-    /// user's), and a folder holding one is refused; the user's own folders and other drives pass.
-    /// Case, a `\\?\` spelling and a junction into one change nothing.
+    /// For a test whose folders lie in the real local app data (every temporary folder): the
+    /// sensitive rule is off on this thread.
+    pub(crate) fn no_sensitive_folders() {
+        set_sensitive_places(Some(Sensitive { places: vec![], users: None }));
+    }
+
+    /// Every listed folder, a folder inside one, a folder holding one, and every profile root with
+    /// its app data and key folders (this user's or another's) is refused; the user's own folders
+    /// and other drives pass. Case, a `\\?\` spelling and a junction into one change nothing.
     #[test]
     fn folders_that_hold_windows_or_app_secrets_are_sensitive() {
         let base = std::env::temp_dir().join(format!("konak-sensitive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let profile = base.join("Users").join("me");
+        let other = base.join("Users").join("Other");
         let roaming = profile.join("AppData").join("Roaming");
         std::fs::create_dir_all(&roaming).unwrap();
         std::fs::create_dir_all(profile.join("Documents")).unwrap();
         let link = profile.join("Documents").join("Link");
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&roaming).output().unwrap();
-        let places = fake_windows(&base);
+        let s = fake_windows(&base).unwrap();
         let refused: Vec<PathBuf> = [
             base.join("Windows"),
             base.join("Windows").join("System32"),
@@ -1032,16 +1119,20 @@ pub(crate) mod tests {
             roaming.join("App"),
             profile.join("AppData").join("Local").join("Konak"),
             base.join("Users"),
+            base.clone(),
+            other.clone(),
+            other.join("AppData").join("Roaming"),
+            base.join("Users").join("Public"),
         ]
         .into_iter()
-        .chain([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"].iter().flat_map(|d| [profile.join(d), profile.join(d).join("keys")]))
+        .chain([".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"].iter().flat_map(|d| [profile.join(d), profile.join(d).join("keys"), other.join(d)]))
         .collect();
-        let got: Vec<_> = refused.iter().filter(|p| !sensitive_in(&p.to_string_lossy(), &places)).collect();
-        let upper = sensitive_in(&roaming.join("App").to_string_lossy().to_uppercase(), &places);
-        let verbatim = sensitive_in(&format!(r"\\?\{}", roaming.join("App").display()), &places);
-        let through_link = sensitive_in(&link.join("App").to_string_lossy(), &places);
-        let fine = [profile.join("Documents").join("Cloud"), base.join("D").join("Files"), profile.join("Pictures")];
-        let passed: Vec<_> = fine.iter().filter(|p| sensitive_in(&p.to_string_lossy(), &places)).collect();
+        let got: Vec<_> = refused.iter().filter(|p| !s.holds(&p.to_string_lossy())).collect();
+        let upper = s.holds(&roaming.join("App").to_string_lossy().to_uppercase());
+        let verbatim = s.holds(&format!(r"\\?\{}", roaming.join("App").display()));
+        let through_link = s.holds(&link.join("App").to_string_lossy());
+        let fine = [profile.join("Documents").join("Cloud"), base.join("D").join("Files"), profile.join("Pictures"), other.join("Documents")];
+        let passed: Vec<_> = fine.iter().filter(|p| s.holds(&p.to_string_lossy())).collect();
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&base);
         assert!(made.status.success(), "{made:?}");
@@ -1050,14 +1141,30 @@ pub(crate) mod tests {
         assert!(passed.is_empty(), "refused: {passed:?}");
     }
 
-    /// The real places come from this PC's environment.
+    /// A folder the locator cannot find leaves no list: the rule cannot be checked.
+    #[test]
+    fn no_list_when_a_folder_cannot_be_found() {
+        let base = PathBuf::from(r"D:\fake");
+        for missing in [Known::Windows, Known::Profile, Known::LocalAppData] {
+            assert_eq!(sensitive_places(&|k| (k != missing).then(|| base.join(format!("{k:?}")))), None, "{missing:?}");
+        }
+        set_sensitive_places(None);
+        assert_eq!(sensitive_folder(r"D:\Files"), None);
+    }
+
+    /// The real locator on this PC finds every folder, Windows' known-folder answer matches the
+    /// environment, and `sensitive_folder` (no test list set) refuses this PC's secret folders.
     #[test]
     fn this_pcs_secret_folders_are_sensitive() {
-        let places = sensitive_places(&|k| std::env::var(k).ok());
         let var = |k: &str| PathBuf::from(std::env::var(k).unwrap());
-        for p in [var("APPDATA").join("x"), var("LOCALAPPDATA"), var("USERPROFILE").join(".ssh"), var("SystemRoot"), var("ProgramFiles").join("x"), var("ProgramData")] {
-            assert!(sensitive_in(&p.to_string_lossy(), &places), "{}", p.display());
+        let s = sensitive_places(&locate).expect("this PC's folders");
+        assert!(!s.places.is_empty());
+        assert!(s.places.iter().any(|p| crate::settings::norm(p) == crate::settings::norm(&var("APPDATA"))), "{s:?}");
+        assert_eq!(known_folder(Known::Profile).map(|p| crate::settings::norm(&p)), Some(crate::settings::norm(&var("USERPROFILE"))));
+        assert!(s.holds(&var("USERPROFILE").join("AppData").to_string_lossy()));
+        for p in [var("APPDATA").join("x"), var("LOCALAPPDATA"), var("USERPROFILE").join(".ssh"), var("SystemRoot"), var("ProgramFiles").join("x"), var("ProgramData"), var("USERPROFILE")] {
+            assert_eq!(sensitive_folder(&p.to_string_lossy()), Some(true), "{}", p.display());
         }
-        assert!(!sensitive_in(&var("USERPROFILE").join("Documents").join("Cloud").to_string_lossy(), &places));
+        assert_eq!(sensitive_folder(&var("USERPROFILE").join("Documents").join("Cloud").to_string_lossy()), Some(false));
     }
 }

@@ -15,9 +15,10 @@ describe("errorText", () => {
     expect(r.message).toContain("C:\Users\me\Photos");
   });
   it("a refused secrets folder names the folder", () => {
-    const r = errorText("install_folder_sensitive: C:\Users\me\.ssh");
-    expect(r).toEqual({ message: t("errors.install_folder_sensitive", { folder: "C:\Users\me\.ssh" }), details: null });
-    expect(r.message).toContain("C:\Users\me\.ssh");
+    const folder = String.raw`C:\Users\me\.ssh`;
+    const r = errorText(`install_folder_sensitive: ${folder}`);
+    expect(r).toEqual({ message: t("errors.install_folder_sensitive", { folder }), details: null });
+    expect(r.message).toContain(folder);
   });
   it("another known code keeps what follows it as details", () => {
     expect(errorText("storage_mounts_failed: mount: bad option\nline 2")).toEqual({

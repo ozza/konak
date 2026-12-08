@@ -83,6 +83,7 @@
     "folder_not_writable": "Konak cannot write to this folder. Choose a folder you can save files in, such as one inside your user folder.",
     "folder_no_case": "Apps cannot keep their files in this folder: the drive does not support the file names they need, or Windows does not allow it in this place. Choose a folder on another drive, or one in your user folder.",
     "folder_sensitive": "This folder holds Windows or app settings and secrets. Choose a folder of your own, for example in Documents or on another drive.",
+    "folder_sensitive_unknown": "Konak could not find where Windows keeps its own folders, so it cannot check that this folder holds no Windows or app secrets. Konak uses no folder it cannot check. Sign out of Windows and in again, then try again.",
     "folder_is_file": "There is a file at this place, not a folder. Choose a folder.",
     "no_lan_ip": "This PC is not connected to a network.",
     "busy": "This app is busy with another operation. Try again when it finishes.",

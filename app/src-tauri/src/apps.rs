@@ -498,7 +498,7 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
 /// The record of a new install: the definition, and the content folders it gets: the one `chosen`
 /// for an entry, else the default. A chosen folder must be a drive folder Konak can mount
 /// (`install_folder_invalid: <folder>`), holds no Windows or app secrets (`install_folder_sensitive:
-/// <folder>`, `records::sensitive_folder`) and shares no files with another folder
+/// <folder>`, `records::sensitive_folder`; `folder_sensitive_unknown` when it cannot be checked) and shares no files with another folder
 /// (`install_folder_conflict: <folder>`, `records::folder_conflict`).
 pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
     // Not a drive root, and not a file or a path below one (the nearest existing step is a folder).
@@ -506,8 +506,12 @@ pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, 
     if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
         return Err(format!("install_folder_invalid: {folder}"));
     }
-    if let Some(folder) = chosen.values().find(|f| records::sensitive_folder(f)) {
-        return Err(format!("install_folder_sensitive: {folder}"));
+    for folder in chosen.values() {
+        match records::sensitive_folder(folder) {
+            Some(false) => {}
+            Some(true) => return Err(format!("install_folder_sensitive: {folder}")),
+            None => return Err("folder_sensitive_unknown".into()),
+        }
     }
     if let Some(folder) = records::folder_conflict(paths, m, chosen) {
         return Err(format!("install_folder_conflict: {folder}"));
@@ -2280,6 +2284,7 @@ pub(crate) mod tests {
 
     #[test]
     fn install_uses_the_chosen_content_folder() {
+        crate::records::tests::no_sensitive_folders();
         let paths = set_up("chosen-folder");
         let chosen = outside("chosen-folder").join("Cloud files");
         let folder = chosen.to_string_lossy().into_owned();
@@ -2351,10 +2356,14 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(refused, Err(format!("install_folder_sensitive: {}", ssh.display())));
         assert_eq!(fine, Ok(()));
+        records::set_sensitive_places(None);
+        let unknown = try_folder(&profile.join("Documents").join("Cloud"));
+        assert_eq!(unknown, Err("folder_sensitive_unknown".to_string()));
     }
 
     #[test]
     fn two_entries_on_one_folder_are_refused() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("chosen-twice");
         let mut m = with_all_roles();
         m.storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
@@ -2372,6 +2381,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_folder_inside_a_library_or_the_konak_home_is_refused() {
+        crate::records::tests::no_sensitive_folders();
         let mut paths = crate::settings::tests::temp_paths("chosen-overlap");
         let base = outside("chosen-overlap");
         paths.media = base.join("Media");
@@ -2427,6 +2437,7 @@ pub(crate) mod tests {
     /// share the files. A folder of its own under the root is fine, as is the app's own default.
     #[test]
     fn a_folder_on_the_content_root_or_another_apps_default_is_refused() {
+        crate::records::tests::no_sensitive_folders();
         let mut paths = crate::settings::tests::temp_paths("chosen-root");
         let base = outside("chosen-root");
         paths.data = base.join("Data");
@@ -2450,6 +2461,7 @@ pub(crate) mod tests {
     /// its files still are and where a reinstall mounts it again: no other app may get it.
     #[test]
     fn a_kept_apps_folder_is_refused() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("chosen-kept");
         let base = outside("chosen-kept");
         let mut kept = records::from_catalog(catalog::get("forgejo").unwrap());
@@ -2520,6 +2532,7 @@ pub(crate) mod tests {
     /// first one's folders while it runs (its record is not saved yet), and is free once it ended.
     #[test]
     fn a_running_install_holds_its_folders() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("install-claims");
         let base = outside("install-claims");
         // Ids of their own: the claims are process-wide, and other tests install the catalog apps.
@@ -2545,6 +2558,7 @@ pub(crate) mod tests {
     /// for where its folder leads: a later re-point of the junction mounts at start.
     #[test]
     fn a_folder_swapped_for_a_junction_during_its_install_is_not_mounted() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("chosen-swapped");
         let base = outside("chosen-swapped");
         let (chosen, elsewhere) = (base.join("Cloud"), base.join("Secrets"));
@@ -2781,6 +2795,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_failed_install_removes_only_an_empty_folder_it_made() {
+        crate::records::tests::no_sensitive_folders();
         let paths = set_up("chosen-cleanup");
         let base = outside("chosen-cleanup");
         let failing_with = |file: bool| {

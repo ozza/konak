@@ -47,8 +47,8 @@ Konak has no published release yet. Until the first one, every change goes under
 - A chosen folder that leads into a WSL distribution, a drive root, or another app's or Konak's own folder
   is refused.
 - A folder that holds Windows or app settings and secrets (the Windows and program folders, app data,
-  the user folder itself, and key folders such as `.ssh`), or a folder that holds one, is refused for an
-  app's files.
+  every user folder itself, and key folders such as `.ssh`, also of other users), or a folder that holds
+  one, is refused for an app's files. When Windows cannot say where these folders are, the chosen folder is refused.
 - App folders are mounted without the right to run programs or setuid files from them, and Konak's Linux
   environment no longer mounts the Windows drives automatically.
 - Backups and restores keep only files, folders and links that stay inside the app's folder.
