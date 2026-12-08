@@ -743,6 +743,66 @@ pub(crate) fn refresh_mounts(paths: &Paths, id: &str) -> Result<(), String> {
     compose_start(paths, id, "start", "start").map_err(|e| redacted_unless_code(paths, e))
 }
 
+/// Waits up to `$1` seconds while konak-boot.service is still starting the apps' containers (a
+/// oneshot unit is `activating` until its script ends); exit 1 when it still is.
+pub(crate) const BOOT_WAIT_SH: &str = r#"for _ in $(seq 1 "$1"); do
+  [ "$(systemctl is-active konak-boot.service)" = activating ] || exit 0
+  sleep 1
+done
+echo "konak-boot.service is still starting the apps after $1 s"
+exit 1
+"#;
+
+/// How long Konak's start waits for konak-boot.service before it rewrites a changed mount unit.
+const BOOT_WAIT_S: u32 = 300;
+
+/// Whether writing app `id`'s mount units from its record would change any (`mounts-write ...
+/// check`); `false` without a readable record.
+fn mounts_differ(paths: &Paths, id: &str) -> Result<bool, String> {
+    let Ok(Loaded::Known(r)) = records::load(paths, id) else { return Ok(false) };
+    let spec = b64(&mount_spec(paths, &r.definition, Some(&r.storage_paths), &BTreeMap::new(), false)?);
+    let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &["mounts-write", id, &spec, "check"]);
+    if !out.ok {
+        return Err(format!("mount check failed: {}", tail(&out.text, 3)));
+    }
+    Ok(out.text.lines().any(|l| l.trim() == "units differ"))
+}
+
+/// At Konak's start, for the installed apps `ids`: only an app whose mount units differ from its
+/// record is held in `busy` and written again (`refresh_mounts`), so the others stay free. Before
+/// the first write Konak waits for konak-boot.service to finish starting the containers (up to
+/// `BOOT_WAIT_S`, then it goes on with a log line): a unit remounted while konak-boot starts that
+/// app's containers would leave them on the bare mount point. Failures are logged.
+pub(crate) fn refresh_changed_mounts(paths: &Paths, ids: &[String], busy: &std::sync::Mutex<std::collections::HashSet<String>>) {
+    let mut waited = false;
+    for id in ids {
+        match mounts_differ(paths, id) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                crate::log(paths, &format!("mounts of {id} not refreshed: {e}"));
+                continue;
+            }
+        }
+        if !busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone()) {
+            crate::log(paths, &format!("mounts of {id} not refreshed: the app is busy; at the next start"));
+            continue;
+        }
+        if !waited {
+            waited = true;
+            let out = shell::distro_script(&paths.distro, BOOT_WAIT_SH, &[&BOOT_WAIT_S.to_string()]);
+            if !out.ok {
+                crate::log(paths, &format!("mount refresh goes on: {}", tail(&out.text, 2)));
+            }
+        }
+        let r = refresh_mounts(paths, id);
+        busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
+        if let Err(e) = r {
+            crate::log(paths, &format!("mounts of {id} not refreshed: {e}"));
+        }
+    }
+}
+
 fn redacted(paths: &Paths, text: &str) -> String {
     Redactor::load(paths).apply(text)
 }
@@ -3360,6 +3420,55 @@ c");
         assert_eq!(changed, (Ok(()), ["storage mounts-write jellyfin", "compose stop jellyfin", "storage mounts-start jellyfin", "compose start jellyfin"].map(String::from).to_vec()));
         assert_eq!(no_record, (Ok(()), vec![]));
         assert!(crate::installer::STORAGE_SH.contains(&format!("changed while $id runs, {REMOUNT_PENDING}")));
+    }
+
+    /// VM16 review I-1 and M-2: only an app whose units differ is held busy and written again, and
+    /// only after konak-boot.service finished starting the containers (a bounded wait; at its end
+    /// the write goes on). An app already busy is left to its holder.
+    #[test]
+    fn only_apps_whose_units_differ_are_written_after_the_boot() {
+        use std::sync::{Arc, Mutex};
+        let paths = crate::settings::tests::temp_paths("refresh-changed-mounts");
+        for id in ["jellyfin", "vaultwarden"] {
+            crate::records::save(&paths, &crate::records::from_catalog(catalog::get(id).unwrap())).unwrap();
+        }
+        let run = |boot_done: bool, held: &[&str]| {
+            let busy: Arc<Mutex<std::collections::HashSet<String>>> = Arc::new(Mutex::new(held.iter().map(|s| s.to_string()).collect()));
+            let calls: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+            let (c, b) = (calls.clone(), busy.clone());
+            let fake = shell::fake::distro(move |script, args| {
+                let mut text = String::new();
+                let mut ok = true;
+                if script == BOOT_WAIT_SH {
+                    c.borrow_mut().push("wait".into());
+                    ok = boot_done;
+                } else if script == crate::installer::STORAGE_SH && args.get(3) == Some(&"check") {
+                    c.borrow_mut().push(format!("check {}", args[1]));
+                    text = if args[1] == "jellyfin" { "units differ
+" } else { "units same
+" }.into();
+                } else if script == crate::installer::STORAGE_SH {
+                    let held = b.lock().unwrap().contains(args[1]);
+                    c.borrow_mut().push(format!("{} {} busy={held}", args[0], args[1]));
+                } else {
+                    c.borrow_mut().push("other".into());
+                }
+                shell::Out { ok, code: Some(if ok { 0 } else { 1 }), text }
+            });
+            refresh_changed_mounts(&paths, &["jellyfin".to_string(), "vaultwarden".to_string()], &busy);
+            drop(fake);
+            let left: Vec<String> = busy.lock().unwrap().iter().cloned().collect();
+            let calls = calls.borrow().clone();
+            (calls, left)
+        };
+        let done = run(true, &[]);
+        let slow = run(false, &[]);
+        let held = run(true, &["jellyfin"]);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let expected = ["check jellyfin", "wait", "mounts-write jellyfin busy=true", "check vaultwarden"].map(String::from).to_vec();
+        assert_eq!(done, (expected.clone(), vec![]));
+        assert_eq!(slow, (expected, vec![]), "a boot still running at the end of the wait: written anyway");
+        assert_eq!(held, (["check jellyfin", "check vaultwarden"].map(String::from).to_vec(), vec!["jellyfin".to_string()]));
     }
 
     #[test]

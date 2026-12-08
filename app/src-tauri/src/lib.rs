@@ -1388,16 +1388,11 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
             emit(&app);
             return;
         }
-        // Mount units an older Konak wrote get the current options (N16-2), each app held busy
-        // meanwhile; an app re-rendered below gets them from that install.
+        // Mount units an older Konak wrote get the current options (N16-2): only the apps whose
+        // units differ, each held busy meanwhile; an app re-rendered below gets them from that install.
         let rerender = State::load(&paths).rerender;
-        let ids: Vec<(String, &'static str)> = State::load(&paths).apps.iter().filter(|a| !rerender.contains(&a.id)).map(|a| (a.id.clone(), "start")).collect();
-        for (id, _) in hold_busy(&k.busy, &ids) {
-            if let Err(e) = apps::refresh_mounts(&paths, &id) {
-                log(&paths, &format!("mounts of {id} not refreshed: {e}"));
-            }
-            k.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
-        }
+        let ids: Vec<String> = State::load(&paths).apps.iter().filter(|a| !rerender.contains(&a.id)).map(|a| a.id.clone()).collect();
+        apps::refresh_changed_mounts(&paths, &ids, &k.busy);
         // Apps from before the catalog layout are re-rendered once (new port, env), as ordinary
         // operations: the panel sees them as busy and cannot start another one on the same app.
         // Only once the app storage is ready, which these operations need.
@@ -1722,7 +1717,7 @@ mod tests {
         let body = &body[..body.find("
 }
 ").unwrap()];
-        let (ready, refresh, rerender) = (body.find("if let Err(e) = started {"), body.find("apps::refresh_mounts(&paths, &id)"), body.find("for id in State::load(&paths).rerender"));
+        let (ready, refresh, rerender) = (body.find("if let Err(e) = started {"), body.find("apps::refresh_changed_mounts(&paths, &ids, &k.busy)"), body.find("for id in State::load(&paths).rerender"));
         assert!(ready.is_some() && ready < refresh && refresh < rerender, "{ready:?} {refresh:?} {rerender:?}");
     }
 

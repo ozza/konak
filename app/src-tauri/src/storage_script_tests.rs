@@ -1707,3 +1707,35 @@ fn boot_files_are_refreshed_only_when_they_differ() {
     // Setup writes the same files: engine.sh runs this script too.
     assert!(ENGINE_SH.contains(BOOT_FILES_SH));
 }
+
+/// VM16 review M-2: `mounts-write ... check` tells whether a write would change the app's units
+/// (a unit's text, a missing unit, a unit the spec no longer names) and writes nothing.
+#[test]
+fn mounts_write_check_only_compares() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, env) = setup(&bash, "storage-mounts-check");
+    let spec = b64("FILES\t33\t0770\trw\tE:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n");
+    let check = |spec: &str| run(&bash, &base, STORAGE_SH, &["mounts-write", "app", spec, "check"], &env, &[]);
+    let before = check(&spec);
+    let (w, wt) = run(&bash, &base, STORAGE_SH, &["mounts-write", "app", &spec], &env, &[]);
+    let units = base.join("etc").join("systemd").join("system");
+    let files = std::fs::read_to_string(units.join("konak-mount-app-files.service")).unwrap();
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let same = check(&spec);
+    let mode = check(&b64("FILES\t33\t0750\trw\tE:\\Files\nMEDIA\t0\t0777\tro\tC:\\Media\n"));
+    let dropped = check(&b64("FILES\t33\t0770\trw\tE:\\Files\n"));
+    let files_after = std::fs::read_to_string(units.join("konak-mount-app-files.service")).unwrap();
+    let media_left = units.join("konak-mount-app-media.service").exists();
+    let log = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(w, 0, "{wt}");
+    assert_eq!(before, (0, "units differ\n".to_string()), "no unit written yet");
+    assert_eq!(same, (0, "units same\n".to_string()));
+    assert_eq!(mode, (0, "units differ\n".to_string()));
+    assert_eq!(dropped, (0, "units differ\n".to_string()));
+    assert_eq!(files, files_after, "a check writes nothing");
+    assert!(media_left && log.is_empty(), "a check runs no systemctl: {log}");
+}

@@ -28,12 +28,15 @@
 #   snapshot-delete <id> <name>  deletes <id>@<name>; a no-op when it is not there
 #   snapshots <id>  the names of the app's snapshots, one per line, sorted
 #   cache-delete <id> the app's cache folder only (rebuildable; a keep-data removal)
-#   mounts-write <id> <spec_b64> [start]
+#   mounts-write <id> <spec_b64> [start|check]
 #                   one oneshot unit per "VAR<TAB>owner<TAB>mode<TAB>ro|rw<TAB>C:\folder" line of the
 #                   spec, mounting the folder at /mnt/konak/<id>/<var lowercased> with that owner as uid
 #                   and gid and the umask the mode leaves, case-sensitive, nosuid, nodev and noexec; enabled
 #                   for boot. The app's units the spec
 #                   no longer names are stopped and removed. With `start`, then `mounts-start`.
+#                   With `check`, nothing is written: prints "units differ" when a write would
+#                   change a unit (its text, a missing one, one the spec no longer names), else
+#                   "units same".
 #   mounts-start <id> starts the app's mount units (restarts one still active whose folder is not
 #                   mounted); exit 5 with "storage_folder_missing: <folder>"
 #                   when one fails (its Windows folder is missing, or its disk is gone); once all
@@ -374,6 +377,17 @@ ExecStop=/bin/umount $point
 [Install]
 WantedBy=multi-user.target")
     done <<< "$spec"
+    if [ "${4:-}" = check ]; then
+      for i in "${!names[@]}"; do
+        f=$units/${names[$i]}
+        if ! [ -f "$f" ] || [ "$(cat -- "$f")" != "${texts[$i]}" ]; then echo "units differ"; exit 0; fi
+      done
+      for n in $(app_units "$id"); do
+        if [[ " ${names[*]} " != *" $n "* ]]; then echo "units differ"; exit 0; fi
+      done
+      echo "units same"
+      exit 0
+    fi
     mkdir -p "$units"
     changed=()
     for i in "${!names[@]}"; do
@@ -445,7 +459,7 @@ WantedBy=multi-user.target")
     echo "app storage removed"
     ;;
   *)
-    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | snapshot|revert|snapshot-delete <id> <name> | snapshots <id> | mounts-write <id> <spec_b64> [start] | mounts-start|mounts-disable|mounts-remove|cache-delete <id> | uninstall" >&2
+    echo "usage: storage.sh ensure [--retry] | app-create <id> | app-delete <id> | snapshot|revert|snapshot-delete <id> <name> | snapshots <id> | mounts-write <id> <spec_b64> [start|check] | mounts-start|mounts-disable|mounts-remove|cache-delete <id> | uninstall" >&2
     exit 64
     ;;
 esac
