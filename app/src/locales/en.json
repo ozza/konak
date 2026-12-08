@@ -164,7 +164,9 @@
     "undo_check_failed": "Konak could not check the saved state of this app just now. Nothing was changed. Try again in a moment.",
     "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again.",
-    "install_memory_low": "This PC has less memory than the app needs, so Konak did not install it."
+    "install_memory_low": "This PC has less memory than the app needs, so Konak did not install it.",
+    "forget_installed": "This app is installed. Start afresh is only for an app that was removed with its data kept.",
+    "forget_pending": "An update or a restore of this app has not finished yet. Quit Konak from the tray icon and open it again so Konak can finish it, then try again."
   },
   "tray": {
     "open": "Open Konak",
@@ -220,7 +222,8 @@
       "backup": "Backing up…",
       "restore": "Restoring…",
       "update": "Updating…",
-      "undo": "Undoing the update…"
+      "undo": "Undoing the update…",
+      "forget_kept": "Deleting kept data…"
     },
     "failed": {
       "install": "Install failed. Konak stopped the app and took back what this install had set up, so you can try again. Data kept from an earlier install of the app, and the files in your folders, are left as they were.",
@@ -234,7 +237,8 @@
       "backup": "Backup of this app failed.",
       "restore": "Restore of this app failed.",
       "update": "Update failed.",
-      "undo": "Undo failed."
+      "undo": "Undo failed.",
+      "forget_kept": "Konak could not delete all of the kept data. Nothing in your Windows folders was touched. You can try again."
     },
     "dismiss": "Dismiss",
     "actions": {
@@ -455,7 +459,10 @@
       "req_network_ok": "Other devices at home will be able to reach it.",
       "req_network_public": "This network is Public, so other devices at home cannot reach it yet.",
       "req_https": "Uses a secure connection (HTTPS)",
-      "req_https_detail": "Each device needs Konak's certificate once. See This PC."
+      "req_https_detail": "Each device needs Konak's certificate once. See This PC.",
+      "kept_badge": "Earlier data kept",
+      "kept_note": "{name} was removed earlier and its data was kept. Installing it again brings back its settings and data. To install it as new instead, start afresh.",
+      "afresh": "Start afresh…"
     },
     "category": {
       "all": "All",
@@ -910,11 +917,13 @@
         "no_default": "Konak could not find the suggested folder. Choose a folder instead.",
         "kept_title": "Folder with your earlier files",
         "kept_what": "When {app} was removed, its settings and data were kept, and your files stayed in this folder. Installing {app} again uses this same folder, so you find everything as you left it.",
-        "kept_fixed": "This folder cannot be changed now. If you want {app} to start afresh in another folder: install it, remove it on its page with \"Also delete the app's data\" (the files in this folder are kept), then install it again and choose the new folder. Do not move or rename this folder, or {app} will not start.",
-        "kept_missing": "This folder is not there any more, so Konak cannot install {app} again yet. Put the folder back in this place, for example by connecting its disk again, then click Check again. If its files are lost for good, you can instead create an empty folder in this place: {app} then starts with its settings and data, but without the files that were in the folder.",
+        "kept_fixed": "This folder cannot be changed now. To use another folder, start afresh. Do not move or rename this folder, or {app} will not start.",
+        "kept_missing": "This folder is not there any more, so Konak cannot install {app} again yet. Put the folder back in this place, for example by connecting its disk again, then click Check again. If its files are lost for good, you can instead create an empty folder in this place: {app} then starts with its settings and data, but without the files that were in the folder. If you do not need the earlier data, start afresh instead.",
         "kept_conflict": "This folder now overlaps a folder that is already in use: the Media or Photos folder, Konak's own folder, the folder Konak's backups go to, or another app's folder. The folder with {app}'s earlier files cannot be changed, so {app} cannot be installed again while they overlap. If you can, move the other folder elsewhere, then click Check again.",
         "kept_conflict_backup": "This folder overlaps the folder where Konak saves its backups. The folder with {app}'s earlier files cannot be changed, so the backups have to move: close this window, choose another backup folder in Settings › Backups, then start the install again.",
-        "recheck": "Check again"
+        "recheck": "Check again",
+        "afresh_hint": "Don't need the earlier settings and data? Start afresh: Konak deletes what it kept of {app}, and you choose a new folder. The files in this folder stay.",
+        "kept_sensitive": "This folder holds Windows or app settings and secrets, so Konak no longer uses it for {app}. The folder with {app}'s earlier files cannot be changed here: start afresh to install {app} with a new folder. The files in this folder stay."
       },
       "library": {
         "names": {
@@ -973,6 +982,19 @@
         "after": "When you click the install button, Konak downloads {app} and starts it. Large apps can take several minutes. If you are still on the Add an app page then, the app's page opens.",
         "installing": "Large apps can take several minutes to download. You can close this window; the install goes on and its progress shows on the Add an app page."
       }
+    },
+    "afresh": {
+      "title": "Start {name} afresh?",
+      "body": "Konak permanently deletes what it kept of {name} when it was removed:",
+      "deleted_data": "Its settings, accounts, passwords and database inside Konak",
+      "deleted_copies": "The copies Konak saved before its updates",
+      "deleted_rest": "Its temporary files, and whether its files are in your backups",
+      "warning": "This cannot be undone. Backups you made earlier are not deleted, so you can still restore {name} from them.",
+      "folders": "These Windows folders stay where they are, with everything in them:",
+      "no_folders": "Nothing in your Windows folders is deleted.",
+      "after": "Afterwards you install {name} as new and choose its folder again.",
+      "confirm": "Delete kept data",
+      "cancel": "Cancel"
     }
   },
   "apps": {

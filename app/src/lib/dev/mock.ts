@@ -14,7 +14,8 @@
 // cannot be read: the backup page offers no choice), ?installfail (the install fails). A folder
 // picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
 // ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. ?keptdata: Nextcloud was removed
-// with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
+// with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone; ?keptsensitive: that folder is now
+// refused as one holding secrets). "Start afresh…" deletes the kept data (?forgetfail: refused, an update is pending). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
@@ -54,6 +55,8 @@ const GB = 1024 ** 3;
 const DATA = "C:\\Users\\you\\Konak\\Data\\";
 /** Nextcloud's folder kept after a removal (?keptdata). */
 const KEPT = "D:\\Cloud";
+/** Nextcloud was removed with its data kept, until "Start afresh" deletes it. */
+let keptData = q.has("keptdata") || q.has("keptmissing") || q.has("keptsensitive");
 const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
@@ -245,13 +248,13 @@ export function installMock() {
         case "default_folders": {
           const m = catalog.find((c) => c.id === a.id)!;
           const library: Record<string, string> = { media: "C:\\Users\\you\\Konak\\Media", photos: "C:\\Users\\you\\Konak\\Photos" };
-          const kept = m.id === "nextcloud" && (q.has("keptdata") || q.has("keptmissing"));
+          const kept = m.id === "nextcloud" && keptData;
           const folders = Object.fromEntries(m.storage.map((s) => [s.var, s.role === "library" ? library[s.library!] : kept ? KEPT : `${DATA}${m.default_name}`]));
           return { folders, kept };
         }
         case "check_folder": {
           await wait(500);
-          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: null, cloud_synced: false };
+          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: q.has("keptsensitive") ? "folder_sensitive" : null, cloud_synced: false };
           if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict", cloud_synced: false };
           const picked = !a.path.startsWith(DATA);
           const full = picked || q.has("holdsfiles");
@@ -407,6 +410,10 @@ export function installMock() {
           return op(a.id, "restart", () => null);
         case "claim_app":
           return op(a.id, "claim", () => ((apps = apps.map((x) => (x.id === a.id ? { ...x, claimed: true } : x))), null));
+        case "kept_apps":
+          return keptData && !apps.some((x) => x.id === "nextcloud") ? [{ id: "nextcloud", folders: [KEPT] }] : [];
+        case "forget_kept_app":
+          return op(a.id, "forget_kept", () => (q.has("forgetfail") ? "forget_pending" : ((keptData = false), null)));
         case "remove_app":
           return op(a.id, "remove", () => ((apps = apps.filter((x) => x.id !== a.id)), null));
         case "rename_app":

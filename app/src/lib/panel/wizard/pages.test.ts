@@ -104,6 +104,9 @@ describe("folderProblemKey (the folder page's text for a check's problem)", () =
   it("a kept folder, which cannot be changed, gets a text that does not ask for another folder", () => {
     expect(folderProblemKey("folder_conflict", true)).toBe("panel.wizard.folder.kept_conflict");
     expect(folderProblemKey("folder_conflict_backup", true)).toBe("panel.wizard.folder.kept_conflict_backup");
+    // A kept folder that now holds Windows or app secrets points to Start afresh.
+    expect(folderProblemKey("folder_sensitive", true)).toBe("panel.wizard.folder.kept_sensitive");
+    expect(folderProblemKey("folder_sensitive", false)).toBe("errors.folder_sensitive");
     expect(folderProblemKey("folder_not_writable", true)).toBe("errors.folder_not_writable");
   });
 });

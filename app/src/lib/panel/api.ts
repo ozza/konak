@@ -72,7 +72,9 @@ export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]
   return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind)).map((m) => m.id);
 }
 export type CaInfo = { path: string; fingerprint: string };
-export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
+/** `kept_apps`: an app removed with its data kept, and its Windows content folders (which stay). */
+export type KeptApp = { id: string; folders: string[] };
+export type Op = "install" | "remove" | "forget_kept" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */

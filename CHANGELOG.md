@@ -24,6 +24,11 @@ Konak has no published release yet. Until the first one, every change goes under
   folder, and a warning before Konak's drive runs low.
 - **A warning for folders synced by cloud apps** (OneDrive, Dropbox, iCloud, Google Drive, Box) when one
   is chosen for an app's files.
+- **Start afresh after a removal that kept the data.** An app removed with its data kept can now be
+  installed as new: "Start afresh…" on the Add app page (and on the install wizard's kept-folder page)
+  deletes the settings, databases, update copies and cache Konak kept for it, after a confirmation that
+  lists what goes and the Windows folders that stay untouched. This also frees an app whose kept folder
+  is gone or no longer allowed.
 
 ### Changed
 - **Storage model.** Every catalog app declares each folder it writes by role: settings and databases

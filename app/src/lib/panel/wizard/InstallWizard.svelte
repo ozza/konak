@@ -28,6 +28,7 @@
     oninstall,
     ondismiss,
     onclose,
+    onafresh,
   }: {
     entry: Manifest;
     apps: AppInfo[];
@@ -40,6 +41,8 @@
     oninstall: (choices: InstallChoices) => Promise<void>;
     ondismiss: () => void;
     onclose: () => void;
+    /** "Start afresh" from a kept folder's page: delete the kept data instead of reinstalling over it. */
+    onafresh: () => void;
   } = $props();
 
   const uid = $props.id();
@@ -200,7 +203,7 @@
       <IntroPage {entry} {host} {hostFailed} />
     {:else if page.kind === "folder"}
       {@const v = page.storage.var}
-      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
+      <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} {onafresh} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
     {:else if page.kind === "library"}
       <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} {loaded} {loadError} />
     {:else if page.kind === "address"}

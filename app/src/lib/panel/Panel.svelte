@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, failureOp, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -46,6 +46,12 @@
 
   let apps = $state<AppInfo[] | null>(null);
   let catalog = $state<Manifest[]>([]);
+  /** Apps removed with their data kept, for "Start afresh" on the Add app page. */
+  let kept = $state<KeptApp[]>([]);
+  const loadKept = () =>
+    invoke<KeptApp[]>("kept_apps")
+      .then((k) => (kept = k))
+      .catch(() => {});
   let stats = $state<Record<string, AppStats>>({});
   let host = $state<HostInfo | null>(null);
   let checks = $state<Check[] | null>(null);
@@ -184,6 +190,7 @@
 
   onMount(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c));
+    loadKept();
     refresh();
     refreshHost();
     // The sidebar shows This PC's health from the start, not only once its page is opened. The first
@@ -228,6 +235,7 @@
         versions = { ...versions, [p.id]: (versions[p.id] ?? 0) + 1 };
         refresh();
         if (["install", "remove", "restore", "update", "undo"].includes(p.op)) loadUpdates();
+        if (["install", "remove", "forget_kept", "restore"].includes(p.op)) loadKept();
       }
     });
     const unlistenUpdate = listen<UpdateProgress>("update-progress", ({ payload: p }) => {
@@ -297,6 +305,7 @@
         <AddApp
           {catalog}
           apps={apps ?? []}
+          {kept}
           {busy}
           {failed}
           {host}
@@ -309,6 +318,7 @@
             wizardInstall = id;
             return run(id, "install", { choices });
           }}
+          onforget={(id) => run(id, "forget_kept")}
           onopen={select}
           ondismiss={(id) => (failed = patch(failed, id, null))}
         />
