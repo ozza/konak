@@ -976,7 +976,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up)?;
         // A stopped app's hook waits for its start (`rewind_to` lists it).
         let Some(hook) = old.definition.after_state_rewind.as_deref().filter(|_| up) else { return Ok(None) };
-        match crate::apps::run_hook(self.0, id, hook) {
+        match crate::apps::run_hook(self.0, &old.definition, hook) {
             Ok(out) => {
                 crate::log(self.0, &format!("update {id}: after_state_rewind done: {}", shell::tail(&out, 3)));
                 Ok(None)

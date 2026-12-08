@@ -516,7 +516,7 @@ impl Target for DistroTarget<'_> {
         crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
     }
     fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
-        apps::run_hook(self.0, &def.id, hook)
+        apps::run_hook(self.0, def, hook)
     }
     fn app_logs(&self, id: &str) -> Result<String, String> {
         let out = apps::compose(self.0, id, &format!("logs --no-color --timestamps --tail {LOG_LINES}"));

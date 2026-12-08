@@ -785,16 +785,15 @@ if [ "$code" = 137 ]; then echo "hook killed (time limit or out of memory)" >&2;
 exit "$code"
 "#;
 
-/// How long an `after_state_rewind` hook may run (a rescan of a large folder takes a while).
-pub(crate) const HOOK_TIMEOUT_S: u32 = 1800;
-
 /// The error of a hook that ran out of time starts with this.
 pub(crate) const HOOK_TIMEOUT: &str = "hook_timeout";
 
-/// Runs `hook` for app `id` (`HOOK_SH`); its output, redacted, or why it failed (`hook_timeout: ...`
+/// Runs `hook` for the app of definition `m` (`HOOK_SH`) within the definition's
+/// `after_state_rewind_timeout_s`; its output, redacted, or why it failed (`hook_timeout: ...`
 /// when it ran out of time).
-pub(crate) fn run_hook(paths: &Paths, id: &str, hook: &str) -> Result<String, String> {
-    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &HOOK_TIMEOUT_S.to_string()]);
+pub(crate) fn run_hook(paths: &Paths, m: &Manifest, hook: &str) -> Result<String, String> {
+    let id = m.id.as_str();
+    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &m.after_state_rewind_timeout_s.to_string()]);
     let text = redacted(paths, &tail(&out.text, 6));
     match out.code {
         _ if out.ok => Ok(text),
@@ -1008,7 +1007,7 @@ pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<Inst
             render_app(paths, m, name, claimed, None, ports, true)
         },
         &|script, args| shell::distro_script(&paths.distro, script, args),
-        &|m, h| run_hook(paths, &m.id, h),
+        &|m, h| run_hook(paths, m, h),
     )
 }
 
@@ -1716,7 +1715,7 @@ pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
     // Never on empty mount points: a missing folder refuses the start with its name.
     mounts_start(paths, id).map_err(|e| redacted_unless_code(paths, if e.starts_with(FOLDER_MISSING) { e } else { format!("start of {id} failed: {e}") }))?;
     let up = |m: &Manifest| run_install(paths, m, &a.name, a.claimed, None, render_ports(paths)?, true);
-    if !start_with_pending_rewind(paths, &a, &up, &|m, h| run_hook(paths, &m.id, h))? {
+    if !start_with_pending_rewind(paths, &a, &up, &|m, h| run_hook(paths, m, h))? {
         compose_start(paths, id, "up -d --remove-orphans", "start").map_err(|e| redacted_unless_code(paths, e))?;
     }
     set_stopped(paths, id, false)
@@ -1726,7 +1725,7 @@ pub fn start(paths: &Paths, id: &str) -> Result<(), String> {
 /// run, and a silent no-op would leave it stopped. `compose restart` also starts exited containers
 /// (an app konak-boot skipped), so the mount units are started first.
 pub fn restart(paths: &Paths, id: &str) -> Result<(), String> {
-    restart_with(paths, id, &|| compose_start(paths, id, "restart", "restart").map_err(|e| redacted_unless_code(paths, e)), &|m, h| run_hook(paths, &m.id, h))
+    restart_with(paths, id, &|| compose_start(paths, id, "restart", "restart").map_err(|e| redacted_unless_code(paths, e)), &|m, h| run_hook(paths, m, h))
 }
 
 /// `restart` with the containers' restart and the hook runner passed in. A running app listed in
@@ -3275,6 +3274,28 @@ c");
     }
 
     const BOOT_SH_SKIPS: &str = include_str!("../scripts/konak-boot.sh");
+
+    /// F38: the hook runs within its definition's own time limit, not a fixed one.
+    #[test]
+    fn a_hook_runs_within_its_definitions_time_limit() {
+        let paths = crate::settings::tests::temp_paths("hook-timeout");
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let s = seen.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            if script == HOOK_SH {
+                s.borrow_mut().push(args[2].to_string());
+            }
+            ran_ok()
+        });
+        let mut m = catalog::get("nextcloud").unwrap().clone();
+        let long = run_hook(&paths, &m, "true");
+        m.after_state_rewind_timeout_s = 60;
+        let short = run_hook(&paths, &m, "true");
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((long, short), (Ok(String::new()), Ok(String::new())));
+        assert_eq!(*seen.borrow(), ["21600", "60"]);
+    }
 
     #[test]
     fn container_status() {

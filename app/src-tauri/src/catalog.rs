@@ -83,6 +83,11 @@ pub struct Manifest {
     /// writable library.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_state_rewind: Option<String>,
+    /// How long `after_state_rewind` may run, in seconds: a rescan of a large content folder takes
+    /// a while (Nextcloud scanned about 300 files a second on the VM). Left out of the JSON at the
+    /// default, so the definitions without one keep their hash.
+    #[serde(default = "default_rewind_timeout_s", skip_serializing_if = "is_default_rewind_timeout_s")]
+    pub after_state_rewind_timeout_s: u32,
     pub min_ram_mb: u32,
     /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
     /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
@@ -118,6 +123,17 @@ pub struct Manifest {
 
 fn default_health_timeout_s() -> u32 {
     300
+}
+
+/// The hook time limit of a definition that names none.
+pub(crate) const DEFAULT_REWIND_TIMEOUT_S: u32 = 1800;
+
+fn default_rewind_timeout_s() -> u32 {
+    DEFAULT_REWIND_TIMEOUT_S
+}
+
+fn is_default_rewind_timeout_s(t: &u32) -> bool {
+    *t == DEFAULT_REWIND_TIMEOUT_S
 }
 
 /// Images whose data an update may have to migrate: a definition above revision 1 that runs one
@@ -183,6 +199,10 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     // app-install.sh's deadline for the health check and the migration probe.
     if !(1..=86400).contains(&m.health_timeout_s) {
         return err("health_timeout_s must be 1-86400");
+    }
+    // HOOK_SH (apps.rs) takes at most six digits.
+    if !(1..=86400).contains(&m.after_state_rewind_timeout_s) {
+        return err("after_state_rewind_timeout_s must be 1-86400");
     }
     // KONAK_* names are set by Konak itself; reserved ones would change the shells and tools.
     let mut names: Vec<&String> = m.secrets.iter().chain(m.storage.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
@@ -1253,6 +1273,29 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             m.health_timeout_s = t;
             assert_eq!(validate(&m).is_ok(), ok, "{t}: {:?}", validate(&m));
         }
+    }
+
+    #[test]
+    fn validate_bounds_the_rewind_hook_timeout() {
+        let demo = testdata_catalog().get("demo").unwrap().clone();
+        assert_eq!(demo.after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S);
+        for (t, ok) in [(0, false), (1, true), (86400, true), (86401, false)] {
+            let mut m = demo.clone();
+            m.after_state_rewind_timeout_s = t;
+            assert_eq!(validate(&m).is_ok(), ok, "{t}: {:?}", validate(&m));
+        }
+    }
+
+    /// F38: Nextcloud's rescan ran ~300 files a second on the VM; 6 hours cover ~7M files. The
+    /// other apps keep the default, and the default stays out of the JSON (their hashes hold).
+    #[test]
+    fn nextcloud_gets_six_hours_for_its_rescan() {
+        assert_eq!(get("nextcloud").unwrap().after_state_rewind_timeout_s, 21600);
+        for id in ["immich", "jellyfin", "vaultwarden", "forgejo"] {
+            assert_eq!(get(id).unwrap().after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S, "{id}");
+        }
+        let v = serde_json::to_value(get("immich").unwrap()).unwrap();
+        assert!(v.get("after_state_rewind_timeout_s").is_none());
     }
 
     const LOCK: &str = include_str!("../catalog/revisions.lock");

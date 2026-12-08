@@ -118,7 +118,8 @@ A published definition never changes; a change to an app is a new revision.
    `breaking` when the person must agree (a major version or database change, a new volume, port or
    secret; the tests check it against the diff); `security` for a security fix; `images`, the version of
    every image (required above revision 1); a `migration_probe` for a database image; `health_timeout_s`
-   when the first start migrates for long.
+   when the first start migrates for long; `after_state_rewind_timeout_s` (default 1800 s) when the app's
+   rescan of a large folder takes longer.
 3. Add `apps.<id>.notes.<rev>` to both locale files (`src/locales/en.json` and `tr.json`).
 4. Run `cargo test --lib print_lock_lines -- --ignored --nocapture` and add the new line to
    `src-tauri/catalog/revisions.lock`, keeping it sorted.
