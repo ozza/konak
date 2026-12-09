@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install npm packages
+        working-directory: app
+        run: npm ci
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            app/src-tauri
+            app/mdns-responder
+
+      # tauri_build::build() needs resources/bin/caddy.exe and mdns-responder.exe. The script downloads
+      # a pinned Caddy release (SHA-512 checked) and builds mdns-responder from app/mdns-responder.
+      - name: Restore the bundled binaries
+        id: bins
+        uses: actions/cache@v4
+        with:
+          path: app/src-tauri/resources/bin
+          key: bins-${{ runner.os }}-${{ hashFiles('app/scripts/prepare-bins.ps1', 'app/mdns-responder/Cargo.toml', 'app/mdns-responder/Cargo.lock', 'app/mdns-responder/src/**') }}
+
+      - name: Prepare the bundled binaries
+        if: steps.bins.outputs.cache-hit != 'true'
+        shell: powershell
+        run: ./app/scripts/prepare-bins.ps1
+
+      - name: Panel type check
+        working-directory: app
+        run: npm run check
+
+      - name: Panel tests
+        working-directory: app
+        run: npm test
+
+      - name: Rust tests
+        working-directory: app/src-tauri
+        env:
+          KONAK_REQUIRE_SCRIPT_TESTS: "1"
+          KONAK_TEST_BASH: C:\Program Files\Git\bin\bash.exe
+        run: cargo test
+
+      - name: Clippy
+        working-directory: app/src-tauri
+        run: cargo clippy --all-targets

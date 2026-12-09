@@ -107,13 +107,9 @@ pub struct State {
     pub finished_unix: u64,
     pub rx_total: i64,
     pub rx_baseline: Option<i64>,
-    /// Before the catalog, Konak installed only Jellyfin and stored its name here. Read once and
-    /// migrated into `apps`.
-    #[serde(skip_serializing)]
-    app_name: Option<String>,
     pub apps: Vec<InstalledApp>,
-    /// Apps whose containers must be re-rendered by the install script at the next start (the
-    /// migrated Jellyfin still listens on its old port 8096).
+    /// Apps whose containers must be re-rendered by the install script at the next start
+    /// (`apps::rerender_for_ports`, postponed while an app is stopped).
     pub rerender: Vec<String>,
     /// Apps whose state went back in time while they were stopped (a restore or an update's
     /// rollback): their `after_state_rewind` hook runs at their next start (`apps::start`).
@@ -194,14 +190,7 @@ impl State {
         Err("state_unreadable".into())
     }
     pub fn from_json(text: &str) -> Result<State, String> {
-        let mut s: State = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        if let Some(name) = s.app_name.take() {
-            if !s.apps.iter().any(|a| a.id == "jellyfin") {
-                s.apps.push(InstalledApp { id: "jellyfin".into(), name, installed_unix: s.finished_unix, claimed: true, stopped: false, last_update: None, skipped_revision: None });
-                s.rerender.push("jellyfin".into());
-            }
-        }
-        Ok(s)
+        serde_json::from_str(text).map_err(|e| e.to_string())
     }
     /// Writes a temporary file, flushes it and renames it over `state.json`, so a reader never sees
     /// a half-written file and a power loss leaves either the old or the new state.
@@ -1050,23 +1039,6 @@ some other line";
         assert_eq!(s.may_restart_pc().unwrap_err(), "no_reboot_pending");
         s.reboot_pending = true;
         assert!(s.may_restart_pc().is_ok());
-    }
-
-    #[test]
-    fn migrates_the_old_app_name() {
-        let old = r#"{"completed":["preflight","app","network"],"skipped":[],"reboot_pending":false,"boot_time":1,
-            "uac_prompts":1,"reboots":0,"started_unix":10,"finished_unix":20,"rx_total":5,"rx_baseline":null,
-            "app_name":"jellyfin-2","done":true}"#;
-        let s = State::from_json(old).unwrap();
-        assert!(s.done);
-        assert_eq!(s.apps, vec![InstalledApp { id: "jellyfin".into(), name: "jellyfin-2".into(), installed_unix: 20, claimed: true, stopped: false, last_update: None, skipped_revision: None }]);
-        assert_eq!(s.rerender, vec!["jellyfin".to_string()]);
-        let saved = serde_json::to_string(&s).unwrap();
-        assert!(!saved.contains("app_name"));
-        // Loading the saved form again does not migrate twice.
-        let again = State::from_json(&saved).unwrap();
-        assert_eq!(again.apps.len(), 1);
-        assert_eq!(again.rerender.len(), 1);
     }
 
     #[test]

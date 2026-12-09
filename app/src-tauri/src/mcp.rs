@@ -24,7 +24,7 @@ pub const DEFAULT_LOG_LINES: u32 = 200;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct LogsArgs {
-    /// Installed app: its catalog id (e.g. `jellyfin`) or its `.local` name without the suffix.
+    /// Installed app: its catalog id (as listed by konak_status) or its `.local` name without the suffix.
     pub app: String,
     /// Lines from the end of the log. Default 200, at most 1000.
     pub lines: Option<u32>,
@@ -39,14 +39,14 @@ pub struct NameArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppArgs {
-    /// Installed app: its catalog id (e.g. `jellyfin`) or its `.local` name without the suffix.
+    /// Installed app: its catalog id (as listed by konak_status) or its `.local` name without the suffix.
     pub app: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallArgs {
-    /// Catalog id of an app that is not installed yet: jellyfin, immich, nextcloud, vaultwarden or forgejo.
+    /// Catalog id of an app that is not installed yet, as listed by konak_status.
     pub app: String,
 }
 
@@ -223,7 +223,8 @@ fn status(paths: &Paths, d: &Distro) -> Value {
             .map(|a| json!({"id": a.id, "name": a.name, "url": apps::serve(paths, &a.id).map(|m| ports.url(m.https, &a.name)), "claimed": a.claimed, "status": "distro_not_running"}))
             .collect()
     };
-    json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "heartbeat": heartbeat_json(paths)})
+    let catalog: Vec<Value> = crate::catalog::all().iter().map(|m| json!({"id": m.id, "installed": s.apps.iter().any(|a| a.id == m.id)})).collect();
+    json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "catalog": catalog, "heartbeat": heartbeat_json(paths)})
 }
 
 fn logs(paths: &Paths, d: &Distro, args: LogsArgs) -> Result<Value, String> {
@@ -378,7 +379,7 @@ impl Server {
         self.run(move |p, _| forward(p, req)).await
     }
 
-    #[tool(description = "Installs an app from Konak's catalog (jellyfin, immich, nextcloud, vaultwarden, forgejo). A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the install (up to 15 minutes). New apps stay reachable only from this PC until their admin account exists (see claim_app). Fails if Konak is not running.")]
+    #[tool(description = "Installs an app from Konak's catalog (ids: the `catalog` list of konak_status). A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the install (up to 15 minutes). New apps stay reachable only from this PC until their admin account exists (see claim_app). Fails if Konak is not running.")]
     async fn install_app(&self, Parameters(args): Parameters<InstallArgs>) -> Result<String, String> {
         self.write(Op::Install, args.app, None, None).await
     }
@@ -644,6 +645,9 @@ mod tests {
         assert_eq!(v["apps"][0], json!({"id": "jellyfin", "name": "movies", "url": "http://movies.local", "claimed": true, "status": "distro_not_running"}));
         assert_eq!(v["apps"][1]["claimed"], false);
         assert!(v["heartbeat"].is_null());
+        let listed: Vec<(String, bool)> = v["catalog"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_string(), c["installed"].as_bool().unwrap())).collect();
+        let want: Vec<(String, bool)> = crate::catalog::all().iter().map(|m| (m.id.clone(), ["jellyfin", "forgejo"].contains(&m.id.as_str()))).collect();
+        assert_eq!(listed, want);
     }
 
     #[test]

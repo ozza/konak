@@ -2390,4 +2390,46 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             assert!(!valid_label(bad), "{bad}");
         }
     }
+
+    #[test]
+    fn default_names_are_unique_and_not_library_names() {
+        let mut seen = std::collections::HashSet::new();
+        for m in all() {
+            assert!(seen.insert(m.default_name.as_str()), "{}: default_name {} is used twice", m.id, m.default_name);
+            assert!(!LIBRARIES.contains(&m.default_name.as_str()), "{}: default_name {} is a library name", m.id, m.default_name);
+        }
+    }
+
+    /// True when `id` appears in `text` as a whole word (not inside a longer word or identifier).
+    fn names_word(text: &str, id: &str) -> bool {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        text.match_indices(id).any(|(i, _)| {
+            !text[..i].chars().next_back().is_some_and(word) && !text[i + id.len()..].chars().next().is_some_and(word)
+        })
+    }
+
+    #[test]
+    fn whole_word_match_ignores_ids_inside_other_words() {
+        assert!(names_word("e.g. `demo` here", "demo"));
+        assert!(names_word("demo", "demo"));
+        assert!(!names_word("demonstrate", "demo"));
+        assert!(!names_word("a_demo_b and my-demo", "demo"));
+    }
+
+    #[test]
+    fn generic_sources_name_no_catalog_id() {
+        fn non_test(src: &str) -> &str {
+            src.split("#[cfg(test)]").next().unwrap()
+        }
+        let sources = [
+            ("mcp.rs", non_test(include_str!("mcp.rs"))),
+            ("build.rs", non_test(include_str!("../build.rs"))),
+            ("api.ts", include_str!("../../src/lib/panel/api.ts")),
+        ];
+        for m in all() {
+            for (name, text) in sources {
+                assert!(!names_word(text, &m.id), "{name} names the catalog id {}", m.id);
+            }
+        }
+    }
 }
