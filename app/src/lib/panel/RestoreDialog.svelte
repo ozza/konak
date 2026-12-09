@@ -3,8 +3,9 @@
   import { listen } from "@tauri-apps/api/event";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { has, locale, t } from "$lib/i18n";
-  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, type AppInfo, type BackupManifest, type BackupProgress, type FolderKind, type Manifest } from "./api";
+  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, restoreFolderChoices, sharedFolderOwner, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
+  import RestoreFolder from "./RestoreFolder.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
 
   // Restore: pick a backup file, unlock it, choose what to bring back, confirm, follow progress.
@@ -24,6 +25,31 @@
   let replaceLibraries = $state<string[]>([]);
   let replaceContent = $state<string[]>([]);
   let ca = $state(false);
+  // Where the files of each app new to this PC go (app -> content variable -> folder), from the
+  // backup's suggestions; their checks by `app/var`, `n` telling a check from a newer one.
+  let folders = $state<Record<string, Record<string, string>>>({});
+  let checks = $state<Record<string, { path: string; n: number; result: FolderCheck | null; error: ErrorText | null; unknown?: boolean }>>({});
+  // Entries (`app/var`) of a backup's definition this Konak does not know (`folder_entry_unknown`):
+  // no folder can be chosen for them, their files go to the default, and they never block Restore.
+  let unknownEntries = $derived(Object.entries(checks).filter(([, c]) => c.unknown).map(([k]) => k));
+  // The apps restored themselves that are new here: their record keeps the folder. An installed app,
+  // or one whose data a removal kept, keeps its folder; files restored without their app go to the
+  // default folder its install will suggest.
+  let placed = $derived(Object.keys(manifest?.folders ?? {}).filter((a) => chosen.includes(a)));
+  let placedFolders = $derived(restoreFolderChoices(placed, folders, unknownEntries));
+  const sharedWith = (a: string, path: string) => {
+    const other = sharedFolderOwner(placedFolders, a, path);
+    return other ? appName(other) : null;
+  };
+  let foldersReady = $derived(
+    placed.every((a) =>
+      Object.entries(folders[a] ?? {}).every(([v, path]) => {
+        const c = checks[`${a}/${v}`];
+        if (c?.unknown) return true;
+        return c?.path === path && !!c.result && !c.result.problem && !sharedWith(a, path);
+      }),
+    ),
+  );
   let error = $state<string | null>(null);
   let busy = $state(false);
   let starting = $state(false);
@@ -54,7 +80,7 @@
   let pct = $derived(progress?.total_bytes ? Math.min(100, Math.round(((progress.done_bytes ?? 0) / progress.total_bytes) * 100)) : null);
   const message = (e: unknown) => errorText(e).message ?? errorText(e).details;
   // A refusal the summary already lists per app is not repeated in the status line.
-  const inSummary = (code: string) => !!progress?.summary?.failed.some((f) => f.error === code);
+  const inSummary = (code: string) => !!progress?.summary?.failed.some((f) => f.error === code || f.error.startsWith(`${code}: `));
   const stepText = (step: string) => (has(`panel.backup.step.${step}`) ? t(`panel.backup.step.${step}`) : step);
 
   $effect(() => {
@@ -68,6 +94,8 @@
     replaceContent = [];
     replaceFor = null;
     leftData = [];
+    folders = {};
+    checks = {};
     const off = listen<BackupProgress>("restore-progress", ({ payload }) => {
       progress = payload;
       starting = false;
@@ -101,12 +129,36 @@
     try {
       manifest = await invoke<BackupManifest>("inspect_backup", { path: file, password });
       chosen = manifest.apps.map((a) => a.id);
+      folders = $state.snapshot(manifest.folders ?? {});
       ca = !!manifest.ca_fingerprint && manifest.ca_valid && apps.length === 0;
     } catch (err) {
       error = message(err);
     } finally {
       busy = false;
     }
+  }
+
+  // A folder is checked when its row shows and whenever it changes.
+  $effect(() => {
+    for (const a of placed) for (const [v, path] of Object.entries(folders[a] ?? {})) if (checks[`${a}/${v}`]?.path !== path) checkFolder(a, v, path);
+  });
+
+  let seq = 0;
+  async function checkFolder(a: string, v: string, path: string) {
+    const key = `${a}/${v}`;
+    const n = ++seq;
+    checks[key] = { path, n, result: null, error: null };
+    try {
+      const result = await invoke<FolderCheck>("check_folder", { id: a, var: v, path });
+      if (checks[key]?.n === n) checks[key] = { ...checks[key], result };
+    } catch (e) {
+      if (checks[key]?.n === n) checks[key] = String(e) === "folder_entry_unknown" ? { ...checks[key], unknown: true } : { ...checks[key], error: errorText(e) };
+    }
+  }
+
+  async function chooseFolder(a: string, v: string) {
+    const dir = await pickFile({ directory: true, multiple: false, title: t("panel.wizard.folder.pick_title", { app: appName(a) }) });
+    if (typeof dir === "string") folders[a] = { ...folders[a], [v]: dir };
   }
 
   async function restore() {
@@ -125,6 +177,7 @@
         replaceLibraries: replaceLibraries.filter((l) => libraries.includes(l)),
         replaceContent: replaceContent.filter((a) => content.includes(a)),
         ca: ca && caAllowed,
+        contentFolders: placedFolders,
       });
     } catch (err) {
       starting = false;
@@ -194,6 +247,24 @@
         <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.restore.older_than_installed", { app: appName(a.id) })}</p>
       {/each}
       {#if libraries.length || content.length}<p class="text-xs text-muted">{t("panel.restore.folders_merge")}</p>{/if}
+      {#each placed as a (a)}
+        {@const vars = Object.keys(folders[a] ?? {})}
+        <p class="mt-1 text-xs text-muted">{t("panel.restore.where_hint", { app: appName(a) })}</p>
+        {#each vars as v, i (v)}
+          <RestoreFolder
+            app={appName(a)}
+            label={vars.length > 1 ? t("panel.restore.where_n", { app: appName(a), n: i + 1, total: vars.length }) : t("panel.restore.where", { app: appName(a) })}
+            path={folders[a][v]}
+            isDefault={folders[a][v] === manifest.folders[a]?.[v]}
+            check={checks[`${a}/${v}`] ?? null}
+            restoringFiles={content.includes(a)}
+            sharedWith={sharedWith(a, folders[a][v])}
+            disabled={running}
+            onchoose={() => chooseFolder(a, v)}
+            onreset={() => (folders[a] = { ...folders[a], [v]: manifest!.folders[a][v] })}
+          />
+        {/each}
+      {/each}
       <!-- Apps that mount a shared folder keep files there their data refers to (some will not even start without them). -->
       {#each LIBRARIES as kind (kind)}
         {@const needing = folderUsers(kind as FolderKind, chosen, catalog)}
@@ -246,7 +317,7 @@
   {#snippet actions()}
     <button type="button" class="btn" disabled={running} onclick={onclose}>{progress && progress.state !== "running" ? t("panel.logs.close") : t("panel.rename.cancel")}</button>
     {#if manifest && (canStart || running)}
-      <button type="button" class={clashes.length ? "btn-danger" : "btn-primary"} disabled={running || chosen.length + libraries.length + content.length === 0 || (clashes.length > 0 && !replace)} onclick={restore}>
+      <button type="button" class={clashes.length ? "btn-danger" : "btn-primary"} disabled={running || chosen.length + libraries.length + content.length === 0 || (clashes.length > 0 && !replace) || !foldersReady} onclick={restore}>
         {t("panel.restore.start")}
       </button>
     {/if}

@@ -45,10 +45,10 @@ export function memoryFits(entry: Manifest, pcBytes: number | null, wslBytes: nu
   return wslBytes < need ? "wsl_short" : "fits";
 }
 
-/** The folder page's text for a check's problem. A kept folder cannot be changed, so a clash gets a
- *  text that does not ask for another folder. */
+/** The folder page's text for a check's problem. A kept folder cannot be changed, so a clash, or a folder
+ *  that now holds secrets, gets a text that does not ask for another folder. */
 export function folderProblemKey(problem: string, kept: boolean): string {
-  return kept && (problem === "folder_conflict" || problem === "folder_conflict_backup") ? `panel.wizard.folder.kept_${problem.slice("folder_".length)}` : `errors.${problem}`;
+  return kept && (problem === "folder_conflict" || problem === "folder_conflict_backup" || problem === "folder_sensitive") ? `panel.wizard.folder.kept_${problem.slice("folder_".length)}` : `errors.${problem}`;
 }
 
 /** What page 1 and the catalog card say about memory: "checking" until `host_info` first answers,

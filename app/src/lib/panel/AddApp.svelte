@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appDescription, appName, CATEGORY, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type Manifest, type Op } from "./api";
+  import { appDescription, appName, CATEGORY, dataOnlyInKonak, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type KeptApp, type Manifest, type Op } from "./api";
+  import AfreshDialog from "./AfreshDialog.svelte";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
   import Icon from "./Icon.svelte";
@@ -11,6 +12,9 @@
   let {
     catalog,
     apps,
+    kept,
+    keptFailed,
+    onretrykept,
     busy,
     failed,
     host,
@@ -20,11 +24,17 @@
     focus,
     onfocused,
     oninstall,
+    onforget,
     onopen,
     ondismiss,
   }: {
     catalog: Manifest[];
     apps: AppInfo[];
+    /** Apps removed with their data kept (`kept_apps`). */
+    kept: KeptApp[];
+    /** `kept_apps` failed: the cards cannot tell which apps have data kept. */
+    keptFailed: boolean;
+    onretrykept: () => void;
     busy: Record<string, Op>;
     failed: Record<string, Failure>;
     host: HostInfo | null;
@@ -37,6 +47,8 @@
     /** Called once the focus was applied, so a later visit opens the page normally. */
     onfocused: () => void;
     oninstall: (id: string, choices: InstallChoices) => Promise<void>;
+    /** "Start afresh" confirmed: delete what Konak kept of the app. */
+    onforget: (id: string) => void;
     onopen: (id: string) => void;
     ondismiss: (id: string) => void;
   } = $props();
@@ -47,6 +59,8 @@
   let aside = $state<HTMLElement>();
   /** The app whose install wizard is open. */
   let wizard = $state<Manifest | null>(null);
+  /** The app whose "Start afresh" confirmation is open. */
+  let afreshFor = $state<KeptApp | null>(null);
   // Show the focused app's install panel, scrolled into view: it wraps below the cards in a narrow window.
   $effect(() => {
     if (!focus) return;
@@ -56,6 +70,14 @@
   });
 
   const isInstalled = (id: string) => apps.some((a) => a.id === id);
+  const keptOf = (id: string) => (isInstalled(id) ? undefined : kept.find((k) => k.id === id));
+  /** From the card or the wizard's kept-folder page; the wizard closes so the dialog is on top. The
+   *  wizard's kept `folders` stand in when the kept list could not be read or is out of date. */
+  function askAfresh(id: string, folders: string[] = []) {
+    wizard = null;
+    const k = keptOf(id);
+    afreshFor = { id, folders: folders.length ? folders : (k?.folders ?? []), default_folders: k?.default_folders ?? [] };
+  }
   let shown = $derived(catalog.filter((m) => filter === "all" || CATEGORY[m.id] === filter));
   // Until the user picks one, the first app that is not installed yet.
   let pick = $derived(catalog.find((m) => m.id === picked) ?? catalog.find((m) => !isInstalled(m.id)) ?? catalog[0]);
@@ -92,6 +114,13 @@
     <p class="max-w-[640px] text-muted">{t("panel.add.intro")}</p>
   </div>
 
+  {#if keptFailed}
+    <div role="alert" class="flex flex-wrap items-center gap-3 rounded-md border border-error-border bg-error-bg px-3.5 py-2.5 text-sm">
+      <span class="flex-1">{t("panel.add.kept_failed")}</span>
+      <button type="button" class="btn" onclick={onretrykept}>{t("panel.add.kept_retry")}</button>
+    </div>
+  {/if}
+
   <div role="group" aria-label={t("panel.add.filter")} class="flex flex-wrap gap-2">
     {#each categories as c (c)}
       <button
@@ -127,6 +156,8 @@
                 <span class="rounded-full bg-ok-bg px-2 py-0.5 text-[11px] font-semibold text-ok">{t("panel.add.installed")}</span>
               {:else if busy[m.id] === "install"}
                 <span class="rounded-full bg-accent/15 px-2 py-0.5 text-[11px] font-semibold text-link">{t("panel.busy.install")}</span>
+              {:else if keptOf(m.id)}
+                <span class="rounded-full bg-raised px-2 py-0.5 text-[11px] font-semibold text-text-2">{t("panel.add.kept_badge")}</span>
               {/if}
             </span>
             <span class="min-h-[38px] text-[13px] text-text-2">{appDescription(m.id) ?? ""}</span>
@@ -162,7 +193,17 @@
             <div class="h-1.5 overflow-hidden rounded-full bg-border"><div class="h-full w-1/3 animate-pulse rounded-full motion-reduce:animate-none bg-accent"></div></div>
             <p class="text-xs text-muted">{t("panel.add.install_wait")}</p>
           </div>
+        {:else if busy[pick.id] === "forget_kept"}
+          <p role="status" class="text-[13px]">{t("panel.busy.forget_kept")}</p>
         {:else}
+          {#if keptOf(pick.id)}
+            {@const id = pick.id}
+            <div class="flex flex-col items-start gap-2 rounded-[10px] bg-raised px-3.5 py-3">
+              <p class="text-[13px] font-semibold">{t("panel.add.kept_badge")}</p>
+              <p class="text-[13px] text-text-2">{t("panel.add.kept_note", { name: appName(id) })}</p>
+              <button type="button" class="btn" disabled={!!busy[id]} onclick={() => askAfresh(id)}>{t("panel.add.afresh")}</button>
+            </div>
+          {/if}
           <dl class="flex flex-col gap-1">
             <dt class="text-[13px] font-medium">{t("panel.rename.label")}</dt>
             <dd class="font-mono text-[13px]">{pick.default_name}.local{portSuffix}</dd>
@@ -211,5 +252,17 @@
     oninstall={(choices) => oninstall(id, choices)}
     ondismiss={() => ondismiss(id)}
     onclose={() => (wizard = null)}
+    onafresh={(folders) => askAfresh(id, folders)}
   />
 {/if}
+
+<AfreshDialog
+  kept={afreshFor}
+  name={afreshFor ? appName(afreshFor.id) : ""}
+  ownData={dataOnlyInKonak(catalog.find((m) => m.id === afreshFor?.id))}
+  onclose={() => (afreshFor = null)}
+  onconfirm={() => {
+    if (afreshFor) onforget(afreshFor.id);
+    afreshFor = null;
+  }}
+/>

@@ -20,7 +20,9 @@ pub struct FolderCheck {
 
 /// Checks `path` as the folder of content entry `var` of catalog app `id`, in this order: a drive
 /// path of this PC (`folder_not_local`), not a drive root (`folder_drive_root`), not leading into a
-/// WSL distro (`folder_not_local`, `records::leads_into_wsl`), a folder or nothing
+/// WSL distro (`folder_not_local`, `records::leads_into_wsl`), not holding Windows or app secrets
+/// (`folder_sensitive`, `records::sensitive_folder`; `folder_sensitive_unknown` when the
+/// folders it guards cannot be found), a folder or nothing
 /// at the path (`folder_is_file`), no files shared with another folder (`folder_conflict`,
 /// `records::folder_conflict`; `folder_conflict_backup` when the backup location is the only
 /// clash), then a probe (`probe`). A folder that does not exist is probed on
@@ -28,7 +30,8 @@ pub struct FolderCheck {
 pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderCheck, String> {
     let m = crate::catalog::get(id).ok_or("unknown_app")?;
     if !matches!(m.storage.get(var), Some(crate::catalog::Storage::Content { .. })) {
-        return Err(format!("{var} is not a content folder of {id}"));
+        // A backup of a revision that had it: the restore puts its files in the default folder.
+        return Err("folder_entry_unknown".into());
     }
     let refused = |code: &str| Ok(FolderCheck { problem: Some(code.to_string()), ..FolderCheck::default() });
     if !crate::records::windows_folder_ok(path) {
@@ -39,6 +42,11 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
     }
     if crate::records::leads_into_wsl(path) {
         return refused("folder_not_local");
+    }
+    match crate::records::sensitive_folder(path) {
+        Some(false) => {}
+        Some(true) => return refused("folder_sensitive"),
+        None => return refused("folder_sensitive_unknown"),
     }
     let dir = Path::new(path);
     // None: the drive itself is not there.
@@ -226,6 +234,16 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// A content entry the catalog does not know (a backup of a revision that had it) is a code the
+    /// panel words, not a sentence.
+    #[test]
+    fn an_unknown_content_entry_is_a_code() {
+        let paths = crate::settings::tests::temp_paths("check-unknown-entry");
+        let got = check(&paths, "nextcloud", "OLD_FILES", r"D:\Files");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, Err("folder_entry_unknown".to_string()));
+    }
+
     /// An empty test folder in the dev PC's temp dir (NTFS), outside Konak's home.
     fn temp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("konak-folder-check-{tag}-{}", std::process::id()));
@@ -242,9 +260,39 @@ mod tests {
         std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
     }
 
+    /// A folder that holds Windows or app settings and secrets, or one holding such a folder, is
+    /// refused; the user's own folders pass.
+    #[test]
+    fn a_folder_with_windows_or_app_secrets_is_refused() {
+        let paths = crate::settings::tests::temp_paths("fc-sensitive");
+        let base = temp("sensitive");
+        let profile = base.join("Users").join("me");
+        std::fs::create_dir_all(profile.join("Documents")).unwrap();
+        crate::records::set_sensitive_places(crate::records::tests::fake_windows(&base));
+        let roaming = run(&paths, &profile.join("AppData").join("Roaming").join("App"));
+        let users = run(&paths, &base.join("Users"));
+        let own = run(&paths, &profile.join("Documents").join("Cloud"));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((roaming.problem.as_deref(), users.problem.as_deref()), (Some("folder_sensitive"), Some("folder_sensitive")));
+        assert_eq!(own.problem, None);
+    }
+
+    /// When the folders the rule guards cannot be found, the check refuses rather than passes.
+    #[test]
+    fn a_folder_is_refused_when_secret_folders_cannot_be_found() {
+        let paths = crate::settings::tests::temp_paths("fc-sensitive-unknown");
+        crate::records::set_sensitive_places(None);
+        let got = run(&paths, &temp("sensitive-unknown").join("Cloud"));
+        let _ = std::fs::remove_dir_all(temp("sensitive-unknown"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got.problem.as_deref(), Some("folder_sensitive_unknown"));
+    }
+
     /// A reinstall over kept data checks the app's own kept folder: its own record is no conflict.
     #[test]
     fn the_apps_own_kept_folder_is_no_conflict() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-own-kept");
         let base = temp("own-kept");
         let folder = base.join("Cloud");
@@ -259,6 +307,7 @@ mod tests {
 
     #[test]
     fn a_new_folder_is_fine_and_not_made() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-new");
         let base = temp("new");
         let folder = base.join("Files").join("Cloud");
@@ -274,6 +323,7 @@ mod tests {
 
     #[test]
     fn a_folder_with_files_says_so() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-files");
         let base = temp("files");
         let empty = run(&paths, &base);
@@ -326,6 +376,7 @@ mod tests {
     /// the wizard can name the cause; any other clash is `folder_conflict`.
     #[test]
     fn a_clash_with_the_backup_location_is_told_apart() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-backup");
         let base = temp("backup-clash");
         let location = base.join("Backups");
@@ -341,6 +392,7 @@ mod tests {
 
     #[test]
     fn a_file_at_the_path_is_refused() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-file");
         let base = temp("file");
         std::fs::write(base.join("Cloud"), "x").unwrap();
@@ -401,6 +453,7 @@ mod tests {
 
     #[test]
     fn the_probe_leaves_nothing_behind() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-probe");
         let base = temp("probe");
         std::fs::create_dir(base.join("Cloud")).unwrap();
@@ -416,6 +469,7 @@ mod tests {
 
     #[test]
     fn a_folder_inside_the_konak_home_is_a_conflict() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-home");
         let inside = run(&paths, &paths.home.join("Cloud"));
         let home = run(&paths, &paths.home);
@@ -470,6 +524,7 @@ mod tests {
     /// Only a regular file at some depth counts: empty sub-folders are no files to warn about.
     #[test]
     fn a_folder_with_only_empty_sub_folders_holds_no_files() {
+        crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("fc-empty-subs");
         let base = temp("empty-subs");
         std::fs::create_dir_all(base.join("a").join("b")).unwrap();

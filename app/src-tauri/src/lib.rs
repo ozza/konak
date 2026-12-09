@@ -521,6 +521,20 @@ fn remove_op(app: &AppHandle, id: String, delete_data: bool) -> impl FnOnce(&Pat
     }
 }
 
+/// "Start afresh": deletes what Konak kept of a removed app (`apps::forget_kept`), as an app
+/// operation (op `forget_kept`), so nothing else runs on that app meanwhile.
+#[tauri::command]
+fn forget_kept_app(app: AppHandle, id: String) -> Result<(), String> {
+    let id2 = id.clone();
+    spawn_op(app, id, "forget_kept", move |p| apps::forget_kept(p, &id2))
+}
+
+/// Apps removed with their data kept, with their Windows folders (for "Start afresh").
+#[tauri::command]
+async fn kept_apps(app: AppHandle) -> Result<Vec<apps::KeptApp>, String> {
+    blocking(app, apps::kept_apps).await
+}
+
 /// Local name checks answer at once; the LAN check and the re-render run on the thread.
 #[tauri::command]
 fn rename_app(app: AppHandle, id: String, name: String) -> Result<(), String> {
@@ -1048,16 +1062,18 @@ fn quit_refused_key(op: &str) -> &'static str {
     match op {
         "backup" => "tray.quit_refused_backup",
         "update" => "tray.quit_refused_update",
+        "forget" => "tray.quit_refused_forget",
         _ => "tray.quit_refused_restore",
     }
 }
 
-/// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself.
-fn held_reason(op: Option<&str>) -> &'static str {
+/// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself,
+/// the others as `backup::busy_code_for` does.
+fn held_reason(op: Option<&str>) -> String {
     if op == Some("update") {
-        "update_running"
+        "update_running".into()
     } else {
-        "backup_running"
+        backup::busy_code_for(op).into()
     }
 }
 
@@ -1215,7 +1231,9 @@ async fn user_file_sizes(app: AppHandle) -> Result<backup::UserFileSizes, String
 /// Starts a restore; progress arrives as `restore-progress` events, the last one with a summary.
 /// An empty `password` uses the stored one. `libraries` and `content` (app ids): the user files to
 /// restore, merged unless named in `replace_libraries` / `replace_content`. `ca` (default false):
-/// also restore the backup's root CA, only on a Konak with no apps.
+/// also restore the backup's root CA, only on a Konak with no apps. `content_folders` (app ->
+/// content variable -> Windows folder): where an app new to this PC gets its user files
+/// (`restore::Request::content_folders`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn restore_backup(
@@ -1229,13 +1247,14 @@ fn restore_backup(
     replace_libraries: Vec<String>,
     replace_content: Vec<String>,
     ca: Option<bool>,
+    content_folders: Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
 ) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
-    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false) };
+    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), content_folders: content_folders.unwrap_or_default() };
     restore::precheck(&paths, &req)?;
-    let guard = backup::Guard::acquire("restore")?;
+    let guard = backup::Guard::acquire("restore").map_err(|_| held_reason(backup::running_op().as_deref()))?;
     log(&paths, &format!("restore of {} starting", req.path));
     std::thread::spawn(move || {
         let _awake = backup::KeepAwake::new();
@@ -1606,6 +1625,8 @@ pub fn run() {
             default_folders,
             folder_size,
             remove_app,
+            forget_kept_app,
+            kept_apps,
             rename_app,
             claim_app,
             restart_app,
@@ -1819,9 +1840,9 @@ mod tests {
             })
         };
         let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
-        // Literals of that shape that are not codes (a settings field in tests, MCP tool names and
+        // Literals of that shape that are not codes (a settings field in tests, a record field, MCP tool names and
         // fields).
-        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "remove_app", "update_app"];
+        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app"];
         let mut missing: Vec<&str> = sources
             .iter()
             .flat_map(|s| re.captures_iter(s).map(|c| c.get(1).unwrap().as_str()))
@@ -1890,14 +1911,19 @@ mod tests {
         assert_eq!(quit_refused_key("update"), "tray.quit_refused_update");
         assert_eq!(quit_refused_key("restore"), "tray.quit_refused_restore");
         assert_eq!(quit_refused_key("recover"), "tray.quit_refused_restore");
-        for key in ["tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"] {
+        assert_eq!(quit_refused_key("forget"), "tray.quit_refused_forget");
+        for key in ["tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"] {
             for l in [LOCALE_EN, LOCALE_TR] {
                 let v: serde_json::Value = serde_json::from_str(l).unwrap();
                 assert!(key.split('.').try_fold(&v, |v, p| v.get(p)).is_some_and(|v| v.is_string()), "{key}");
             }
         }
+        // A pure mapping of the op it is given: never the process-wide guard other tests hold.
         assert_eq!(held_reason(Some("update")), "update_running");
         assert_eq!(held_reason(Some("backup")), "backup_running");
+        assert_eq!(held_reason(Some("restore")), "backup_running");
+        assert_eq!(held_reason(Some("recover")), "backup_housekeeping");
+        assert_eq!(held_reason(Some("forget")), "forget_running");
         assert_eq!(held_reason(None), "backup_running");
     }
 }

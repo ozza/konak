@@ -72,7 +72,14 @@ export function folderUsers(kind: FolderKind, ids: string[], catalog: Manifest[]
   return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind)).map((m) => m.id);
 }
 export type CaInfo = { path: string; fingerprint: string };
-export type Op = "install" | "remove" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
+/** `kept_apps`: an app removed with its data kept, and its Windows content folders (which stay);
+ *  `default_folders`: those a new install suggests again, with the earlier files still in them. */
+export type KeptApp = { id: string; folders: string[]; default_folders: string[] };
+
+/** The app keeps everything the user made in it inside Konak (no content folder in Windows), so
+ *  deleting its kept data deletes that too. An app the catalog does not know is told as this worst case. */
+export const dataOnlyInKonak = (m: Manifest | undefined): boolean => !m?.storage.some((s) => s.role === "content");
+export type Op = "install" | "remove" | "forget_kept" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */
@@ -138,8 +145,8 @@ export type ScheduledRun = {
   detail: string | null;
   skipped: number;
 };
-/** What runs now (`backup_status`): "recover" is the startup recovery of an interrupted run. */
-export type BackupStatus = { running: "backup" | "restore" | "update" | "recover" | null };
+/** What runs now (`backup_status`): "recover" is the startup recovery of an interrupted run, "forget" is Start afresh. */
+export type BackupStatus = { running: "backup" | "restore" | "update" | "recover" | "forget" | null };
 export type BackupManifest = {
   format: number;
   konak_version: string;
@@ -154,7 +161,31 @@ export type BackupManifest = {
   /** SHA-256 of the backup root certificate, when it has one; `ca_valid`: it passes the restore check. */
   ca_fingerprint: string | null;
   ca_valid: boolean;
+  /** App -> content variable -> the folder suggested for each app new to this PC; the user may choose another. */
+  folders: Record<string, Record<string, string>>;
 };
+
+/** The other app in `folders` (app -> variable -> folder) with a folder that is `path`, lies inside it
+ *  or holds it (Windows paths: case and a trailing `\` do not count); null when none. */
+export function sharedFolderOwner(folders: Record<string, Record<string, string>>, app: string, path: string): string | null {
+  const norm = (p: string) => p.replace(/\\+$/, "").toLowerCase();
+  const a = norm(path);
+  const overlap = (b: string) => a === b || a.startsWith(`${b}\\`) || b.startsWith(`${a}\\`);
+  const hit = Object.entries(folders).find(([other, f]) => other !== app && Object.values(f).some((p) => overlap(norm(p))));
+  return hit ? hit[0] : null;
+}
+
+/** The `content_folders` a restore sends: the folders of the `placed` apps, without the entries
+ *  (`app/var`) this Konak does not know (`folder_entry_unknown`), whose files go to the default. */
+export function restoreFolderChoices(placed: string[], folders: Record<string, Record<string, string>>, unknown: string[]): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  for (const a of placed) {
+    const known = Object.entries(folders[a] ?? {}).filter(([v]) => !unknown.includes(`${a}/${v}`));
+    if (known.length) out[a] = Object.fromEntries(known);
+  }
+  return out;
+}
+
 export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null };
 export type BackupProgress = {
   state: "running" | "done" | "failed" | "cancelled";
@@ -242,7 +273,7 @@ export function errorText(error: unknown): ErrorText {
   const e = String(error);
   if (has(`errors.${e}`)) return { message: t(`errors.${e}`), details: null };
   // A code with the folder it is about: `storage_folder_missing: C:\...`.
-  const m = /^(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_moved|install_folder_conflict|install_folder_not_writable|install_folder_no_case): (.+)$/s.exec(e);
+  const m = /^(storage_folder_missing|storage_folder_invalid|install_folder_invalid|install_folder_moved|install_folder_conflict|install_folder_not_writable|install_folder_no_case|install_folder_sensitive): (.+)$/s.exec(e);
   if (m) return { message: t(`errors.${m[1]}`, { folder: m[2] }), details: null };
   // An update's failure that also says the state rewind's hook failed (`<reason>; update_after_state_rewind_failed`):
   // the reason as usual, then the note's text.

@@ -15,6 +15,7 @@
     onchoose,
     onreset,
     onrecheck,
+    onafresh,
   }: {
     entry: Manifest;
     storage: Storage;
@@ -31,6 +32,8 @@
     onchoose: () => void;
     onreset: () => void;
     onrecheck: () => void;
+    /** "Start afresh": offered on a kept folder's page, which cannot be changed. */
+    onafresh: () => void;
   } = $props();
 
   const uid = $props.id();
@@ -115,3 +118,9 @@
 </section>
 
 <p class="text-[13px] text-text-2">{t(kept ? "panel.wizard.folder.kept_fixed" : "panel.wizard.folder.later", { app })}</p>
+{#if kept}
+  <div class="flex flex-col items-start gap-2 rounded-md border border-border bg-surface p-3">
+    <p class="text-[13px]">{t("panel.wizard.folder.afresh_hint", { app })}</p>
+    <button type="button" class="btn" onclick={onafresh}>{t("panel.add.afresh")}</button>
+  </div>
+{/if}

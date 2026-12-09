@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to Konak are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Konak has no published release yet. Until the first one, every change goes under **Unreleased**.
+
+## [Unreleased]
+
+### Added
+- **Install wizard.** Every install from the panel goes through a short, explanatory wizard built from
+  the app's catalog entry: what the app does and the memory it needs, where its files live (any folder on
+  any drive, checked before Install), which shared folders it uses (Photos, Media), its `.local` address,
+  and whether its files go into backups. A summary page lists every choice before anything is installed.
+- **Files and backups on the app page.** Each app's page shows its folders (with "Show in File
+  Explorer"), whether its files are backed up, and where each choice can be changed.
+- **Snapshot-based updates.** Before an update, Konak takes an instant snapshot of the app's settings and
+  databases instead of a full copy. A failed update returns to it, and Undo uses it for 7 days. A stopped
+  app stays stopped after an Undo.
+- **Shorter backup downtime.** A backup stops each app only for the moment its snapshot is taken, then
+  reads the archive while the app runs again.
+- **Real disk space on the This PC page**, for Konak's drive and for every drive that holds an app's
+  folder, and a warning before Konak's drive runs low.
+- **A warning for folders synced by cloud apps** (OneDrive, Dropbox, iCloud, Google Drive, Box) when one
+  is chosen for an app's files.
+- **Start afresh after a removal that kept the data.** An app removed with its data kept can now be
+  installed as new: "Start afresh…" on the Add app page (and on the install wizard's kept-folder page)
+  deletes the settings, databases, update copies, cache and backup choices Konak kept for it, after a confirmation that
+  lists what goes and the Windows folders that stay untouched. This also frees an app whose kept folder
+  is gone or no longer allowed.
+- **Restore into a chosen folder.** When a restore brings back an app that is new to this PC, the
+  restore dialog shows where its files go (the folder from the backup when it exists here, else the
+  default) and lets you choose another, checked as the install wizard checks it. An installed app, or one
+  whose data was kept at its removal, keeps its own folder.
+
+### Changed
+- **Storage model.** Every catalog app declares each folder it writes by role: settings and databases
+  (kept in Konak's snapshot-capable store), rebuildable cache, the user's own files (a Windows folder per
+  app), and shared folders (Photos, Media). Updates, Undo, backups, restores and removal follow these
+  roles. Removing an app never deletes its Windows folders.
+- Backups include app settings and databases always, and user files only when ticked (none by default).
+- A restore needs about the app's size in free space, not twice that.
+- A stopped app is withdrawn from the network (its `.local` name and its site) until it starts again.
+
+### Fixed
+- Folder names that differ only in upper and lower case (`Report.pdf`, `report.pdf`) are kept as two files
+  in app folders, including folders that a restore creates.
+- Apps installed right after first-run setup could not find their own folder until the Linux environment
+  restarted.
+- Apps whose network address changed after the Linux environment restarted could be unreachable.
+- Many smaller fixes from the audits of the storage work, around crash recovery, retention of backups,
+  free-space checks and texts in both languages.
+
+### Security
+- A chosen folder that leads into a WSL distribution, a drive root, or another app's or Konak's own folder
+  is refused.
+- A folder that holds Windows or app settings and secrets (the Windows and program folders, app data,
+  every user folder itself, and key folders such as `.ssh`, also of other users), or a folder that holds
+  one, is refused for an app's files. When Windows cannot say where these folders are, the chosen folder is refused.
+- App folders are mounted without the right to run programs or setuid files from them, and Konak's Linux
+  environment no longer mounts the Windows drives automatically.
+- Backups and restores keep only files, folders and links that stay inside the app's folder.
+- Error texts sent to AI agents carry no Windows paths.

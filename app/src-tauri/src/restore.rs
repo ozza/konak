@@ -121,6 +121,11 @@ pub struct Request {
     /// (`replace_file`) instead of being merged; the user ticked Replace for each.
     pub replace_libraries: Vec<String>,
     pub replace_content: Vec<String>,
+    /// App -> content variable -> the Windows folder chosen for it, for an app new to this PC (no
+    /// record here: not installed, no data a removal kept): its record saves them and its user
+    /// files go there (`chosen_folders` checks them as an install does). Any other app keeps its
+    /// own folders; a folder passed for it is not used.
+    pub content_folders: BTreeMap<String, BTreeMap<String, String>>,
     /// Restore the backup's root CA too (an explicit choice; only on a Konak with no apps).
     pub ca: bool,
 }
@@ -247,8 +252,9 @@ pub struct AppFailure {
     /// `restore_aside_exists`, `restore_no_free_name`, `busy`, `backup_damaged`,
     /// `restore_path_refused`, `restore_app_unhealthy` (started, but it did not pass its health
     /// checks), `storage_folder_missing: <folder>` (a Windows folder of the app is missing; the
-    /// folder is part of the error, which the panel words with it), `restore_app_failed` (anything
-    /// else).
+    /// folder is part of the error, which the panel words with it), `install_folder_invalid`,
+    /// `install_folder_sensitive`, `install_folder_conflict` (each `: <folder>`, a folder chosen for
+    /// it, `chosen_folders`), `restore_app_failed` (anything else).
     pub error: String,
     /// The technical text behind `error`, redacted; for details on demand.
     pub detail: Option<String>,
@@ -376,7 +382,8 @@ pub trait Target {
     fn folder(&self, id: &str, dirs: &[String]) -> Result<Box<dyn Sink>, String>;
     fn volume(&self, id: &str, v: &VolumeManifest) -> Result<Box<dyn Sink>, String>;
     /// Renders the app from `def` for the active ports; with `up`, starts it and runs the health checks.
-    fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool) -> Result<(), String>;
+    /// `folders`: the content folders chosen for an app new to this PC (empty for any other).
+    fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool, folders: &BTreeMap<String, String>) -> Result<(), String>;
     /// Starts the app's own containers again after a rollback (it was running before).
     fn start_old(&self, id: &str) -> Result<(), String>;
     /// Runs the definition's `after_state_rewind` `hook` for the app (up and healthy); its output.
@@ -509,8 +516,8 @@ impl Target for DistroTarget<'_> {
     fn volume(&self, id: &str, v: &VolumeManifest) -> Result<Box<dyn Sink>, String> {
         self.sink(id, &["import", id, &v.name, &v.podman_name])
     }
-    fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool) -> Result<(), String> {
-        apps::render_restored(self.0, def, name, claimed, up)
+    fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool, folders: &BTreeMap<String, String>) -> Result<(), String> {
+        apps::render_restored(self.0, def, name, claimed, up, folders)
     }
     fn start_old(&self, id: &str) -> Result<(), String> {
         crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
@@ -1094,6 +1101,35 @@ impl Ctx<'_> {
     }
 }
 
+/// The apps the running restores bring back (themselves or their files), by Konak home (one in
+/// Konak; tests run several restores at once, each with its own home).
+static RESTORING: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A running restore's apps in `RESTORING`; taken out when dropped (also when the run panics).
+pub(crate) struct Restoring(PathBuf);
+
+impl Restoring {
+    pub(crate) fn new(paths: &Paths, ids: &[String]) -> Restoring {
+        RESTORING.lock().unwrap_or_else(|e| e.into_inner()).push((paths.home.clone(), ids.to_vec()));
+        Restoring(paths.home.clone())
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        let mut all = RESTORING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = all.iter().position(|(home, _)| *home == self.0) {
+            all.remove(i);
+        }
+    }
+}
+
+/// A restore that runs now brings app `id` back, itself or its files: an install of it is refused
+/// meanwhile (`apps::install`).
+pub(crate) fn restoring_app(paths: &Paths, id: &str) -> bool {
+    RESTORING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(home, ids)| *home == paths.home && ids.iter().any(|i| i == id))
+}
+
 fn chosen_something(req: &Request) -> bool {
     !req.apps.is_empty() || !req.libraries.is_empty() || !req.content.is_empty() || req.ca
 }
@@ -1101,7 +1137,7 @@ fn chosen_something(req: &Request) -> bool {
 /// The quick checks `restore_backup` answers at once.
 pub fn precheck(paths: &Paths, req: &Request) -> Result<(), String> {
     if crate::backup::running() {
-        return Err("backup_running".into());
+        return Err(crate::backup::busy_code());
     }
     if !State::try_load(paths)?.done {
         return Err("backup_not_set_up".into());
@@ -1132,6 +1168,7 @@ fn password(paths: &Paths, given: &str) -> Result<SecretString, String> {
 pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, req: &Request) -> Result<Summary, Failed> {
     let t0 = Instant::now();
     let _marker = crate::backup::RunMarker::new(paths, "restore");
+    let _restoring = Restoring::new(paths, &req.apps.iter().chain(&req.content).cloned().collect::<Vec<_>>());
     load_redactor(target, &[]);
     let ctx = Ctx { paths, host, total: Cell::new(0), last: Cell::new(None) };
     let mut summary = Summary::default();
@@ -1178,8 +1215,115 @@ fn content_roots(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> BTree
     req.content
         .iter()
         .map(|id| {
-            let roots = m.apps.iter().find(|a| &a.id == id).ok_or_else(|| "restore_app_not_in_backup".to_string()).and_then(|am| restore_definition(am, own, m.format)).map(|(def, _)| records::local_storage_paths(paths, &def));
+            let roots = m.apps.iter().find(|a| &a.id == id).ok_or_else(|| "restore_app_not_in_backup".to_string()).and_then(|am| restore_definition(am, own, m.format)).map(|(def, _)| local_folders(paths, &def, req));
             (id.clone(), roots)
+        })
+        .collect()
+}
+
+/// App `id` has no record here: not installed, and no data a removal kept.
+fn new_here(paths: &Paths, id: &str) -> bool {
+    matches!(records::load(paths, id), Ok(records::Loaded::Missing))
+}
+
+/// The content folders of `def` on this PC in this restore: the ones chosen for it while it is
+/// still new here (`Request::content_folders`, checked by `chosen_folders`), else its record's or
+/// the defaults (`records::local_storage_paths`).
+fn local_folders(paths: &Paths, def: &AppDef, req: &Request) -> BTreeMap<String, String> {
+    match req.content_folders.get(&def.id) {
+        Some(chosen) if new_here(paths, &def.id) => records::content_folders(paths, def, chosen),
+        _ => records::local_storage_paths(paths, def),
+    }
+}
+
+/// The apps of `req` (restored themselves, or only their files) that are not installed but have a
+/// record here (data a removal kept) whose content folder holds Windows or app secrets now
+/// (`apps::kept_folders_allowed`: `install_folder_sensitive: <folder>`, `folder_sensitive_unknown`):
+/// their files would be written there and the app mounted there. Refused before anything changes;
+/// the way out is Start afresh. An installed app keeps its folder (it runs on it already).
+fn kept_folder_refusals(paths: &Paths, state: &State, req: &Request) -> Vec<AppFailure> {
+    let mut ids: Vec<&String> = req.apps.iter().chain(&req.content).collect();
+    ids.sort();
+    ids.dedup();
+    ids.into_iter()
+        .filter(|id| !state.apps.iter().any(|a| &a.id == *id))
+        .filter_map(|id| {
+            let Ok(records::Loaded::Known(rec)) = records::load(paths, id) else { return None };
+            let folders = records::content_folders(paths, &rec.definition, &rec.storage_paths);
+            // The folder stays in the code: the panel words it with it (`errorText`).
+            apps::kept_folders_allowed(&folders).err().map(|error| AppFailure { id: id.clone(), error, detail: None, log: None })
+        })
+        .collect()
+}
+
+/// App -> content variable -> Windows folder.
+type AppFolders = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The folders of `req.content_folders` this restore uses, the holds on them, and the apps they
+/// refuse. Only an app restored itself (in `req.apps`) and new to this PC keeps its choice: its
+/// record saves it. Another app's is dropped: an installed one or one with a kept record keeps its
+/// folders, and the files of an app restored without it go to the default its install will suggest.
+/// Each choice is checked as a new install's (`apps::new_record`: `install_folder_invalid`,
+/// `install_folder_sensitive`, `install_folder_conflict: <folder>`), against the other apps'
+/// choices in this restore, and held as a running install's folders are (`apps::hold_for_restore`),
+/// so an install started during the restore cannot take them (`install_folder_conflict:
+/// <folder>`). The holds last until they are dropped, at the end of the run. An app whose
+/// definition cannot be used is left to the checks that refuse it.
+fn chosen_folders(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> (AppFolders, Vec<apps::FolderClaim>, Vec<AppFailure>) {
+    let overlap = |a: &str, b: &str| crate::settings::inside(Path::new(a), Path::new(b)) || crate::settings::inside(Path::new(b), Path::new(a));
+    let mut ok: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut claims = vec![];
+    let mut refused = vec![];
+    for (id, chosen) in &req.content_folders {
+        if chosen.is_empty() {
+            continue;
+        }
+        if !req.apps.contains(id) {
+            log(paths, &format!("restore {id}: the app itself is not restored; its files go to its default folder, not the one passed"));
+            continue;
+        }
+        if !new_here(paths, id) {
+            log(paths, &format!("restore {id}: has a record here; the folders passed for it are not used"));
+            continue;
+        }
+        let Some(Ok((def, _))) = m.apps.iter().find(|a| &a.id == id).map(|am| restore_definition(am, own, m.format)) else { continue };
+        let checked = apps::new_record(paths, &def, chosen).and_then(|rec| {
+            let taken: Vec<&String> = ok.values().flat_map(|o| o.values()).collect();
+            match chosen.values().find(|f| taken.iter().any(|t| overlap(f, t))) {
+                Some(f) => Err(format!("install_folder_conflict: {f}")),
+                None => apps::hold_for_restore(paths, &def, chosen, &rec),
+            }
+        });
+        match checked {
+            Ok(claim) => {
+                claims.push(claim);
+                ok.insert(id.clone(), chosen.clone());
+            }
+            // The folder stays in the code: the panel words it with it (`errorText`).
+            Err(error) => refused.push(AppFailure { id: id.clone(), error, detail: None, log: None }),
+        }
+    }
+    (ok, claims, refused)
+}
+
+/// For `inspect_backup`: the folder the restore dialog suggests for each content entry of each app
+/// of `m` new to this PC (`new_here`): the backup's recorded folder when it is a folder on this
+/// PC, else the default. An app with a record here keeps its folders and is not named, nor is one
+/// without content entries or whose definition cannot be used.
+pub(crate) fn suggested_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String, BTreeMap<String, String>> {
+    let own = own_backup(paths, m);
+    m.apps
+        .iter()
+        .filter(|am| new_here(paths, &am.id))
+        .filter_map(|am| {
+            let (def, _) = restore_definition(am, own, m.format).ok()?;
+            // The backup's record as it is, of this PC or another: its folder is suggested when
+            // it is a folder here (the restore checks it again). `restore_definition` gives
+            // another PC's record as the catalog's, which names no folder.
+            let recorded: BTreeMap<String, String> = am.record.as_ref().and_then(|r| serde_json::from_value(r.get("storage_paths")?.clone()).ok()).unwrap_or_default();
+            let here: BTreeMap<String, String> = recorded.into_iter().filter(|(_, f)| records::windows_folder_ok(f) && Path::new(f).is_dir()).collect();
+            let folders = records::content_folders(paths, &def, &here);
+            (!folders.is_empty()).then(|| (am.id.clone(), folders))
         })
         .collect()
 }
@@ -1268,7 +1412,12 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     })?;
     let req = &narrowed(req, &backup.manifest);
     let own = own_backup(paths, &backup.manifest);
-    let refused = refusals(target, &state, &backup.manifest, req, own, crate::update::inflight_app(paths).as_deref());
+    let mut refused = refusals(target, &state, &backup.manifest, req, own, crate::update::inflight_app(paths).as_deref());
+    // Held until this function returns: the records of the restored apps are saved by then.
+    let (folders, _claims, bad_folders) = chosen_folders(paths, &backup.manifest, req, own);
+    refused.extend(bad_folders);
+    refused.extend(kept_folder_refusals(paths, &state, req).into_iter().filter(|f| !refused.iter().any(|r| r.id == f.id)).collect::<Vec<_>>());
+    let req = &Request { content_folders: folders, ..req.clone() };
     if let Some(first) = refused.first() {
         let code = first.error.clone();
         log(paths, &format!("restore: refused before reading the file: {:?}", refused.iter().map(|f| (&f.id, &f.error)).collect::<Vec<_>>()));
@@ -1509,6 +1658,9 @@ struct Turn {
     name: String,
     renamed_from: Option<String>,
     _reservation: apps::Reservation,
+    /// The content folders chosen for it, an app new here (`Request::content_folders`): its mounts
+    /// are written from them, as a new install's. Empty for any other app.
+    chosen: BTreeMap<String, String>,
     old: Option<InstalledApp>,
     had_old: bool,
     sink: Option<(Stage, Box<dyn Sink>)>,
@@ -1681,7 +1833,8 @@ impl Walk<'_> {
         // The content folders are this PC's (the render mounts them the same way), never the
         // backup's: those name another PC's folders.
         let mut record = record;
-        record.storage_paths = records::local_storage_paths(self.ctx.paths, &def);
+        record.storage_paths = local_folders(self.ctx.paths, &def, self.req);
+        let chosen = self.req.content_folders.get(id).filter(|_| new_here(self.ctx.paths, id)).cloned().unwrap_or_default();
         let (ignored_volumes, missing_volumes) = catalog_volumes(&def, &mut am);
         if !ignored_volumes.is_empty() {
             log(self.ctx.paths, &format!("restore {id}: volumes {ignored_volumes:?} of the backup are not the catalog's; ignored"));
@@ -1733,7 +1886,7 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -2108,7 +2261,7 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
     // backup's definition names too (its record is not on disk yet).
     load_redactor(target, &t.def.secrets);
     // A missing Windows folder keeps its own code, so the panel names the folder to bring back.
-    target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped).map_err(|e| match () {
+    target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped, &t.chosen).map_err(|e| match () {
         _ if e.starts_with(apps::FOLDER_MISSING) => e,
         _ if apps::health_failed(&e) => format!("restore_app_unhealthy: {e}"),
         _ => format!("restore_app_failed: {e}"),
@@ -2222,6 +2375,8 @@ mod tests {
         fail_commit: bool,
         /// `(id, compose)` of the definition each `bring_up` was given.
         defs: RefCell<Vec<(String, String)>>,
+        /// `(id, chosen folders)` each `bring_up` was given.
+        up_folders: RefCell<Vec<(String, BTreeMap<String, String>)>>,
         /// The extra secret names each `redactor` call was given.
         redactor_extras: RefCell<Vec<Vec<String>>>,
         /// `(restore-inflight.json, the app's record file)`: `commit` notes what it finds there.
@@ -2313,9 +2468,10 @@ mod tests {
             self.call(format!("volume {id} {}", v.podman_name));
             Ok(self.sink(format!("{id}/{}", v.podman_name)))
         }
-        fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool) -> Result<(), String> {
+        fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool, folders: &BTreeMap<String, String>) -> Result<(), String> {
             let id = def.id.as_str();
             self.defs.borrow_mut().push((id.to_string(), def.compose.clone()));
+            self.up_folders.borrow_mut().push((id.to_string(), folders.clone()));
             self.call(format!("up {id} {name} claimed={claimed} up={up}"));
             assert!(!self.panic_up, "a bug in the middle of a restore");
             if let Some(p) = &self.block_record {
@@ -2394,17 +2550,24 @@ mod tests {
     /// A secret value of an app's `.env`, as the fake target reports it.
     const FAKE_SECRET: &str = "s3cr3t-from-the-env-file";
 
+    type OnProgress = Box<dyn Fn(&Progress)>;
+
     #[derive(Default)]
     struct FakeHost {
         events: RefCell<Vec<Progress>>,
         released: RefCell<Vec<(String, bool)>>,
         busy_refused: Vec<String>,
         ca_changes: Cell<u32>,
+        /// Runs at every progress event (a test looks at the world during the run).
+        on_progress: Option<OnProgress>,
     }
 
     impl Host for FakeHost {
         fn progress(&self, p: &Progress) {
             self.events.borrow_mut().push(p.clone());
+            if let Some(f) = &self.on_progress {
+                f(p);
+            }
         }
         fn try_busy(&self, id: &str) -> bool {
             !self.busy_refused.iter().any(|b| b == id)
@@ -3788,7 +3951,7 @@ mod tests {
         // Other tests' runs hold the process-wide run guard for a moment, which precheck reports first.
         let precheck = |paths: &Paths, r: &Request| loop {
             match super::precheck(paths, r) {
-                Err(e) if e == "backup_running" => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) if ["backup_running", "backup_housekeeping", "forget_running"].contains(&e.as_str()) => std::thread::sleep(Duration::from_millis(20)),
                 other => break other,
             }
         };
@@ -4072,6 +4235,8 @@ mod tests {
     /// path and the one here is kept beside it. Nothing is deleted either way.
     #[test]
     fn content_is_merged_or_replaced_in_this_pcs_folder() {
+        // Its kept folder lies in the temp folder (the local app data): not the rule tested here.
+        crate::records::tests::no_sensitive_folders();
         let files: &[(&str, &[u8])] = &[("content/vaultwarden/FILES/a.txt", b"backup"), ("content/vaultwarden/FILES/b.txt", b"same"), ("content/vaultwarden/FILES/sub/c.txt", b"new")];
         let run = |tag: &str, replace: bool| {
             let (paths, file) = setup(&format!("content-{tag}"), &[]);
@@ -4105,6 +4270,305 @@ mod tests {
         assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None }));
         assert_eq!(names, ["a (before restore).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("backup", "", "mine", "new"));
+    }
+
+    /// A folder outside the Konak home of a test (a content folder may not share files with it).
+    fn chosen_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("konak-restore-chosen-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn choice(id: &str, var: &str, folder: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
+        [(id.to_string(), [(var.to_string(), folder.to_string_lossy().into_owned())].into_iter().collect())].into_iter().collect()
+    }
+
+    /// An app new to this PC restored with a folder chosen for its content: its record saves that
+    /// folder, and its user files go there; the default folder is not made.
+    #[test]
+    fn a_new_app_is_restored_into_its_chosen_folder() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("chosen-new", &[]);
+        let chosen = chosen_dir("new").join("Restored");
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-ch", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+        let req = Request { content: vec!["vaultwarden".into()], content_folders: choice("vaultwarden", "FILES", &chosen), ..request(&file, &["vaultwarden"], false, false) };
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let summary = restore(&paths, &host, &target, &req).unwrap();
+        let saved = crate::records::load(&paths, "vaultwarden");
+        let restored = std::fs::read_to_string(chosen.join("a.txt")).unwrap_or_default();
+        let default_made = paths.data.exists();
+        let up_folders = target.up_folders.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        let Ok(crate::records::Loaded::Known(saved)) = saved else { panic!("{saved:?}") };
+        assert_eq!(saved.storage_paths, [("FILES".to_string(), chosen.to_string_lossy().into_owned())].into_iter().collect());
+        assert_eq!(restored, "backup");
+        assert!(!default_made, "the default folder is not used");
+        // The app's mounts are written from the chosen folder (`apps::render_restored`).
+        assert_eq!(up_folders, [("vaultwarden".to_string(), choice("vaultwarden", "FILES", &chosen)["vaultwarden"].clone())]);
+    }
+
+    /// The files of an app new to this PC restored without the app go to its default folder (the
+    /// one its install will suggest): a folder passed for it is not used.
+    #[test]
+    fn files_restored_without_their_app_go_to_the_default_folder() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("chosen-files-only", &[]);
+        let chosen = chosen_dir("files-only").join("Restored");
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-fo", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+        let req = Request { content: vec!["vaultwarden".into()], content_folders: choice("vaultwarden", "FILES", &chosen), ..request(&file, &[], false, false) };
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let summary = restore(&paths, &host, &target, &req).unwrap();
+        let rec: InstallRecord = serde_json::from_value(app_with_content("vault-fo", false).record.unwrap()).unwrap();
+        let default = paths.data.join(&rec.definition.default_name);
+        let got = (std::fs::read_to_string(default.join("a.txt")).unwrap_or_default(), chosen.exists());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
+        assert_eq!(summary.content.get("vaultwarden").map(|f| f.written), Some(1), "{summary:?}");
+        assert_eq!(got, ("backup".to_string(), false));
+    }
+
+    /// The restore's hold on a chosen folder never collides with an install of the same app: an
+    /// install of that app choosing the folder before the app's turn is refused, and the restore's
+    /// hold is still there afterwards.
+    #[test]
+    fn an_install_of_the_same_app_cannot_take_or_drop_the_restores_hold() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("chosen-same-app", &[]);
+        let chosen = chosen_dir("same-app").join("Restored");
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-s", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+        let req = Request { content: vec!["vaultwarden".into()], content_folders: choice("vaultwarden", "FILES", &chosen), ..request(&file, &["vaultwarden"], false, false) };
+        let def: AppDef = serde_json::from_value::<InstallRecord>(app_with_content("vault-s", false).record.unwrap()).unwrap().definition;
+        let theirs: BTreeMap<String, String> = [("FILES".to_string(), chosen.to_string_lossy().into_owned())].into_iter().collect();
+        let mut rec = crate::records::from_catalog(&def);
+        rec.storage_paths = theirs.clone();
+        let during = Rc::new(RefCell::new(vec![]));
+        let (seen, p, d, t, r) = (during.clone(), paths.clone(), def.clone(), theirs.clone(), rec.clone());
+        let host = FakeHost {
+            on_progress: Some(Box::new(move |e: &Progress| {
+                if e.step == CONTENT {
+                    // An install of the same app, then a second one: the first's claim (and its drop)
+                    // must not have replaced or removed the restore's hold.
+                    let first = apps::claim_folders(&p, &d, &t, &r).map(|_| ());
+                    let second = apps::claim_folders(&p, &d, &t, &r).map(|_| ());
+                    seen.borrow_mut().push((first, second));
+                }
+            })),
+            ..FakeHost::default()
+        };
+        let target = FakeTarget::default();
+        let summary = restore(&paths, &host, &target, &req).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        let during = during.borrow().clone();
+        assert!(!during.is_empty());
+        let conflict = |r: &Result<(), String>| r.as_ref().is_err_and(|e| e.starts_with("install_folder_conflict: "));
+        assert!(during.iter().all(|(a, b)| conflict(a) && conflict(b)), "{during:?}");
+    }
+
+    /// An app with data a removal kept whose folder now holds Windows or app secrets is refused at
+    /// the check, restored with Replace or only its files, before anything changes: its files are
+    /// never written there and it is never mounted there.
+    #[test]
+    fn a_kept_app_whose_folder_holds_secrets_is_refused() {
+        let run = |tag: &str, with_app: bool| {
+            let (paths, file) = setup(&format!("kept-sensitive-{tag}"), &[]);
+            let base = chosen_dir(&format!("kept-sensitive-{tag}"));
+            let ssh = base.join("Users").join("me").join(".ssh");
+            let mut rec: InstallRecord = serde_json::from_value(app_with_content("vault-ks", false).record.unwrap()).unwrap();
+            rec.storage_paths.insert("FILES".into(), ssh.to_string_lossy().into_owned());
+            crate::records::save(&paths, &rec).unwrap();
+            write_backup_with_files(&paths, &file, &[app_with_content("vault-ks", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+            let apps: &[&str] = if with_app { &["vaultwarden"] } else { &[] };
+            let req = Request { content: vec!["vaultwarden".into()], replace: vec!["vaultwarden".into()], ..request(&file, apps, false, false) };
+            crate::records::set_sensitive_places(crate::records::tests::fake_windows(&base));
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let result = restore(&paths, &host, &target, &req).map(|_| ()).map_err(|f| (f.step, f.error));
+            let calls: Vec<String> = target.calls.borrow().iter().filter(|c| !c.starts_with("probe ")).cloned().collect();
+            let written = ssh.exists();
+            let summary = host.events.borrow().last().and_then(|e| e.summary.clone()).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            let _ = std::fs::remove_dir_all(&base);
+            assert_eq!(result, Err((CHECK, "install_folder_sensitive".to_string())), "{tag}");
+            let failed: Vec<(String, String)> = summary.failed.iter().map(|f| (f.id.clone(), f.error.clone())).collect();
+            assert_eq!(failed, [("vaultwarden".to_string(), format!("install_folder_sensitive: {}", ssh.display()))], "{tag}");
+            assert!(calls.is_empty() && !written, "{tag}: nothing touched: {calls:?}");
+        };
+        run("app", true);
+        run("files", false);
+    }
+
+    /// While a restore runs, the apps it brings back (itself or their files) are named, so an
+    /// install of one is refused (`apps::install`); afterwards none is.
+    #[test]
+    fn a_running_restore_names_its_apps() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("restoring-apps", &[]);
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-ra", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+        let req = Request { content: vec!["vaultwarden".into()], ..request(&file, &["vaultwarden"], false, false) };
+        let during = Rc::new(RefCell::new(vec![]));
+        let (seen, p) = (during.clone(), paths.clone());
+        let host = FakeHost { on_progress: Some(Box::new(move |_: &Progress| seen.borrow_mut().push((restoring_app(&p, "vaultwarden"), restoring_app(&p, "nextcloud"))))), ..FakeHost::default() };
+        let target = FakeTarget::default();
+        restore(&paths, &host, &target, &req).unwrap();
+        let after = restoring_app(&paths, "vaultwarden");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let during = during.borrow().clone();
+        assert!(!during.is_empty() && during.iter().all(|d| *d == (true, false)), "{during:?}");
+        assert!(!after);
+    }
+
+    /// A chosen folder is held from the restore's check to its end, as a running install's folders
+    /// are: an install started meanwhile (here while the user files are written) cannot take it.
+    /// Afterwards the app's record holds it.
+    #[test]
+    fn a_chosen_folder_is_held_for_the_whole_restore() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("chosen-held", &[]);
+        let chosen = chosen_dir("held").join("Restored");
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-h", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+        let req = Request { content: vec!["vaultwarden".into()], content_folders: choice("vaultwarden", "FILES", &chosen), ..request(&file, &["vaultwarden"], false, false) };
+        let other = catalog::get("nextcloud").unwrap().clone();
+        let theirs: BTreeMap<String, String> = [("NC_FILES".to_string(), chosen.to_string_lossy().into_owned())].into_iter().collect();
+        let mut rec = crate::records::from_catalog(&other);
+        rec.storage_paths = theirs.clone();
+        let during = Rc::new(RefCell::new(vec![]));
+        let (seen, p, o, t, r) = (during.clone(), paths.clone(), other.clone(), theirs.clone(), rec.clone());
+        let host = FakeHost {
+            on_progress: Some(Box::new(move |e: &Progress| {
+                if [CONTENT, APP].contains(&e.step) {
+                    seen.borrow_mut().push((e.step, apps::claim_folders(&p, &o, &t, &r).map(|_| ())));
+                }
+            })),
+            ..FakeHost::default()
+        };
+        let target = FakeTarget::default();
+        let summary = restore(&paths, &host, &target, &req).unwrap();
+        let after = apps::claim_folders(&paths, &other, &theirs, &rec).map(|_| ());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
+        assert_eq!(summary.restored.len(), 1, "{summary:?}");
+        let during = during.borrow().clone();
+        let steps: Vec<&str> = during.iter().map(|(s, _)| *s).collect();
+        assert!(steps.contains(&CONTENT) && steps.contains(&APP), "{steps:?}");
+        assert!(during.iter().all(|(_, r)| r.as_ref().is_err_and(|e| e.starts_with("install_folder_conflict: "))), "{during:?}");
+        assert!(after.is_err_and(|e| e.starts_with("install_folder_conflict: ")), "the saved record holds it now");
+    }
+
+    /// A chosen folder that fails the install's checks refuses that app before anything changes:
+    /// one that holds Windows or app secrets, one that shares files with a library, and two apps
+    /// of one restore on one folder.
+    #[test]
+    fn a_chosen_folder_that_fails_the_checks_refuses_the_app_before_anything_changes() {
+        let run = |tag: &str, apps: &[&str], content_folders: BTreeMap<String, BTreeMap<String, String>>, files: &[(&str, &[u8])]| {
+            let (paths, file) = setup(&format!("chosen-{tag}"), &[]);
+            let backed_up: Vec<AppManifest> = apps.iter().map(|a| if *a == "vaultwarden" { app_with_content("vault-bad", false) } else { app(a, a, false, &[]) }).collect();
+            write_backup_with_files(&paths, &file, &backed_up, files);
+            let req = Request { content: apps.iter().map(|a| a.to_string()).collect(), content_folders, ..request(&file, apps, false, false) };
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let result = restore(&paths, &host, &target, &req);
+            let saved = apps.iter().any(|a| matches!(crate::records::load(&paths, a), Ok(crate::records::Loaded::Known(_))));
+            let photos = paths.photos.clone();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            // A probe only reads.
+            let calls: Vec<String> = target.calls.borrow().iter().filter(|c| !c.starts_with("probe ")).cloned().collect();
+            assert!(calls.is_empty(), "{tag}: nothing touched: {calls:?}");
+            assert!(!saved, "{tag}: no record saved");
+            let summary = host.events.borrow().last().and_then(|e| e.summary.clone()).unwrap_or_default();
+            let failed: Vec<(String, String)> = summary.failed.iter().map(|f| (f.id.clone(), f.error.clone())).collect();
+            (result.map(|_| ()).map_err(|f| (f.step, f.error)), failed, photos)
+        };
+        let vw: &[(&str, &[u8])] = &[("content/vaultwarden/FILES/a.txt", b"a")];
+
+        let base = chosen_dir("sensitive");
+        crate::records::set_sensitive_places(crate::records::tests::fake_windows(&base));
+        let ssh = base.join("Users").join("me").join(".ssh");
+        let (result, failed, _) = run("sensitive", &["vaultwarden"], choice("vaultwarden", "FILES", &ssh), vw);
+        let want = format!("install_folder_sensitive: {}", ssh.display());
+        // The run's error is the code; the summary names the folder.
+        assert_eq!(result, Err((CHECK, "install_folder_sensitive".to_string())));
+        assert_eq!(failed, [("vaultwarden".to_string(), want)]);
+
+        crate::records::tests::no_sensitive_folders();
+        // The Photos folder of the test's Konak home (`setup` makes the same one again).
+        let in_photos = crate::settings::tests::temp_paths("restore-chosen-library").photos.join("vault");
+        let (result, failed, photos) = run("library", &["vaultwarden"], choice("vaultwarden", "FILES", &in_photos), vw);
+        assert_eq!(photos.join("vault"), in_photos);
+        assert_eq!(result, Err((CHECK, "install_folder_conflict".to_string())));
+        assert_eq!(failed, [("vaultwarden".to_string(), format!("install_folder_conflict: {}", in_photos.display()))]);
+
+        let shared = chosen_dir("shared").join("Files");
+        let mut both = choice("vaultwarden", "FILES", &shared);
+        both.extend(choice("nextcloud", "NC_FILES", &shared.join("inner")));
+        let files: &[(&str, &[u8])] = &[("content/nextcloud/NC_FILES/n.txt", b"n"), ("content/vaultwarden/FILES/a.txt", b"a")];
+        let (result, failed, _) = run("shared", &["nextcloud", "vaultwarden"], both, files);
+        assert_eq!(result, Err((CHECK, "install_folder_conflict".to_string())));
+        assert_eq!(failed, [("vaultwarden".to_string(), format!("install_folder_conflict: {}", shared.display()))], "the second app on the folder is refused");
+        assert!(!shared.exists(), "no folder made");
+    }
+
+    /// An app with a record here (installed, restored with Replace; or removed with its data kept)
+    /// keeps its own folders: a folder passed for it is not used.
+    #[test]
+    fn an_app_with_a_record_here_keeps_its_folder_whatever_is_passed() {
+        crate::records::tests::no_sensitive_folders();
+        let run = |tag: &str, installed: bool| {
+            let (paths, file) = setup(&format!("chosen-{tag}"), if installed { &[("vaultwarden", "vault-k", false)] } else { &[] });
+            let here = paths.home.join("Here");
+            let mut rec: InstallRecord = serde_json::from_value(app_with_content("vault-k", false).record.unwrap()).unwrap();
+            rec.storage_paths.insert("FILES".into(), here.to_string_lossy().into_owned());
+            crate::records::save(&paths, &rec).unwrap();
+            let elsewhere = chosen_dir(tag).join("Elsewhere");
+            write_backup_with_files(&paths, &file, &[app_with_content("vault-k", false)], &[("content/vaultwarden/FILES/a.txt", b"backup")]);
+            let req = Request { content: vec!["vaultwarden".into()], content_folders: choice("vaultwarden", "FILES", &elsewhere), ..request(&file, &["vaultwarden"], true, false) };
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &req).unwrap();
+            let saved = crate::records::load(&paths, "vaultwarden");
+            let got = (std::fs::read_to_string(here.join("a.txt")).unwrap_or_default(), elsewhere.exists());
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
+            let Ok(crate::records::Loaded::Known(saved)) = saved else { panic!("{tag}: {saved:?}") };
+            assert_eq!(saved.storage_paths["FILES"], here.to_string_lossy(), "{tag}");
+            assert_eq!(got, ("backup".to_string(), false), "{tag}");
+        };
+        run("installed", true);
+        run("kept", false);
+    }
+
+    /// What the restore dialog suggests for an app new to this PC: the backup's recorded folder when
+    /// it is a folder here, else the default; an app with a record here is not offered a choice.
+    #[test]
+    fn suggested_folders_are_the_recorded_one_when_it_exists_here_else_the_default() {
+        let (paths, _) = setup("suggested", &[]);
+        let there = chosen_dir("suggested").join("Files");
+        std::fs::create_dir_all(&there).unwrap();
+        let with_folder = |name: &str, folder: &str| {
+            let mut a = app_with_content(name, false);
+            let mut rec: InstallRecord = serde_json::from_value(a.record.clone().unwrap()).unwrap();
+            rec.storage_paths.insert("FILES".into(), folder.into());
+            a.record = Some(serde_json::to_value(rec).unwrap());
+            a
+        };
+        // This PC's own backup, so its record is used as it is.
+        let m = |a: AppManifest| {
+            let mut m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: Some(crate::backup::install_id(&paths)), own_proof: None, created_unix: 1, apps: vec![a], libraries: BTreeMap::new(), content: BTreeMap::new(), konak_files: vec![] };
+            m.own_proof = crate::backup::own_proof(&paths, &m);
+            m
+        };
+        let exists = suggested_folders(&paths, &m(with_folder("v", &there.to_string_lossy())));
+        let gone = suggested_folders(&paths, &m(with_folder("v", r"Q:\Not\Here")));
+        let mut rec: InstallRecord = serde_json::from_value(app_with_content("v", false).record.unwrap()).unwrap();
+        rec.storage_paths.insert("FILES".into(), there.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let has_record = suggested_folders(&paths, &m(with_folder("v", &there.to_string_lossy())));
+        let default = paths.data.join(&rec.definition.default_name).to_string_lossy().into_owned();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(there.parent().unwrap());
+        assert_eq!(exists, choice("vaultwarden", "FILES", &there));
+        assert_eq!(gone, choice("vaultwarden", "FILES", Path::new(&default)));
+        assert!(has_record.is_empty(), "{has_record:?}");
     }
 
     /// A file of format 1 (Photos and Media named in the manifest as `photos_bytes` / `media_bytes`)

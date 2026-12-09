@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { appsAfterToggle, contentApps, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -13,6 +13,12 @@ describe("errorText", () => {
     const r = errorText("storage_folder_missing: C:\Users\me\Photos");
     expect(r.details).toBeNull();
     expect(r.message).toContain("C:\Users\me\Photos");
+  });
+  it("a refused secrets folder names the folder", () => {
+    const folder = String.raw`C:\Users\me\.ssh`;
+    const r = errorText(`install_folder_sensitive: ${folder}`);
+    expect(r).toEqual({ message: t("errors.install_folder_sensitive", { folder }), details: null });
+    expect(r.message).toContain(folder);
   });
   it("another known code keeps what follows it as details", () => {
     expect(errorText("storage_mounts_failed: mount: bad option\nline 2")).toEqual({
@@ -82,5 +88,47 @@ describe("failureOp", () => {
     expect(failureOp("install", true)).toBe("repair");
     expect(failureOp("install", false)).toBe("install");
     expect(failureOp("start", true)).toBe("start");
+  });
+});
+
+describe("dataOnlyInKonak", () => {
+  const app = (storage: Manifest["storage"]) => ({ id: "x", default_name: "x", port: 1, https: false, min_ram_mb: 1, claim_at_install: false, storage }) as Manifest;
+  it("an app without a content folder keeps everything the user made inside Konak", () => {
+    expect(dataOnlyInKonak(app([]))).toBe(true);
+    expect(dataOnlyInKonak(app([{ var: "M", role: "library", library: "media", access: "ro" }]))).toBe(true);
+  });
+  it("an app with a content folder keeps the user's files in Windows", () => {
+    expect(dataOnlyInKonak(app([{ var: "F", role: "content" }]))).toBe(false);
+  });
+  it("an app the catalog does not know is told as the worst case", () => {
+    expect(dataOnlyInKonak(undefined)).toBe(true);
+  });
+  it("a forget failure that is a settings problem has its own text and the reason in the details", () => {
+    const r = errorText("forget_settings_failed: settings.json is unreadable");
+    expect(r.message).toBe(t("errors.forget_settings_failed"));
+    expect(r.details).toBe("settings.json is unreadable");
+  });
+});
+
+describe("sharedFolderOwner (restore: two apps on one folder)", () => {
+  const folders = { nextcloud: { NC_FILES: String.raw`D:\Files\Cloud` }, immich: { UPLOAD: String.raw`E:\Photos` } };
+  it("names the other app whose folder is the same, inside or around this one", () => {
+    expect(sharedFolderOwner(folders, "vaultwarden", "d:\\files\\cloud\\")).toBe("nextcloud");
+    expect(sharedFolderOwner(folders, "vaultwarden", String.raw`D:\Files\Cloud\Vault`)).toBe("nextcloud");
+    expect(sharedFolderOwner(folders, "vaultwarden", String.raw`D:\Files`)).toBe("nextcloud");
+  });
+  it("ignores the app's own folders and folders that only share a name start", () => {
+    expect(sharedFolderOwner(folders, "nextcloud", String.raw`D:\Files\Cloud`)).toBeNull();
+    expect(sharedFolderOwner(folders, "vaultwarden", String.raw`D:\Files\Cloud2`)).toBeNull();
+  });
+});
+
+describe("restoreFolderChoices (restore: what is sent)", () => {
+  const folders = { nextcloud: { NC_FILES: String.raw`D:\Cloud`, OLD: String.raw`C:\Old` }, immich: { UPLOAD: String.raw`E:\Up` } };
+  it("sends the folders of the placed apps, without entries this Konak does not know", () => {
+    expect(restoreFolderChoices(["nextcloud"], folders, ["nextcloud/OLD"])).toEqual({ nextcloud: { NC_FILES: String.raw`D:\Cloud` } });
+  });
+  it("leaves out an app whose only entry is unknown", () => {
+    expect(restoreFolderChoices(["immich"], folders, ["immich/UPLOAD"])).toEqual({});
   });
 });
