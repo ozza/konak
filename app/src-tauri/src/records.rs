@@ -1167,4 +1167,24 @@ pub(crate) mod tests {
         }
         assert_eq!(sensitive_folder(&var("USERPROFILE").join("Documents").join("Cloud").to_string_lossy()), Some(false));
     }
+
+    /// Records written before the catalog folder existed still read and still match the catalog.
+    #[test]
+    fn format3_records_from_before_the_catalog_folder_still_match() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/records/format3");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let file = entry.unwrap().path();
+            if file.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let rec = decode(value).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            crate::catalog::validate(&rec.definition).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let current = crate::catalog::get(&rec.definition.id).unwrap_or_else(|| panic!("{}: not in the catalog", file.display()));
+            assert!(crate::catalog::same_definition(current, &rec.definition), "{}", file.display());
+            seen += 1;
+        }
+        assert_eq!(seen, crate::catalog::all().len());
+    }
 }
