@@ -232,7 +232,7 @@
       "forget_kept": "Deleting kept data…"
     },
     "failed": {
-      "install": "Install failed. Konak stopped the app and took back what this install had set up, so you can try again. Data kept from an earlier install of the app, and the files in your folders, are left as they were.",
+      "install": "Install failed. Whatever this install had set up was taken back, so you can try again. Data kept from an earlier install of the app, and the files in your folders, are left as they were.",
       "repair": "Repair failed. Konak deleted nothing: the app's settings, data and files are as they were.",
       "remove": "Removing failed.",
       "rename": "Renaming failed.",
@@ -244,7 +244,7 @@
       "restore": "Restore of this app failed.",
       "update": "Update failed.",
       "undo": "Undo failed.",
-      "forget_kept": "Konak did not delete all of the kept data. Nothing in your Windows folders was touched. You can try again."
+      "forget_kept": "Start afresh did not finish. Nothing in your Windows folders was touched. You can try again."
     },
     "dismiss": "Dismiss",
     "actions": {
