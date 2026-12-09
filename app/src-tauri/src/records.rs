@@ -567,6 +567,16 @@ pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
         let secrets = value.get("definition").and_then(|d| d.get("secrets")).cloned().and_then(|s| serde_json::from_value(s).ok()).unwrap_or_default();
         return Ok(Loaded::Legacy { format: format as u32, secrets });
     }
+    // A definition of a newer format may carry what this Konak cannot read: served, never rewritten.
+    let def_format = value.get("definition").map_or(1, crate::catalog::definition_format);
+    if def_format > u64::from(crate::catalog::FORMAT) {
+        let serve = value
+            .get("definition")
+            .cloned()
+            .and_then(|d| serde_json::from_value::<Serve>(d).ok())
+            .ok_or_else(|| unreadable(paths, id, "newer definition without a readable serve part"))?;
+        return Ok(Loaded::Newer { format: def_format as u32, serve });
+    }
     let rec = decode(value).map_err(|e| unreadable(paths, id, &e))?;
     Ok(Loaded::Known(rec))
 }
@@ -864,6 +874,24 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A record whose definition has a newer format (and a field this Konak does not know) is served
+    /// and never rewritten, like a record of a newer layout.
+    #[test]
+    fn a_definition_of_a_newer_format_loads_as_newer() {
+        let paths = temp_paths("rec-def-newer");
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        let json = format!(r#"{{"format":{FORMAT},"revision":7,"definition":{{"format":2,"port":17105,"https":true,"health_path":"/x","secrets":["A"],"future":1}}}}"#);
+        std::fs::write(path(&paths), &json).unwrap();
+        match load(&paths, &id()).unwrap() {
+            Loaded::Newer { format, serve } => {
+                assert_eq!(format, 2);
+                assert_eq!(serve.port, 17105);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(path(&paths)).unwrap(), json);
     }
 
     #[test]

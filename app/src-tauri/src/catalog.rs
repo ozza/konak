@@ -122,6 +122,9 @@ pub enum Access {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
+    /// The definition format this was written in; left out of the JSON at 1, so no hash changes.
+    #[serde(default = "format_1", skip_serializing_if = "is_format_1")]
+    pub format: u32,
     pub default_name: String,
     /// Bumped whenever this definition changes in a way an installed app must be able to tell.
     pub revision: u32,
@@ -189,6 +192,23 @@ pub struct Manifest {
     pub health_timeout_s: u32,
 }
 
+/// The definition format this Konak understands. Raised when a definition may carry something an
+/// older Konak would misread or could not judge (a new field, storage role, library or compose key).
+pub const FORMAT: u32 = 1;
+
+fn format_1() -> u32 {
+    1
+}
+
+fn is_format_1(format: &u32) -> bool {
+    *format == 1
+}
+
+/// `definition.format` of a raw definition value; 1 when absent.
+pub fn definition_format(definition: &serde_json::Value) -> u64 {
+    definition.get("format").and_then(|f| f.as_u64()).unwrap_or(1)
+}
+
 fn default_health_timeout_s() -> u32 {
     300
 }
@@ -245,9 +265,17 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
 /// app.json.
 pub fn parse_entry(e: &Entry) -> Result<Manifest, String> {
     let (id, json) = (e.id, e.app);
-    let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
     let err = |msg: &str| Err(format!("{id}: {msg}"));
     let raw: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
+    // Before the fields are read: a newer format may carry fields this Konak does not know.
+    let format = definition_format(&raw);
+    if format > u64::from(FORMAT) {
+        return err(&format!("this definition needs a newer Konak (format {format})"));
+    }
+    if format == 0 {
+        return err("format 0 is not a definition format");
+    }
+    let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
     if HOOK_FILES.iter().any(|f| raw.get(f.trim_end_matches(".sh")).is_some()) {
         return err("hooks come from hooks/<name>.sh, not app.json");
     }
@@ -1165,6 +1193,28 @@ mod tests {
         assert_eq!(vault["claim_at_install"], true);
         // The panel never sees a port: an installed app's port is in its record (`AppInfo.port`).
         assert!(serde_json::to_value(PanelApp::from(&m.with_port(17123))).unwrap().get("port").is_none());
+    }
+
+    /// A definition without `format` is format 1 and serialises without it (its hash stays).
+    #[test]
+    fn a_definition_without_format_is_format_1_and_stays_out_of_the_json() {
+        let m = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!(m.format, 1);
+        assert!(serde_json::to_value(&m).unwrap().get("format").is_none());
+        assert_eq!(definition_format(&serde_json::to_value(&m).unwrap()), 1);
+        assert_eq!(definition_format(&serde_json::json!({"format": 2})), 2);
+    }
+
+    /// A format above this Konak's (with a field it does not know) and format 0 are refused by the
+    /// format check, not by the unknown field.
+    #[test]
+    fn parse_refuses_a_format_it_does_not_know() {
+        let two = GOOD.replace(r#""revision""#, r#""format":2,"future":1,"revision""#);
+        assert_eq!(parse("demo", &two, COMPOSE).unwrap_err(), "demo: this definition needs a newer Konak (format 2)");
+        let zero = GOOD.replace(r#""revision""#, r#""format":0,"revision""#);
+        assert!(parse("demo", &zero, COMPOSE).unwrap_err().contains("format 0"));
+        let entry = Entry { id: "demo", rev: None, app: &two, compose: COMPOSE, hooks: Hooks::default() };
+        assert!(parse_entry(&entry).unwrap_err().contains("newer Konak (format 2)"));
     }
 
     /// The port is Konak's to assign at install: an `app.json` that names one is refused.

@@ -2155,6 +2155,10 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
             return Err("restore_update_konak_first".into());
         }
     }
+    // A definition of a newer format may carry what this Konak cannot read or judge.
+    if value.get("definition").map_or(1, catalog::definition_format) > u64::from(catalog::FORMAT) {
+        return Err("restore_update_konak_first".into());
+    }
     let rec: InstallRecord = records::decode(value.clone())
         .map_err(|e| if e.starts_with("unknown format") { damaged("has an unknown format") } else { damaged(&format!("cannot be read: {e}")) })?;
     if rec.definition.id != am.id {
@@ -4945,6 +4949,19 @@ mod tests {
         }
         // Own: the record as it is.
         assert_eq!(restore_definition_with(&demo_app(&changed), true, &defs), Ok((changed.definition.clone(), changed)));
+    }
+
+    #[test]
+    fn record_with_a_newer_definition_format_asks_to_update_konak() {
+        let cat = demo_catalog();
+        let defs = cat.definitions("demo");
+        let mut am = demo_app(&records::from_catalog(cat.get("demo").unwrap()));
+        let def = am.record.as_mut().unwrap().get_mut("definition").unwrap();
+        def["format"] = serde_json::json!(2);
+        def["future"] = serde_json::json!(1);
+        for own in [false, true] {
+            assert_eq!(restore_definition_with(&am, own, &defs).unwrap_err(), "restore_update_konak_first", "own {own}");
+        }
     }
 
     #[test]
