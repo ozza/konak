@@ -1658,6 +1658,8 @@ struct Turn {
     name: String,
     renamed_from: Option<String>,
     _reservation: apps::Reservation,
+    /// The app's port on this PC (`def.port`, `record.definition.port`), held until the record is saved.
+    _port: apps::PortLease,
     /// The content folders chosen for it, an app new here (`Request::content_folders`): its mounts
     /// are written from them, as a new install's. Empty for any other app.
     chosen: BTreeMap<String, String>,
@@ -1830,9 +1832,22 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
+        // The app's port on this PC: an installed or kept app's own, else the backup's when it is
+        // still free here, else another (`apps::port_for`). None left fails the app here, before
+        // anything of it changes.
+        let port = match apps::port_for(self.ctx.paths, id, Some(def.port).filter(|p| *p != 0)) {
+            Ok(p) => p,
+            Err(e) => {
+                self.record_failure(id, e);
+                return skip;
+            }
+        };
+        let mut def = def;
+        def.port = port.port;
         // The content folders are this PC's (the render mounts them the same way), never the
         // backup's: those name another PC's folders.
         let mut record = record;
+        record.definition.port = port.port;
         record.storage_paths = local_folders(self.ctx.paths, &def, self.req);
         let chosen = self.req.content_folders.get(id).filter(|_| new_here(self.ctx.paths, id)).cloned().unwrap_or_default();
         let (ignored_volumes, missing_volumes) = catalog_volumes(&def, &mut am);
@@ -1886,7 +1901,7 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, _port: port, chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -2145,12 +2160,14 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     if own {
         return Ok((rec.definition.clone(), rec));
     }
-    // Equal to one of this catalog's definitions, `images` aside (`catalog::same_definition`):
-    // that definition (the highest revision if several), and a record made from it. A record
-    // without a revision (backfilled before records had one) is matched the same way.
+    // Equal to one of this catalog's definitions, `images` and the port aside
+    // (`catalog::same_definition`): that definition (the highest revision if several) on the
+    // backup's port, and a record made from it. A record without a revision (backfilled before
+    // records had one) is matched the same way.
     newest.ok_or("unknown_app")?;
     let d = defs.iter().copied().filter(|d| catalog::same_definition(d, &rec.definition)).max_by_key(|d| d.revision).ok_or("restore_record_not_trusted")?;
-    Ok((d.clone(), records::from_catalog(d)))
+    let d = d.with_port(rec.definition.port);
+    Ok((d.clone(), records::from_catalog(&d)))
 }
 
 /// An app whose local record a newer Konak wrote (`record_newer`) or that cannot be read
@@ -2375,6 +2392,8 @@ mod tests {
         fail_commit: bool,
         /// `(id, compose)` of the definition each `bring_up` was given.
         defs: RefCell<Vec<(String, String)>>,
+        /// `(id, port)` of the definition each `bring_up` was given.
+        up_ports: RefCell<Vec<(String, u16)>>,
         /// `(id, chosen folders)` each `bring_up` was given.
         up_folders: RefCell<Vec<(String, BTreeMap<String, String>)>>,
         /// The extra secret names each `redactor` call was given.
@@ -2471,6 +2490,7 @@ mod tests {
         fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool, folders: &BTreeMap<String, String>) -> Result<(), String> {
             let id = def.id.as_str();
             self.defs.borrow_mut().push((id.to_string(), def.compose.clone()));
+            self.up_ports.borrow_mut().push((id.to_string(), def.port));
             self.up_folders.borrow_mut().push((id.to_string(), folders.clone()));
             self.call(format!("up {id} {name} claimed={claimed} up={up}"));
             assert!(!self.panic_up, "a bug in the middle of a restore");
@@ -2753,6 +2773,19 @@ mod tests {
         run(paths, host, target, &guard, req)
     }
 
+    /// A saved record with the port this PC gave it (checked to be one of the block) set back to 0, to
+    /// compare with a backup's record that has none.
+    fn portless(saved: Result<crate::records::Loaded, String>) -> Result<crate::records::Loaded, String> {
+        saved.map(|l| match l {
+            crate::records::Loaded::Known(mut r) => {
+                assert!(records::has_port(r.definition.port), "{}", r.definition.port);
+                r.definition.port = 0;
+                crate::records::Loaded::Known(r)
+            }
+            other => other,
+        })
+    }
+
     /// The catalog's definition of `id`, its compose changed so a restore from the backup's record
     /// can be told from one from the catalog.
     fn frozen_record(id: &str) -> crate::records::InstallRecord {
@@ -2777,7 +2810,7 @@ mod tests {
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
         assert_ne!(rec.definition.compose, catalog::get("vaultwarden").unwrap().compose);
-        assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)), "the record is written after the restore");
+        assert_eq!(portless(saved), Ok(crate::records::Loaded::Known(rec)), "the record is written after the restore");
     }
 
     /// While an update of the app did not finish, a restore refuses it before anything changes (its
@@ -2826,6 +2859,82 @@ mod tests {
         }
     }
 
+    /// A backup's record from before the catalog folder (the format-3 fixtures: a port, hooks inline)
+    /// is trusted as the catalog's definition on the backup's port; this PC's own backup keeps the
+    /// record as it is.
+    #[test]
+    fn a_format3_record_of_a_backup_keeps_its_port() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/records/format3");
+        for m in catalog::all() {
+            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{}.json", m.id))).unwrap()).unwrap();
+            let rec = records::decode(value.clone()).unwrap();
+            assert!(records::has_port(rec.definition.port), "{}", m.id);
+            let mut am = app(&m.id, &m.default_name, false, &[]);
+            am.record = Some(value);
+            let defs = catalog::definitions(&m.id);
+            let (def, saved) = restore_definition_with(&am, false, &defs).unwrap();
+            assert_eq!(def, m.with_port(rec.definition.port), "{}: the catalog's, on the backup's port", m.id);
+            assert_eq!(saved, records::from_catalog(&def), "{}", m.id);
+            assert_eq!(restore_definition_with(&am, true, &defs), Ok((rec.definition.clone(), rec)), "{}", m.id);
+        }
+    }
+
+    /// The turn gives the app its port on this PC: the backup's when no record here holds it and it
+    /// is free; another when an app here took it since (and the saved record holds that one); the
+    /// installed app's own when it is replaced.
+    #[test]
+    fn a_restored_app_gets_a_port_on_this_pc() {
+        let run = |tag: &str, installed: &[(&str, &str, bool)], here: &[(&str, u16)]| {
+            let (paths, file) = setup(tag, installed);
+            for (id, port) in here {
+                crate::records::save(&paths, &records::from_catalog(&catalog::get(id).unwrap().with_port(*port))).unwrap();
+            }
+            let mut a = app("vaultwarden", &format!("vault-{tag}"), false, &[]);
+            a.record = Some(serde_json::to_value(records::from_catalog(&catalog::get("vaultwarden").unwrap().with_port(17166))).unwrap());
+            write_backup(&file, &[a], None, &[]);
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], !installed.is_empty(), false)).unwrap();
+            let saved = match crate::records::load(&paths, "vaultwarden") {
+                Ok(crate::records::Loaded::Known(r)) => r.definition.port,
+                other => panic!("{tag}: {other:?}"),
+            };
+            let up: Vec<u16> = target.up_ports.borrow().iter().map(|(_, p)| *p).collect();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
+            assert_eq!(up, [saved], "{tag}: rendered on the port it saves");
+            saved
+        };
+        assert_eq!(run("port-kept", &[], &[]), 17166);
+        let moved = run("port-taken", &[], &[("forgejo", 17166)]);
+        assert!(moved != 17166 && catalog::PORT_RANGE.contains(&moved), "{moved}");
+        assert_eq!(run("port-replaced", &[("vaultwarden", "vault", false)], &[("vaultwarden", 17167)]), 17167);
+    }
+
+    /// No port left on this PC: that app fails with `install_no_free_port` before anything of it
+    /// changes (no busy mark, no marker, nothing in the distro, no record).
+    #[test]
+    fn a_restore_without_a_free_port_fails_the_app_before_it_changes() {
+        let (paths, file) = setup("port-none", &[]);
+        for (i, port) in catalog::PORT_RANGE.enumerate() {
+            let mut m = catalog::get("jellyfin").unwrap().with_port(port);
+            m.id = format!("app{i}");
+            crate::records::save(&paths, &records::from_catalog(&m)).unwrap();
+        }
+        write_backup(&file, &[app("vaultwarden", "vault-none", false, &[])], None, &[]);
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let saved = crate::records::load(&paths, "vaultwarden");
+        let marker = paths.home.join("restore-inflight.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(summary.restored.is_empty(), "{summary:?}");
+        assert_eq!(summary.failed.iter().map(|f| f.error.as_str()).collect::<Vec<_>>(), ["install_no_free_port"]);
+        // Only the plan's read-only look at the distro.
+        assert_eq!(*target.calls.borrow(), ["probe vaultwarden"]);
+        assert!(host.released.borrow().is_empty(), "never marked busy");
+        assert_eq!(saved, Ok(crate::records::Loaded::Missing));
+        assert!(!marker);
+    }
+
     /// A backup's record without a revision (backfilled before records had one) equal to an older
     /// embedded definition is restored on that definition, never on the newest.
     #[test]
@@ -2855,7 +2964,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
-        assert_eq!(saved, Ok(crate::records::Loaded::Known(rec)));
+        assert_eq!(portless(saved), Ok(crate::records::Loaded::Known(rec)));
     }
 
     /// A restore never saves the other PC's content folders: on a PC without the app the record gets
@@ -2986,7 +3095,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         // Equal to the catalog's definition: the record saved is made from that definition.
-        assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(catalog::get("vaultwarden").unwrap()))));
+        assert_eq!(portless(saved), Ok(crate::records::Loaded::Known(crate::records::from_catalog(catalog::get("vaultwarden").unwrap()))));
     }
 
     #[test]
@@ -3042,7 +3151,7 @@ mod tests {
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         let cat = catalog::get("vaultwarden").unwrap();
         assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose.clone())]);
-        assert_eq!(saved, Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))));
+        assert_eq!(portless(saved), Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))));
     }
 
     /// app-restore.sh's exit 8 (the state store is not mounted) is `storage_not_ready`, with or

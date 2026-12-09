@@ -27,11 +27,11 @@ const port = q.has("port80") ? ":18080" : "";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const catalog: Manifest[] = [
-  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
-  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
-  { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
-  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
-  { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024, claim_at_install: false, storage: [] },
+  { id: "jellyfin", default_name: "jellyfin", https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
+  { id: "immich", default_name: "photos", https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
+  { id: "vaultwarden", default_name: "vault", https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
+  { id: "nextcloud", default_name: "cloud", https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
+  { id: "forgejo", default_name: "git", https: false, min_ram_mb: 1024, claim_at_install: false, storage: [] },
 ];
 
 // Container names as compose shows them; health only where the image defines a check.
@@ -90,8 +90,10 @@ function folderPaths(m: Manifest, name: string): AppFolder[] {
 function info(id: string, name: string, status: AppInfo["status"], claimed = true): AppInfo {
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
-  const local_url = `http://127.0.0.1:${m.port}`;
-  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
+  // The port Konak gave the app at install (the catalog has none).
+  const appPort = 17101 + catalog.indexOf(m);
+  const local_url = `http://127.0.0.1:${appPort}`;
+  return { id, name, url, local_url, https: m.https, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
 }
 
 let apps: AppInfo[] = q.has("empty")

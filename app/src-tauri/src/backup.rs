@@ -1339,10 +1339,17 @@ fn write_error(e: std::io::Error) -> String {
     }
 }
 
-/// The apps a run includes: installed, known to Konak (a record or a catalog entry), and selected
-/// (none selected = all).
+/// The apps a run includes: installed, known to Konak (a record of this format or a newer one, or a
+/// catalog entry; not a legacy record), and selected (none selected = all). An app whose record is
+/// missing or unreadable is still backed up: its data matters more than its port.
 fn included<'a>(paths: &Paths, state: &'a State, selected: &[String]) -> Vec<&'a InstalledApp> {
-    state.apps.iter().filter(|a| crate::apps::serve(paths, &a.id).is_some() && (selected.is_empty() || selected.contains(&a.id))).collect()
+    use crate::records::Loaded;
+    let known = |id: &str| match crate::records::load(paths, id) {
+        Ok(Loaded::Known(_) | Loaded::Newer { .. }) => true,
+        Ok(Loaded::Legacy { .. }) => false,
+        Ok(Loaded::Missing) | Err(_) => crate::catalog::get(id).is_some(),
+    };
+    state.apps.iter().filter(|a| known(&a.id) && (selected.is_empty() || selected.contains(&a.id))).collect()
 }
 
 fn catalog_images(id: &str) -> Vec<String> {

@@ -383,8 +383,10 @@ impl InstallRecord {
     /// This record with the content folders of `previous`, the app's record before it (an update
     /// never forgets where its content lives); a content entry `previous` lacks (a new revision
     /// added it) gets its default, beside a kept folder, never inside it (`folders_keeping`).
+    /// The app's port stays `previous`'s too: an installed app never changes port.
     pub fn keeping(mut self, paths: &Paths, previous: &InstallRecord) -> InstallRecord {
         self.storage_paths = folders_keeping(paths, &self.definition, &previous.storage_paths);
+        self.definition.port = previous.definition.port;
         self
     }
 }
@@ -392,13 +394,19 @@ impl InstallRecord {
 pub const COMPOSE_BEGIN: &str = "KONAK-COMPOSE-BEGIN";
 pub const COMPOSE_END: &str = "KONAK-COMPOSE-END";
 
-/// Script that prints an app's compose file base64-encoded between two marker lines, so stray
-/// output (wsl.exe or shell warnings) around it cannot end up in a record.
-pub const READ_COMPOSE_SH: &str = "echo KONAK-COMPOSE-BEGIN
-base64 -w0 /var/lib/konak/apps/\"$1\"/compose.yml
+/// The line `READ_COMPOSE_SH` prints the app's port on, before the compose markers.
+pub const PORT_LINE: &str = "KONAK-PORT=";
+
+/// Script that prints the app's port (`KONAK-PORT=<digits>`, empty when its `.env` has none; only
+/// that one value of `.env`, never the rest) and then its compose file base64-encoded between two
+/// marker lines, so stray output (wsl.exe or shell warnings) around it cannot end up in a record.
+pub const READ_COMPOSE_SH: &str = r#"port=$(sed -En 's/^KONAK_PORT=([0-9]{1,5})$/\1/p' /var/lib/konak/apps/"$1"/.env 2>/dev/null | head -n 1)
+echo "KONAK-PORT=$port"
+echo KONAK-COMPOSE-BEGIN
+base64 -w0 /var/lib/konak/apps/"$1"/compose.yml
 echo
 echo KONAK-COMPOSE-END
-";
+"#;
 
 /// The compose text between the markers; an error when the markers, the base64 or the UTF-8 are bad.
 pub fn decode_marked(text: &str) -> Result<String, String> {
@@ -417,21 +425,32 @@ pub fn decode_marked(text: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "compose not UTF-8".to_string())
 }
 
-/// Reads an installed app's compose file from Konak's distro (`READ_COMPOSE_SH`, `decode_marked`).
-pub fn read_installed_compose(paths: &Paths, id: &str) -> Result<String, String> {
+/// The port on `READ_COMPOSE_SH`'s port line, before the compose markers; `None` when that line is
+/// missing, empty or not a number.
+pub fn decode_port(text: &str) -> Option<u16> {
+    text.lines().map(str::trim).take_while(|l| *l != COMPOSE_BEGIN).find_map(|l| l.strip_prefix(PORT_LINE)).and_then(|p| p.parse().ok())
+}
+
+/// Reads an installed app's compose file and the port its `.env` holds (`read_installed_compose`).
+pub type ReadCompose<'a> = dyn Fn(&str) -> Result<(String, Option<u16>), String> + 'a;
+
+/// Reads an installed app's compose file and the port its `.env` holds from Konak's distro
+/// (`READ_COMPOSE_SH`, `decode_marked`, `decode_port`).
+pub fn read_installed_compose(paths: &Paths, id: &str) -> Result<(String, Option<u16>), String> {
     let out = crate::shell::distro_script(&paths.distro, READ_COMPOSE_SH, &[id]);
     if out.ok {
-        decode_marked(&out.text)
+        Ok((decode_marked(&out.text)?, decode_port(&out.text)))
     } else {
         Err(crate::shell::tail(&out.text, 3))
     }
 }
 
-/// The record for an app installed before records existed. A compose file equal to the catalog's
-/// (trailing whitespace aside) is that revision; anything else keeps the installed compose and has
-/// no revision. `None` when the catalog no longer knows the app.
-pub fn backfill(catalog: Option<&Manifest>, installed_compose: &str) -> Option<InstallRecord> {
-    let m = catalog?;
+/// The record for an app installed before records existed, on the `port` its `.env` holds. A compose
+/// file equal to the catalog's (trailing whitespace aside) is that revision; anything else keeps the
+/// installed compose and has no revision. `None` when the catalog no longer knows the app, or without
+/// a port in `catalog::PORT_RANGE` (`has_port`).
+pub fn backfill(catalog: Option<&Manifest>, installed_compose: &str, port: Option<u16>) -> Option<InstallRecord> {
+    let m = &catalog?.with_port(port.filter(|p| has_port(*p))?);
     if m.compose.trim_end() == installed_compose.trim_end() {
         return Some(from_catalog(m));
     }
@@ -443,7 +462,7 @@ pub fn backfill(catalog: Option<&Manifest>, installed_compose: &str) -> Option<I
 /// Gives every installed app that has no record one, from the compose file it runs. Creates only,
 /// so a record that exists (or appears meanwhile) is never touched; failures leave the app without
 /// a record, and the next start tries again.
-pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String, String>) {
+pub fn backfill_all(paths: &Paths, read_compose: &ReadCompose) {
     let state = match crate::installer::State::try_load(paths) {
         Ok(s) => s,
         Err(e) => return crate::log(paths, &format!("record backfill: state unreadable: {e}")),
@@ -453,8 +472,9 @@ pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String,
         let line = match load(paths, id) {
             Ok(Loaded::Missing) => Some(match read_compose(id) {
                 Err(e) => format!("read failed: {e}"),
-                Ok(compose) if compose.trim().is_empty() => "read failed: empty compose".to_string(),
-                Ok(compose) => match backfill(crate::catalog::get(id), &compose) {
+                Ok((compose, _)) if compose.trim().is_empty() => "read failed: empty compose".to_string(),
+                Ok((_, port)) if !port.is_some_and(has_port) => "read failed: no port".to_string(),
+                Ok((compose, port)) => match backfill(crate::catalog::get(id), &compose, port) {
                     None => "not in catalog".to_string(),
                     Some(rec) => match save_new(paths, &rec) {
                         Ok(true) => match rec.revision {
@@ -474,6 +494,29 @@ pub fn backfill_all(paths: &Paths, read_compose: &dyn Fn(&str) -> Result<String,
             crate::log(paths, &format!("record backfill {id}: {line}"));
         }
     }
+}
+
+/// Whether `port` is one an app may be given (`catalog::PORT_RANGE`; 0 is none).
+pub fn has_port(port: u16) -> bool {
+    crate::catalog::PORT_RANGE.contains(&port)
+}
+
+/// (app id, port) of every record file, installed or kept; a record without a port is left out.
+/// Read leniently (`definition.port` of any format), so a record this Konak cannot use still holds
+/// its port.
+pub fn ports_in_use(paths: &Paths) -> Vec<(String, u16)> {
+    let Ok(dir) = std::fs::read_dir(paths.records_dir()) else { return vec![] };
+    dir.flatten()
+        .filter_map(|e| {
+            let id = e.file_name().to_str()?.strip_suffix(".json")?.to_string();
+            if !crate::catalog::valid_label(&id) {
+                return None;
+            }
+            let value: serde_json::Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+            let port = u16::try_from(value.get("definition")?.get("port")?.as_u64()?).ok().filter(|p| *p != 0)?;
+            Some((id, port))
+        })
+        .collect()
 }
 
 pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
@@ -625,6 +668,7 @@ pub(crate) mod tests {
         r.definition.migration_probe = Some("true".into());
         r.definition.runs_as = Some((1, 1));
         r.definition.after_state_rewind = Some("true".into());
+        r.definition.port = 17100;
         let v = serde_json::to_value(&r).unwrap();
         let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&v), ["definition", "format", "revision"]);
@@ -675,8 +719,11 @@ pub(crate) mod tests {
         old.storage_paths.insert("FILES".into(), r"D:\Files".into());
         let mut newer = old.definition.clone();
         newer.storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        old.definition.port = 17123;
         let kept = from_catalog(&newer).keeping(&paths, &old);
         let _ = std::fs::remove_dir_all(&paths.home);
+        // An update never changes the app's port.
+        assert_eq!(kept.definition.port, 17123);
         let uploads = paths.data.join(&newer.default_name).join("uploads").to_string_lossy().into_owned();
         assert_eq!(kept.storage_paths, [("FILES".to_string(), r"D:\Files".to_string()), ("UPLOADS".to_string(), uploads)].into_iter().collect());
     }
@@ -911,19 +958,19 @@ pub(crate) mod tests {
         let m = &crate::catalog::all()[0];
         let r = backfill(Some(m), &format!("{}
 
-", m.compose)).unwrap();
-        assert_eq!(r, from_catalog(m));
+", m.compose), Some(17150)).unwrap();
+        assert_eq!(r, from_catalog(&m.with_port(17150)));
     }
 
     #[test]
     fn backfill_changed_compose_is_unknown_and_keeps_installed_compose() {
         let m = &crate::catalog::all()[0];
         let r = backfill(Some(m), "services: {}
-").unwrap();
+", Some(17150)).unwrap();
         assert_eq!(r.revision, None);
         assert_eq!(r.definition.compose, "services: {}
 ");
-        let mut expected = m.clone();
+        let mut expected = m.with_port(17150);
         expected.compose = "services: {}
 ".into();
         assert_eq!(r.definition, expected);
@@ -931,7 +978,104 @@ pub(crate) mod tests {
 
     #[test]
     fn backfill_unknown_app_is_none() {
-        assert_eq!(backfill(None, "x"), None);
+        assert_eq!(backfill(None, "x", Some(17150)), None);
+    }
+
+    /// The port the app runs on comes from its `.env`; without one in the block there is no record
+    /// (the app would be rendered on a port nobody assigned).
+    #[test]
+    fn backfill_keeps_the_installed_port_and_needs_one() {
+        let m = &crate::catalog::all()[0];
+        assert_eq!(backfill(Some(m), &m.compose, Some(17123)).map(|r| r.definition.port), Some(17123));
+        for port in [None, Some(0), Some(80), Some(47150)] {
+            assert_eq!(backfill(Some(m), &m.compose, port), None, "{port:?}");
+        }
+    }
+
+    /// `KONAK-PORT=<port>`, printed before the compose markers, is read; stray output around it is not.
+    #[test]
+    fn decode_port_reads_the_port_line_only() {
+        let text = format!("wsl: warning
+KONAK-PORT=17150
+{}", marked("a: 1
+"));
+        assert_eq!(decode_port(&text), Some(17150));
+        assert_eq!(decode_marked(&text), Ok("a: 1
+".to_string()), "the compose still decodes");
+        assert_eq!(decode_port(&format!("KONAK-PORT=
+{}", marked("a: 1
+"))), None, "no KONAK_PORT in .env");
+        assert_eq!(decode_port(&format!("KONAK-PORT=x17150
+KONAK-PORT 17151
+{}", marked("a: 1
+"))), None);
+        assert_eq!(decode_port(&format!("{}KONAK-PORT=17152
+", marked("a: 1
+"))), None, "a line after the markers is not the script's");
+        assert_eq!(decode_port("no port"), None);
+    }
+
+    /// `READ_COMPOSE_SH` in Git's bash, over a folder laid out like the distro's: the port line and the
+    /// compose, never another line of `.env`; an empty port line without a number in `.env`.
+    #[test]
+    fn the_read_script_prints_the_port_and_nothing_else_of_env() {
+        use crate::restore::script_tests::{git_bash, run, slash};
+        let Some(bash) = git_bash() else { return };
+        let paths = temp_paths("rec-read-script");
+        let app = paths.home.join("apps").join("demo");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("compose.yml"), "services: {}
+").unwrap();
+        let script = READ_COMPOSE_SH.replace("/var/lib/konak/apps", &slash(&paths.home.join("apps")));
+        let read = |env: Option<&str>| {
+            match env {
+                Some(e) => std::fs::write(app.join(".env"), e).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(app.join(".env"));
+                }
+            }
+            let (code, text) = run(&bash, &paths.home, &script, &["demo"], &[], b"");
+            assert_eq!(code, 0, "{text}");
+            text
+        };
+        let full = read(Some("DB_PASSWORD=s3cret-value
+KONAK_PORT=17150
+KONAK_PORT_OLD=17151
+KONAK_URL=http://x.local
+"));
+        let odd = read(Some("KONAK_PORT=17150; rm -rf /
+KONAK_PORT=
+"));
+        let missing = read(None);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!full.contains("s3cret") && !full.contains("17151") && !full.contains("x.local"), "{full}");
+        assert_eq!((decode_port(&full), decode_marked(&full)), (Some(17150), Ok("services: {}
+".to_string())));
+        assert!(!odd.contains("rm -rf"), "{odd}");
+        assert_eq!(decode_port(&odd), None);
+        assert_eq!((decode_port(&missing), decode_marked(&missing)), (None, Ok("services: {}
+".to_string())));
+    }
+
+    /// The port of every record file, installed or kept (any format that names one); none for a record
+    /// without one, a `.prev` file or a file that is no record.
+    #[test]
+    fn ports_in_use_lists_every_record_with_a_port() {
+        let paths = temp_paths("rec-ports-in-use");
+        let none = ports_in_use(&paths);
+        let mut a = from_catalog(&crate::catalog::get("jellyfin").unwrap().with_port(17101));
+        save(&paths, &a).unwrap();
+        a.definition.port = 17105;
+        save(&paths, &a).unwrap();
+        save(&paths, &from_catalog(&crate::catalog::get("forgejo").unwrap().with_port(17102))).unwrap();
+        save(&paths, &from_catalog(crate::catalog::get("immich").unwrap())).unwrap();
+        std::fs::write(paths.records_dir().join("vaultwarden.json"), format!(r#"{{"format":{},"definition":{{"port":17103,"health_path":"/"}}}}"#, FORMAT + 1)).unwrap();
+        std::fs::write(paths.records_dir().join("notes.txt"), "17104").unwrap();
+        let mut got = ports_in_use(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        got.sort();
+        assert!(none.is_empty());
+        assert_eq!(got, [("forgejo".to_string(), 17102), ("jellyfin".to_string(), 17105), ("vaultwarden".to_string(), 17103)]);
     }
 
     /// The start takes the run guard for the record upkeep only when this says there is some; a
@@ -956,7 +1100,7 @@ pub(crate) mod tests {
         let id = id();
         installed(&paths, &[&id]);
         save(&paths, &rec(9)).unwrap();
-        backfill_all(&paths, &|_| Ok("other".into()));
+        backfill_all(&paths, &|_| Ok(("other".into(), Some(17150))));
         assert_eq!(load(&paths, &id), Ok(Loaded::Known(rec(9))));
     }
 
@@ -966,8 +1110,23 @@ pub(crate) mod tests {
         let id = id();
         installed(&paths, &[&id]);
         let compose = crate::catalog::all()[0].compose.clone();
-        backfill_all(&paths, &|_| Ok(compose.clone()));
-        assert_eq!(load(&paths, &id), Ok(Loaded::Known(from_catalog(&crate::catalog::all()[0]))));
+        backfill_all(&paths, &|_| Ok((compose.clone(), Some(17150))));
+        assert_eq!(load(&paths, &id), Ok(Loaded::Known(from_catalog(&crate::catalog::all()[0].with_port(17150)))));
+    }
+
+    /// An `.env` without a port: no record, as when the compose cannot be read; the next start tries again.
+    #[test]
+    fn backfill_all_leaves_app_missing_without_a_port() {
+        let paths = temp_paths("rec-backfill-no-port");
+        let id = id();
+        installed(&paths, &[&id]);
+        let compose = crate::catalog::all()[0].compose.clone();
+        backfill_all(&paths, &|_| Ok((compose.clone(), None)));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let left = load(&paths, &id);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(left, Ok(Loaded::Missing));
+        assert!(log.contains("read failed: no port"), "{log}");
     }
 
     #[test]
@@ -1031,8 +1190,8 @@ pub(crate) mod tests {
         let paths = temp_paths("rec-backfill-empty");
         let id = id();
         installed(&paths, &[&id]);
-        backfill_all(&paths, &|_| Ok("  
-".into()));
+        backfill_all(&paths, &|_| Ok(("  
+".into(), Some(17150))));
         assert_eq!(load(&paths, &id), Ok(Loaded::Missing));
     }
 

@@ -46,7 +46,7 @@ describe("errorText", () => {
 });
 
 describe("folderWriters, folderUsers, contentApps", () => {
-  const m = (id: string, storage: Manifest["storage"]): Manifest => ({ id, default_name: id, port: 17100, https: false, min_ram_mb: 0, claim_at_install: false, storage });
+  const m = (id: string, storage: Manifest["storage"]): Manifest => ({ id, default_name: id, https: false, min_ram_mb: 0, claim_at_install: false, storage });
   const catalog = [
     m("writer", [{ var: "P", role: "library", library: "photos", access: "rw" }, { var: "D", role: "content" }]),
     m("reader", [{ var: "P", role: "library", library: "photos", access: "ro" }]),
@@ -92,7 +92,7 @@ describe("failureOp", () => {
 });
 
 describe("dataOnlyInKonak", () => {
-  const app = (storage: Manifest["storage"]) => ({ id: "x", default_name: "x", port: 1, https: false, min_ram_mb: 1, claim_at_install: false, storage }) as Manifest;
+  const app = (storage: Manifest["storage"]) => ({ id: "x", default_name: "x", https: false, min_ram_mb: 1, claim_at_install: false, storage }) as Manifest;
   it("an app without a content folder keeps everything the user made inside Konak", () => {
     expect(dataOnlyInKonak(app([]))).toBe(true);
     expect(dataOnlyInKonak(app([{ var: "M", role: "library", library: "media", access: "ro" }]))).toBe(true);

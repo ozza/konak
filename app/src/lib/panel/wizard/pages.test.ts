@@ -7,7 +7,6 @@ const GiB = 1024 ** 3;
 const entry = (storage: Manifest["storage"], min_ram_mb = 2048): Manifest => ({
   id: "app",
   default_name: "app",
-  port: 17100,
   https: false,
   min_ram_mb,
   claim_at_install: false,

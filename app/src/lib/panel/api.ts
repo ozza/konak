@@ -29,7 +29,7 @@ export type AppInfo = {
 /** A content or library entry of a catalog app (`catalog::PanelStorage`): a Windows folder it uses. */
 export type Storage = { var: string; role: "content" | "library"; library?: string; access?: "ro" | "rw" };
 /** A catalog app as `list_catalog` gives it (`catalog::PanelApp`). */
-export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; claim_at_install: boolean; storage: Storage[] };
+export type Manifest = { id: string; default_name: string; https: boolean; min_ram_mb: number; claim_at_install: boolean; storage: Storage[] };
 
 /** What the install wizard sends with `install_app` (`apps::InstallChoices`): content variable -> Windows
  *  folder (an entry left out keeps its default), the `.local` name, and whether the content goes in backups. */

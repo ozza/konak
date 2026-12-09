@@ -627,6 +627,9 @@ mod tests {
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 2, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
+        for (id, port) in [("jellyfin", 17101), ("forgejo", 17102)] {
+            crate::records::save(&paths, &crate::records::from_catalog(&crate::catalog::get(id).unwrap().with_port(port))).unwrap();
+        }
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
         let v = status(&paths, &d);
         let logs_err = logs(&paths, &d, LogsArgs { app: "jellyfin".into(), lines: None }).unwrap_err();
@@ -647,6 +650,7 @@ mod tests {
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "vaultwarden".into(), name: "vault".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
+        crate::records::save(&paths, &crate::records::from_catalog(&crate::catalog::get("vaultwarden").unwrap().with_port(17104))).unwrap();
         std::fs::write(paths.supervisor_file(), r#"{"last_tick_unix":1,"lan_ip":"10.0.0.2","web_ports":{"http":18080,"https":18443},"port80_owner":"httpd.exe (pid 7)"}"#).unwrap();
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
         let v = status(&paths, &d);

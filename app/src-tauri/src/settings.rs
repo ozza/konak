@@ -650,7 +650,7 @@ pub(crate) mod tests {
     #[test]
     fn an_installed_app_the_catalog_lacks_can_be_in_the_backup_choice() {
         let paths = temp_paths("validate-installed");
-        let mut rec = crate::records::from_catalog(&crate::catalog::all()[0]);
+        let mut rec = crate::records::from_catalog(&crate::catalog::all()[0].with_port(17150));
         rec.definition.id = "gone-app".into();
         crate::records::save(&paths, &rec).unwrap();
         let mut s = Settings::default();

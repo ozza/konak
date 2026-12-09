@@ -278,6 +278,9 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     }
     host.step(id, "check");
     let (plan, old, app) = check(paths, req, defs)?;
+    // The catalog's definitions have no port: every step renders on the app's own, and the record
+    // the update commits keeps it.
+    let plan: Vec<Manifest> = plan.iter().map(|d| d.with_port(old.definition.port)).collect();
     host.step(id, "preflight");
     let state = t.state_bytes(id).map_err(|e| fail("preflight", e))?;
     preflight(paths, t, IMAGE_ALLOWANCE, state)?;
@@ -744,6 +747,8 @@ fn inflight_offline_with(paths: &Paths, known: &dyn Fn(&str, u32) -> bool) -> Op
     Some((m.id, cause))
 }
 
+/// `def_of`: a catalog definition by app and revision; it is given the port of the operation
+/// record's old record here (the catalog's have none).
 fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_of: &dyn Fn(&str, u32) -> Option<Manifest>) -> Option<String> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
@@ -756,6 +761,11 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
         return None;
     };
     let id = m.id.clone();
+    let old_port = records::decode(m.old_record.clone()).ok().map(|r| r.definition.port);
+    let def_of = |i: &str, rev: u32| def_of(i, rev).map(|d| match old_port {
+        Some(port) if i == id => d.with_port(port),
+        _ => d,
+    });
     host.step(&id, "recover");
     // A record of an earlier Konak (phase B) names the copy it took instead of a snapshot.
     let copy = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["copy"].as_str().map(String::from)).unwrap_or_else(|| "none".into());
@@ -789,11 +799,14 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
             let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| {
                 // The content folders of the record from before the update stay the app's.
                 let rec = records::from_catalog(&d);
-                let rec = match records::decode(m.old_record.clone()) {
-                    Ok(old) => rec.keeping(paths, &old),
+                let (rec, _lease) = match records::decode(m.old_record.clone()) {
+                    Ok(old) => (rec.keeping(paths, &old), None),
                     Err(e) => {
                         crate::log(paths, &format!("update {id}: the old install record in the operation record is unreadable ({e}); the content folders start from the defaults"));
-                        rec
+                        // The record file still holds the app's record from before the update, whose
+                        // port `port_for` keeps.
+                        let lease = crate::apps::port_for(paths, &id, None)?;
+                        (records::InstallRecord { definition: rec.definition.with_port(lease.port), ..rec }, Some(lease))
                     }
                 };
                 records::save(paths, &rec)
@@ -1067,11 +1080,13 @@ mod tests {
         dropped: RefCell<Vec<String>>,
         /// What `state_bytes` answers.
         state_bytes: u64,
+        /// The port of every definition `render` was given.
+        ports: RefCell<Vec<u16>>,
     }
 
     impl Fake {
         fn new() -> Self {
-            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]), state_bytes: 0 }
+            Fake { calls: RefCell::new(vec![]), fail: vec![], free_distro: 100 << 30, free_windows: 100 << 30, windows_dirs: RefCell::new(vec![]), spoil_record: None, spoil_state: None, images_missing: false, after_pull_distro: None, watch_phase: None, rewound: RefCell::new(vec![]), hook: false, hook_fails: false, listed: vec![], list_fails: false, dropped: RefCell::new(vec![]), state_bytes: 0, ports: RefCell::new(vec![]) }
         }
         /// A fake whose `snapshots` lists `names` of the test app.
         fn holding(names: &[&str]) -> Self {
@@ -1125,6 +1140,7 @@ mod tests {
             if let Some(p) = &self.spoil_record {
                 std::fs::write(records::path(p, ID).unwrap(), br#"{"format":99,"definition":{"port":17150,"health_path":"/"}}"#).unwrap();
             }
+            self.ports.borrow_mut().push(def.port);
             self.call(format!("render {}", def.revision))
         }
         fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String> {
@@ -1175,6 +1191,8 @@ mod tests {
     }
 
     const ID: &str = "jellyfin";
+    /// The port the app got at install; the catalog's definitions (`chain`) have none.
+    const PORT: u16 = 17150;
 
     fn def(revision: u32, from: Option<u32>, breaking: bool) -> Manifest {
         let mut m = crate::catalog::get(ID).unwrap().clone();
@@ -1198,7 +1216,7 @@ mod tests {
         st.done = true;
         st.apps = vec![InstalledApp { id: ID.into(), name: "films".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }];
         st.save(&paths);
-        records::save(&paths, &records::from_catalog(&chain()[0])).unwrap();
+        records::save(&paths, &records::from_catalog(&chain()[0].with_port(PORT))).unwrap();
         settings::set_password(&paths, None, "a long enough secret").unwrap();
         paths
     }
@@ -1235,7 +1253,7 @@ mod tests {
     fn an_update_keeps_the_content_folders() {
         let folders: std::collections::BTreeMap<String, String> = [("FILES".to_string(), r"D:\Films".to_string())].into_iter().collect();
         let with_folders = || {
-            let mut rec = records::from_catalog(&chain()[0]);
+            let mut rec = records::from_catalog(&chain()[0].with_port(PORT));
             rec.storage_paths = folders.clone();
             rec
         };
@@ -1259,6 +1277,61 @@ mod tests {
         assert_eq!((after.revision, &after.storage_paths), (Some(3), &folders));
         let Ok(Loaded::Known(recovered)) = recovered else { panic!("{recovered:?}") };
         assert_eq!((recovered.revision, &recovered.storage_paths), (Some(3), &folders));
+    }
+
+    /// The port is the app's, not the catalog's: every step renders on the record's port, and the
+    /// record the update commits keeps it.
+    #[test]
+    fn an_update_keeps_the_apps_port() {
+        let paths = konak("keeps-port");
+        let t = Fake::new();
+        let r = go(&paths, &t, &req(3, &[3]));
+        let after = records::load(&paths, ID);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_ok(), "{r:?}");
+        assert!(chain().iter().all(|d| d.port == 0), "the catalog's definitions have no port");
+        assert_eq!(*t.ports.borrow(), [PORT, PORT], "every step");
+        let Ok(Loaded::Known(after)) = after else { panic!("{after:?}") };
+        assert_eq!((after.revision, after.definition.port), (Some(3), PORT));
+    }
+
+    /// A failed step rolls back to the record from before the update, rendered on its port.
+    #[test]
+    fn a_rollback_renders_the_old_port() {
+        let paths = konak("rollback-port");
+        let t = Fake::failing(&["render 3"]);
+        let r = go(&paths, &t, &req(3, &[3]));
+        let after = records::load(&paths, ID);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_err());
+        assert_eq!(*t.ports.borrow(), [PORT, PORT]);
+        assert_eq!(t.rewound.borrow().iter().map(|r| r.definition.port).collect::<Vec<_>>(), [PORT]);
+        assert!(matches!(after, Ok(Loaded::Known(r)) if r.definition.port == PORT && r.revision == Some(1)));
+    }
+
+    /// At start, an update that reached its commit is saved on the port of the operation record's
+    /// old record; when that one cannot be read, on the port of the record still on disk.
+    #[test]
+    fn recovery_gives_the_definition_the_old_records_port() {
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let commit = |paths: &Paths, old: serde_json::Value| {
+            let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![2, 3], phase: "commit".into(), snapshot: None, old_record: old };
+            settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(&m).unwrap()).unwrap();
+            recover_with(paths, &Quiet, &Fake::new(), &def_of);
+            match records::load(paths, ID) {
+                Ok(Loaded::Known(r)) => (r.revision, r.definition.port),
+                other => panic!("{other:?}"),
+            }
+        };
+        let paths = konak("recover-port");
+        let from_marker = commit(&paths, serde_json::to_value(records::from_catalog(&chain()[0].with_port(17111))).unwrap());
+        let paths2 = konak("recover-port-unreadable");
+        let from_disk = commit(&paths2, serde_json::json!({"format": 3, "oops": true}));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&paths2.home);
+        assert_eq!(from_marker, (Some(3), 17111));
+        assert_eq!(from_disk, (Some(3), PORT));
     }
 
     /// The app is stopped, snapshotted (no copy), rendered step by step, and committed; the
@@ -1329,7 +1402,7 @@ mod tests {
         let f = r.unwrap_err();
         assert!(f.reason.contains("render 2 failed"), "{f:?}");
         assert_eq!(t.calls(), s(&["pull 2", "pause jellyfin", "stop", "snapshot jellyfin update-T", "render 2", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]));
-        assert_eq!(*t.rewound.borrow(), [records::from_catalog(&chain()[0])], "the record from before the update");
+        assert_eq!(*t.rewound.borrow(), [records::from_catalog(&chain()[0].with_port(PORT))], "the record from before the update");
         assert_eq!((rev, inflight), (Some(1), false), "the old record, no operation record");
         assert!(last.is_none(), "nothing to undo");
     }
@@ -1643,7 +1716,7 @@ mod tests {
     }
 
     fn mark_phase(paths: &Paths, phase: &str, snapshot: bool) {
-        let old = serde_json::to_value(records::from_catalog(&chain()[0])).unwrap();
+        let old = serde_json::to_value(records::from_catalog(&chain()[0].with_port(PORT))).unwrap();
         let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: phase.into(), snapshot: snapshot.then(|| "update-1".to_string()), old_record: old };
         settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(&m).unwrap()).unwrap();
     }
@@ -1756,14 +1829,14 @@ mod tests {
             let paths = konak(&format!("recover-{phase}"));
             mark_phase(&paths, phase, true);
             // The record file may already hold a newer revision.
-            records::save(&paths, &records::from_catalog(&chain()[2])).unwrap();
+            records::save(&paths, &records::from_catalog(&chain()[2].with_port(PORT))).unwrap();
             let t = Fake::holding(&["update-1"]);
             let got = recover_with(&paths, &Quiet, &t, &|_, _| None);
             let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(got.as_deref(), Some(ID), "{phase}");
             assert_eq!(t.calls(), s(&["pause jellyfin", "rewind jellyfin update-T", "resume jellyfin", "drop jellyfin update-T"]), "{phase}");
-            assert_eq!(*t.rewound.borrow(), [records::from_catalog(&chain()[0])], "{phase}");
+            assert_eq!(*t.rewound.borrow(), [records::from_catalog(&chain()[0].with_port(PORT))], "{phase}");
             assert_eq!(rev, Some(1), "{phase}");
             assert!(!left, "{phase}: the operation record is gone");
         }
@@ -1876,7 +1949,7 @@ mod tests {
     // ---- Undo, retention, skip --------------------------------------------------------------------
 
     fn old_record() -> InstallRecord {
-        records::from_catalog(&chain()[0])
+        records::from_catalog(&chain()[0].with_port(PORT))
     }
 
     /// A listing of the snapshots that fails (the distro busy for a moment) is not "Undo is gone
@@ -2120,7 +2193,7 @@ mod tests {
         let paths = konak("prune-future");
         let now = 100 * DAY;
         let (ahead, soon) = (format!("update-{}", now + 2 * DAY), format!("update-{}", now + 3600));
-        let mut gone = records::from_catalog(&chain()[0]);
+        let mut gone = records::from_catalog(&chain()[0].with_port(PORT));
         gone.definition.id = "oldapp".into();
         records::save(&paths, &gone).unwrap();
         let old = format!("update-{}", now - UNDO_DAYS * DAY - 1);
@@ -2380,7 +2453,7 @@ mod tests {
     fn a_phase_b_update_after_its_copy_is_never_started_as_it_is() {
         for phase in ["copied", "rendered"] {
             let paths = konak(&format!("phase-b-{phase}"));
-            let body = serde_json::json!({"id": ID, "from": 1, "to": 2, "steps_done": [], "phase": phase, "copy": r"C:\Users\x\AppData\Local\Konak\update-copies\jellyfin-7", "old_record": records::from_catalog(&chain()[0])});
+            let body = serde_json::json!({"id": ID, "from": 1, "to": 2, "steps_done": [], "phase": phase, "copy": r"C:\Users\x\AppData\Local\Konak\update-copies\jellyfin-7", "old_record": records::from_catalog(&chain()[0].with_port(PORT))});
             settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&body).unwrap()).unwrap();
             let t = Fake::new();
             recover_with(&paths, &Quiet, &t, &|_, _| None);

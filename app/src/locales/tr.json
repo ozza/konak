@@ -169,6 +169,8 @@
     "undo_unavailable": "Bu güncelleme artık geri alınamıyor: kaydedilen hâlin süresi dolmuş ya da kayıp, veya önceki sürüm artık bu bilgisayarda değil.",
     "update_changed": "Bu uygulama güncelleme onaylandıktan sonra değişti, bu yüzden hiçbir şey yapılmadı. Güncellemelerine yeniden bakın.",
     "install_memory_low": "Bu bilgisayarın belleği uygulamanın istediğinden az, bu yüzden Konak onu kurmadı.",
+    "install_no_free_port": "Konak'ın uygulamalara ayırdığı portların hepsi dolu. Kullanmadığınız bir uygulamayı kaldırıp yeniden deneyin.",
+    "install_no_port": "Konak bu uygulamanın hangi portu kullandığını bilmiyor, bu yüzden onu başlatamıyor. Uygulamayı bir yedekten geri yükleyin ya da kaldırıp yeniden kurun.",
     "forget_installed": "Bu uygulama kurulu. Sıfırdan başlatma yalnızca verileri saklanarak kaldırılmış bir uygulama için kullanılabilir.",
     "forget_pending": "Bu uygulamanın bir güncellemesi ya da geri yüklemesi henüz bitmedi. Konak'ın bunu tamamlayabilmesi için sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın, sonra yeniden deneyin.",
     "forget_settings_failed": "Konak ayar dosyasını okuyamadı ya da kaydedemedi, bu yüzden işi bitirmeden durdu. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."

@@ -60,6 +60,9 @@ pub struct Manifest {
     pub default_name: String,
     /// Bumped whenever this definition changes in a way an installed app must be able to tell.
     pub revision: u32,
+    /// The host port on 127.0.0.1. 0 (left out of the JSON) in a published definition: Konak assigns it
+    /// at install (`apps::port_for`) and the install record keeps it.
+    #[serde(default, skip_serializing_if = "is_unassigned")]
     pub port: u16,
     #[serde(default)]
     pub https: bool,
@@ -136,6 +139,11 @@ fn is_default_rewind_timeout_s(t: &u32) -> bool {
     *t == DEFAULT_REWIND_TIMEOUT_S
 }
 
+/// A published definition's port: none yet.
+fn is_unassigned(port: &u16) -> bool {
+    *port == 0
+}
+
 /// Images whose data an update may have to migrate: a definition above revision 1 that runs one
 /// needs a `migration_probe`.
 const DB_IMAGES: [&str; 4] = ["postgres", "mariadb", "mysql", "mongo"];
@@ -169,6 +177,9 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
     if !m.compose.is_empty() {
         return err("compose comes from compose.yml, not app.json");
     }
+    if m.port != 0 {
+        return err("port is assigned at install, not in app.json");
+    }
     m.compose = compose.to_string();
     if m.id != id {
         return err("id must match its folder");
@@ -188,7 +199,8 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if !valid_label(&m.default_name) || m.default_name == "konak" {
         return err("default_name must be a DNS label other than konak");
     }
-    if !PORT_RANGE.contains(&m.port) {
+    // 0: a published definition, whose port is assigned at install.
+    if m.port != 0 && !PORT_RANGE.contains(&m.port) {
         return err("port must be inside 17100-17199");
     }
     // It ends up in a curl URL inside the distro: no query strings, quotes or shell characters.
@@ -784,7 +796,6 @@ pub fn all() -> &'static [Manifest] {
 pub struct PanelApp {
     pub id: String,
     pub default_name: String,
-    pub port: u16,
     pub https: bool,
     pub min_ram_mb: u32,
     /// The install makes the app reachable on the LAN at once (`Manifest::claim_at_install`).
@@ -816,7 +827,7 @@ impl From<&Manifest> for PanelApp {
                 Storage::State { .. } | Storage::Cache { .. } => None,
             })
             .collect();
-        PanelApp { id: m.id.clone(), default_name: m.default_name.clone(), port: m.port, https: m.https, min_ram_mb: m.min_ram_mb, claim_at_install: m.claim_at_install, storage }
+        PanelApp { id: m.id.clone(), default_name: m.default_name.clone(), https: m.https, min_ram_mb: m.min_ram_mb, claim_at_install: m.claim_at_install, storage }
     }
 }
 
@@ -835,6 +846,11 @@ pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
 }
 
 impl Manifest {
+    /// This definition with host port `port`: what an install record keeps of a published one.
+    pub fn with_port(&self, port: u16) -> Manifest {
+        Manifest { port, ..self.clone() }
+    }
+
     /// Whether a storage entry mounts the `library` folder.
     pub fn uses_library(&self, library: &str) -> bool {
         self.storage.values().any(|s| matches!(s, Storage::Library { library: l, .. } if l == library))
@@ -878,11 +894,12 @@ impl Manifest {
     }
 }
 
-/// Whether two definitions are the same apart from `images`: records of format 1 carry none, and
-/// revision-1 definitions authored them later, so a record installed from a definition is still
-/// that definition. The images themselves are pinned in the compose, which is compared.
+/// Whether two definitions are the same apart from `images` and `port`: records of format 1 carry no
+/// images, and revision-1 definitions authored them later, so a record installed from a definition is
+/// still that definition. The images themselves are pinned in the compose, which is compared. The
+/// port is the one Konak assigned at install, which a published definition does not have.
 pub fn same_definition(a: &Manifest, b: &Manifest) -> bool {
-    let bare = |m: &Manifest| Manifest { images: BTreeMap::new(), ..m.clone() };
+    let bare = |m: &Manifest| Manifest { images: BTreeMap::new(), port: 0, ..m.clone() };
     bare(a) == bare(b)
 }
 
@@ -1001,7 +1018,7 @@ pub fn diff_requires_breaking(from: &Manifest, to: &Manifest) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,
+    const GOOD: &str = r#"{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":256,
         "secrets":["DB_PASSWORD"],"storage":{"DATA":{"role":"state","path":"data"},"MEDIA_DIR":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}},"env":{"URL":"${KONAK_URL}"}}"#;
     const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
 
@@ -1021,7 +1038,7 @@ mod tests {
         let json = serde_json::to_value(PanelApp::from(&m)).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "port": m.port, "https": false, "min_ram_mb": m.min_ram_mb, "claim_at_install": false, "storage": [
+            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "https": false, "min_ram_mb": m.min_ram_mb, "claim_at_install": false, "storage": [
                 {"var": "MEDIA_DIR", "role": "library", "library": "media", "access": "ro"},
                 {"var": "NC_FILES", "role": "content"},
             ]})
@@ -1029,6 +1046,53 @@ mod tests {
         // An app claimed at install is on the LAN at once; the wizard says so.
         let vault = serde_json::to_value(PanelApp::from(get("vaultwarden").unwrap())).unwrap();
         assert_eq!(vault["claim_at_install"], true);
+        // The panel never sees a port: an installed app's port is in its record (`AppInfo.port`).
+        assert!(serde_json::to_value(PanelApp::from(&m.with_port(17123))).unwrap().get("port").is_none());
+    }
+
+    /// The port is Konak's to assign at install: an `app.json` that names one is refused.
+    #[test]
+    fn app_json_may_not_carry_a_port() {
+        let json = GOOD.replace(r#""revision""#, r#""port":17150,"revision""#);
+        let e = parse("demo", &json, COMPOSE).unwrap_err();
+        assert!(e.contains("port is assigned at install, not in app.json"), "{e}");
+    }
+
+    /// A published definition has port 0 and serialises without one, so its hash never depends on
+    /// a port; a definition with a port (an install record's) carries it.
+    #[test]
+    fn a_published_definition_serialises_without_a_port() {
+        for m in all() {
+            assert_eq!(m.port, 0, "{}", m.id);
+            assert!(serde_json::to_value(m).unwrap().get("port").is_none(), "{}", m.id);
+            let installed = serde_json::to_value(m.with_port(17123)).unwrap();
+            assert_eq!(installed["port"], 17123, "{}", m.id);
+        }
+    }
+
+    /// `validate` takes a published definition (port 0) and an installed one (a port of the block).
+    #[test]
+    fn validate_accepts_no_port_and_any_port_of_the_block() {
+        let m = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!(m.port, 0);
+        assert_eq!(validate(&m), Ok(()));
+        for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end()] {
+            assert_eq!(validate(&m.with_port(port)), Ok(()), "{port}");
+        }
+        for port in [80, 8096, 17099, 17200, 47150] {
+            assert!(validate(&m.with_port(port)).unwrap_err().contains("17100-17199"), "{port}");
+        }
+    }
+
+    /// A record is the same definition as the catalog's whatever port it was given.
+    #[test]
+    fn the_port_is_not_part_of_the_definition() {
+        for m in all() {
+            let installed = m.with_port(17123);
+            assert_ne!(&installed, m);
+            assert!(same_definition(m, &installed), "{}", m.id);
+            assert!(same_definition(&installed, &m.with_port(17124)), "{}", m.id);
+        }
     }
 
     #[test]
@@ -1077,7 +1141,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn parses_a_valid_manifest() {
         let m = parse("demo", GOOD, COMPOSE).unwrap();
-        assert_eq!(m.port, 17150);
+        assert_eq!(m.port, 0);
         assert!(!m.https);
         assert_eq!(m.storage["MEDIA_DIR"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
         assert!(m.claimed_env.is_empty());
@@ -1093,17 +1157,12 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for ports in crate::services::WebPorts::FALLBACKS {
             assert!(!PORT_RANGE.contains(&ports.http) && !PORT_RANGE.contains(&ports.https), "{ports:?}");
         }
-        for m in all() {
-            assert!(PORT_RANGE.contains(&m.port), "{}", m.id);
-        }
     }
 
     #[test]
     fn rejects_bad_manifests() {
         let bad = |from: &str, to: &str| parse("demo", &GOOD.replace(from, to), COMPOSE).is_err();
         assert!(parse("other", GOOD, COMPOSE).is_err(), "id must match folder");
-        assert!(bad("17150", "8096"), "port outside block");
-        assert!(bad("17150", "47150"), "the old block, inside mirrored WSL's reserved range");
         assert!(bad(r#""default_name":"demo""#, r#""default_name":"konak""#));
         assert!(bad(r#""health_path":"/""#, r#""health_path":"health""#));
         for path in ["/a b", "/x?y=1", "/x&y", "/$(id)", "/a;b", "/a'b", "/a\\\"b", "/ü"] {
@@ -1127,13 +1186,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn catalog_is_valid() {
         let all = all();
         assert!(!all.is_empty());
-        let mut ports: Vec<u16> = all.iter().map(|m| m.port).collect();
-        ports.sort();
-        ports.dedup();
-        assert_eq!(ports.len(), all.len(), "ports must be unique");
         for m in all {
             assert!(m.compose.contains("@sha256:"), "{} has no pinned image", m.id);
-            assert!(PORT_RANGE.contains(&m.port));
         }
     }
 
@@ -1365,7 +1419,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
   worker:
     image: x/z:1@sha256:2222222222222222222222222222222222222222222222222222222222222222
 ";
-        let json = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,
+        let json = r#"{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,
             "storage":{"STATE_DIR":{"role":"state","path":"state"},"CACHE_DIR":{"role":"cache","path":"cache"}}}"#;
         let m = parse("demo", json, compose).unwrap();
         let got = service_storage_targets(&m).unwrap();
@@ -1539,7 +1593,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// A manifest with `storage` (JSON object text) and the given compose, plus extra top-level
     /// fields (`"runs_as":[1,1],` ...), built without `parse` so contract checks see it unvalidated.
     fn with_storage(storage: &str, extra: &str, compose: &str) -> Manifest {
-        let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,{extra}"storage":{storage}}}"#);
+        let json = format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":256,{extra}"storage":{storage}}}"#);
         let mut m: Manifest = serde_json::from_str(&json).unwrap();
         m.compose = compose.to_string();
         m
@@ -1576,10 +1630,10 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn reserved_env_names_refused() {
         for name in ["PATH", "HOME", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "LD_PRELOAD", "DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES", "TMPDIR", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "MALLOC_ARENA_MAX", "PODMAN_IGNORE_CGROUPSV1_WARNING", "CONTAINERS_CONF"] {
             let storage = format!(r#"{{"{name}":{{"role":"state","path":"data"}}}}"#);
-            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+            let json = format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
             let e = parse("demo", &json, MIN).unwrap_err();
             assert!(e.contains(&format!("bad env var name {name}")), "{name}: {e}");
-            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"env":{{"{name}":"x"}}}}"#);
+            let json = format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,"env":{{"{name}":"x"}}}}"#);
             assert!(parse("demo", &json, MIN).unwrap_err().contains("bad env var name"), "{name} in env");
         }
         for ok in ["PATHS", "HOME_DIR", "DATA_PATH", "MY_LD_X", "TMPDIR_X", "APP_TMPDIR"] {
@@ -1590,7 +1644,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// A state path is one folder at the top of the app folder; a cache path may be nested.
     #[test]
     fn state_paths_are_one_folder() {
-        let json = |storage: &str| format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+        let json = |storage: &str| format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
         let nested = parse("demo", &json(r#"{"DATA":{"role":"state","path":"a/b"}}"#), MIN).unwrap_err();
         assert!(nested.contains("a state path is one folder name"), "{nested}");
         assert!(parse("demo", &json(r#"{"DATA":{"role":"state","path":"data"},"THUMBS":{"role":"cache","path":"thumbs/x"}}"#), MIN).is_ok());
