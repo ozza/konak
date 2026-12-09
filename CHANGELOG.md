@@ -49,6 +49,8 @@ Konak has no published release yet. Until the first one, every change goes under
 - Apps installed right after first-run setup could not find their own folder until the Linux environment
   restarted.
 - Apps whose network address changed after the Linux environment restarted could be unreachable.
+- The message after an install or a Start afresh that was refused before it began no longer says that
+  something was stopped, taken back or left half-deleted.
 - Many smaller fixes from the audits of the storage work, around crash recovery, retention of backups,
   free-space checks and texts in both languages.
 

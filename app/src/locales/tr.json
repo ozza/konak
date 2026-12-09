@@ -232,7 +232,7 @@
       "forget_kept": "Saklanan veriler siliniyor…"
     },
     "failed": {
-      "install": "Kurulum başarısız oldu. Konak uygulamayı durdurdu ve bu kurulumun hazırladıklarını geri aldı, yeniden deneyebilirsiniz. Uygulamanın önceki kurulumundan saklanan veriler ve klasörlerinizdeki dosyalar olduğu gibi kalır.",
+      "install": "Kurulum başarısız oldu. Bu kurulumun hazırladığı ne varsa geri alındı, yeniden deneyebilirsiniz. Uygulamanın önceki kurulumundan saklanan veriler ve klasörlerinizdeki dosyalar olduğu gibi kalır.",
       "repair": "Onarım başarısız oldu. Konak hiçbir şeyi silmedi: uygulamanın ayarları, verileri ve dosyaları olduğu gibi duruyor.",
       "remove": "Kaldırma başarısız oldu.",
       "rename": "Ad değiştirme başarısız oldu.",
@@ -244,7 +244,7 @@
       "restore": "Bu uygulamanın geri yüklemesi başarısız oldu.",
       "update": "Güncelleme başarısız oldu.",
       "undo": "Geri alma başarısız oldu.",
-      "forget_kept": "Konak saklanan verilerin hepsini silmedi. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."
+      "forget_kept": "Sıfırdan başlatma tamamlanmadı. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."
     },
     "dismiss": "Kapat",
     "actions": {
