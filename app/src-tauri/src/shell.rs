@@ -17,7 +17,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// `WSLENV` is cleared: no Windows variable is forwarded into Konak's distro, whose scripts run as root.
 pub fn hidden(program: &str) -> Command {
     #[cfg(test)]
-    let program = fake::program(program);
+    let program = &fake::program(program);
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW).env("WSL_UTF8", "1").env_remove("WSLENV");
     cmd
@@ -83,6 +83,23 @@ pub fn distro_args<'a>(distro: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
 /// Runs a bash script as root inside the distro, fed through stdin. `--exec` starts bash directly:
 /// with `--`, wsl.exe joins the arguments into one line for the login shell, which re-parses them.
 pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
+    script_run(distro, script, args, None)
+}
+
+/// How long a read-only status script may take (`distro_script_within`). They answer in a second or
+/// two; a distro that has not answered by then is hung.
+pub const STATUS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `distro_script` for read-only status reads: when it has not ended after `limit`, wsl.exe and
+/// whatever it started are killed and the read fails with `distro_not_responding`. A hung distro
+/// (seen after a Windows boot) otherwise kept each call, its wsl.exe and its thread for good, and
+/// the panel's polling piled them up. The process tree sits in a job of its own, so it also dies
+/// with Konak.
+pub fn distro_script_within(distro: &str, script: &str, args: &[&str], limit: std::time::Duration) -> Out {
+    script_run(distro, script, args, Some(limit))
+}
+
+fn script_run(distro: &str, script: &str, args: &[&str], limit: Option<std::time::Duration>) -> Out {
     let input = script_input(script);
     #[cfg(test)]
     if let Some(out) = fake::distro_script(&input, args) {
@@ -101,11 +118,43 @@ pub fn distro_script(distro: &str, script: &str, args: &[&str]) -> Out {
         Ok(c) => c,
         Err(e) => return Out { ok: false, code: None, text: format!("cannot start wsl.exe: {e}") },
     };
-    // Scripts are authored with LF endings; `script_input` strips any CR git or an editor added.
+    let Some(limit) = limit else {
+        feed(&mut child, &input);
+        return collect(child.wait_with_output());
+    };
+    // Without a job the limit can still kill wsl.exe itself, just not what it started.
+    let job = Job::new().ok().filter(|j| j.assign(&child).is_ok());
+    feed(&mut child, &input);
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(collect(child.wait_with_output()));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => out,
+        Err(_) => {
+            // Closing the job kills the whole tree; the waiting thread then ends by itself.
+            match job {
+                Some(job) => drop(job),
+                None => {
+                    let _ = run("taskkill.exe", &["/F", "/T", "/PID", &pid.to_string()]);
+                }
+            }
+            Out { ok: false, code: None, text: "distro_not_responding".into() }
+        }
+    }
+}
+
+/// Feeds the script through stdin and closes it. Scripts are authored with LF endings;
+/// `script_input` strips any CR git or an editor added.
+fn feed(child: &mut Child, input: &str) {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.as_bytes());
     }
-    match child.wait_with_output() {
+}
+
+fn collect(output: std::io::Result<std::process::Output>) -> Out {
+    match output {
         Ok(o) => Out {
             ok: o.status.success(),
             code: o.status.code(),
@@ -341,14 +390,28 @@ pub(crate) mod fake {
 
     thread_local! {
         static RUNNER: RefCell<Option<Runner>> = RefCell::new(None);
+        static WSL: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn program(program: &str) -> &str {
+    pub(super) fn program(program: &str) -> String {
         let wsl = program.eq_ignore_ascii_case("wsl.exe") || program.to_ascii_lowercase().ends_with(r"\wsl.exe");
-        if wsl && std::env::var_os("KONAK_TEST_DISTRO").is_none() {
-            "konak-unit-tests-never-start-wsl.exe"
-        } else {
-            program
+        if !wsl || std::env::var_os("KONAK_TEST_DISTRO").is_some() {
+            return program.to_string();
+        }
+        WSL.with(|w| w.borrow().clone()).unwrap_or_else(|| "konak-unit-tests-never-start-wsl.exe".into())
+    }
+
+    /// Runs `program` instead of wsl.exe on this thread until the guard drops.
+    pub(crate) fn wsl_program(program: &str) -> WslGuard {
+        WSL.with(|w| *w.borrow_mut() = Some(program.to_string()));
+        WslGuard
+    }
+
+    pub(crate) struct WslGuard;
+
+    impl Drop for WslGuard {
+        fn drop(&mut self) {
+            WSL.with(|w| *w.borrow_mut() = None);
         }
     }
 
@@ -389,6 +452,50 @@ pub fn tail(text: &str, lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wsl.exe stand-in that never answers in time: a batch file whose child (ping) runs for a
+    /// minute, so a kill must reach the whole process tree, not only cmd.exe.
+    fn hanging_wsl(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("konak-hang-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hang.cmd");
+        std::fs::write(&path, "@ping -n 61 127.0.0.1 >nul\r\n").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A hung distro (wsl.exe never returns, as seen after a Windows boot) must not hold the
+    /// panel's read-only calls forever: each would keep a wsl.exe and a blocking thread, and the
+    /// panel's polling piled up hundreds of them.
+    #[test]
+    fn a_hung_distro_read_ends_at_its_limit() {
+        let hang = hanging_wsl("read");
+        let started = std::time::Instant::now();
+        let out = std::thread::spawn(move || {
+            let _wsl = fake::wsl_program(&hang);
+            distro_script_within("konak", "echo hi", &[], std::time::Duration::from_secs(2))
+        });
+        while !out.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(out.is_finished(), "the call still runs after {:?}", started.elapsed());
+        let out = out.join().unwrap();
+        assert_eq!((out.ok, out.text.as_str()), (false, "distro_not_responding"));
+        // The whole tree went, not only cmd.exe: no ping of the stand-in is left.
+        let left = run("powershell.exe", &["-NoProfile", "-Command", "@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE' and CommandLine like '%-n 61 %'\").Count"]);
+        assert_eq!(left.text.trim(), "0", "{}", left.text);
+    }
+
+    /// A read that answers in time is unchanged by the limit.
+    #[test]
+    fn a_distro_read_within_its_limit_keeps_its_output() {
+        let dir = std::env::temp_dir().join(format!("konak-quick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quick.cmd");
+        std::fs::write(&path, "@echo answered\r\n").unwrap();
+        let _wsl = fake::wsl_program(&path.to_string_lossy());
+        let out = distro_script_within("konak", "echo hi", &[], std::time::Duration::from_secs(20));
+        assert!(out.ok && out.text.contains("answered"), "{}", out.text);
+    }
 
     /// Every command Konak runs in its distro starts at `/`: wsl.exe never translates Konak's
     /// Windows working folder into a `/mnt/<drive>` path, which the distro does not mount

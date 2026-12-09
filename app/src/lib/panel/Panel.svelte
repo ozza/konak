@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, failureOp, offered, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -204,9 +204,12 @@
     loadUpdates();
     // Poll only while the window is visible; the tray keeps Konak running when it is hidden.
     const visible = () => document.visibilityState === "visible";
-    const timer = setInterval(() => visible() && refresh(), POLL_MS);
-    const hostTimer = setInterval(() => visible() && refreshHost(), HOST_POLL_MS);
-    const onVisible = () => visible() && (refresh(), refreshHost());
+    // A poll still waiting for its answer (a hung distro) is not started again.
+    const pollApps = oneAtATime(refresh);
+    const pollHost = oneAtATime(refreshHost);
+    const timer = setInterval(() => visible() && pollApps(), POLL_MS);
+    const hostTimer = setInterval(() => visible() && pollHost(), HOST_POLL_MS);
+    const onVisible = () => visible() && (pollApps(), pollHost());
     document.addEventListener("visibilitychange", onVisible);
     const unlisten = listen<AppProgress>("app-progress", ({ payload: p }) => {
       // An install of an app that is installed already is a repair; a failed one is told as such.

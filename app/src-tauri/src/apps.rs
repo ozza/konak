@@ -218,7 +218,7 @@ pub fn stats(paths: &Paths) -> Result<Vec<AppStats>, String> {
     if !crate::diag::distro(paths).running {
         return Ok(vec![]);
     }
-    let out = shell::distro_script(&paths.distro, STATS_SH, &[]);
+    let out = shell::distro_script_within(&paths.distro, STATS_SH, &[], shell::STATUS_LIMIT);
     if !out.ok {
         return Err(format!("podman stats failed: {}", tail(&out.text, 3)));
     }
@@ -245,13 +245,14 @@ fn podman_ps(paths: &Paths) -> Result<Ps, String> {
 }
 
 /// `podman_ps`, tried once more after `wait` when it fails: Podman's socket can refuse a
-/// connection for a moment while an install starts containers, which is no error of the list.
+/// connection for a moment while an install starts containers, which is no error of the list. A
+/// distro that did not answer within the limit is not asked again.
 fn podman_ps_with(paths: &Paths, wait: std::time::Duration) -> Result<Ps, String> {
-    let mut out = shell::distro_script(&paths.distro, PS_SH, &[]);
-    if !out.ok {
+    let mut out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
+    if !out.ok && out.text != "distro_not_responding" {
         crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
         std::thread::sleep(wait);
-        out = shell::distro_script(&paths.distro, PS_SH, &[]);
+        out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
     }
     if !out.ok {
         return Err(format!("podman ps failed: {}", tail(&out.text, 3)));

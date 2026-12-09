@@ -49,6 +49,10 @@ Konak has no published release yet. Until the first one, every change goes under
 - Apps installed right after first-run setup could not find their own folder until the Linux environment
   restarted.
 - Apps whose network address changed after the Linux environment restarted could be unreachable.
+- When Konak's Linux environment hangs (seen right after a Windows start), Konak no longer piles up
+  waiting WSL processes: the panel's status reads give up after 30 seconds and end what they started,
+  a poll is not repeated while the last one waits, apps show "Status unknown" instead of loading
+  forever, and the diagnostics say the environment does not answer and how to restart it.
 - The message after an install or a Start afresh that was refused before it began no longer says that
   something was stopped, taken back or left half-deleted.
 - Many smaller fixes from the audits of the storage work, around crash recovery, retention of backups,

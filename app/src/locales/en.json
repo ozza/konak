@@ -488,6 +488,7 @@
       "restart_note": "Each switch restarts your apps, so they are unavailable for a few seconds."
     },
     "diag_msg": {
+      "distro_hung": "Konak's Linux environment is running but does not answer.",
       "distro_down": "Konak's Linux environment is not running.",
       "no_network": "This PC is not connected to a network.",
       "forward_policy": {
@@ -541,6 +542,7 @@
       }
     },
     "diag_fix": {
+      "distro_hung": "Restart Windows. If you know WSL: quit Konak from the tray, run wsl --shutdown in a terminal (it also stops your other WSL distributions) and start Konak again.",
       "distro_down": "Start Konak from the tray icon, then run the diagnostics again.",
       "no_network": "Connect this PC to your home network.",
       "forward_policy": {

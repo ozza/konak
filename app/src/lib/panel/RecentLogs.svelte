@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { errorText } from "./api";
+  import { errorText, oneAtATime } from "./api";
 
   const LINES = 8;
   const REFRESH_MS = 5000;
@@ -49,7 +49,8 @@
     text = null;
     error = null;
     load(current, false);
-    const timer = setInterval(() => document.visibilityState === "visible" && !selecting() && load(current, true), REFRESH_MS);
+    const poll = oneAtATime(() => load(current, true));
+    const timer = setInterval(() => document.visibilityState === "visible" && !selecting() && poll(), REFRESH_MS);
     return () => clearInterval(timer);
   });
 </script>
