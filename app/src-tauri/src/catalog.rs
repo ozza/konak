@@ -57,9 +57,28 @@ fn text_of(app: &AppFiles, turkish: bool, key: &str) -> Option<String> {
     turkish.then(|| lookup(app.tr)).flatten().or_else(|| lookup(app.en))
 }
 
+/// The shell hooks of a definition, the contents of `hooks/<name>.sh` beside its `app.json`
+/// (`None`: no such file). They fill the `Manifest` fields of the same name.
+#[derive(Clone, Copy, Default)]
+pub struct Hooks<'a> {
+    pub after_state_rewind: Option<&'a str>,
+    pub post_rename: Option<&'a str>,
+    pub migration_probe: Option<&'a str>,
+}
+
+/// The file names allowed in a definition's `hooks/` folder.
+pub const HOOK_FILES: [&str; 3] = ["after_state_rewind.sh", "post_rename.sh", "migration_probe.sh"];
+
 /// One embedded definition: app id, `None` for the current one or `Some(rev)` for `old/<rev>/`,
-/// app.json, compose.yml.
-pub type Entry<'a> = (&'a str, Option<u32>, &'a str, &'a str);
+/// the contents of app.json and compose.yml, and its hook files.
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    pub id: &'a str,
+    pub rev: Option<u32>,
+    pub app: &'a str,
+    pub compose: &'a str,
+    pub hooks: Hooks<'a>,
+}
 
 /// Host ports for apps come from this block, chosen like the fallback web ports
 /// (`WebPorts::FALLBACKS`): below 32768, where Linux's default ephemeral range starts, so outside it
@@ -217,16 +236,36 @@ fn reserved_env_name(s: &str) -> bool {
     NAMES.contains(&s) || PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
+/// A definition without hook files: `parse_entry` of just app.json and compose.yml.
 pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
+    parse_entry(&Entry { id, rev: None, app: json, compose, hooks: Hooks::default() })
+}
+
+/// Parses and validates one definition; its hooks come from the files in `e.hooks`, never from
+/// app.json.
+pub fn parse_entry(e: &Entry) -> Result<Manifest, String> {
+    let (id, json) = (e.id, e.app);
     let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
     let err = |msg: &str| Err(format!("{id}: {msg}"));
+    let raw: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
+    if HOOK_FILES.iter().any(|f| raw.get(f.trim_end_matches(".sh")).is_some()) {
+        return err("hooks come from hooks/<name>.sh, not app.json");
+    }
+    for (name, text) in [("after_state_rewind", e.hooks.after_state_rewind), ("post_rename", e.hooks.post_rename), ("migration_probe", e.hooks.migration_probe)] {
+        if text == Some("") {
+            return err(&format!("hooks/{name}.sh is empty"));
+        }
+    }
+    m.after_state_rewind = e.hooks.after_state_rewind.map(String::from);
+    m.post_rename = e.hooks.post_rename.map(String::from);
+    m.migration_probe = e.hooks.migration_probe.map(String::from);
     if !m.compose.is_empty() {
         return err("compose comes from compose.yml, not app.json");
     }
     if m.port != 0 {
         return err("port is assigned at install, not in app.json");
     }
-    m.compose = compose.to_string();
+    m.compose = e.compose.to_string();
     if m.id != id {
         return err("id must match its folder");
     }
@@ -786,8 +825,9 @@ impl Catalog {
 /// its app's current one, and only once.
 pub fn parse_entries(entries: &[Entry]) -> Result<Catalog, String> {
     let mut cat = Catalog { current: vec![], old: vec![] };
-    for (id, rev, json, compose) in entries {
-        let m = parse(id, json, compose)?;
+    for e in entries {
+        let (id, rev) = (e.id, &e.rev);
+        let m = parse_entry(e)?;
         match rev {
             None => cat.current.push(m),
             Some(r) if *r != m.revision => return Err(format!("{id}: old/{r} holds revision {}", m.revision)),
@@ -814,16 +854,39 @@ pub fn parse_dir(root: &std::path::Path) -> Result<Catalog, String> {
     let subdirs = |p: std::path::PathBuf| -> Vec<std::path::PathBuf> {
         std::fs::read_dir(p).map(|r| r.map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
     };
-    let mut owned: Vec<(String, Option<u32>, String, String)> = vec![];
+    // A hook file: `None` when absent; a file in `hooks/` with any other name is an error.
+    let hooks = |dir: std::path::PathBuf| -> Result<[Option<String>; 3], String> {
+        let folder = dir.join("hooks");
+        if let Ok(read_dir) = std::fs::read_dir(&folder) {
+            for f in read_dir.map(|e| e.unwrap().file_name().to_string_lossy().to_string()) {
+                if !HOOK_FILES.contains(&f.as_str()) {
+                    return Err(format!("{}: {f} is not a hook file", folder.display()));
+                }
+            }
+        }
+        let one = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+        Ok([one(HOOK_FILES[0]), one(HOOK_FILES[1]), one(HOOK_FILES[2])])
+    };
+    type Owned = (String, Option<u32>, String, String, [Option<String>; 3]);
+    let mut owned: Vec<Owned> = vec![];
     for dir in subdirs(root.to_path_buf()) {
         let id = dir.file_name().unwrap().to_string_lossy().to_string();
-        owned.push((id.clone(), None, read(dir.join("app.json"))?, read(dir.join("compose.yml"))?));
+        owned.push((id.clone(), None, read(dir.join("app.json"))?, read(dir.join("compose.yml"))?, hooks(dir.clone())?));
         for old in subdirs(dir.join("old")) {
             let rev = old.file_name().unwrap().to_string_lossy().parse().map_err(|_| format!("{}: not a revision", old.display()))?;
-            owned.push((id.clone(), Some(rev), read(old.join("app.json"))?, read(old.join("compose.yml"))?));
+            owned.push((id.clone(), Some(rev), read(old.join("app.json"))?, read(old.join("compose.yml"))?, hooks(old)?));
         }
     }
-    let entries: Vec<Entry> = owned.iter().map(|(id, rev, json, compose)| (id.as_str(), *rev, json.as_str(), compose.as_str())).collect();
+    let entries: Vec<Entry> = owned
+        .iter()
+        .map(|(id, rev, app, compose, h)| Entry {
+            id,
+            rev: *rev,
+            app,
+            compose,
+            hooks: Hooks { after_state_rewind: h[0].as_deref(), post_rename: h[1].as_deref(), migration_probe: h[2].as_deref() },
+        })
+        .collect();
     parse_entries(&entries)
 }
 
@@ -1249,6 +1312,108 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         parse_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/catalog")).unwrap()
     }
 
+    const HOOK_NAMES: [&str; 3] = ["after_state_rewind", "post_rename", "migration_probe"];
+
+    fn manifest_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn an_app_json_with_a_hook_key_is_refused() {
+        for key in HOOK_NAMES {
+            let json = GOOD.replacen('{', &format!(r#"{{"{key}":"true","#), 1);
+            let e = parse("demo", &json, COMPOSE).unwrap_err();
+            assert!(e.contains("hooks come from hooks/<name>.sh, not app.json"), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_hook_file_lands_in_its_field_byte_for_byte() {
+        let hooks = Hooks { after_state_rewind: Some("first
+
+  second"), post_rename: Some("true
+"), migration_probe: Some("x") };
+        let m = parse_entry(&Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks }).unwrap();
+        assert_eq!(m.after_state_rewind.as_deref(), Some("first
+
+  second"));
+        assert_eq!(m.post_rename.as_deref(), Some("true
+"));
+        assert_eq!(m.migration_probe.as_deref(), Some("x"));
+        let none = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!((none.after_state_rewind, none.post_rename, none.migration_probe), (None, None, None));
+    }
+
+    #[test]
+    fn an_empty_hook_file_is_refused() {
+        for i in 0..3 {
+            let mut hooks = Hooks::default();
+            *[&mut hooks.after_state_rewind, &mut hooks.post_rename, &mut hooks.migration_probe][i] = Some("");
+            let e = parse_entry(&Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks }).unwrap_err();
+            assert!(e.contains(HOOK_NAMES[i]) && e.contains("empty"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_embedded_hooks_are_the_files_next_to_app_json() {
+        for m in all() {
+            for (name, got) in [("after_state_rewind", &m.after_state_rewind), ("post_rename", &m.post_rename), ("migration_probe", &m.migration_probe)] {
+                let file = manifest_dir().join("catalog").join(&m.id).join("hooks").join(format!("{name}.sh"));
+                assert_eq!(got.clone(), std::fs::read_to_string(&file).ok(), "{} {name}", m.id);
+            }
+        }
+        assert!(get("nextcloud").unwrap().post_rename.is_some() && get("nextcloud").unwrap().after_state_rewind.is_some());
+        assert_eq!(testdata_catalog().get("demo").unwrap().migration_probe.as_deref(), Some("test -f ./migrated"));
+    }
+
+    #[test]
+    fn parse_dir_refuses_a_file_in_hooks_that_is_not_a_hook() {
+        use crate::restore::script_tests::temp;
+        let base = temp("hookname");
+        let copy = |from: &std::path::Path, to: &std::path::Path| {
+            std::fs::create_dir_all(to.join("hooks")).unwrap();
+            for f in ["app.json", "compose.yml", "hooks/migration_probe.sh"] {
+                std::fs::copy(from.join(f), to.join(f)).unwrap();
+            }
+        };
+        copy(&manifest_dir().join("src/testdata/catalog/demo"), &base.join("demo"));
+        assert!(parse_dir(&base).is_ok());
+        std::fs::create_dir_all(base.join("demo/hooks")).unwrap();
+        std::fs::write(base.join("demo/hooks/notes.sh"), "true
+").unwrap();
+        let e = parse_dir(&base).unwrap_err();
+        assert!(e.contains("notes.sh"), "{e}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Every `hooks/*.sh` under `catalog/` and the test catalog, old revisions included.
+    fn hook_files() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().map(|e| e.unwrap().path()) {
+                if e.is_dir() {
+                    walk(&e, out);
+                } else if e.parent().is_some_and(|p| p.ends_with("hooks")) {
+                    out.push(e);
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&manifest_dir().join("catalog"), &mut out);
+        walk(&manifest_dir().join("src/testdata/catalog"), &mut out);
+        out
+    }
+
+    #[test]
+    fn every_hook_file_passes_bash_n() {
+        let files = hook_files();
+        assert!(files.len() >= 4, "{files:?}");
+        let Some(bash) = crate::restore::script_tests::git_bash() else { return };
+        for f in files {
+            let out = std::process::Command::new(&bash).arg("-n").arg(&f).output().unwrap();
+            assert!(out.status.success(), "{}: {}", f.display(), String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
     /// A central locale file (`src/locales/<lang>.json`).
     fn locale(lang: &str) -> serde_json::Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../src/locales/{lang}.json"));
@@ -1403,19 +1568,25 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let json = |m: &Manifest| {
             let mut v = serde_json::to_value(m).unwrap();
             v.as_object_mut().unwrap().remove("compose");
+            for k in HOOK_NAMES {
+                v.as_object_mut().unwrap().remove(k);
+            }
             v.to_string()
         };
         let (old_json, new_json) = (json(old), json(new));
-        let ok = [("demo", None, new_json.as_str(), new.compose.as_str()), ("demo", Some(1), old_json.as_str(), old.compose.as_str())];
+        fn entry<'a>(rev: Option<u32>, app: &'a str, m: &'a Manifest) -> Entry<'a> {
+            Entry { id: "demo", rev, app, compose: &m.compose, hooks: Hooks { migration_probe: m.migration_probe.as_deref(), ..Hooks::default() } }
+        }
+        let ok = [entry(None, new_json.as_str(), new), entry(Some(1), old_json.as_str(), old)];
         assert!(parse_entries(&ok).is_ok());
-        let e = parse_entries(&[ok[0], ("demo", Some(3), old_json.as_str(), old.compose.as_str())]).unwrap_err();
+        let e = parse_entries(&[ok[0], entry(Some(3), old_json.as_str(), old)]).unwrap_err();
         assert!(e.contains("revision"), "{e}");
         let e = parse_entries(&[ok[0], ok[1], ok[1]]).unwrap_err();
         assert!(e.contains("twice"), "{e}");
         let e = parse_entries(&[ok[1]]).unwrap_err();
         assert!(e.contains("no current definition"), "{e}");
         let newer_old = new_json.replace("\"revision\":2", "\"revision\":3");
-        let e = parse_entries(&[ok[0], ("demo", Some(3), &newer_old, new.compose.as_str())]).unwrap_err();
+        let e = parse_entries(&[ok[0], entry(Some(3), &newer_old, new)]).unwrap_err();
         assert!(e.contains("below"), "{e}");
     }
 
