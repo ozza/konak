@@ -74,6 +74,8 @@ impl From<&Manifest> for Serve {
 #[derive(Debug, PartialEq)]
 pub enum Loaded {
     Known(InstallRecord),
+    /// `format` is the record layout format or, for a newer definition in a known layout, the
+    /// definition format.
     Newer { format: u32, serve: Serve },
     /// A record of the layout before storage roles (`FORMAT` below 3): nothing is served, rendered,
     /// updated or backed up from it. Its secret names, read leniently, are kept for the redactor.
@@ -575,7 +577,7 @@ pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
             .cloned()
             .and_then(|d| serde_json::from_value::<Serve>(d).ok())
             .ok_or_else(|| unreadable(paths, id, "newer definition without a readable serve part"))?;
-        return Ok(Loaded::Newer { format: def_format as u32, serve });
+        return Ok(Loaded::Newer { format: u32::try_from(def_format).unwrap_or(u32::MAX), serve });
     }
     let rec = decode(value).map_err(|e| unreadable(paths, id, &e))?;
     Ok(Loaded::Known(rec))

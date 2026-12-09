@@ -204,7 +204,8 @@ fn is_format_1(format: &u32) -> bool {
     *format == 1
 }
 
-/// `definition.format` of a raw definition value; 1 when absent.
+/// `definition.format` of a raw definition value; 1 when absent. A non-numeric or negative value is
+/// also read as 1; the typed parse then refuses it.
 pub fn definition_format(definition: &serde_json::Value) -> u64 {
     definition.get("format").and_then(|f| f.as_u64()).unwrap_or(1)
 }
@@ -306,6 +307,9 @@ pub fn parse_entry(e: &Entry) -> Result<Manifest, String> {
 /// (`validate_storage`, `check_contract`), images pinned by digest, the app port on 127.0.0.1.
 pub fn validate(m: &Manifest) -> Result<(), String> {
     let err = |msg: &str| Err(msg.to_string());
+    if m.format == 0 {
+        return err("format 0 is not a definition format");
+    }
     if !valid_label(&m.id) {
         return err("id must be a DNS label");
     }
@@ -1215,6 +1219,14 @@ mod tests {
         assert!(parse("demo", &zero, COMPOSE).unwrap_err().contains("format 0"));
         let entry = Entry { id: "demo", rev: None, app: &two, compose: COMPOSE, hooks: Hooks::default() };
         assert!(parse_entry(&entry).unwrap_err().contains("newer Konak (format 2)"));
+    }
+
+    /// A record's definition with format 0 (local or from a backup) fails `validate`.
+    #[test]
+    fn validate_refuses_format_0() {
+        let mut m = parse("demo", GOOD, COMPOSE).unwrap();
+        m.format = 0;
+        assert_eq!(validate(&m).unwrap_err(), "format 0 is not a definition format");
     }
 
     /// The port is Konak's to assign at install: an `app.json` that names one is refused.
