@@ -421,7 +421,7 @@ pub fn network(paths: &Paths) -> Result<Network, String> {
 
 /// Output of a read-only script run as root in the distro, or `None` when it is not running.
 pub fn in_distro(paths: &Paths, d: &Distro, script: &str) -> Option<String> {
-    d.running.then(|| shell::distro_script(&paths.distro, script, &[]).text)
+    d.running.then(|| shell::distro_script_within(&paths.distro, script, &[], shell::STATUS_LIMIT).text)
 }
 
 pub const FORWARD_SH: &str = "command -v nft >/dev/null && { echo '## nft'; nft list ruleset 2>&1 | grep -E 'hook forward' || true; }\n\
@@ -805,6 +805,9 @@ pub struct Facts {
     pub wsl_net: Option<String>,
     /// Output of `STORE_SH`; `None` when the distro is not running.
     pub store: Option<String>,
+    /// A read in the running distro got no answer within its limit (`shell::STATUS_LIMIT`); the
+    /// reads after it were not tried, and every read is `None`.
+    pub distro_hung: bool,
     /// (free, total) bytes of the drive that holds the distro's disk; `None` when it cannot be read.
     pub konak_drive: Option<(u64, u64)>,
     /// The published ports of `netavark`, probed from Windows on 127.0.0.1.
@@ -828,17 +831,36 @@ pub fn gather(paths: &Paths) -> Facts {
     let lan_ip = crate::services::lan_ip();
     let net = net_facts(paths, lan_ip.as_deref());
     let keepalive_image = heartbeat.as_ref().and_then(|h| h.pids.keepalive).and_then(process_image);
-    let (forward, netavark, wsl_net) = (in_distro(paths, &distro, FORWARD_SH), in_distro(paths, &distro, NETAVARK_SH), in_distro(paths, &distro, WSLNET_SH));
-    let store = in_distro(paths, &distro, STORE_SH);
+    // A hung distro answers none of them: once one read hits its limit, the others are not tried.
+    let mut distro_hung = false;
+    let mut read = |script: &str| {
+        if distro_hung {
+            return None;
+        }
+        let out = in_distro(paths, &distro, script);
+        distro_hung = out.as_deref() == Some("distro_not_responding");
+        out.filter(|_| !distro_hung)
+    };
+    let (forward, netavark, wsl_net, store) = (read(FORWARD_SH), read(NETAVARK_SH), read(WSLNET_SH), read(STORE_SH));
     let konak_drive = disk_space_bytes(&paths.distro_dir());
     let probes = probe_ports(&netavark.as_deref().map(published_ports).unwrap_or_default());
     let port80_bindable = lan_ip.as_deref().map(|ip| crate::services::can_bind(ip, WebPorts::STANDARD.http));
-    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, store, konak_drive, probes, port80_bindable }
+    Facts { now: now(), distro, heartbeat, lan_ip, net, keepalive_image, caddy: paths.caddy().to_string_lossy().to_string(), forward, netavark, wsl_net, store, distro_hung, konak_drive, probes, port80_bindable }
+}
+
+/// A check that needs the distro's answer when there is none: the distro is stopped, or it is
+/// running but hung.
+fn distro_unavailable(name: &'static str, f: &Facts) -> Check {
+    if f.distro_hung {
+        let fix = "Restart Windows. Or quit Konak from the tray, run `wsl --shutdown` (it also stops every other WSL distro) and start Konak again.";
+        return check(name, "fail", format!("distro not responding: {} gave no answer within {} s", f.distro.name, crate::shell::STATUS_LIMIT.as_secs()), fix).msg("distro_hung", &[]);
+    }
+    check(name, "warn", not_running(&f.distro), "Start Konak from the tray so the distro runs, then diagnose again.").msg("distro_down", &[])
 }
 
 pub fn forward_policy(f: &Facts) -> Check {
     const FIX: &str = "Another WSL distro's Docker set FORWARD to DROP in the shared WSL network namespace; there, run `iptables -P FORWARD ACCEPT` (or stop that Docker), then restart Konak's apps.";
-    let Some(out) = &f.forward else { return check("forward_policy", "warn", not_running(&f.distro), "Start Konak from the tray so the distro runs, then diagnose again.").msg("distro_down", &[]) };
+    let Some(out) = &f.forward else { return distro_unavailable("forward_policy", f) };
     if !out.contains("## ") {
         return check("forward_policy", "warn", "neither nft nor iptables-legacy found in the distro", "Reinstall the container engine from Konak's setup.").msg("forward_policy.no_tool", &[]);
     }
@@ -854,7 +876,7 @@ pub fn stale_netavark(f: &Facts) -> Check {
     // Never `nft delete table inet netavark`: every WSL distro shares one network namespace, so that
     // also wipes the port forwards of any other Podman distro on the PC.
     const FIX: &str = "In Konak's distro as root, run `podman network reload --all`: it rebuilds the port forwards of Konak's running containers and leaves other distros' rules alone. konak-boot.service runs the same reload at every boot of Konak's distro. Do not delete the shared `inet netavark` table.";
-    let Some(all) = &f.netavark else { return check("stale_netavark", "warn", not_running(&f.distro), "Start Konak from the tray so the distro runs, then diagnose again.").msg("distro_down", &[]) };
+    let Some(all) = &f.netavark else { return distro_unavailable("stale_netavark", f) };
     // The container lines come before the first `## ` section (networks, rule dump).
     let head: Vec<&str> = all.lines().take_while(|l| !l.starts_with("## ")).collect();
     let containers = head.iter().filter(|l| l.starts_with("container ")).count();
@@ -1018,7 +1040,7 @@ pub fn parse_wsl_net(out: &str) -> (Option<String>, Option<(u16, u16)>) {
 }
 
 pub fn wsl_networking(f: &Facts) -> Check {
-    let Some(out) = &f.wsl_net else { return check("wsl_networking", "warn", not_running(&f.distro), "Start Konak from the tray so the distro runs, then diagnose again.").msg("distro_down", &[]) };
+    let Some(out) = &f.wsl_net else { return distro_unavailable("wsl_networking", f) };
     let (mode, range) = parse_wsl_net(out);
     // The pair Caddy serves on while on the fallback, else the first one it would try.
     let pair = f.heartbeat.as_ref().map(|h| h.web_ports).filter(|p| p.is_fallback()).unwrap_or(WebPorts::FALLBACKS[0]);
@@ -1050,7 +1072,7 @@ pub fn wsl_networking(f: &Facts) -> Check {
 /// state lives there; without it no app starts, and btrfs turns it read-only after a write error
 /// (its file's disk running full).
 pub fn store(f: &Facts) -> Check {
-    let Some(out) = &f.store else { return check("store", "warn", not_running(&f.distro), "Start Konak from the tray so the distro runs, then diagnose again.").msg("distro_down", &[]) };
+    let Some(out) = &f.store else { return distro_unavailable("store", f) };
     let line = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("none");
     let (fstype, options) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     if fstype != "btrfs" {
@@ -1148,6 +1170,18 @@ mod tests {
         assert_eq!(parse_free("nonsense"), None);
     }
 
+    /// A running distro that did not answer (hung after a Windows boot) is told as hung, with the
+    /// way out, not as a missing tool or a stopped distro.
+    #[test]
+    fn a_hung_distro_is_told_as_hung() {
+        let f = Facts { forward: None, netavark: None, wsl_net: None, store: None, distro_hung: true, ..facts() };
+        for c in [forward_policy(&f), stale_netavark(&f), wsl_networking(&f), store(&f)] {
+            assert_eq!((c.status, c.code), ("fail", "distro_hung"), "{}", c.check);
+        }
+        let stopped = Facts { distro_hung: false, ..f };
+        assert_eq!(forward_policy(&stopped).code, "distro_down");
+    }
+
     fn facts() -> Facts {
         Facts {
             now: 1000,
@@ -1166,6 +1200,7 @@ mod tests {
             netavark: Some("table present\ncontainer jellyfin\nport jellyfin 17101\n".into()),
             wsl_net: Some("mode nat\nrange 32768\t60999\n".into()),
             store: Some("btrfs rw,noatime,discard=async\n".into()),
+            distro_hung: false,
             konak_drive: Some((400 * 1024 * MB, 900 * 1024 * MB)),
             probes: vec![probe("jellyfin", 17101, true)],
             port80_bindable: Some(false),

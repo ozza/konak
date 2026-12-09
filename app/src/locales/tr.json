@@ -488,6 +488,7 @@
       "restart_note": "Her geçişte uygulamalarınız yeniden başlar, bu yüzden birkaç saniye erişilemezler."
     },
     "diag_msg": {
+      "distro_hung": "Konak'ın Linux ortamı çalışıyor ama cevap vermiyor.",
       "distro_down": "Konak'ın Linux ortamı çalışmıyor.",
       "no_network": "Bu bilgisayar bir ağa bağlı değil.",
       "forward_policy": {
@@ -541,6 +542,7 @@
       }
     },
     "diag_fix": {
+      "distro_hung": "Windows'u yeniden başlatın. WSL'i biliyorsanız: sistem tepsisinden Konak'ı kapatın, bir terminalde wsl --shutdown çalıştırın (diğer WSL dağıtımlarınızı da durdurur) ve Konak'ı yeniden başlatın.",
       "distro_down": "Konak'ı sistem tepsisindeki simgesinden başlatın, sonra tanılamayı yeniden çalıştırın.",
       "no_network": "Bu bilgisayarı ev ağınıza bağlayın.",
       "forward_policy": {

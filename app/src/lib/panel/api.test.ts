@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { oneAtATime, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -130,5 +130,29 @@ describe("restoreFolderChoices (restore: what is sent)", () => {
   });
   it("leaves out an app whose only entry is unknown", () => {
     expect(restoreFolderChoices(["immich"], folders, ["immich/UPLOAD"])).toEqual({});
+  });
+});
+
+describe("oneAtATime", () => {
+  it("a poll that has not answered is not started again", async () => {
+    let calls = 0;
+    const poll = oneAtATime(() => {
+      calls++;
+      return new Promise<void>(() => {});
+    });
+    poll();
+    poll();
+    poll();
+    expect(calls).toBe(1);
+  });
+  it("once the poll answered, or failed, the next one runs", async () => {
+    let calls = 0;
+    const poll = oneAtATime(async () => {
+      calls++;
+      if (calls === 1) throw new Error("no answer");
+    });
+    await poll().catch(() => {});
+    await poll();
+    expect(calls).toBe(2);
   });
 });

@@ -107,6 +107,21 @@ export type ErrorText = { message: string | null; details: string | null };
 /** `repair`: an install of an app that was installed already (an AI agent's install re-renders it). */
 export type Failure = ErrorText & { op: Op | "repair" };
 
+/** A poll that is skipped while its previous call has not answered: a hung distro would otherwise
+ *  gain a stuck call (a wsl.exe and a thread in Konak) at every tick. */
+export function oneAtATime(f: () => Promise<unknown>): () => Promise<void> {
+  let running = false;
+  return async () => {
+    if (running) return;
+    running = true;
+    try {
+      await f();
+    } finally {
+      running = false;
+    }
+  };
+}
+
 /** The operation a failure is told as: an install of an app installed when it started is a repair. */
 export const failureOp = (op: Op, wasInstalled: boolean): Failure["op"] => (op === "install" && wasInstalled ? "repair" : op);
 
