@@ -110,17 +110,42 @@ How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/pane
   it, for example by running `wsl` commands itself or by automating clicks; that is inherent to a
   same-user design.
 
+## Adding an app
+An app is one folder, `src-tauri/catalog/<id>/`. Nothing outside it changes except the lock line below:
+`build.rs` embeds every folder it finds, and the panel, the installer and the MCP tools read the catalog.
+- `app.json`: the definition (id, `default_name`, `revision` 1, `health_path`, `storage`, `min_ram_mb`,
+  `images` and so on). It has no port (Konak assigns one from 17100-17199 at install) and no hook keys
+  (`after_state_rewind`, `post_rename`, `migration_probe`; a hook key in it is refused). `format` is left out
+  at 1.
+- `compose.yml`: the upstream compose file, images pinned by digest.
+- `meta.json`: `category` (a key under `panel.category` in `src/locales/en.json` and `tr.json`), `color`
+  (`#rrggbb`, white text on it must pass 4.5:1) and `order` (panel order, ties by id). No other key.
+- `locales/en.json` and `locales/tr.json`: the app's texts, with the same keys in both. `name` and
+  `description` are required; `wizard.folder.<VAR>` and `wizard.library.<name>` only for a content folder or
+  library the definition has; `notes.<rev>` from revision 2 on.
+- `hooks/<name>.sh` (optional): only `after_state_rewind.sh`, `post_rename.sh` and `migration_probe.sh`. The
+  file's bytes are the hook (no shebang, never empty). Any other file name in `hooks/` fails the build.
+
+Then:
+1. Add the app's line to `src-tauri/catalog/revisions.lock`, from
+   `cargo test --lib print_lock_lines -- --ignored --nocapture` (run in `src-tauri`), keeping the file sorted.
+2. `cargo test` (in `src-tauri`) checks the folder, the texts, the hash against the lock and the hooks.
+3. `npm run check` (in `app`) checks that `en.json` and `tr.json` match, centrally and in every app folder.
+CI runs both on every pull request. A published definition never changes: see the next section.
+
 ## Adding a catalog revision
 A published definition never changes; a change to an app is a new revision.
-1. Move the app's current `app.json` and `compose.yml` to `src-tauri/catalog/<id>/old/<rev>/`. Old
-   definitions stay: an install on any of them still needs its update path, so the lock never drops a line.
+1. Move the app's current `app.json`, `compose.yml` and `hooks/` folder to `src-tauri/catalog/<id>/old/<rev>/`.
+   Old definitions stay, hooks included: an install on any of them still needs its update path, so the lock
+   never drops a line.
 2. Write the new files: `revision` one higher; `from`, the lowest revision that can update to it directly;
    `breaking` when the person must agree (a major version or database change, a new volume, port or
    secret; the tests check it against the diff); `security` for a security fix; `images`, the version of
-   every image (required above revision 1); a `migration_probe` for a database image; `health_timeout_s`
-   when the first start migrates for long; `after_state_rewind_timeout_s` (default 1800 s) when the app's
-   rescan of a large folder takes longer.
-3. Add `notes.<rev>` to both of the app's locale files (`src-tauri/catalog/<id>/locales/en.json` and `tr.json`).
+   every image (required above revision 1); a `migration_probe` for a database image (in `hooks/`);
+   `health_timeout_s` when the first start migrates for long; `after_state_rewind_timeout_s` (default 1800 s)
+   when the app's rescan of a large folder takes longer.
+3. Add `notes.<rev>` (the release notes) to both of the app's own locale files
+   (`src-tauri/catalog/<id>/locales/en.json` and `tr.json`).
 4. Run `cargo test --lib print_lock_lines -- --ignored --nocapture` and add the new line to
    `src-tauri/catalog/revisions.lock`, keeping it sorted.
 5. Run `cargo test`, then `powershell -File scripts/release-check.ps1` (network) to check every image

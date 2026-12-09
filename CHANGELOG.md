@@ -42,6 +42,13 @@ Konak has no published release yet. Until the first one, every change goes under
 - Backups include app settings and databases always, and user files only when ticked (none by default).
 - A restore needs about the app's size in free space, not twice that.
 - A stopped app is withdrawn from the network (its `.local` name and its site) until it starts again.
+- **Apps get their port when they are installed.** A catalog entry no longer fixes an app's port:
+  Konak gives each new install the first free port of its block (17100-17199). Apps that are already
+  installed keep their port, and backups made before this change restore as before.
+- **One folder per catalog app.** An app's definition, its texts in both languages, its category
+  and colour and its hooks now live in one folder, checked by the tests and by CI on every pull
+  request (see *Adding an app* in `app/README.md`).
+- MCP: `konak_status` lists the catalog's app ids; the tool texts no longer name apps.
 
 ### Fixed
 - Folder names that differ only in upper and lower case (`Report.pdf`, `report.pdf`) are kept as two files
