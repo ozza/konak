@@ -1212,9 +1212,7 @@ mod tests {
     /// A set-up Konak with the app installed at revision 1 and a backup password.
     fn konak(tag: &str) -> Paths {
         let paths = crate::settings::tests::temp_paths(&format!("update-{tag}"));
-        let mut st = State::default();
-        st.done = true;
-        st.apps = vec![InstalledApp { id: ID.into(), name: "films".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }];
+        let st = State { done: true, apps: vec![InstalledApp { id: ID.into(), name: "films".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }], ..State::default() };
         st.save(&paths);
         records::save(&paths, &records::from_catalog(&chain()[0].with_port(PORT))).unwrap();
         settings::set_password(&paths, None, "a long enough secret").unwrap();

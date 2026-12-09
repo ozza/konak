@@ -625,9 +625,7 @@ mod tests {
     fn status_without_distro_does_not_list_containers() {
         let home = std::env::temp_dir().join(format!("konak-mcp-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let mut s = State::default();
-        s.done = true;
-        s.completed = vec!["preflight".into(), "network".into()];
+        let mut s = State { done: true, completed: vec!["preflight".into(), "network".into()], ..State::default() };
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 2, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
@@ -707,8 +705,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-mcp-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let mut s = State::default();
-        s.done = true;
+        let mut s = State { done: true, ..State::default() };
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: Some(7) });
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);

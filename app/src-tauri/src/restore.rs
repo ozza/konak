@@ -2712,9 +2712,7 @@ mod tests {
 
     fn setup(tag: &str, installed: &[(&str, &str, bool)]) -> (Paths, PathBuf) {
         let paths = crate::settings::tests::temp_paths(&format!("restore-{tag}"));
-        let mut st = State::default();
-        st.done = true;
-        st.apps = installed.iter().map(|(id, name, stopped)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 7, claimed: true, stopped: *stopped, last_update: None, skipped_revision: None }).collect();
+        let st = State { done: true, apps: installed.iter().map(|(id, name, stopped)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 7, claimed: true, stopped: *stopped, last_update: None, skipped_revision: None }).collect(), ..State::default() };
         st.save(&paths);
         let file = paths.home.join("b.konakbackup");
         (paths, file)
@@ -3275,9 +3273,7 @@ mod tests {
         let (paths, file) = setup("record-order", &[("vaultwarden", "vault-o", false), ("forgejo", "git-o", false)]);
         write_backup(&file, &[app("vaultwarden", "vault-o", false, &[]), app("forgejo", "git-o", false, &[])], None, &[]);
         std::fs::remove_file(paths.home.join("state.json")).ok();
-        let mut st = State::default();
-        st.done = true;
-        st.apps = vec![InstalledApp { id: "vaultwarden".into(), name: "vault-o".into(), installed_unix: 7, claimed: true, stopped: false, last_update: None, skipped_revision: None }];
+        let st = State { done: true, apps: vec![InstalledApp { id: "vaultwarden".into(), name: "vault-o".into(), installed_unix: 7, claimed: true, stopped: false, last_update: None, skipped_revision: None }], ..State::default() };
         st.save(&paths);
         let target = FakeTarget { commit_view: Some((inflight_file(&paths), paths.records_dir().join("vaultwarden.json"))), ..Default::default() };
         let host = FakeHost::default();

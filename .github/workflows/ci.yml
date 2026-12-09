@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -29,12 +29,7 @@ jobs:
         working-directory: app
         run: npm ci
 
-      - name: Install Rust
-        shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-
+      # The windows-latest image ships rustup with the stable toolchain and clippy.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -72,4 +67,4 @@ jobs:
 
       - name: Clippy
         working-directory: app/src-tauri
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings

@@ -656,8 +656,7 @@ pub(crate) mod tests {
         let mut s = Settings::default();
         s.backup.include.apps = vec!["gone-app".into()];
         let not_installed = validate(&paths, &s).err();
-        let mut st = crate::installer::State::default();
-        st.apps = vec![serde_json::from_value(serde_json::json!({"id": "gone-app", "name": "gone", "installed_unix": 1})).unwrap()];
+        let st = crate::installer::State { apps: vec![serde_json::from_value(serde_json::json!({"id": "gone-app", "name": "gone", "installed_unix": 1})).unwrap()], ..crate::installer::State::default() };
         st.save(&paths);
         let installed = validate(&paths, &s).err();
         s.backup.include.apps = vec!["gone-app".into(), "nosuch".into()];
@@ -730,8 +729,7 @@ pub(crate) mod tests {
         rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
         crate::records::save(&paths, &rec).unwrap();
         let before_install = check_location(&paths, &files.join("backups").to_string_lossy()).err();
-        let mut st = crate::installer::State::default();
-        st.apps = vec![serde_json::from_value(serde_json::json!({"id": "nextcloud", "name": "cloud", "installed_unix": 1})).unwrap()];
+        let st = crate::installer::State { apps: vec![serde_json::from_value(serde_json::json!({"id": "nextcloud", "name": "cloud", "installed_unix": 1})).unwrap()], ..crate::installer::State::default() };
         st.save(&paths);
         let installed = check_location(&paths, &files.join("backups").to_string_lossy()).err();
         let _ = std::fs::remove_dir_all(&paths.home);

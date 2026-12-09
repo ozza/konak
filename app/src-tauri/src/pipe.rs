@@ -760,8 +760,7 @@ mod tests {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
     fn state() -> State {
-        let mut s = State::default();
-        s.done = true;
+        let mut s = State { done: true, ..State::default() };
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 0, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s

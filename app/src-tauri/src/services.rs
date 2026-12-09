@@ -940,8 +940,7 @@ mod tests {
     fn routes_use_serve() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("gone-from-catalog", "old"), app("other", "other")];
+        let s = State { apps: vec![app("gone-from-catalog", "old"), app("other", "other")], ..State::default() };
         let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![] });
         let (r, skipped) = routes_checked(&s, &serve);
         assert!(skipped.is_empty());
@@ -969,8 +968,7 @@ mod tests {
     fn stopped_and_boot_skipped_apps_get_no_route_until_they_start() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, stopped| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("jellyfin", "movies", false), app("forgejo", "git", true)];
+        let s = State { apps: vec![app("jellyfin", "movies", false), app("forgejo", "git", true)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin"]);
         let paths = crate::settings::tests::temp_paths("route-skipped");
@@ -990,8 +988,7 @@ mod tests {
     fn unclaimed_apps_get_no_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("jellyfin", "movies", true), app("forgejo", "git", false)];
+        let s = State { apps: vec![app("jellyfin", "movies", true), app("forgejo", "git", false)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].name, "movies");
@@ -1001,8 +998,7 @@ mod tests {
     fn a_duplicate_name_drops_only_the_later_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")];
+        let s = State { apps: vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")], ..State::default() };
         let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin", "nextcloud"]);
         assert_eq!(skipped, ["immich", "forgejo"]);

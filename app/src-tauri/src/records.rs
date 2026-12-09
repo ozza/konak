@@ -1004,9 +1004,7 @@ pub(crate) mod tests {
             .iter()
             .map(|i| serde_json::from_value(serde_json::json!({"id": i, "name": i, "installed_unix": 1})).unwrap())
             .collect();
-        let mut st = crate::installer::State::default();
-        st.done = true;
-        st.apps = apps;
+        let st = crate::installer::State { done: true, apps, ..crate::installer::State::default() };
         st.save(paths);
     }
 

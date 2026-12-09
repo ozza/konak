@@ -2104,8 +2104,7 @@ pub(crate) mod tests {
     use super::*;
 
     fn state_with(apps: &[(&str, &str)]) -> State {
-        let mut s = State::default();
-        s.apps = apps.iter().map(|(id, name)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
+        let s = State { apps: apps.iter().map(|(id, name)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect(), ..State::default() };
         s
     }
 
@@ -3337,8 +3336,7 @@ pub(crate) mod tests {
         // the still unclaimed app.
         let home = std::env::temp_dir().join(format!("konak-claim-switch-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let mut s = State::default();
-        s.rendered_ports = WebPorts::FALLBACKS[0];
+        let mut s = State { rendered_ports: WebPorts::FALLBACKS[0], ..State::default() };
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         heartbeat_on(&paths, WebPorts::FALLBACKS[0]);
