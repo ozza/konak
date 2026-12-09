@@ -476,12 +476,13 @@ pub fn backfill_all(paths: &Paths, read_compose: &ReadCompose) {
                 Ok((_, port)) if !port.is_some_and(has_port) => "read failed: no port".to_string(),
                 Ok((compose, port)) => match backfill(crate::catalog::get(id), &compose, port) {
                     None => "not in catalog".to_string(),
-                    Some(rec) => match save_new(paths, &rec) {
-                        Ok(true) => match rec.revision {
+                    Some(rec) => match save_backfilled(paths, &rec) {
+                        Ok(Backfilled::Written) => match rec.revision {
                             Some(n) => format!("record written revision {n}"),
                             None => "record written unknown".to_string(),
                         },
-                        Ok(false) => "kept existing".to_string(),
+                        Ok(Backfilled::Existed) => "kept existing".to_string(),
+                        Ok(Backfilled::PortHeld(why)) => format!("read failed: {why}"),
                         Err(e) => format!("save failed: {e}"),
                     },
                 },
@@ -494,6 +495,32 @@ pub fn backfill_all(paths: &Paths, read_compose: &ReadCompose) {
             crate::log(paths, &format!("record backfill {id}: {line}"));
         }
     }
+}
+
+/// What `save_backfilled` did.
+#[derive(Debug, PartialEq)]
+pub enum Backfilled {
+    Written,
+    /// A record appeared meanwhile; it is kept.
+    Existed,
+    /// Nothing written: another app holds the port (`port <p> held by <who>`).
+    PortHeld(String),
+}
+
+/// `save_new` for a backfilled record, under the port-lease lock (`apps::PORT_RESERVED`), so no two
+/// record files ever hold one port: refused when another record file, or the lease of an install or
+/// restore that runs, holds the record's port. The app then stays without a record, as when its
+/// compose cannot be read.
+pub fn save_backfilled(paths: &Paths, rec: &InstallRecord) -> Result<Backfilled, String> {
+    let reserved = crate::apps::PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (id, port) = (&rec.definition.id, rec.definition.port);
+    if let Some((other, _)) = ports_in_use(paths).into_iter().find(|(i, p)| *p == port && i != id) {
+        return Ok(Backfilled::PortHeld(format!("port {port} held by {other}")));
+    }
+    if reserved.contains(&port) {
+        return Ok(Backfilled::PortHeld(format!("port {port} held by an install or restore that runs")));
+    }
+    Ok(if save_new(paths, rec)? { Backfilled::Written } else { Backfilled::Existed })
 }
 
 /// Whether `port` is one an app may be given (`catalog::PORT_RANGE`; 0 is none).
@@ -1112,6 +1139,27 @@ KONAK_PORT=
         let compose = crate::catalog::all()[0].compose.clone();
         backfill_all(&paths, &|_| Ok((compose.clone(), Some(17150))));
         assert_eq!(load(&paths, &id), Ok(Loaded::Known(from_catalog(&crate::catalog::all()[0].with_port(17150)))));
+    }
+
+    /// The `.env`'s port is another record's (a kept app's, or one a later install got while this app
+    /// had no record): no record, so no two record files hold one port; the next start tries again.
+    #[test]
+    fn backfill_all_writes_no_record_on_a_port_another_record_holds() {
+        let paths = temp_paths("rec-backfill-port-held");
+        let id = id();
+        installed(&paths, &[&id]);
+        let mut other = crate::catalog::get("forgejo").unwrap().with_port(17150);
+        other.id = "other-app".into();
+        save(&paths, &from_catalog(&other)).unwrap();
+        let compose = crate::catalog::all()[0].compose.clone();
+        backfill_all(&paths, &|_| Ok((compose.clone(), Some(17150))));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let left = load(&paths, &id);
+        let in_use = ports_in_use(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(left, Ok(Loaded::Missing));
+        assert_eq!(in_use, [("other-app".to_string(), 17150)]);
+        assert!(log.contains("read failed: port 17150 held by other-app"), "{log}");
     }
 
     /// An `.env` without a port: no record, as when the compose cannot be read; the next start tries again.

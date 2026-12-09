@@ -386,6 +386,8 @@ pub trait Target {
     fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool, folders: &BTreeMap<String, String>) -> Result<(), String>;
     /// Starts the app's own containers again after a rollback (it was running before).
     fn start_old(&self, id: &str) -> Result<(), String>;
+    /// Whether nothing on this PC listens on 127.0.0.1:`port` (`apps::port_for`'s probe).
+    fn port_free(&self, port: u16) -> bool;
     /// Runs the definition's `after_state_rewind` `hook` for the app (up and healthy); its output.
     fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String>;
     /// The app's containers' recent logs, redacted.
@@ -521,6 +523,9 @@ impl Target for DistroTarget<'_> {
     }
     fn start_old(&self, id: &str) -> Result<(), String> {
         crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
+    }
+    fn port_free(&self, port: u16) -> bool {
+        apps::port_free(port)
     }
     fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
         apps::run_hook(self.0, def, hook)
@@ -1833,9 +1838,9 @@ impl Walk<'_> {
             return skip;
         }
         // The app's port on this PC: an installed or kept app's own, else the backup's when it is
-        // still free here, else another (`apps::port_for`). None left fails the app here, before
-        // anything of it changes.
-        let port = match apps::port_for(self.ctx.paths, id, Some(def.port).filter(|p| *p != 0)) {
+        // still free here, else another (`apps::port_for`, probed through the target). None left
+        // fails the app here, before anything of it changes.
+        let port = match apps::port_for_with(self.ctx.paths, id, Some(def.port).filter(|p| *p != 0), &|p| self.target.port_free(p)) {
             Ok(p) => p,
             Err(e) => {
                 self.record_failure(id, e);
@@ -2394,6 +2399,8 @@ mod tests {
         defs: RefCell<Vec<(String, String)>>,
         /// `(id, port)` of the definition each `bring_up` was given.
         up_ports: RefCell<Vec<(String, u16)>>,
+        /// Ports something on this PC listens on (`port_free` says no); every other is free.
+        busy_ports: Vec<u16>,
         /// `(id, chosen folders)` each `bring_up` was given.
         up_folders: RefCell<Vec<(String, BTreeMap<String, String>)>>,
         /// The extra secret names each `redactor` call was given.
@@ -2511,6 +2518,9 @@ mod tests {
         fn start_old(&self, id: &str) -> Result<(), String> {
             self.call(format!("start_old {id}"));
             Ok(())
+        }
+        fn port_free(&self, port: u16) -> bool {
+            !self.busy_ports.contains(&port)
         }
         fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
             self.call(format!("rewind {} {hook}", def.id));
@@ -2884,7 +2894,7 @@ mod tests {
     /// installed app's own when it is replaced.
     #[test]
     fn a_restored_app_gets_a_port_on_this_pc() {
-        let run = |tag: &str, installed: &[(&str, &str, bool)], here: &[(&str, u16)]| {
+        let run = |tag: &str, installed: &[(&str, &str, bool)], here: &[(&str, u16)], busy: &[u16]| {
             let (paths, file) = setup(tag, installed);
             for (id, port) in here {
                 crate::records::save(&paths, &records::from_catalog(&catalog::get(id).unwrap().with_port(*port))).unwrap();
@@ -2892,7 +2902,7 @@ mod tests {
             let mut a = app("vaultwarden", &format!("vault-{tag}"), false, &[]);
             a.record = Some(serde_json::to_value(records::from_catalog(&catalog::get("vaultwarden").unwrap().with_port(17166))).unwrap());
             write_backup(&file, &[a], None, &[]);
-            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let (host, target) = (FakeHost::default(), FakeTarget { busy_ports: busy.to_vec(), ..FakeTarget::default() });
             let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], !installed.is_empty(), false)).unwrap();
             let saved = match crate::records::load(&paths, "vaultwarden") {
                 Ok(crate::records::Loaded::Known(r)) => r.definition.port,
@@ -2904,10 +2914,15 @@ mod tests {
             assert_eq!(up, [saved], "{tag}: rendered on the port it saves");
             saved
         };
-        assert_eq!(run("port-kept", &[], &[]), 17166);
-        let moved = run("port-taken", &[], &[("forgejo", 17166)]);
+        // The probe is the fake's (`FakeTarget::port_free`): no test needs a real port to be free.
+        assert_eq!(run("port-kept", &[], &[], &[]), 17166);
+        let moved = run("port-taken", &[], &[("forgejo", 17166)], &[]);
         assert!(moved != 17166 && catalog::PORT_RANGE.contains(&moved), "{moved}");
-        assert_eq!(run("port-replaced", &[("vaultwarden", "vault", false)], &[("vaultwarden", 17167)]), 17167);
+        // Something else on this PC listens on it: another one, never probed for real.
+        let busy = run("port-busy", &[], &[], &[17166]);
+        assert!(busy != 17166 && catalog::PORT_RANGE.contains(&busy), "{busy}");
+        // The installed app's own port is never probed (the app may be running on it).
+        assert_eq!(run("port-replaced", &[("vaultwarden", "vault", false)], &[("vaultwarden", 17167)], &[17167]), 17167);
     }
 
     /// No port left on this PC: that app fails with `install_no_free_port` before anything of it

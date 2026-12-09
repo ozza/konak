@@ -7,12 +7,13 @@ export type AppFolder = { var: string; role: "content" | "library"; library: str
 export type AppInfo = {
   id: string;
   name: string;
-  /** The `.local` URL, served on the network only once the app is claimed. */
-  url: string;
+  /** The `.local` URL, served on the network only once the app is claimed. Null (with `local_url`
+   *  and `port`) when Konak does not know the app's port: it is not served, but can be removed. */
+  url: string | null;
   /** http://127.0.0.1:<port>, reachable from this PC only; used to finish setup before claiming. */
-  local_url: string;
+  local_url: string | null;
   https: boolean;
-  port: number;
+  port: number | null;
   installed_unix: number;
   claimed: boolean;
   /** Stopped by the user; stays stopped across restarts until started again. */

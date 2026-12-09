@@ -351,6 +351,7 @@
       "apps": "Uygulamalar · {n}",
       "no_match": "Aramaya uyan uygulama yok.",
       "setup_needed": "Kurulum gerekiyor",
+      "no_port": "Portu bilinmiyor",
       "updates_sub": "{n} güncelleme var",
       "updates_none": "Yüklenecek güncelleme yok"
     },

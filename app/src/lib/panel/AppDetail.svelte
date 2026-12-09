@@ -1,7 +1,7 @@
 <script lang="ts">
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { t, locale } from "$lib/i18n";
-  import { appName, errorText, formatBytes, type AppInfo, type AppStats, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
+  import { appName, errorText, formatBytes, hostOf, type AppInfo, type AppStats, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import AppFiles from "./AppFiles.svelte";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
@@ -51,7 +51,7 @@
   let renaming = $state(false);
   let renameButton = $state<HTMLButtonElement>();
   let label = $derived(appName(app.id));
-  let host = $derived(app.url.replace(/^https?:\/\//, ""));
+  let host = $derived(app.url ? hostOf(app.url) : null);
   let stopped = $derived(app.stopped || app.status === "stopped");
   let installed = $derived(new Date(app.installed_unix * 1000).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" }));
 
@@ -77,12 +77,15 @@
         <h1 id="app-title" class="text-2xl font-bold tracking-tight break-words">{label}</h1>
         <StatusBadge status={app.status} />
       </div>
-      {#if app.claimed}
-        <button type="button" class="self-start rounded font-mono text-[13px] text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl(app.url)}
-          >{app.url}</button
+      {#if !app.url}
+        <p class="text-[13px] text-muted">{t("panel.sidebar.no_port")}</p>
+      {:else if app.claimed}
+        {@const url = app.url}
+        <button type="button" class="self-start rounded font-mono text-[13px] text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl(url)}
+          >{url}</button
         >
       {:else}
-        <p class="text-[13px] text-muted">{t("panel.claim.future_name", { name: host })}</p>
+        <p class="text-[13px] text-muted">{t("panel.claim.future_name", { name: host ?? "" })}</p>
       {/if}
     </div>
   </div>
@@ -91,8 +94,9 @@
     <div class="card"><RenameForm {app} {apps} ondone={renameDone} /></div>
   {:else}
     <div role="toolbar" aria-label={t("panel.actions.group", { name: label })} class="flex flex-wrap gap-2 rounded-[10px] border border-border bg-chrome p-2">
-      {#if app.claimed && !stopped}
-        <button type="button" class="btn-primary" onclick={() => openUrl(app.url)}><Icon name="external" />{t("panel.actions.open")}</button>
+      {#if app.claimed && !stopped && app.url}
+        {@const url = app.url}
+        <button type="button" class="btn-primary" onclick={() => openUrl(url)}><Icon name="external" />{t("panel.actions.open")}</button>
       {/if}
       {#if stopped}
         <button type="button" class="btn" disabled={!!busy} onclick={() => onop("start")}><Icon name="play" />{t("panel.actions.start")}</button>
@@ -111,6 +115,10 @@
   {#if busy && !(run && (busy === "update" || busy === "undo"))}
     <p class="flex items-center gap-2 text-sm text-link" role="status"><Icon name="restart" />{t(`panel.busy.${busy}`)}</p>
   {/if}
+  <!-- Konak does not know the app's port (its install record is missing or unreadable): not served; the text says what to do. -->
+  {#if !app.url}
+    <p class="rounded-md border border-error-border bg-error-bg p-3 text-sm" role="status">{t("errors.install_no_port")}</p>
+  {/if}
   <!-- An app the distro's last boot left stopped (a missing folder): the same text a Start would give. -->
   {#if app.blocked && !busy && !failed}
     <p class="rounded-md border border-error-border bg-error-bg p-3 text-sm" role="status">{errorText(app.blocked).message ?? app.blocked}</p>
@@ -125,7 +133,7 @@
   {#if failed && !(run && (failed.op === "update" || failed.op === "undo"))}
     <FailureNote failure={failed} {ondismiss} />
   {/if}
-  {#if !app.claimed}
+  {#if !app.claimed && app.local_url}
     <ClaimBanner {app} disabled={!!busy} onclaim={() => onop("claim")} />
   {/if}
   <UpdateSection {app} info={update} {busy} {run} failure={failed && run && (failed.op === "update" || failed.op === "undo") ? failed : undefined} {onupdate} {onundo} {ondismiss} />
@@ -142,9 +150,9 @@
     <div class="card">
       <h2 class="label-caps">{t("panel.detail.network")}</h2>
       <dl class="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-[18px] gap-y-2 text-[13px]">
-        <dt class="text-muted">{t("panel.detail.address")}</dt><dd class="font-mono break-all">{host}</dd>
-        <dt class="text-muted">{t("panel.detail.on_this_pc")}</dt><dd class="font-mono break-all">{app.local_url}</dd>
-        <dt class="text-muted">{t("panel.detail.reachable")}</dt><dd>{stopped ? t("panel.detail.reach_none") : app.claimed ? t("panel.detail.reach_all") : t("panel.detail.reach_pc")}</dd>
+        <dt class="text-muted">{t("panel.detail.address")}</dt><dd class="font-mono break-all">{host ?? "—"}</dd>
+        <dt class="text-muted">{t("panel.detail.on_this_pc")}</dt><dd class="font-mono break-all">{app.local_url ?? "—"}</dd>
+        <dt class="text-muted">{t("panel.detail.reachable")}</dt><dd>{stopped || !app.url ? t("panel.detail.reach_none") : app.claimed ? t("panel.detail.reach_all") : t("panel.detail.reach_pc")}</dd>
         <dt class="text-muted">{t("panel.detail.connection")}</dt><dd>{app.https ? "HTTPS" : "HTTP"}</dd>
       </dl>
     </div>

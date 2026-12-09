@@ -217,7 +217,10 @@ fn status(paths: &Paths, d: &Distro) -> Value {
     } else {
         s.apps
             .iter()
-            .filter_map(|a| apps::serve(paths, &a.id).map(|m| json!({"id": a.id, "name": a.name, "url": ports.url(m.https, &a.name), "claimed": a.claimed, "status": "distro_not_running"})))
+            // An app without a known port (no readable record) is listed without an address, as in
+            // `apps::list`; a legacy record's app is not.
+            .filter(|a| apps::serve(paths, &a.id).is_some() || !matches!(crate::records::load(paths, &a.id), Ok(crate::records::Loaded::Legacy { .. })))
+            .map(|a| json!({"id": a.id, "name": a.name, "url": apps::serve(paths, &a.id).map(|m| ports.url(m.https, &a.name)), "claimed": a.claimed, "status": "distro_not_running"}))
             .collect()
     };
     json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "heartbeat": heartbeat_json(paths)})
@@ -511,10 +514,10 @@ mod tests {
         let app = apps::AppInfo {
             id: "nextcloud".into(),
             name: "cloud".into(),
-            url: "http://cloud.local".into(),
-            local_url: "http://127.0.0.1:17103".into(),
+            url: Some("http://cloud.local".into()),
+            local_url: Some("http://127.0.0.1:17103".into()),
             https: false,
-            port: 17103,
+            port: Some(17103),
             installed_unix: 0,
             claimed: true,
             stopped: false,
@@ -657,6 +660,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(v["apps"][0]["url"], "https://vault.local:18443");
         assert_eq!(v["heartbeat"]["web_ports"], json!({"http": 18080, "https": 18443}));
+    }
+
+    /// An installed app whose record is missing (no known port) is still in the status, without an
+    /// address, so an agent sees it and can remove it.
+    #[test]
+    fn status_lists_an_app_without_a_known_port() {
+        let home = std::env::temp_dir().join(format!("konak-mcp-no-port-test-{}", std::process::id()));
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
+        let mut s = State::default();
+        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let d = Distro { name: paths.distro.clone(), ..Default::default() };
+        let v = status(&paths, &d);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(v["apps"][0], json!({"id": "forgejo", "name": "git", "url": null, "claimed": true, "status": "distro_not_running"}));
     }
 
     #[test]

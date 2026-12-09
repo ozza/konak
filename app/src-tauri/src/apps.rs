@@ -59,13 +59,15 @@ pub struct AppInfo {
     pub id: String,
     pub name: String,
     /// The `.local` URL on the web ports Caddy serves on (with the port on a fallback pair); served
-    /// on the LAN only once the app is claimed.
-    pub url: String,
+    /// on the LAN only once the app is claimed. `None` (with `local_url` and `port`) for an app whose
+    /// port Konak does not know (its record is missing or unreadable): it is not routed, but listed so
+    /// it can be removed.
+    pub url: Option<String>,
     /// `http://127.0.0.1:<port>`, reachable from this PC only. Used to finish an unclaimed app's
     /// first-run setup (a browser secure context, so Vaultwarden's web vault works there too).
-    pub local_url: String,
+    pub local_url: Option<String>,
     pub https: bool,
-    pub port: u16,
+    pub port: Option<u16>,
     pub installed_unix: u64,
     pub claimed: bool,
     /// Stopped by the user; it stays stopped across distro restarts and reboots until started.
@@ -299,7 +301,12 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
         .apps
         .iter()
         .filter_map(|a| {
-            let m = serve(paths, &a.id)?;
+            // Without a known port the app is listed without an address (`serve` leaves it out of
+            // routing); a legacy record's app stays out, its layout is refused.
+            let m = serve(paths, &a.id);
+            if m.is_none() && matches!(records::load(paths, &a.id), Ok(Loaded::Legacy { .. })) {
+                return None;
+            }
             let containers = ps.as_ref().map(|p| p.get(&a.id).cloned().unwrap_or_default());
             // A user-stopped app has no containers (`stop`), which would otherwise read as missing.
             let status = match containers.as_deref() {
@@ -310,10 +317,10 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
             Some(AppInfo {
                 id: a.id.clone(),
                 name: a.name.clone(),
-                url: ports.url(m.https, &a.name),
-                local_url: format!("http://127.0.0.1:{}", m.port),
-                https: m.https,
-                port: m.port,
+                url: m.as_ref().map(|m| ports.url(m.https, &a.name)),
+                local_url: m.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port)),
+                https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https)).unwrap_or(false),
+                port: m.as_ref().map(|m| m.port),
                 installed_unix: a.installed_unix,
                 claimed: a.claimed,
                 stopped: a.stopped,
@@ -457,7 +464,7 @@ pub(crate) fn port_for(paths: &Paths, id: &str, wanted: Option<u16>) -> Result<P
 /// may run on it); `wanted` when it is in the block, no other record or lease holds it and `free`
 /// says so; the lowest port of the block no record or lease holds that `free` says is free. Records
 /// and leases are read under the lease lock, and the chosen port is leased under it.
-fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: &dyn Fn(u16) -> bool) -> Result<PortLease, String> {
+pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: &dyn Fn(u16) -> bool) -> Result<PortLease, String> {
     let mut reserved = PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner());
     let held = records::ports_in_use(paths);
     let other_holds = |p: u16| held.iter().any(|(i, q)| *q == p && i != id);
@@ -476,7 +483,7 @@ fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: &dyn Fn(u16
 }
 
 /// Whether nothing listens on 127.0.0.1:`port` on Windows (where Caddy reaches the apps).
-fn port_free(port: u16) -> bool {
+pub(crate) fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
@@ -1089,13 +1096,17 @@ fn backfill_now(paths: &Paths, id: &str, read_compose: &records::ReadCompose) ->
         }
     };
     let Some(rec) = records::backfill(catalog::get(id), &compose, port) else { return Ok(None) };
-    match records::save_new(paths, &rec) {
-        Ok(true) => {
+    match records::save_backfilled(paths, &rec) {
+        Ok(records::Backfilled::PortHeld(why)) => {
+            crate::log(paths, &format!("record backfill {id}: read failed: {why}; using the catalog's entry"));
+            Ok(None)
+        }
+        Ok(records::Backfilled::Written) => {
             crate::log(paths, &format!("record backfill {id}: record written {}", rec.revision.map_or("unknown".to_string(), |n| format!("revision {n}"))));
             Ok(Some(rec.definition))
         }
         // Written meanwhile (the start's backfill): that one counts.
-        Ok(false) => match records::load(paths, id)? {
+        Ok(records::Backfilled::Existed) => match records::load(paths, id)? {
             Loaded::Known(r) => Ok(Some(r.definition)),
             Loaded::Newer { .. } => Err("record_newer".into()),
             Loaded::Legacy { .. } => Err("record_legacy".into()),
@@ -3170,6 +3181,30 @@ pub(crate) mod tests {
         assert_eq!((rec.revision, rec.definition.compose, rec.definition.port), (None, installed, 17150));
     }
 
+    /// The `.env`'s port is another record's (here a kept app's) or a running install's lease: no
+    /// record, so no two record files hold one port; the catalog's entry, never rendered.
+    #[test]
+    fn definition_of_an_installed_app_makes_no_record_on_a_held_port() {
+        let _t = port_test();
+        let paths = crate::settings::tests::temp_paths("def-backfill-held");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        save_with_port(&paths, "forgejo", 17181);
+        let read = |port: u16| move |_: &str| -> Result<(String, Option<u16>), String> { Ok(("services: {installed: {}}
+".to_string(), Some(port))) };
+        let by_record = definition_with(&paths, "jellyfin", &read(17181));
+        let by_lease = {
+            let _lease = port_for_with(&paths, "immich", Some(17182), &high).unwrap();
+            definition_with(&paths, "jellyfin", &read(17182))
+        };
+        let rec = crate::records::load(&paths, "jellyfin");
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(by_record.map(|m| m.port), Ok(0));
+        assert_eq!(by_lease.map(|m| m.port), Ok(0));
+        assert_eq!(rec, Ok(Loaded::Missing));
+        assert!(log.contains("read failed: port 17181 held by forgejo") && log.contains("port 17182 held by an install or restore that runs"), "{log}");
+    }
+
     /// Without the port its `.env` holds there is no record: the catalog's entry, which has no port,
     /// so it is never rendered (`port_of`).
     #[test]
@@ -4437,6 +4472,47 @@ time="2026-11-24" level=warning msg="something""#;
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(listed, [("jellyfin".to_string(), true), ("forgejo".to_string(), false)]);
+    }
+
+    /// An installed app whose record is missing or unreadable has no known port: it is listed (so the
+    /// user sees it and can remove it) without an address; only routing leaves it out. A legacy
+    /// record's app stays unlisted, as before.
+    #[test]
+    fn the_list_shows_an_app_without_a_known_port_without_an_address() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("list-no-port");
+        state_with(&[("jellyfin", "films"), ("forgejo", "git"), ("immich", "pics")]).save(&paths);
+        records::save(&paths, &records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17101))).unwrap();
+        write_record(&paths, "forgejo", "{oops");
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]
+## skipped
+".into() });
+        let listed: Vec<_> = list(&paths).into_iter().map(|a| (a.id, a.url, a.local_url, a.port)).collect();
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(
+            listed,
+            [
+                ("jellyfin".to_string(), Some("http://films.local".to_string()), Some("http://127.0.0.1:17101".to_string()), Some(17101)),
+                ("forgejo".to_string(), None, None, None),
+                ("immich".to_string(), None, None, None),
+            ]
+        );
+    }
+
+    /// Such an app can be removed (with or without its data), like any other.
+    #[test]
+    fn an_app_without_a_known_port_can_be_removed() {
+        for delete_data in [false, true] {
+            let paths = crate::settings::tests::temp_paths(&format!("remove-no-port-{delete_data}"));
+            state_with(&[("forgejo", "git"), ("immich", "pics")]).save(&paths);
+            write_record(&paths, "forgejo", "{oops");
+            let removed = [remove_with(&paths, "forgejo", delete_data, &|_, _| ran_ok()), remove_with(&paths, "immich", delete_data, &|_, _| ran_ok())];
+            let left = State::load(&paths).apps.len();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(removed, [Ok(()), Ok(())], "delete data {delete_data}");
+            assert_eq!(left, 0);
+        }
     }
 
     /// Held by the tests that change the process-wide boot-skip list.

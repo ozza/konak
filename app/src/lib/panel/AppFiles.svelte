@@ -13,7 +13,7 @@
   let settings = $state<Settings["backup"] | null>(null);
   let openFailed = $state<string | null>(null);
   const label = $derived(appName(app.id));
-  const host = $derived(app.url.replace(/^https?:\/\//, ""));
+  const host = $derived(app.url ? app.url.replace(/^https?:\/\//, "") : "—");
   const content = $derived(app.folders.filter((f) => f.role === "content"));
   const libraries = $derived(app.folders.filter((f) => f.role === "library"));
   const mode = $derived(backupMode(settings));

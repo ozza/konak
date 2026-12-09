@@ -351,6 +351,7 @@
       "apps": "Apps · {n}",
       "no_match": "No app matches the search.",
       "setup_needed": "Setup needed",
+      "no_port": "Port unknown",
       "updates_sub": "{n} available",
       "updates_none": "No updates to install"
     },
