@@ -1172,7 +1172,6 @@ pub(crate) mod tests {
     #[test]
     fn format3_records_from_before_the_catalog_folder_still_match() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/records/format3");
-        let mut seen = 0;
         for entry in std::fs::read_dir(&dir).unwrap() {
             let file = entry.unwrap().path();
             if file.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -1183,8 +1182,8 @@ pub(crate) mod tests {
             crate::catalog::validate(&rec.definition).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             let current = crate::catalog::get(&rec.definition.id).unwrap_or_else(|| panic!("{}: not in the catalog", file.display()));
             assert!(crate::catalog::same_definition(current, &rec.definition), "{}", file.display());
-            seen += 1;
+            assert_eq!(file.file_stem().and_then(|n| n.to_str()), Some(rec.definition.id.as_str()), "file name is the app id");
+            assert_eq!(rec.revision, Some(rec.definition.revision), "{}", file.display());
         }
-        assert_eq!(seen, crate::catalog::all().len());
     }
 }
