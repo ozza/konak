@@ -111,20 +111,23 @@ How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/pane
   same-user design.
 
 ## Adding an app
-An app is one folder, `src-tauri/catalog/<id>/`. Nothing outside it changes except the lock line below:
+An app is one folder, `src-tauri/catalog/<id>/`. Nothing outside it changes except the lock line below (and a new category's key, see `meta.json`):
 `build.rs` embeds every folder it finds, and the panel, the installer and the MCP tools read the catalog.
 - `app.json`: the definition (id, `default_name`, `revision` 1, `health_path`, `storage`, `min_ram_mb`,
   `images` and so on). It has no port (Konak assigns one from 17100-17199 at install) and no hook keys
   (`after_state_rewind`, `post_rename`, `migration_probe`; a hook key in it is refused). `format` is left out
   at 1.
 - `compose.yml`: the upstream compose file, images pinned by digest.
-- `meta.json`: `category` (a key under `panel.category` in `src/locales/en.json` and `tr.json`), `color`
-  (`#rrggbb`, white text on it must pass 4.5:1) and `order` (panel order, ties by id). No other key.
+- `meta.json`: `category`, `color` and `order` (panel order, ties by id); no other key. `color` is a lowercase
+  `#rrggbb` (the test rejects uppercase), and white text on it needs a contrast of at least 4.5:1. `category`
+  must be a key under `panel.category` in the central `src/locales/en.json` and `tr.json`; a category that does
+  not exist yet needs one `panel.category.<name>` key in each of those two files, the only shared touch-point.
 - `locales/en.json` and `locales/tr.json`: the app's texts, with the same keys in both. `name` and
   `description` are required; `wizard.folder.<VAR>` and `wizard.library.<name>` only for a content folder or
   library the definition has; `notes.<rev>` from revision 2 on.
 - `hooks/<name>.sh` (optional): only `after_state_rewind.sh`, `post_rename.sh` and `migration_probe.sh`. The
-  file's bytes are the hook (no shebang, never empty). Any other file name in `hooks/` fails the build.
+  file's bytes are the hook and are fed to bash, so by convention it has no shebang (it would only be a
+  comment; the existing hooks are byte-identical to the JSON strings they replaced), and it is never empty. Any other file name in `hooks/` fails the build.
 
 Then:
 1. Add the app's line to `src-tauri/catalog/revisions.lock`, from
