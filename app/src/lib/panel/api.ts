@@ -1,5 +1,6 @@
 // Shapes of the Tauri commands the panel uses (see src-tauri/src/lib.rs and apps.rs).
 import { t, has } from "$lib/i18n";
+import { appMeta } from "$lib/catalog";
 
 export type AppStatus = "running" | "starting" | "unhealthy" | "stopped" | "missing" | "unknown";
 /** One Windows folder of an installed app (`apps::AppFolder`); a folder two entries share is listed once. */
@@ -237,7 +238,7 @@ export const hostOf = (url: string) => url.replace(/^https?:\/\//, "");
 /** ":18080" while Caddy is on its fallback port, "" on port 80. */
 export const portSuffix = (ports: WebPorts | null) => (ports && ports.http !== 80 ? `:${ports.http}` : "");
 
-/** Display name from the locale files, falling back to the id for apps without strings yet. */
+/** Display name from the app's catalog folder, falling back to the id for apps without strings yet. */
 export function appName(id: string): string {
   const key = `apps.${id}.name`;
   const text = t(key);
@@ -250,24 +251,8 @@ export function appDescription(id: string): string | null {
   return text === key ? null : text;
 }
 
-/** Catalog category, the key under `panel.category`. */
-export const CATEGORY: Record<string, string> = {
-  immich: "photos",
-  jellyfin: "media",
-  nextcloud: "files",
-  vaultwarden: "passwords",
-  forgejo: "developer",
-};
-
-/** Tile color behind an app's initial; white text passes 4.5:1 on each. */
-const TILE: Record<string, string> = {
-  immich: "#7c3aed",
-  jellyfin: "#0e7490",
-  nextcloud: "#1d4ed8",
-  vaultwarden: "#475569",
-  forgejo: "#c2410c",
-};
-export const tileColor = (id: string) => TILE[id] ?? "#475569";
+/** Tile color behind an app's initial, from its meta.json; white text passes 4.5:1 on each. */
+export const tileColor = (id: string) => appMeta[id]?.color ?? "#475569";
 
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */
 export function formatBytes(bytes: number): string {

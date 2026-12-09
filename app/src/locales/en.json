@@ -1019,42 +1019,5 @@
       "same_folder": "A new install suggests the same folder again, and your earlier files are still in it. To start with an empty folder, choose another one during the install.",
       "after_no_folder": "Afterwards you install {name} as new."
     }
-  },
-  "apps": {
-    "jellyfin": {
-      "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device.",
-      "wizard": {
-        "library": {
-          "media": "Jellyfin reads your movies, shows and music from Konak's {folder} folder and lists them in its library. Copy your files into this folder in File Explorer; Jellyfin does not change or delete them. New files show up after Jellyfin's next library scan."
-        }
-      }
-    },
-    "immich": {
-      "name": "Immich",
-      "description": "Back up the photos and videos from your phone and browse them in one place.",
-      "wizard": {
-        "library": {
-          "photos": "Immich saves the photos and videos you back up from your phone, or upload on its web page, into Konak's {folder} folder, in sub-folders it makes. It can also change and delete them there, for example when you delete a photo in Immich."
-        }
-      }
-    },
-    "nextcloud": {
-      "name": "Nextcloud",
-      "description": "Your own cloud for files, calendars and contacts, synced across your devices.",
-      "wizard": {
-        "folder": {
-          "NC_FILES": "Nextcloud keeps the files you upload or sync from your phones and computers in this folder: the documents, photos and anything else you put in your cloud. Each Nextcloud account gets its own sub-folder in it. Add files through Nextcloud: files you copy into this folder in File Explorer do not show up in Nextcloud on their own."
-        }
-      }
-    },
-    "vaultwarden": {
-      "name": "Vaultwarden",
-      "description": "A password manager that works with the Bitwarden apps and browser extensions."
-    },
-    "forgejo": {
-      "name": "Forgejo",
-      "description": "Host your own Git repositories, with issues and pull requests."
-    }
   }
 }

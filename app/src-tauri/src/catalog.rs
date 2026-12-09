@@ -1,15 +1,61 @@
 //! The app catalog, embedded in the binary: `catalog/<id>/app.json` (the manifest) and
-//! `catalog/<id>/compose.yml` (the upstream compose file, images pinned by digest). Display text
-//! lives in the locale files under `apps.<id>.*`, not here.
+//! `catalog/<id>/compose.yml` (the upstream compose file, images pinned by digest) make an app's
+//! definition. Beside them, outside the definition and its hash: `meta.json` (category, tile colour,
+//! panel order) and `locales/en.json`, `locales/tr.json` (display texts, what the panel reads as
+//! `apps.<id>.*`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// Every definition under `catalog/` as an `Entry`, written by `build.rs`. Adding an app: create
-/// `catalog/<id>/` (and add it to `build.rs`'s `ORDER`). Changing one: move its files to
+/// `catalog/<id>/` with its `meta.json` and `locales/`. Changing one: move its files to
 /// `catalog/<id>/old/<rev>/` first.
 const ENTRIES: &[Entry] = include!(concat!(env!("OUT_DIR"), "/catalog_entries.rs"));
+
+/// One app's folder-level files, written by build.rs (ids sorted by name).
+pub struct AppFiles<'a> {
+    pub id: &'a str,
+    pub meta: &'a str,
+    pub en: &'a str,
+    pub tr: &'a str,
+}
+
+const APPS: &[AppFiles] = include!(concat!(env!("OUT_DIR"), "/catalog_apps.rs"));
+
+/// An app's `meta.json`: how the panel presents it. Not part of the definition or its hash.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Meta {
+    /// The key under `panel.category` in the central locale files.
+    pub category: String,
+    /// Tile colour behind the app's initial, `#rrggbb`; white text on it passes 4.5:1.
+    pub color: String,
+    /// Panel order, ascending; ties by id.
+    pub order: u32,
+}
+
+/// The `meta.json` of an app; `None` for an id without a catalog folder.
+pub fn meta(id: &str) -> Option<&'static Meta> {
+    static METAS: OnceLock<Vec<(&str, Meta)>> = OnceLock::new();
+    // Embedded files are validated by the unit tests, so a failure here is a build mistake.
+    let metas = METAS.get_or_init(|| APPS.iter().map(|a| (a.id, serde_json::from_str(a.meta).expect("invalid meta.json"))).collect());
+    metas.iter().find(|(i, _)| *i == id).map(|(_, m)| m)
+}
+
+/// An app's display text from its locale files. `key` is the part after `apps.<id>.`, e.g. `name`;
+/// Turkish first when asked, then English. `None` for an unknown app or key.
+pub fn text(id: &str, turkish: bool, key: &str) -> Option<String> {
+    APPS.iter().find(|a| a.id == id).and_then(|a| text_of(a, turkish, key))
+}
+
+fn text_of(app: &AppFiles, turkish: bool, key: &str) -> Option<String> {
+    let lookup = |file: &str| {
+        let v: serde_json::Value = serde_json::from_str(file).unwrap_or_default();
+        key.split('.').try_fold(&v, |v, part| v.get(part)).and_then(|v| v.as_str()).map(String::from)
+    };
+    turkish.then(|| lookup(app.tr)).flatten().or_else(|| lookup(app.en))
+}
 
 /// One embedded definition: app id, `None` for the current one or `Some(rev)` for `old/<rev>/`,
 /// app.json, compose.yml.
@@ -705,8 +751,9 @@ pub fn check_contract(m: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-/// Every definition of every app: the current ones in panel order, and the older ones kept so an
-/// installed app can be told which revision it runs and how to get from there to the newest.
+/// Every definition of every app: the current ones (in panel order in the embedded catalog, `all`),
+/// and the older ones kept so an installed app can be told which revision it runs and how to get
+/// from there to the newest.
 #[derive(Debug)]
 pub struct Catalog {
     current: Vec<Manifest>,
@@ -783,10 +830,17 @@ pub fn parse_dir(root: &std::path::Path) -> Result<Catalog, String> {
 fn embedded() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     // Embedded files are validated by the unit tests, so a failure here is a build mistake.
-    CATALOG.get_or_init(|| parse_entries(ENTRIES).expect("invalid catalog entry"))
+    CATALOG.get_or_init(|| {
+        let mut cat = parse_entries(ENTRIES).expect("invalid catalog entry");
+        cat.current.sort_by(|a, b| {
+            let order = |m: &Manifest| meta(&m.id).map(|x| x.order);
+            order(a).cmp(&order(b)).then_with(|| a.id.cmp(&b.id))
+        });
+        cat
+    })
 }
 
-/// The newest definition of every app, in panel order.
+/// The newest definition of every app, in panel order: (`meta.json`'s `order`, id).
 pub fn all() -> &'static [Manifest] {
     embedded().all()
 }
@@ -1195,25 +1249,123 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         parse_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/catalog")).unwrap()
     }
 
+    /// A central locale file (`src/locales/<lang>.json`).
     fn locale(lang: &str) -> serde_json::Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../src/locales/{lang}.json"));
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// The release notes keys (`apps.<id>.notes.<rev>`) a locale lacks for definitions above
-    /// revision 1. `validate` cannot read the locale files, so the tests enforce these keys.
-    fn missing_notes_keys(defs: &[&Manifest], locale: &serde_json::Value) -> Vec<String> {
+    /// An app's own locale file (`catalog/<id>/locales/<lang>.json`); null for an app without a folder.
+    fn app_locale(id: &str, lang: &str) -> serde_json::Value {
+        APPS.iter()
+            .find(|a| a.id == id)
+            .map(|a| serde_json::from_str(if lang == "tr" { a.tr } else { a.en }).unwrap())
+            .unwrap_or_default()
+    }
+
+    /// The release notes keys (`apps.<id>.notes.<rev>`) an app's locale file lacks for definitions
+    /// above revision 1. `validate` cannot read the locale files, so the tests enforce these keys.
+    fn missing_notes_keys(defs: &[&Manifest], locale: &dyn Fn(&str) -> serde_json::Value) -> Vec<String> {
         defs.iter()
             .filter(|m| m.revision > 1)
-            .filter(|m| !locale["apps"][&m.id]["notes"][m.revision.to_string()].as_str().is_some_and(|s| !s.trim().is_empty()))
+            .filter(|m| !locale(&m.id)["notes"][m.revision.to_string()].as_str().is_some_and(|s| !s.trim().is_empty()))
             .map(|m| format!("apps.{}.notes.{}", m.id, m.revision))
             .collect()
+    }
+
+    /// White text's contrast ratio on `#rrggbb` (WCAG relative luminance).
+    fn white_contrast(color: &str) -> f64 {
+        let channel = |i: usize| {
+            let c = u8::from_str_radix(&color[i..i + 2], 16).unwrap() as f64 / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let l = 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+        1.05 / (l + 0.05)
+    }
+
+    /// Every app folder has a meta.json that parses, with a colour white text reads on and a category
+    /// the central locale files name; the folders are exactly the catalog's apps.
+    #[test]
+    fn every_app_has_its_meta() {
+        let mut folders: Vec<&str> = APPS.iter().map(|a| a.id).collect();
+        let mut ids: Vec<&str> = all().iter().map(|m| m.id.as_str()).collect();
+        folders.sort();
+        ids.sort();
+        assert_eq!(folders, ids);
+        let color = regex::Regex::new("^#[0-9a-f]{6}$").unwrap();
+        let central = [locale("en"), locale("tr")];
+        for m in all() {
+            let meta = meta(&m.id).unwrap_or_else(|| panic!("{}: no meta", m.id));
+            assert!(color.is_match(&meta.color), "{}: {}", m.id, meta.color);
+            assert!(white_contrast(&meta.color) >= 4.5, "{}: {} is too light for white text", m.id, meta.color);
+            for l in &central {
+                assert!(l["panel"]["category"][&meta.category].is_string(), "{}: no panel.category.{}", m.id, meta.category);
+            }
+        }
+        assert_eq!(meta("nope"), None);
+        assert!(white_contrast("#ffffff") < 1.01 && white_contrast("#000000") > 20.0);
+    }
+
+    /// The texts live in the app folders, never in the central locale files.
+    #[test]
+    fn the_central_locale_files_carry_no_app_texts() {
+        for lang in ["en", "tr"] {
+            assert!(locale(lang).get("apps").is_none(), "{lang}.json still has apps");
+        }
+    }
+
+    fn keys(v: &serde_json::Value, prefix: &str) -> Vec<String> {
+        match v.as_object() {
+            Some(o) => o.iter().flat_map(|(k, v)| keys(v, &format!("{prefix}{k}."))).collect(),
+            None => vec![prefix.trim_end_matches('.').to_string()],
+        }
+    }
+
+    /// An app's two locale files have the same keys, a name and a description, and their wizard texts
+    /// name what the current definition has.
+    #[test]
+    fn every_app_has_matching_texts() {
+        for m in all() {
+            let (en, tr) = (app_locale(&m.id, "en"), app_locale(&m.id, "tr"));
+            let (mut en_keys, mut tr_keys) = (keys(&en, ""), keys(&tr, ""));
+            en_keys.sort();
+            tr_keys.sort();
+            assert_eq!(en_keys, tr_keys, "{}: en and tr keys differ", m.id);
+            for l in [&en, &tr] {
+                for k in ["name", "description"] {
+                    assert!(l[k].as_str().is_some_and(|s| !s.trim().is_empty()), "{}: no {k}", m.id);
+                }
+                for var in l["wizard"]["folder"].as_object().into_iter().flat_map(|o| o.keys()) {
+                    assert!(matches!(m.storage.get(var), Some(Storage::Content { .. })), "{}: wizard.folder.{var} is no content entry", m.id);
+                }
+                for library in l["wizard"]["library"].as_object().into_iter().flat_map(|o| o.keys()) {
+                    assert!(m.uses_library(library), "{}: wizard.library.{library} is not used", m.id);
+                }
+            }
+        }
+    }
+
+    /// `text` answers from the app's folder; Turkish falls back to English for a key it lacks.
+    #[test]
+    fn text_reads_the_app_folder() {
+        for m in all() {
+            assert_eq!(text(&m.id, false, "name"), app_locale(&m.id, "en")["name"].as_str().map(String::from));
+            assert_eq!(text(&m.id, true, "name"), app_locale(&m.id, "tr")["name"].as_str().map(String::from));
+        }
+        assert_eq!(text("nope", false, "name"), None);
+        let demo = AppFiles { id: "demo", meta: "{}", en: r#"{"name":"Demo","wizard":{"folder":{"X":"English only"}}}"#, tr: r#"{"name":"Demo TR"}"# };
+        assert_eq!(text_of(&demo, true, "name").as_deref(), Some("Demo TR"));
+        assert_eq!(text_of(&demo, true, "wizard.folder.X").as_deref(), Some("English only"));
+        assert_eq!(text_of(&demo, false, "wizard"), None, "only strings are texts");
+        assert_eq!(text_of(&demo, true, "missing"), None);
     }
 
     #[test]
     fn definitions_are_ascending_and_newest_is_get() {
         let ids: Vec<&str> = all().iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["jellyfin", "immich", "nextcloud", "vaultwarden", "forgejo"], "the order the panel shows");
+        let mut ordered = ids.clone();
+        ordered.sort_by_key(|id| (meta(id).unwrap().order, *id));
+        assert_eq!(ids, ordered, "the panel shows the catalog by (order, id)");
         for m in all() {
             let defs = definitions(&m.id);
             assert!(defs.windows(2).all(|w| w[0].revision < w[1].revision), "{}", m.id);
@@ -1289,12 +1441,12 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(validate(&m).unwrap_err().contains("from"));
 
         // Release notes keys live in the locale files, which validate cannot read.
-        assert_eq!(missing_notes_keys(&[&demo], &locale("en")), ["apps.demo.notes.2"]);
-        let with = serde_json::json!({"apps": {"demo": {"notes": {"2": "Notes."}}}});
-        assert!(missing_notes_keys(&[&demo], &with).is_empty());
+        assert_eq!(missing_notes_keys(&[&demo], &|id| app_locale(id, "en")), ["apps.demo.notes.2"]);
+        let with = serde_json::json!({"notes": {"2": "Notes."}});
+        assert!(missing_notes_keys(&[&demo], &|_| with.clone()).is_empty());
         let every: Vec<&Manifest> = all().iter().flat_map(|m| definitions(&m.id)).collect();
         for lang in ["en", "tr"] {
-            assert_eq!(missing_notes_keys(&every, &locale(lang)), Vec::<String>::new(), "{lang}");
+            assert_eq!(missing_notes_keys(&every, &|id| app_locale(id, lang)), Vec::<String>::new(), "{lang}");
         }
     }
 

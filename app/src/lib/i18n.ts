@@ -1,11 +1,12 @@
 // Minimal i18n: by default the locale follows the Windows display language (WebView2 reports it as
 // navigator.language): Turkish if it is Turkish, otherwise English. The Language setting overrides
 // it; it is applied once at start (`setLanguage` before the panel renders), and a change reloads.
+// App texts (`apps.<id>.*`) come from each catalog app's own locale files.
 import en from "../locales/en.json";
 import tr from "../locales/tr.json";
+import { appTexts, type Dict } from "./catalog";
 
-type Dict = { [key: string]: string | Dict };
-const dicts: Record<string, Dict> = { en, tr };
+const dicts: Record<string, Dict> = { en: { ...en, apps: appTexts.en }, tr: { ...tr, apps: appTexts.tr } };
 
 const systemLocale = navigator.language.toLowerCase().startsWith("tr") ? "tr" : "en";
 export let locale: "tr" | "en" = systemLocale;

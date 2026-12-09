@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { appDescription, appName, CATEGORY, dataOnlyInKonak, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type KeptApp, type Manifest, type Op } from "./api";
+  import { appMeta } from "$lib/catalog";
+  import { appDescription, appName, dataOnlyInKonak, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type KeptApp, type Manifest, type Op } from "./api";
   import AfreshDialog from "./AfreshDialog.svelte";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
@@ -53,7 +54,9 @@
     ondismiss: (id: string) => void;
   } = $props();
 
-  const categories = ["all", ...new Set(Object.values(CATEGORY))];
+  const categoryOf = (id: string) => appMeta[id]?.category;
+  /** The categories in panel order, each once. */
+  const categories = ["all", ...new Set(Object.values(appMeta).sort((a, b) => a.order - b.order).map((m) => m.category))];
   let filter = $state("all");
   let picked = $state<string | null>(null);
   let aside = $state<HTMLElement>();
@@ -78,7 +81,7 @@
     const k = keptOf(id);
     afreshFor = { id, folders: folders.length ? folders : (k?.folders ?? []), default_folders: k?.default_folders ?? [] };
   }
-  let shown = $derived(catalog.filter((m) => filter === "all" || CATEGORY[m.id] === filter));
+  let shown = $derived(catalog.filter((m) => filter === "all" || categoryOf(m.id) === filter));
   // Until the user picks one, the first app that is not installed yet.
   let pick = $derived(catalog.find((m) => m.id === picked) ?? catalog.find((m) => !isInstalled(m.id)) ?? catalog[0]);
 
@@ -150,7 +153,7 @@
               <AppTile id={m.id} />
               <span class="flex min-w-0 flex-1 flex-col">
                 <span class="text-[15px] font-semibold">{appName(m.id)}</span>
-                <span class="text-xs text-muted">{t(`panel.category.${CATEGORY[m.id] ?? "all"}`)}</span>
+                <span class="text-xs text-muted">{t(`panel.category.${categoryOf(m.id) ?? "all"}`)}</span>
               </span>
               {#if isInstalled(m.id)}
                 <span class="rounded-full bg-ok-bg px-2 py-0.5 text-[11px] font-semibold text-ok">{t("panel.add.installed")}</span>

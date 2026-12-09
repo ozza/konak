@@ -14,6 +14,24 @@ if (problems.length) {
 }
 console.log(`locales: ${en.size} keys, en and tr match`);
 
+// App texts live in each catalog app's own locale files (`src-tauri/catalog/<id>/locales/`), never
+// in the central ones; an app's en.json and tr.json have the same keys.
+if (en.has("apps") || [...en, ...tr].some((k) => k.startsWith("apps."))) {
+  console.error("src/locales carries apps: app texts belong in src-tauri/catalog/<id>/locales/");
+  process.exit(1);
+}
+const catalogDir = new URL("../src-tauri/catalog/", import.meta.url);
+const appIds = readdirSync(catalogDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+const appProblems = appIds.flatMap((id) => {
+  const [appEn, appTr] = ["en", "tr"].map((l) => new Set(keys(JSON.parse(readFileSync(new URL(`${id}/locales/${l}.json`, catalogDir), "utf8")))));
+  return [...missing(appEn, appTr).map((k) => `missing in catalog/${id}/locales/tr.json: ${k}`), ...missing(appTr, appEn).map((k) => `missing in catalog/${id}/locales/en.json: ${k}`)];
+});
+if (appProblems.length) {
+  console.error(appProblems.join("\n"));
+  process.exit(1);
+}
+console.log(`app locales: ${appIds.length} apps, en and tr match`);
+
 // Every diagnose message code in the backend needs a panel text (panel.diag_msg.<code>).
 const diag = readFileSync(new URL("../src-tauri/src/diag.rs", import.meta.url), "utf8");
 const codes = [...new Set([...diag.matchAll(/\.msg\("([a-z0-9_.]+)"/g)].map((m) => m[1]))];

@@ -20,12 +20,14 @@
 // ?keptlistfail: the list of kept apps cannot be read). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
+import { appMeta } from "$lib/catalog";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
 
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// In panel order, as `list_catalog` gives it: (`order` in the app's meta.json, id).
 const catalog: Manifest[] = [
   { id: "jellyfin", default_name: "jellyfin", https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
   { id: "immich", default_name: "photos", https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
@@ -33,6 +35,7 @@ const catalog: Manifest[] = [
   { id: "nextcloud", default_name: "cloud", https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
   { id: "forgejo", default_name: "git", https: false, min_ram_mb: 1024, claim_at_install: false, storage: [] },
 ];
+catalog.sort((a, b) => appMeta[a.id].order - appMeta[b.id].order || a.id.localeCompare(b.id));
 
 // Container names as compose shows them; health only where the image defines a check.
 const containers: Record<string, AppInfo["containers"]> = {

@@ -1,12 +1,10 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// The order the panel shows the catalog in; apps not listed here follow, sorted by id.
-const ORDER: [&str; 5] = ["jellyfin", "immich", "nextcloud", "vaultwarden", "forgejo"];
-
 fn main() {
     tauri_build::build();
     catalog_entries();
+    catalog_apps();
 }
 
 /// Writes `$OUT_DIR/catalog_entries.rs`: every `catalog/<id>/` (the current definition, `None`) and
@@ -16,8 +14,7 @@ fn catalog_entries() {
     println!("cargo:rerun-if-changed=catalog");
     let root = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("catalog");
     let mut ids: Vec<String> = dirs(&root).into_iter().map(|(name, _)| name).collect();
-    let rank = |id: &str| ORDER.iter().position(|o| *o == id).unwrap_or(ORDER.len());
-    ids.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+    ids.sort();
 
     let mut out = String::from("&[\n");
     let mut entry = |id: &str, rev: Option<u32>, dir: &Path| {
@@ -43,6 +40,27 @@ fn catalog_entries() {
     out.push_str("]\n");
     let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("catalog_entries.rs");
     std::fs::write(dest, out).unwrap();
+}
+
+/// Writes `$OUT_DIR/catalog_apps.rs`: every `catalog/<id>/`'s folder-level files (`meta.json`,
+/// `locales/en.json`, `locales/tr.json`) as a `catalog::AppFiles`, ids sorted, embedded with
+/// `include_str!`. `catalog::APPS` includes it.
+fn catalog_apps() {
+    let root = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("catalog");
+    let mut apps = dirs(&root);
+    apps.sort();
+    let mut out = String::from("&[\n");
+    for (id, dir) in apps {
+        let file = |name: &str| {
+            let p = dir.join(name);
+            assert!(p.is_file(), "catalog: {} is missing", p.display());
+            format!("{:?}", p.to_str().expect("catalog paths are UTF-8"))
+        };
+        let (meta, en, tr) = (file("meta.json"), file("locales/en.json"), file("locales/tr.json"));
+        writeln!(out, "    AppFiles {{ id: {id:?}, meta: include_str!({meta}), en: include_str!({en}), tr: include_str!({tr}) }},").unwrap();
+    }
+    out.push_str("]\n");
+    std::fs::write(Path::new(&std::env::var("OUT_DIR").unwrap()).join("catalog_apps.rs"), out).unwrap();
 }
 
 /// The subdirectories of `dir` (none when it does not exist), as (name, path).

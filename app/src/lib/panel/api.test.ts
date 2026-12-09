@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { oneAtATime, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { appMeta, appTexts } from "$lib/catalog";
+import { oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -42,6 +43,36 @@ describe("errorText", () => {
   it("uses the Turkish text when the panel is in Turkish", () => {
     setLanguage("tr");
     expect(errorText("folder_conflict").message).toBe(tr.errors.folder_conflict);
+  });
+});
+
+describe("app texts and colours come from the catalog folders", () => {
+  it("every app folder gives the name, description and tile colour", () => {
+    const ids = Object.keys(appMeta);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(Object.keys(appTexts.en).sort()).toEqual([...ids].sort());
+    expect(Object.keys(appTexts.tr).sort()).toEqual([...ids].sort());
+    for (const id of ids) {
+      expect(appName(id)).toBe(appTexts.en[id].name);
+      expect(appDescription(id)).toBe(appTexts.en[id].description);
+      expect(tileColor(id)).toBe(appMeta[id].color);
+    }
+    setLanguage("tr");
+    for (const id of ids) expect(appName(id)).toBe(appTexts.tr[id].name);
+  });
+  it("release notes are read from the app's locale file", () => {
+    appTexts.en.notesdemo = { name: "Demo", notes: { "2": "Fixed." } };
+    try {
+      expect(releaseNotes("notesdemo", 2)).toBe("Fixed.");
+      expect(releaseNotes("notesdemo", 3)).toBeNull();
+    } finally {
+      delete appTexts.en.notesdemo;
+    }
+  });
+  it("an id without a folder gets its id as the name and the default colour", () => {
+    expect(appName("nosuchapp")).toBe("nosuchapp");
+    expect(appDescription("nosuchapp")).toBeNull();
+    expect(tileColor("nosuchapp")).toBe("#475569");
   });
 });
 
