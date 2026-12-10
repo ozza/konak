@@ -779,6 +779,9 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             if let Some(e) = crate::paths::take_case_flag_failure() {
                 crate::log(paths, &format!("storage {var}: {e}; file names that differ only in case share one file there"));
             }
+            if let Some(e) = crate::paths::take_private_failure() {
+                crate::log(paths, &format!("storage {var}: {e}"));
+            }
             made.map_err(|_| missing())?;
         } else if start && !std::path::Path::new(&folder).is_dir() {
             return Err(missing());

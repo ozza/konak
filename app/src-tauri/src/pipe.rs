@@ -375,6 +375,11 @@ impl Descriptor {
         Self::from_sddl(&sddl(&current_user_sid()?))
     }
 
+    /// The descriptor for a `SECURITY_ATTRIBUTES`; valid while `self` lives.
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
     /// The DACL and the integrity label as SDDL, as the system reads them back.
     pub fn sddl(&self) -> Result<String, String> {
         to_sddl(self.0)
@@ -749,13 +754,15 @@ pub fn call(distro: &str, req: &Request) -> Result<Reply, String> {
     exchange(&pipe, req)
 }
 
+/// The SID as Windows writes it in SDDL: the local Administrator (RID 500, the CI runner's user)
+/// comes back as the alias `LA`.
+#[cfg(test)]
+pub fn written_sid(sid: &str) -> String {
+    if sid.ends_with("-500") { "LA".to_string() } else { sid.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
-    /// The SID as Windows writes it in SDDL: the local Administrator (RID 500, the CI runner's
-    /// user) comes back as the alias `LA`.
-    fn written_sid(sid: &str) -> String {
-        if sid.ends_with("-500") { "LA".to_string() } else { sid.to_string() }
-    }
     use super::*;
     use crate::installer::InstalledApp;
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
