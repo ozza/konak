@@ -194,6 +194,7 @@
       "type": "object"
     },
     "lan_access": {
+      "default": false,
       "description": "Whether the app can also be served by the PC's LAN IP (`http://<LAN IP>:<port>`), for devices\nthat cannot resolve `.local` names, once claimed and only over HTTP. An app that pins its\nallowed hosts or origins adds `${KONAK_LAN_URL}` to them in `env` or `claimed_env`.",
       "type": "boolean"
     },

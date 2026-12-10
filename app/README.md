@@ -203,7 +203,8 @@ after a restore) is written in its folder with the building blocks every app has
   that cannot resolve `.local` names (once claimed, HTTP apps only; left out, it is false). An app that pins its
   own address (allowed hosts, trusted origins, a public URL) adds `${KONAK_LAN_URL}` to that setting in `env` or
   `claimed_env`: Konak fills in that address (empty while the PC has no LAN IP) and re-renders the claimed apps
-  that use it when the LAN IP changes. It is read only there; `compose.yml` and the hooks may not name it.
+  that use it when the LAN IP changes. It is read only there; `compose.yml` and the hooks may not name it, and
+  a definition that uses it needs `lan_access: true` (which an HTTPS app may not set).
 - `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
   and the migration check that runs on every start, after the health check); see "Lifecycle". Everything an app can tell Konak is one method of the
   `AppDefinition` trait (see "The app interface").

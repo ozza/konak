@@ -549,8 +549,8 @@ pub const PROXY_NET: &str = "10.234.0.0/16";
 /// Values written to the app's `.env` by Konak (secrets and storage paths are added by the script).
 /// `claimed_env` is added only once the app is claimed. `ports` are the web ports Caddy serves on:
 /// `KONAK_URL` and `KONAK_HOSTPORT` carry the port on the fallback and drop it on 80/443, while
-/// `KONAK_HOST` is always the bare name (trusted domains, Forgejo's DOMAIN). `lan_ip` is the PC's
-/// LAN IP (`services::render_lan_ip`): `KONAK_LAN_URL` is `lan_url` of it, empty without one.
+/// `KONAK_HOST` is always the bare name (trusted domains, an app's own domain setting). `lan_ip` is
+/// the PC's LAN IP (`services::render_lan_ip`): `KONAK_LAN_URL` is `lan_url` of it, empty without one.
 pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts, lan_ip: Option<&str>) -> String {
     let (host, url) = (format!("{name}.local"), url(m, name, ports));
     let hostport = format!("{host}{}", ports.suffix(m.https()));
@@ -581,6 +581,16 @@ pub fn lan_url(ip: &str, port: u16) -> String {
 /// `catalog::validate` refuses it anywhere else), so a LAN IP change must re-render it.
 pub fn uses_lan_url(m: &Manifest) -> bool {
     m.env().values().chain(m.claimed_env().values()).any(|v| v.contains("${KONAK_LAN_URL}"))
+}
+
+/// A render of a claimed app that uses `${KONAK_LAN_URL}` with another LAN IP than the recorded one
+/// (none included, while the PC is off the network) clears the record, so the supervisor renders the
+/// users again for the IP it has at a later tick. Other renders leave the record as it is.
+fn note_lan_ip_rendered(paths: &Paths, m: &Manifest, claimed: bool, lan_ip: Option<&str>) -> Result<(), String> {
+    if !claimed || !uses_lan_url(m) || State::try_load(paths)?.rendered_lan_ip.as_deref() == lan_ip {
+        return Ok(());
+    }
+    update_state(paths, |s| s.rendered_lan_ip = None)
 }
 
 /// Each storage variable and the path inside the distro it stands for: state under the app's state
@@ -984,6 +994,7 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
     let probe = m.hook(Moment::MigrationCheck).unwrap_or("");
     let port_arg = port.to_string();
     let lan_ip = crate::services::render_lan_ip(paths)?;
+    note_lan_ip_rendered(paths, m, claimed, lan_ip.as_deref())?;
     let env = env_lines(m, name, claimed, ports, lan_ip.as_deref());
     let args = [m.id(), port_arg.as_str(), m.health_path(), &b64(m.compose()), &b64(&env), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
@@ -1813,7 +1824,8 @@ pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
 /// with its pre-claim settings.
 ///
 /// A web-port switch during the render (which can take minutes) re-renders only claimed apps, so it
-/// skips this one; the claim then renders it again for the ports Caddy serves on by now.
+/// skips this one; the claim then renders it again for the ports Caddy serves on by now. The same for a
+/// LAN IP change.
 pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
     refuse_unfinished(paths, id)?;
     let m = &definition(paths, id)?;
@@ -1835,21 +1847,23 @@ fn claim_with(paths: &Paths, id: &str, render: &dyn Fn(WebPorts, bool) -> Result
             a.stopped = false;
         }
     })?;
-    // A LAN IP change during the render: the supervisor's re-render for it skipped this app, still
-    // unclaimed then. Forgetting the IP it recorded has the supervisor render every claimed app that
-    // uses `${KONAK_LAN_URL}` again, this one included.
-    if crate::services::render_lan_ip(paths).map_or(true, |now| now != lan_ip) {
-        crate::log(paths, &format!("claim of {id}: the LAN IP changed during the render; the supervisor renders the apps that use it again"));
+    // A port or LAN IP change during the render: the supervisor's re-render for it skipped this app,
+    // still unclaimed then, and may record the new value after this point. The claim renders it again
+    // itself, so the app ends with the values of now whatever that run records.
+    let (now, lan_now) = match (render_ports(paths), crate::services::render_lan_ip(paths)) {
+        (Ok(now), Ok(lan_now)) if now == ports && lan_now == lan_ip => return Ok(()),
+        (Ok(now), Ok(lan_now)) => (now, lan_now),
+        (Err(e), _) | (_, Err(e)) => return claim_follow_up_failed(paths, id, ports, &e),
+    };
+    if now != ports {
+        crate::log(paths, &format!("claim of {id}: the web ports changed to {}/{} during the render; rendering it again", now.http, now.https));
+    }
+    if lan_now != lan_ip {
+        crate::log(paths, &format!("claim of {id}: the LAN IP changed during the render; rendering it again"));
         if let Err(e) = update_state(paths, |s| s.rendered_lan_ip = None) {
-            crate::log(paths, &format!("claim of {id}: the LAN IP re-render was not requested: {e}"));
+            crate::log(paths, &format!("claim of {id}: the LAN IP record was not cleared: {e}"));
         }
     }
-    let now = match render_ports(paths) {
-        Ok(now) if now == ports => return Ok(()),
-        Ok(now) => now,
-        Err(e) => return claim_follow_up_failed(paths, id, ports, &e),
-    };
-    crate::log(paths, &format!("claim of {id}: the web ports changed to {}/{} during the render; rendering it again", now.http, now.https));
     match render(now, true) {
         Ok(()) => Ok(()),
         Err(e) => claim_follow_up_failed(paths, id, ports, &e),
@@ -1922,7 +1936,13 @@ fn rerender_for_lan_ip_with(
     if state.rendered_lan_ip.as_deref() == Some(ip) {
         return Ok(());
     }
-    rerender_claimed(paths, &state, on_app, read_compose, &uses_lan_url, render, &|s| s.rendered_lan_ip = Some(ip.to_string()))
+    // Recorded only while the PC still has `ip`: a render after it dropped wrote another address (or
+    // none), and the record clears for the next run (`note_lan_ip_rendered`).
+    let record = |s: &mut State| match crate::services::render_lan_ip(paths) {
+        Ok(Some(now)) if now == ip => s.rendered_lan_ip = Some(ip.to_string()),
+        _ => crate::log(paths, &format!("re-render for LAN IP {ip}: the LAN IP changed meanwhile; not recorded")),
+    };
+    rerender_claimed(paths, &state, on_app, read_compose, &uses_lan_url, render, &record)
 }
 
 /// The claimed apps whose definition reads `${KONAK_LAN_URL}`: the ones a LAN IP re-render renders,
@@ -1951,6 +1971,10 @@ fn rerender_claimed(
     let mut postponed = None;
     for a in state.apps.iter().filter(|a| a.claimed) {
         if updating.as_deref() == Some(a.id.as_str()) {
+            // An app the run does not render (one that does not use the LAN IP) needs no postponing.
+            if definition_with(paths, &a.id, read_compose).is_ok_and(|m| !wanted(&m)) {
+                continue;
+            }
             crate::log(paths, &format!("re-render of {} postponed: an update of it did not finish", a.id));
             postponed = Some(a.id.clone());
             continue;
@@ -3491,34 +3515,42 @@ pub(crate) mod tests {
         std::fs::write(paths.supervisor_file(), hb.to_string()).unwrap();
     }
 
-    /// A LAN IP change while a claim renders: the supervisor's re-render for it skipped the still
-    /// unclaimed app, so the claim forgets the recorded IP and the supervisor re-renders every claimed
-    /// app that uses it, this one included. Without a change the recorded IP stays.
+    /// A LAN IP change while a claim renders: an IP run that started before the claim (the app still
+    /// unclaimed, so left out) may record the new IP after it. The claim renders the app again for the
+    /// new IP itself, so the app ends with it whatever that run records. Without a change, one render.
     #[test]
-    fn a_claim_that_overlaps_a_lan_ip_change_has_the_supervisor_render_it_again() {
+    fn a_claimed_app_ends_with_the_new_lan_ip_when_an_ip_run_overlaps_the_claim() {
         let paths = crate::settings::tests::temp_paths("claim-lan-ip");
-        let hb_ip = |ip: &str| {
-            let hb = serde_json::json!({"last_tick_unix": now(), "lan_ip": ip, "web_ports": WebPorts::STANDARD});
-            std::fs::write(paths.supervisor_file(), hb.to_string()).unwrap();
-        };
         let mut s = State { rendered_lan_ip: Some("192.168.1.5".into()), ..State::default() };
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
-        hb_ip("192.168.1.5");
-        let steady = claim_with(&paths, "nextcloud", &|_, _| Ok(()));
-        let kept = State::load(&paths).rendered_lan_ip;
-        let moving = |_: WebPorts, _: bool| {
-            hb_ip("10.0.0.7");
-            update_state(&paths, |s| s.rendered_lan_ip = Some("10.0.0.7".into())).unwrap();
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        // Each render reads the LAN IP of its moment from the heartbeat, as `render_app` does.
+        let renders = std::cell::RefCell::new(vec![]);
+        let steady = claim_with(&paths, "nextcloud", &|_, again| {
+            renders.borrow_mut().push((crate::services::render_lan_ip(&paths).unwrap(), again));
+            Ok(())
+        });
+        let steady_renders = renders.take();
+        let moving = |_: WebPorts, again: bool| {
+            renders.borrow_mut().push((crate::services::render_lan_ip(&paths).unwrap(), again));
+            if !again {
+                // The supervisor sees the new IP and starts its run, with the app still unclaimed.
+                heartbeat_ip(&paths, Some("10.0.0.7"));
+            }
             Ok(())
         };
         let moved = claim_with(&paths, "nextcloud", &moving);
+        // That run ends after the claim and records the new IP.
+        update_state(&paths, |s| s.rendered_lan_ip = Some("10.0.0.7".into())).unwrap();
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((steady, moved), (Ok(()), Ok(())));
-        assert_eq!(kept.as_deref(), Some("192.168.1.5"));
+        assert_eq!(steady_renders, [(Some("192.168.1.5".to_string()), false)]);
         assert!(after.apps[0].claimed);
-        assert_eq!(after.rendered_lan_ip, None);
+        let last = renders.borrow().last().cloned();
+        assert_eq!(last, Some((Some("10.0.0.7".to_string()), true)), "{:?}", renders.borrow());
+        assert_eq!(after.rendered_lan_ip.as_deref(), Some("10.0.0.7"));
     }
 
     #[test]
@@ -4200,18 +4232,13 @@ time="2026-11-24" level=warning msg="something""#;
     fn a_lan_ip_change_rerenders_only_the_claimed_apps_that_use_the_lan_url() {
         let paths = crate::settings::tests::temp_paths("rerender-lan-ip");
         let mut s = state_with(&[("nextcloud", "cloud"), ("jellyfin", "films"), ("immich", "photos"), ("vaultwarden", "vault")]);
-        s.apps[2].claimed = false;
+        s.apps[3].claimed = false;
         s.save(&paths);
-        let using = |id: &str, claimed: bool| {
-            let mut m = catalog::get(id).unwrap().with_port(17101);
-            let env = if claimed { &mut m.definition_mut().claimed_env } else { &mut m.definition_mut().env };
-            env.insert("ALLOWED".into(), "${KONAK_LAN_URL}".into());
-            crate::records::save(&paths, &crate::records::from_catalog(&m)).unwrap();
-        };
-        using("nextcloud", false);
-        using("vaultwarden", true);
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        lan_user(&paths, "nextcloud", false);
+        lan_user(&paths, "immich", true);
         // Unclaimed: left alone, as `claim` renders it for the IP of that moment.
-        using("immich", false);
+        lan_user(&paths, "vaultwarden", false);
         crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17102))).unwrap();
         let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
         let fail = std::cell::Cell::new(true);
@@ -4236,12 +4263,126 @@ time="2026-11-24" level=warning msg="something""#;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(failed.is_err());
         assert_eq!(after_failure, None, "retried as a whole later");
-        assert_eq!(first, ["nextcloud", "vaultwarden"]);
+        assert_eq!(first, ["nextcloud", "immich"]);
         assert!(ok.is_ok() && same.is_ok());
         assert_eq!(recorded.as_deref(), Some("192.168.1.5"));
-        assert_eq!(second, ["nextcloud", "vaultwarden"]);
+        assert_eq!(second, ["nextcloud", "immich"]);
         assert!(third.is_empty(), "already rendered for this IP");
-        assert_eq!(*seen.borrow(), ["nextcloud", "vaultwarden", "nextcloud", "vaultwarden"]);
+        assert_eq!(*seen.borrow(), ["nextcloud", "immich", "nextcloud", "immich"]);
+    }
+
+    /// The supervisor heartbeat with `ip` as the LAN IP, on 80/443.
+    fn heartbeat_ip(paths: &Paths, ip: Option<&str>) {
+        let hb = serde_json::json!({"last_tick_unix": now(), "lan_ip": ip, "web_ports": WebPorts::STANDARD});
+        std::fs::write(paths.supervisor_file(), hb.to_string()).unwrap();
+    }
+
+    /// Saves a record of the catalog app `id` that reads `${KONAK_LAN_URL}` (in `claimed_env` with
+    /// `claimed`, else in `env`), with `lan_access`.
+    fn lan_user(paths: &Paths, id: &str, claimed: bool) -> Manifest {
+        let mut m = catalog::get(id).unwrap().with_port(17101);
+        m.definition_mut().lan_access = true;
+        let env = if claimed { &mut m.definition_mut().claimed_env } else { &mut m.definition_mut().env };
+        env.insert("ALLOWED".into(), "${KONAK_LAN_URL}".into());
+        crate::records::save(paths, &crate::records::from_catalog(&m)).unwrap();
+        m
+    }
+
+    /// The LAN IP drops while a LAN IP run renders: the run does not record the IP, so the apps it
+    /// rendered without it are rendered again when it returns.
+    #[test]
+    fn a_lan_ip_run_records_the_ip_only_while_the_pc_still_has_it() {
+        let paths = crate::settings::tests::temp_paths("rerender-lan-ip-drop");
+        state_with(&[("nextcloud", "cloud")]).save(&paths);
+        lan_user(&paths, "nextcloud", false);
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
+        let dropping = |_: &Manifest, _: &InstalledApp| -> Result<(), String> {
+            heartbeat_ip(&paths, None);
+            Ok(())
+        };
+        let dropped = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &dropping);
+        let after_drop = State::load(&paths).rendered_lan_ip;
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let renders = std::cell::Cell::new(0);
+        let back = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &|_, _| {
+            renders.set(renders.get() + 1);
+            Ok(())
+        });
+        let after_return = State::load(&paths).rendered_lan_ip;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(dropped.is_ok() && back.is_ok());
+        assert_eq!(after_drop, None);
+        assert_eq!(renders.get(), 1, "rendered again once the IP is back");
+        assert_eq!(after_return.as_deref(), Some("192.168.1.5"));
+    }
+
+    /// Any render of a claimed app that uses `${KONAK_LAN_URL}` without the recorded LAN IP (none, while
+    /// the PC is off the network) clears the record, so the app is rendered again when the IP returns.
+    /// Other renders leave it: a short drop restarts nothing.
+    #[test]
+    fn a_render_without_the_recorded_lan_ip_has_the_users_rendered_again() {
+        let paths = crate::settings::tests::temp_paths("render-no-lan-ip");
+        let s = State { rendered_lan_ip: Some("192.168.1.5".into()), ..state_with(&[("nextcloud", "cloud")]) };
+        s.save(&paths);
+        let user = lan_user(&paths, "nextcloud", false);
+        let other = catalog::get("jellyfin").unwrap().with_port(17102);
+        let recorded = || State::load(&paths).rendered_lan_ip;
+        note_lan_ip_rendered(&paths, &other, true, None).unwrap();
+        let after_other = recorded();
+        note_lan_ip_rendered(&paths, &user, false, None).unwrap();
+        let after_unclaimed = recorded();
+        note_lan_ip_rendered(&paths, &user, true, Some("192.168.1.5")).unwrap();
+        let after_same = recorded();
+        note_lan_ip_rendered(&paths, &user, true, None).unwrap();
+        let after_none = recorded();
+        // The IP returns: the supervisor's run renders the user again.
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
+        let rendered = std::cell::RefCell::new(vec![]);
+        let back = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &|_, a| {
+            rendered.borrow_mut().push(a.id.clone());
+            Ok(())
+        });
+        let after_return = recorded();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for r in [after_other, after_unclaimed, after_same] {
+            assert_eq!(r.as_deref(), Some("192.168.1.5"));
+        }
+        assert_eq!(after_none, None);
+        assert!(back.is_ok());
+        assert_eq!(*rendered.borrow(), ["nextcloud"]);
+        assert_eq!(after_return.as_deref(), Some("192.168.1.5"));
+    }
+
+    /// A LAN IP run postpones an app held by an unfinished update only when it uses the variable.
+    #[test]
+    fn a_lan_ip_run_postpones_only_an_updating_app_that_uses_the_lan_url() {
+        let paths = crate::settings::tests::temp_paths("rerender-lan-ip-update");
+        state_with(&[("nextcloud", "cloud"), ("jellyfin", "films")]).save(&paths);
+        lan_user(&paths, "nextcloud", false);
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17102))).unwrap();
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
+        let rendered = std::cell::RefCell::new(vec![]);
+        let render = |_: &Manifest, a: &InstalledApp| -> Result<(), String> {
+            rendered.borrow_mut().push(a.id.clone());
+            Ok(())
+        };
+        let inflight = paths.home.join("update-inflight.json");
+        std::fs::write(&inflight, r#"{"id":"jellyfin"}"#).unwrap();
+        let other = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &render);
+        let after_other = State::load(&paths).rerender;
+        let first = rendered.take();
+        std::fs::write(&inflight, r#"{"id":"nextcloud"}"#).unwrap();
+        let user = rerender_for_lan_ip_with(&paths, "10.0.0.7", &|_, _| {}, &read, &render);
+        let after_user = State::load(&paths).rerender;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(other.is_ok() && user.is_ok());
+        assert!(after_other.is_empty(), "{after_other:?}");
+        assert_eq!(first, ["nextcloud"]);
+        assert_eq!(after_user, ["nextcloud"]);
+        assert!(rendered.borrow().is_empty());
     }
 
     #[test]
