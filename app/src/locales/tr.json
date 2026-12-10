@@ -492,6 +492,7 @@
       "media": "Medya",
       "files": "Dosyalar",
       "passwords": "Parolalar",
+      "notes": "Notlar",
       "developer": "Geliştirici"
     },
     "port80": {

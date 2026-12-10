@@ -492,6 +492,7 @@
       "media": "Media",
       "files": "Files",
       "passwords": "Passwords",
+      "notes": "Notes",
       "developer": "Developer"
     },
     "port80": {

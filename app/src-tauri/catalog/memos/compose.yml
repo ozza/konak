@@ -1,0 +1,15 @@
+# Memos 26.11.3: the README's docker run (port 5230, one folder at /var/opt/memos), with the image pinned
+# by digest (the multi-platform index of 26.11.3) and the port bound to 127.0.0.1:${KONAK_PORT} so the LAN
+# reaches Memos only through Caddy. /var/opt/memos (the SQLite database and the attachments) is state, in
+# Konak's storage instead of ~/.memos. The entrypoint starts as root, fixes the folder's owner and drops to
+# its own user (uid 10001). Memos pins no address of its own (--instance-url is optional and only used for
+# links in e-mails and sign-in redirects), so it needs no ${KONAK_URL}; the first visitor becomes its admin.
+services:
+  memos:
+    image: docker.io/neosmemo/memos:26.11.3@sha256:544d36b5f2a0747addb16e320bd601fddf626e29d71ddcbd371c3443c2636274
+    container_name: memos
+    restart: unless-stopped
+    volumes:
+      - ${MEMOS_DATA}:/var/opt/memos
+    ports:
+      - 127.0.0.1:${KONAK_PORT}:5230
