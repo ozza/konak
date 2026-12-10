@@ -769,6 +769,15 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             // An empty content folder the user made for it (the picker's "New folder") is marked
             // too; one holding files is left as it is (Windows refuses the flag there).
             let empty = matches!(s, Storage::Content { .. }) && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+            // A new install's empty chosen folder is the app's from now on: private, as one Konak
+            // makes (`becomes_private`, as the wizard's folder check told the user). A library, or a
+            // folder holding anything, keeps its permissions.
+            if matches!(s, Storage::Content { .. }) && saved.is_none() && new.contains_key(var) && crate::paths::becomes_private(dir) {
+                if let Err(e) = crate::paths::make_private(dir) {
+                    crate::log(paths, &format!("storage {var}: {e}"));
+                }
+            }
+            let _ = crate::paths::take_private_failure();
             let made = crate::paths::create_dirs_case_sensitive(dir, dir);
             if empty {
                 if let Err(e) = crate::paths::set_case_sensitive(dir) {
@@ -778,6 +787,9 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             // Taken before an error returns, so it is never logged later under another name.
             if let Some(e) = crate::paths::take_case_flag_failure() {
                 crate::log(paths, &format!("storage {var}: {e}; file names that differ only in case share one file there"));
+            }
+            if let Some(e) = crate::paths::take_private_failure() {
+                crate::log(paths, &format!("storage {var}: {e}"));
             }
             made.map_err(|_| missing())?;
         } else if start && !std::path::Path::new(&folder).is_dir() {
@@ -2824,8 +2836,8 @@ pub(crate) mod tests {
         assert_eq!(got, Err(format!("install_folder_conflict: {}", base.join("Kept").join("x").display())));
     }
 
-    /// The missing folders above a chosen one are the user's, made plainly; only the chosen folder
-    /// gets the case-sensitive flag (`create_dirs_case_sensitive` with the folder as its top).
+    /// The missing folders above a chosen one get no case-sensitive flag; only the chosen folder
+    /// gets it (`create_dirs_case_sensitive` with the folder as its top).
     /// A chosen folder that is already there and empty (the folder picker's "New folder") gets the
     /// case-sensitive flag as well; one holding files is left as it is.
     #[test]
@@ -2860,6 +2872,30 @@ pub(crate) mod tests {
             eprintln!("case flag not settable here: {settable:?}");
         }
         assert_eq!(used_files, 1, "a folder holding files is left as it is");
+    }
+
+    /// G2: a new install's chosen content folder that is empty (the picker's "New folder") gets the
+    /// private permissions in place of its own; one holding files keeps its permissions.
+    #[test]
+    fn an_empty_chosen_folder_is_made_private_and_a_used_one_is_not() {
+        let paths = crate::settings::tests::temp_paths("chosen-private");
+        let base = outside("chosen-private");
+        let (empty, used) = (base.join("New folder"), base.join("Used"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&used).unwrap();
+        std::fs::write(used.join("a.txt"), "user file").unwrap();
+        let used_before = crate::paths::dacl(&used);
+        let m = with_all_roles();
+        std::fs::create_dir_all(&paths.media).unwrap();
+        let spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &empty).content, true);
+        let used_spec = mount_spec(&paths, &m, None, &content_choice("NC_FILES", &used).content, true);
+        let (empty_acl, used_after) = (crate::paths::dacl(&empty), crate::paths::dacl(&used));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(spec.is_ok() && used_spec.is_ok(), "{spec:?} {used_spec:?}");
+        let u = crate::pipe::written_sid(&crate::pipe::current_user_sid().unwrap());
+        assert_eq!(empty_acl, format!("D:PAI(A;OICI;FA;;;{u})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+        assert_eq!(used_before, used_after, "a folder holding files keeps its permissions");
     }
 
     /// Only the PC's own memory refuses an install; WSL's smaller share (about half by default) is a

@@ -16,6 +16,9 @@ pub struct FolderCheck {
     pub problem: Option<String>,
     /// Inside a folder a cloud app syncs (`sync_roots`): allowed, the wizard warns.
     pub cloud_synced: bool,
+    /// The install makes this existing folder private (`paths::becomes_private`, the predicate the
+    /// install itself uses); the wizard says so only then.
+    pub becomes_private: bool,
 }
 
 /// Checks `path` as the folder of content entry `var` of catalog app `id`, in this order: a drive
@@ -71,6 +74,8 @@ pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderChe
         total_bytes,
         problem: problem.map(str::to_string),
         cloud_synced: in_sync_root(path, &sync_roots()),
+        // After the probe, which removes its own folder again.
+        becomes_private: problem.is_none() && crate::paths::becomes_private(dir),
     })
 }
 
@@ -213,6 +218,8 @@ fn probe_random(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Resu
     if let Some(why) = crate::paths::take_case_flag_failure() {
         crate::log(paths, &format!("folder check: {} cannot be made case-sensitive: {why}", dir.display()));
     }
+    // The probe folder is removed below: whether it got the private permissions does not matter.
+    let _ = crate::paths::take_private_failure();
     let case_sensitive = !test.join(name.to_uppercase()).exists();
     let _ = std::fs::remove_file(test.join(&name));
     let _ = std::fs::remove_dir(&test);
@@ -333,6 +340,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((empty.exists, empty.holds_files, empty.problem), (true, false, None));
         assert_eq!((full.exists, full.holds_files, full.problem), (true, true, None));
+    }
+
+    /// The wizard is told the folder becomes private exactly when the install makes it so: an
+    /// entirely empty folder, not one holding an empty subfolder (which holds no files either).
+    #[test]
+    fn only_an_entirely_empty_folder_becomes_private() {
+        crate::records::tests::no_sensitive_folders();
+        let paths = crate::settings::tests::temp_paths("fc-private");
+        let base = temp("private");
+        let empty = run(&paths, &base);
+        std::fs::create_dir(base.join("sub")).unwrap();
+        let with_sub = run(&paths, &base);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((empty.holds_files, empty.becomes_private), (false, true));
+        assert_eq!((with_sub.holds_files, with_sub.becomes_private), (false, false));
     }
 
     #[test]

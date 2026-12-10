@@ -1784,6 +1784,11 @@ impl Walk<'_> {
                 log(self.ctx.paths, &format!("restore {step} {key}: {e}; file names that differ only in case share one file there"));
             }
         }
+        // A restore root (the first file's `safe_target` makes it) made without the private
+        // permissions; each root is made once, so each reason is logged once.
+        if let Some(e) = crate::paths::take_private_failure() {
+            log(self.ctx.paths, &format!("restore {step} {key}: {e}"));
+        }
         let slots = if app.is_some() { &mut self.summary.content } else { &mut self.summary.libraries };
         let first = !slots.contains_key(key);
         let f = slots.entry(key.to_string()).or_default();
@@ -4276,6 +4281,23 @@ mod tests {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
+    }
+
+    /// I3: a restore root made without the private permissions (here a disk without them) keeps its
+    /// reason through the folders made below it, until the restore takes it for its log.
+    #[test]
+    fn a_restore_roots_plain_create_waits_for_the_log() {
+        let base = temp_dir("private-restore");
+        let root = base.join("cloud");
+        let _ = crate::paths::take_private_failure();
+        crate::paths::set_volume_hook(Some(crate::paths::Volume::NoAcls));
+        let r = merge_file(&root, "user/files/Report.pdf", &mut &b"x"[..]);
+        crate::paths::set_volume_hook(None);
+        let failure = crate::paths::take_private_failure();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(r, Ok(Merged::Written));
+        let failure = failure.unwrap_or_default();
+        assert!(failure.starts_with(&format!("{}: made without the private permissions", root.display())), "{failure}");
     }
 
     /// The folders a restore of user files makes are case-sensitive (drvfs case=dir marks only the

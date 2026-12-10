@@ -84,3 +84,7 @@ Konak has no published release yet. Until the first one, every change goes under
   environment no longer mounts the Windows drives automatically.
 - Backups and restores keep only files, folders and links that stay inside the app's folder.
 - Error texts sent to AI agents carry no Windows paths.
+- Folders Konak creates for an app's files, Photos, Media or a restore, and an empty folder you choose for
+  an app's files, are private to your Windows account (and to Windows itself and administrators). Folders
+  that hold files keep their permissions, and so do folders on a network drive or a disk without
+  permissions (FAT, exFAT).

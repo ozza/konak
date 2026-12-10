@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { has, setLanguage } from "$lib/i18n";
 import type { AppInfo, HostInfo, Manifest, Settings } from "../api";
-import { backupContent, backupCoverage, backupMode, folderProblemKey, memoryFits, memoryStatus, pages } from "./pages";
+import { backupContent, backupCoverage, backupMode, folderProblemKey, folderStateKey, memoryFits, memoryStatus, pages } from "./pages";
 
 const GiB = 1024 ** 3;
 const entry = (storage: Manifest["storage"], min_ram_mb = 2048): Manifest => ({
@@ -92,6 +92,25 @@ describe("memoryStatus (wizard page 1 and the catalog card)", () => {
     expect(memoryStatus(e, host(16 * GiB, 2 * GiB), false)).toBe("wsl_short");
     expect(memoryStatus(e, host(16 * GiB, 8 * GiB), false)).toBe("fits");
     expect(memoryStatus(e, host(16 * GiB, null), false)).toBe("unknown");
+  });
+});
+
+describe("folderStateKey (what the folder page says about a chosen folder)", () => {
+  it("an existing folder the install makes private says so", () => {
+    expect(folderStateKey({ exists: true, becomes_private: true })).toBe("panel.wizard.folder.exists_empty");
+  });
+  it("every other existing folder keeps the text that Konak uses it as it is", () => {
+    // Holding files, or only empty subfolders, or on a network drive or FAT disk: the field is false.
+    expect(folderStateKey({ exists: true, becomes_private: false })).toBe("panel.wizard.folder.exists");
+  });
+  it("a missing folder is made at install", () => {
+    expect(folderStateKey({ exists: false, becomes_private: false })).toBe("panel.wizard.folder.made");
+  });
+  it("every text is in both languages", () => {
+    for (const lang of ["en", "tr"] as const) {
+      setLanguage(lang);
+      for (const k of ["exists_empty", "exists", "made"]) expect(has(`panel.wizard.folder.${k}`)).toBe(true);
+    }
   });
 });
 

@@ -2,7 +2,7 @@
   import { t } from "$lib/i18n";
   import { appName, formatBytes, type ErrorText, type FolderCheck, type Manifest, type Storage } from "../api";
   import Icon from "../Icon.svelte";
-  import { appText, folderProblemKey } from "./pages";
+  import { appText, folderProblemKey, folderStateKey } from "./pages";
 
   let {
     entry,
@@ -88,7 +88,7 @@
           <button type="button" class="btn" onclick={onrecheck}>{t("panel.wizard.folder.recheck")}</button>
         </div>
       {:else if !kept}
-        <p class="text-text-2">{result.exists ? t("panel.wizard.folder.exists") : t("panel.wizard.folder.made")}</p>
+        <p class="text-text-2">{t(folderStateKey(result))}</p>
       {/if}
       {#if result.cloud_synced}
         <p class="flex items-start gap-2 rounded-md bg-warn/15 px-2.5 py-2 text-text">

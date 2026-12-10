@@ -45,6 +45,12 @@ export function memoryFits(entry: Manifest, pcBytes: number | null, wslBytes: nu
   return wslBytes < need ? "wsl_short" : "fits";
 }
 
+/** What the folder page says about a chosen folder: made at install, existing and made private at install
+ *  (`becomes_private`, the install's own test), or existing and used as it is. */
+export function folderStateKey(result: { exists: boolean; becomes_private: boolean }): string {
+  return !result.exists ? "panel.wizard.folder.made" : result.becomes_private ? "panel.wizard.folder.exists_empty" : "panel.wizard.folder.exists";
+}
+
 /** The folder page's text for a check's problem. A kept folder cannot be changed, so a clash, or a folder
  *  that now holds secrets, gets a text that does not ask for another folder. */
 export function folderProblemKey(problem: string, kept: boolean): string {
