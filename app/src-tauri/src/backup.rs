@@ -1422,6 +1422,21 @@ pub fn choice(paths: &Paths, include: Option<&settings::Include>) -> Result<crat
     Ok(resolve(paths, &state, include.unwrap_or(&s.backup.include), include.is_none()))
 }
 
+/// The per-run `Include` that makes a run hold exactly what an approved dialog showed (`choice`'s
+/// resolved apps, libraries and files), whatever the settings or the installed apps became while the
+/// dialog was open. An app that was removed meanwhile is refused by `check_include`
+/// (`backup_app_not_installed`). A choice that resolved to no app cannot be told apart from "every
+/// installed app" in an `Include`, so it is refused (`backup_changed`) when an app is installed by now.
+pub fn approved_include(paths: &Paths, approved: &crate::confirm::BackupChoice) -> Result<settings::Include, String> {
+    if approved.apps.is_empty() {
+        let state = State::try_load(paths)?;
+        if !resolve(paths, &state, &settings::Include::default(), false).apps.is_empty() {
+            return Err("backup_changed".into());
+        }
+    }
+    Ok(settings::Include { apps: approved.apps.clone(), libraries: approved.libraries.clone(), content: approved.content.clone() })
+}
+
 /// `choice` without the checks, for `backup_info` (what the settings would back up).
 pub fn resolve(paths: &Paths, state: &State, chosen: &settings::Include, from_settings: bool) -> crate::confirm::BackupChoice {
     let apps: Vec<String> = included(paths, state, &chosen.apps).iter().map(|a| a.id.clone()).collect();
@@ -3754,6 +3769,34 @@ pub(crate) mod tests {
         assert_eq!((sizes, photos), (5, 4), "the chosen user files only");
         assert_eq!(no_location, Err("backup_no_location".into()));
         assert_eq!(no_password, Err("backup_no_password".into()));
+    }
+
+    /// An approved settings-based choice is what the run holds, even when the settings or the
+    /// installed apps change while the dialog is open.
+    #[test]
+    fn an_approved_choice_is_what_the_run_holds() {
+        let (paths, out) = konak_with_apps("approved-choice", &["nextcloud", "jellyfin"]);
+        let approved = choice(&paths, None).unwrap();
+        assert!(approved.from_settings);
+        // The settings change after the approval: one app only, Media instead of Photos.
+        let mut s = settings::load(&paths);
+        s.backup.include = settings::Include { apps: vec!["jellyfin".into()], libraries: vec!["media".into()], content: vec![] };
+        settings::save(&paths, &s).unwrap();
+        let include = approved_include(&paths, &approved).unwrap();
+        let state = State::try_load(&paths).unwrap();
+        let held = resolve(&paths, &state, &include, true);
+        assert_eq!((held.apps, held.libraries), (approved.apps.clone(), approved.libraries.clone()));
+        // An app removed meanwhile is a clear refusal, not a smaller run.
+        let mut state = State::try_load(&paths).unwrap();
+        state.apps.retain(|a| a.id != "nextcloud");
+        state.save(&paths);
+        let removed = approved_include(&paths, &approved).and_then(|i| check_include(&paths, &i).map(|()| i));
+        // A choice with no app, and an app installed afterwards, is refused too.
+        let none = crate::confirm::BackupChoice { apps: vec![], ..approved.clone() };
+        let appeared = approved_include(&paths, &none);
+        cleanup(&paths, &out);
+        assert_eq!(removed.map(|_| ()), Err("backup_app_not_installed".into()));
+        assert_eq!(appeared.map(|_| ()), Err("backup_changed".into()));
     }
 
     /// Every note a run can leave has a reason code; the code never carries the note's file name.

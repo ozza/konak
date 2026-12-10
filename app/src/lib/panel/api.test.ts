@@ -229,9 +229,7 @@ describe("backupLines", () => {
 
   it("lists apps, shared folders and app files for the settings' choice", () => {
     const r = backupLines(settings);
-    expect(r.items).toEqual([appName("alpha"), appName("beta"), t("panel.settings.include_photos"), t("panel.settings.include_media"), t("panel.mcp.backup.files_of", { app: appName("alpha") })]);
-    expect(r.estimate).toBe(t("panel.mcp.backup.estimate", { size: "3 MB" }));
-    expect(r.items[4]).toBe(`Files of ${appName("alpha")}`);
+    expect(r.items).toEqual([appName("alpha"), appName("beta"), "Photos folder", "Media folder", `Files of ${appName("alpha")}`]);
     expect(r.estimate).toBe("The chosen files add about 3 MB.");
     expect(r.source).toBe("These are the backup settings' choices.");
   });
@@ -241,11 +239,20 @@ describe("backupLines", () => {
     expect(r.estimate).toBeNull();
     expect(r.source).toBe("Chosen for this backup only; the backup settings stay as they are.");
   });
-  it("says when the size of the chosen files could not be measured", () => {
-    expect(backupLines({ ...settings, estimate_bytes: null }).estimate).toBe(t("panel.mcp.backup.estimate_unknown"));
+  it("a per-run choice with one library and app files lists just those", () => {
+    const r = backupLines({ apps: ["alpha", "beta"], libraries: ["media"], content: ["beta"], estimate_bytes: 2048, from_settings: false });
+    expect(r.items).toEqual([appName("alpha"), appName("beta"), "Media folder", `Files of ${appName("beta")}`]);
+    expect(r.estimate).toBe("The chosen files add about 2 KB.");
+    expect(r.source).toBe("Chosen for this backup only; the backup settings stay as they are.");
   });
-  it("has the new texts in Turkish too", () => {
-    for (const k of ["files_of", "estimate", "estimate_unknown", "from_settings", "this_run"]) expect((tr as any).panel.mcp.backup[k]).toBeTruthy();
+  it("says when the size of the chosen files could not be measured", () => {
+    expect(backupLines({ ...settings, estimate_bytes: null }).estimate).toBe("The size of the chosen files could not be measured now.");
+  });
+  it("has the dialog's backup texts in English and Turkish", () => {
+    expect(t("panel.mcp.effect.backup")).toBe("Konak copies what is listed below into one encrypted file in the backup folder. Each app stops only for the moment its snapshot is taken.");
+    expect(t("panel.mcp.backup.always")).toContain("always in a backup");
+    for (const k of ["files_of", "estimate", "estimate_unknown", "from_settings", "this_run", "always"]) expect((tr as any).panel.mcp.backup[k]).toBeTruthy();
     expect((tr as any).panel.mcp.effect.backup).toBeTruthy();
+    expect((tr as any).errors.backup_changed).toBeTruthy();
   });
 });

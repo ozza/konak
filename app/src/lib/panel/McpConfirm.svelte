@@ -12,7 +12,7 @@
   type Request = {
     id: string;
     requester: string | null;
-    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim" | "update";
+    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim" | "update" | "backup";
     app: string;
     name: string | null;
     delete_data: boolean;
@@ -131,6 +131,7 @@
       </ul>
       {#if backup.estimate}<p class="text-sm text-muted">{backup.estimate}</p>{/if}
       <p class="text-sm">{backup.source}</p>
+      <p class="text-sm text-muted">{t("panel.mcp.backup.always")}</p>
     {/if}
     {#if update}
       <!-- Every step the update takes, each breaking and security one named in words. -->

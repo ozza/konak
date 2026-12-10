@@ -850,7 +850,13 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
     // A backup's result names its own history entry; an app operation's names nothing.
     let waited = if action.op == pipe::Op::Backup {
         let (tx, rx) = mpsc::channel();
-        start_backup(app.clone(), "mcp", action.include.clone(), Some(tx)).map(|()| rx.recv_timeout(OP_WAIT))
+        // The run takes exactly the choice the dialog showed, not what the settings or the installed
+        // apps have become since.
+        let include = match action.backup.as_ref() {
+            Some(approved) => backup::approved_include(&k.paths, approved).map(Some),
+            None => Ok(action.include.clone()),
+        };
+        include.and_then(|include| start_backup(app.clone(), "mcp", include, Some(tx))).map(|()| rx.recv_timeout(OP_WAIT))
     } else {
         let (tx, rx) = mpsc::channel();
         start_action(app.clone(), action, tx).map(|()| rx.recv_timeout(OP_WAIT).map(|r| r.map(|()| None)))

@@ -121,6 +121,7 @@
     "backup_no_password": "Set a backup password first.",
     "backup_unknown_app": "This backup names an app that Konak does not know.",
     "backup_app_not_installed": "This backup asks for an app that is not installed.",
+    "backup_changed": "This backup asks for something that changed after you were asked. Ask for it again.",
     "backup_unknown_library": "This backup names a folder collection that Konak does not know.",
     "backup_content_not_installed": "This backup asks for the files of an app that is not installed.",
     "backup_no_space": "The backup folder does not have enough free space.",
@@ -635,7 +636,8 @@
         "estimate": "The chosen files add about {size}.",
         "estimate_unknown": "The size of the chosen files could not be measured now.",
         "from_settings": "These are the backup settings' choices.",
-        "this_run": "Chosen for this backup only; the backup settings stay as they are."
+        "this_run": "Chosen for this backup only; the backup settings stay as they are.",
+        "always": "Konak's own settings and its certificate, if it has made one, are always in a backup."
       },
       "check": "Approve only if you asked an AI agent for this.",
       "countdown": "Denied automatically in {time}.",
