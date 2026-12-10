@@ -1203,6 +1203,22 @@ pub fn definitions(id: &str) -> Vec<&'static Manifest> {
     embedded().definitions(id)
 }
 
+/// Apps that left the catalog. Their frozen fixtures and pins stay, and the tests that compare them with a
+/// catalog definition skip them. Add the id here when an app's folder is removed (see `app/README.md`).
+#[cfg(test)]
+pub(crate) const DEPARTED: &[&str] = &["forgejo"];
+
+/// For the fixture and pin tests: whether `id` left the catalog on purpose. False for an app that is in
+/// the catalog; panics for an id that is neither, so a folder deleted or renamed by mistake is caught.
+#[cfg(test)]
+pub(crate) fn departed(id: &str) -> bool {
+    if !definitions(id).is_empty() {
+        return false;
+    }
+    assert!(DEPARTED.contains(&id), "{id} is not in the catalog and not in catalog::DEPARTED: was its folder deleted or renamed by mistake? (an app that left on purpose is added to DEPARTED)");
+    true
+}
+
 pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
     embedded().definition(id, revision)
 }
@@ -2121,8 +2137,10 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             let (id, rev) = stem.rsplit_once('-').unwrap_or_else(|| panic!("{stem}: not <id>-<rev>"));
             let pin = std::fs::read_to_string(&file).unwrap();
             // An app that left the catalog keeps its pin (never deleted); there is no definition to compare.
-            if definitions(id).is_empty() {
-                assert_eq!(serde_json::from_str::<serde_json::Value>(&pin).unwrap()["id"], id, "{stem}");
+            if departed(id) {
+                let m: Manifest = serde_json::from_str(&pin).unwrap_or_else(|e| panic!("{stem}: {e}"));
+                assert_eq!(m.id(), id, "{stem}");
+                validate(&m).unwrap_or_else(|e| panic!("{stem}: {e}"));
                 continue;
             }
             let m = definition(id, rev.parse().unwrap()).unwrap_or_else(|| panic!("{stem}: no such definition"));
@@ -2130,6 +2148,15 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             pinned += 1;
         }
         assert!(pinned > 0);
+    }
+
+    #[test]
+    fn a_fixture_of_an_app_that_is_neither_in_the_catalog_nor_departed_fails() {
+        assert!(!departed("jellyfin"));
+        assert!(departed("forgejo"));
+        let e = std::panic::catch_unwind(|| departed("renamed-by-mistake")).unwrap_err();
+        let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("renamed-by-mistake is not in the catalog and not in catalog::DEPARTED"), "{msg}");
     }
 
     /// `catalog/app.schema.json` is `app_json_schema()`, pretty-printed with a final newline.

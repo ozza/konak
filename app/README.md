@@ -246,8 +246,9 @@ A published definition never changes; a change to an app is a new revision.
    digest and authored version against its registry.
 
 An app that leaves the catalog drops its folder and, with it, its lock lines (the one exception to the rule
-above). Its frozen fixtures under `src/testdata` stay: the tests only check that they still decode and
-validate, and skip the comparison with a catalog definition. An install of it keeps running from its record,
+above), and its id is added to `catalog::DEPARTED` (`src/catalog.rs`). Its frozen fixtures and pins under
+`src/testdata` stay: for an id in that list the tests only check that they still decode and validate, and skip
+the comparison with a catalog definition. An id that is neither in the catalog nor in the list fails those tests. An install of it keeps running from its record,
 and can be removed and backed up; it gets no updates, and a backup of it restores only on the Konak install
 that made it (another install refuses it with `unknown_app`, as no definition can vouch for the record).
 

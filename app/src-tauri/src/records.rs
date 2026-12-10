@@ -1459,7 +1459,7 @@ KONAK_PORT=
             let rec = decode(value).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             crate::catalog::validate(&rec.definition).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             // An app that left the catalog keeps its fixture; there is no definition to equal.
-            if crate::catalog::definitions(rec.definition.id()).is_empty() {
+            if crate::catalog::departed(rec.definition.id()) {
                 assert_eq!(file.file_stem().and_then(|n| n.to_str()), Some(rec.definition.id()), "file name is the app id");
                 continue;
             }

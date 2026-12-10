@@ -2903,7 +2903,7 @@ mod tests {
             let rec = records::decode(value.clone()).unwrap();
             // An app that left the catalog: this install's own backup still restores from the record, a
             // backup of another install is refused (`unknown_app`), as no definition can vouch for it.
-            if catalog::definitions(rec.definition.id()).is_empty() {
+            if catalog::departed(rec.definition.id()) {
                 let mut am = app(rec.definition.id(), rec.definition.default_name(), false, &[]);
                 am.record = Some(value);
                 assert_eq!(restore_definition_with(&am, true, &[]), Ok((rec.definition.clone(), rec.clone())), "{}", file.display());
