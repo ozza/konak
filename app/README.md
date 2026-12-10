@@ -152,6 +152,23 @@ Then:
 3. `npm run check` (in `app`) checks that `en.json` and `tr.json` match, centrally and in every app folder.
 CI runs both on every pull request. A published definition never changes: see the next section.
 
+### When an app needs something special
+Konak's code never names an app. An app's own need (where it keeps a cache, a setting it must be given, a step
+after a restore) is written in its folder with the building blocks every app has:
+- `app.json` `storage`: each folder the app writes, by role. `state` is in snapshots and backups, `cache` is
+  never (rebuildable), `content` is the user's own Windows folder, `library` a shared one (Photos, Media), with
+  access, owner and mode. Konak makes each folder and hands its path to the compose file as the entry's variable
+  (`${NAME}` in `compose.yml`).
+- `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
+  extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
+  filled in at render.
+- `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
+  before an update's database step).
+- The other `app.json` fields: memory, health path, HTTPS, claim at install, secrets to redact.
+
+When no block fits, the answer is a new block every app can use (a new hook moment, storage role or field),
+built as a Konak feature with its own design and review, never code that names one app.
+
 ## Adding a catalog revision
 A published definition never changes; a change to an app is a new revision.
 1. Move the app's current `app.json`, `compose.yml` and `hooks/` folder to `src-tauri/catalog/<id>/old/<rev>/`.
