@@ -1590,7 +1590,8 @@ mod tests {
         assert!(on.lan_access());
         assert_eq!(serde_json::to_value(&on).unwrap()["lan_access"], true);
         for m in all() {
-            assert!(serde_json::to_value(m).unwrap().get("lan_access").is_none(), "{}", m.id());
+            // Only an app that opts in carries the key, so no other definition's hash moved.
+            assert_eq!(serde_json::to_value(m).unwrap().get("lan_access").is_some(), m.lan_access(), "{}", m.id());
         }
     }
 

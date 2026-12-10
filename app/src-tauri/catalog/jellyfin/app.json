@@ -1,12 +1,15 @@
 {
   "id": "jellyfin",
   "default_name": "jellyfin",
-  "revision": 1,
+  "revision": 2,
+  "from": 1,
+  "lan_access": true,
   "https": false,
   "health_path": "/health",
   "secrets": [],
   "storage": {
     "JELLYFIN_CACHE": { "role": "cache", "path": "cache" },
+    "JELLYFIN_METADATA": { "role": "cache", "path": "metadata" },
     "JELLYFIN_CONFIG": { "role": "state", "path": "config" },
     "MEDIA_DIR": { "role": "library", "library": "media", "access": "ro", "owner": 0, "mode": "0750" }
   },

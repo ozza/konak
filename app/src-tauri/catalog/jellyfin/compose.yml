@@ -1,7 +1,9 @@
 # From the Jellyfin docs compose example; image pinned by digest (the multi-platform index of 12.4) and
 # the port bound to 127.0.0.1 so the LAN reaches Jellyfin only through Caddy. Konak's storage replaces
 # the example's ./config, ./cache and media paths: /config (settings, library database) is state,
-# /cache (images, transcodes) is cache, and the Media library is mounted read-only.
+# /cache (images, transcodes) is cache, and the Media library is mounted read-only. Revision 2 also mounts
+# a cache folder over /config/metadata, where Jellyfin keeps downloaded artwork: it can be fetched again,
+# so it stays out of backups. The runtime mounts the shorter /config first, then this one over it.
 services:
   jellyfin:
     image: docker.io/jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771
@@ -13,6 +15,7 @@ services:
     volumes:
       - ${JELLYFIN_CONFIG}:/config
       - ${JELLYFIN_CACHE}:/cache
+      - ${JELLYFIN_METADATA}:/config/metadata
       - type: bind
         source: ${MEDIA_DIR}
         target: /media

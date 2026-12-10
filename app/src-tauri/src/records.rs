@@ -716,6 +716,7 @@ pub(crate) mod tests {
         r.definition.definition_mut().runs_as = Some((1, 1));
         r.definition.definition_mut().after_state_rewind = Some("true".into());
         r.definition.definition_mut().port = 17100;
+        r.definition.definition_mut().lan_access = true;
         let v = serde_json::to_value(&r).unwrap();
         let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&v), ["definition", "format", "revision"]);
@@ -735,6 +736,7 @@ pub(crate) mod tests {
                 "https",
                 "id",
                 "images",
+                "lan_access",
                 "migration_probe",
                 "min_ram_mb",
                 "port",

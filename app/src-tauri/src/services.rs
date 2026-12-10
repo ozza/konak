@@ -1400,6 +1400,7 @@ mod tests {
         // The definition's `lan_access` reaches the route through `Serve`.
         use crate::catalog::AppDefinition;
         let mut m = catalog::all().iter().find(|m| !m.https()).unwrap().clone();
+        m.definition_mut().lan_access = false;
         assert!(!crate::records::Serve::from(&m).lan_access);
         m.definition_mut().lan_access = true;
         assert!(crate::records::Serve::from(&m).lan_access);

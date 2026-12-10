@@ -1,0 +1,17 @@
+{
+  "id": "jellyfin",
+  "default_name": "jellyfin",
+  "revision": 1,
+  "https": false,
+  "health_path": "/health",
+  "secrets": [],
+  "storage": {
+    "JELLYFIN_CACHE": { "role": "cache", "path": "cache" },
+    "JELLYFIN_CONFIG": { "role": "state", "path": "config" },
+    "MEDIA_DIR": { "role": "library", "library": "media", "access": "ro", "owner": 0, "mode": "0750" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 2048,
+  "env": {},
+  "images": { "docker.io/jellyfin/jellyfin": "12.4" }
+}

@@ -1,6 +1,9 @@
 {
   "name": "Jellyfin",
   "description": "Watch your movies, shows and music on any device.",
+  "notes": {
+    "2": "Downloaded artwork (posters, backdrops, actor photos) now lives in a cache folder and is no longer included in backups, so backups get smaller. Jellyfin downloads the artwork again after this update, which can take a while for a large library. The app can also be opened by this PC's IP address from devices that cannot open its name."
+  },
   "wizard": {
     "library": {
       "media": "Jellyfin reads your movies, shows and music from Konak's {folder} folder and lists them in its library. Copy your files into this folder in File Explorer; Jellyfin does not change or delete them. New files show up after Jellyfin's next library scan."
