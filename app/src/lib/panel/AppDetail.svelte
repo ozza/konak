@@ -89,7 +89,7 @@
         {#if ip && "url" in ip}
           {@const lanUrl = ip.url}
           <p class="flex flex-wrap items-baseline gap-x-1.5 text-[13px] text-muted">
-            <span>{t("panel.detail.ip_hint")}:</span>
+            <span>{t("panel.detail.ip_hint")}</span>
             <button type="button" class="rounded font-mono text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl(lanUrl)}>{lanUrl}</button>
           </p>
         {:else if ip}

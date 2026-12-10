@@ -423,7 +423,7 @@
       "reachable": "Erişilebildiği yer",
       "reach_all": "Evdeki tüm cihazlar",
       "reach_pc": "Kurulum bitene kadar yalnızca bu bilgisayar",
-      "ip_hint": "Telefon adı açamıyorsa bu adresi kullanın",
+      "ip_hint": "Telefon adı açamıyorsa bu adresi kullanın:",
       "ip_https": "Bu uygulama güvenli bağlantı istiyor; bu da yalnızca adıyla çalışır.",
       "ip_name_only": "Bu uygulama yalnızca adıyla çalışır.",
       "connection": "Bağlantı",

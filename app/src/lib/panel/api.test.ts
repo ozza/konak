@@ -279,7 +279,7 @@ describe("ipAccess", () => {
     expect(ipAccess(app({ url: null, https: true }))).toBeNull();
   });
   it("the texts exist in both languages", () => {
-    expect(t("panel.detail.ip_hint")).toBe("If a phone cannot open the name, use this address");
+    expect(t("panel.detail.ip_hint")).toBe("If a phone cannot open the name, use this address:");
     expect(t("panel.detail.ip_https")).toBe("This app needs a secure connection, which works only with its name.");
     expect(t("panel.detail.ip_name_only")).toBe("This app works only with its name.");
     for (const k of ["ip_hint", "ip_https", "ip_name_only"]) expect((tr as any).panel.detail[k]).toBeTruthy();

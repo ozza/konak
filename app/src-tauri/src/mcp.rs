@@ -317,10 +317,10 @@ fn status(paths: &Paths, d: &Distro) -> Value {
         })
         .collect();
     let ports = active_ports(paths);
-    let beat = diag::heartbeat(paths);
     let apps = if d.running {
         apps_json(apps::list(paths))
     } else {
+        let beat = diag::heartbeat(paths);
         s.apps
             .iter()
             // An app without a known port (no readable record) is listed without an address, as in

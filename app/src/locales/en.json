@@ -423,7 +423,7 @@
       "reachable": "Reachable from",
       "reach_all": "All devices at home",
       "reach_pc": "This PC only, until setup is done",
-      "ip_hint": "If a phone cannot open the name, use this address",
+      "ip_hint": "If a phone cannot open the name, use this address:",
       "ip_https": "This app needs a secure connection, which works only with its name.",
       "ip_name_only": "This app works only with its name.",
       "connection": "Connection",
