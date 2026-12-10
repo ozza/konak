@@ -70,8 +70,9 @@ pub struct AppInfo {
     /// The app can be served by the LAN IP (its definition's `lan_access`). With `https` false it
     /// gets `lan_url` while its site is live; without it the panel says it works only by its name.
     pub lan_access: bool,
-    /// `http://<LAN IP>:<port>` while Caddy serves the app by the LAN IP (`live_lan_url`), for a
-    /// device that cannot resolve `.local` names. The panel and MCP show only this value.
+    /// `http://<LAN IP>:<IP port>` (the app port + 100, `lan_url`) while Caddy serves the app by the
+    /// LAN IP (`live_lan_url`), for a device that cannot resolve `.local` names. The panel and MCP
+    /// show only this value.
     pub lan_url: Option<String>,
     pub port: Option<u16>,
     pub installed_unix: u64,
@@ -3754,18 +3755,26 @@ pub(crate) mod tests {
         (calls, guard)
     }
 
-    /// A socket bound (never listening: no firewall prompt) on `ip` at a port of its own whose app
-    /// port (the IP port - 100) is a valid port; the port is returned with it.
-    fn hold_ip_port(ip: &str) -> (socket2::Socket, u16) {
+    /// A socket bound (never listening: no firewall prompt) on `ip` at a port of its own, 100 or
+    /// more from either end, whose partner port (`partner(port)`: the app port of an IP port, or the
+    /// other way round) is free on `partner_ip` now; another port is tried while it is not, so a port
+    /// some other program holds never decides the test. The port is returned with it.
+    fn hold_port(ip: &str, partner: fn(u16) -> u16, partner_ip: &str) -> (socket2::Socket, u16) {
         use socket2::{Domain, Socket, Type};
-        loop {
+        for _ in 0..200 {
             let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
             held.bind(&format!("{ip}:0").parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
             let port = held.local_addr().unwrap().as_socket().unwrap().port();
-            if port > 1024 + catalog::LAN_PORT_OFFSET && port <= u16::MAX - catalog::LAN_PORT_OFFSET {
+            if port > 1024 + catalog::LAN_PORT_OFFSET && port <= u16::MAX - catalog::LAN_PORT_OFFSET && crate::services::can_bind(partner_ip, partner(port)) {
                 return (held, port);
             }
         }
+        panic!("no port on {ip} with a free partner port on {partner_ip}");
+    }
+
+    /// An IP port held on `ip` whose app port is free on 127.0.0.1.
+    fn hold_ip_port(ip: &str) -> (socket2::Socket, u16) {
+        hold_port(ip, |p| p - catalog::LAN_PORT_OFFSET, "127.0.0.1")
     }
 
     /// The app port must be free on 127.0.0.1, where Caddy reaches the app; its IP port (app port +
@@ -3780,7 +3789,7 @@ pub(crate) mod tests {
         assert!(!port_free_on(app_port, None), "its IP port {ip_port} is held on 0.0.0.0");
         drop(held);
         assert!(port_free_on(app_port, None));
-        let (held, port) = hold_ip_port("0.0.0.0");
+        let (held, port) = hold_port("0.0.0.0", catalog::lan_port, "0.0.0.0");
         assert!(port_free_on(port, None), "the app port {port} held on 0.0.0.0 only");
         drop(held);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

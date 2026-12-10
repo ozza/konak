@@ -16,7 +16,7 @@ export type AppInfo = {
   https: boolean;
   /** The app can be served by the PC's LAN IP (its definition's `lan_access`). */
   lan_access: boolean;
-  /** http://<LAN IP>:<port> while Konak serves the app by the LAN IP; the backend decides when, never the panel. */
+  /** http://<LAN IP>:<IP port> (the app port + 100) while Konak serves the app by the LAN IP; the backend decides when, never the panel. */
   lan_url: string | null;
   port: number | null;
   installed_unix: number;

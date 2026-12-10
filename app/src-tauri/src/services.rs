@@ -1356,8 +1356,8 @@ mod tests {
         assert_eq!(read.ip_sites_dropped, ["movies"]);
     }
 
-    /// A claimed, running HTTP app with `lan_access` gets a site on `<LAN IP>:<its port>` that keeps
-    /// its port on 127.0.0.1; an app without it, or an HTTPS app, gets none. The bare IP on the web
+    /// A claimed, running HTTP app with `lan_access` gets a site on `<LAN IP>:<its IP port>` (the app
+    /// port + 100) that proxies to its app port on 127.0.0.1; an app without it, or an HTTPS app, gets none. The bare IP on the web
     /// port serves the home page, on the fallback port while Konak uses one.
     #[test]
     fn caddyfile_serves_lan_apps_and_the_home_page_by_ip() {
