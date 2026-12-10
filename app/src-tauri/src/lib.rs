@@ -20,7 +20,7 @@ pub mod uninstall;
 pub mod update;
 pub mod updates;
 
-use crate::catalog::{AppDefinition};
+use crate::catalog::AppDefinition;
 use installer::{Flow, Preflight, State, STEPS};
 use paths::Paths;
 use serde::Serialize;
@@ -1957,8 +1957,8 @@ mod tests {
     #[test]
     fn ui_text_reads_app_texts_from_the_catalog_folder() {
         for m in catalog::all() {
-            let name = ui_text(&format!("apps.{}.name", m.id));
-            assert!(name == catalog::text(&m.id, false, "name").unwrap() || name == catalog::text(&m.id, true, "name").unwrap(), "{}: {name}", m.id);
+            let name = ui_text(&format!("apps.{}.name", m.id()));
+            assert!(name == catalog::text(m.id(), false, "name").unwrap() || name == catalog::text(m.id(), true, "name").unwrap(), "{}: {name}", m.id());
         }
         assert_eq!(ui_text("apps.nosuchapp.name"), "apps.nosuchapp.name");
         assert_ne!(ui_text("tray.open"), "tray.open");

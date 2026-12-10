@@ -657,7 +657,7 @@ pub(crate) mod tests {
         let st = crate::installer::State { apps: ["no-port", "unreadable", "legacy"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect(), ..crate::installer::State::default() };
         st.save(&paths);
         let mut rec = crate::records::from_catalog(&crate::catalog::all()[0]);
-        rec.definition.id = "no-port".into();
+        rec.definition.definition_mut().id = "no-port".into();
         crate::records::save(&paths, &rec).unwrap();
         std::fs::write(paths.records_dir().join("unreadable.json"), b"{not json").unwrap();
         std::fs::write(paths.records_dir().join("legacy.json"), br#"{"format":1,"definition":{"id":"legacy"}}"#).unwrap();
@@ -677,7 +677,7 @@ pub(crate) mod tests {
     fn an_installed_app_the_catalog_lacks_can_be_in_the_backup_choice() {
         let paths = temp_paths("validate-installed");
         let mut rec = crate::records::from_catalog(&crate::catalog::all()[0].with_port(17150));
-        rec.definition.id = "gone-app".into();
+        rec.definition.definition_mut().id = "gone-app".into();
         crate::records::save(&paths, &rec).unwrap();
         let mut s = Settings::default();
         s.backup.include.apps = vec!["gone-app".into()];
@@ -751,7 +751,7 @@ pub(crate) mod tests {
         let files = std::env::temp_dir().join(format!("konak-settings-files-{}", std::process::id()));
         std::fs::create_dir_all(files.join("backups")).unwrap();
         let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
-        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.definition.definition_mut().storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
         rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
         crate::records::save(&paths, &rec).unwrap();
         let before_install = check_location(&paths, &files.join("backups").to_string_lossy()).err();

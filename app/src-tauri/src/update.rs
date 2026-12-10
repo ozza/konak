@@ -20,14 +20,13 @@
 //! closed (until the next start retries) when that fails.
 //! `update-inflight.json` records the phase at each change, so `recover` can finish or undo it.
 
-use crate::catalog::{AppDefinition, Moment};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::backup::Guard;
-use crate::catalog::Manifest;
+use crate::catalog::{AppDefinition, Manifest, Moment};
 use crate::installer::{now, InstalledApp, LastUpdate, State};
 use crate::paths::Paths;
 use crate::records::{self, InstallRecord, Loaded};
@@ -1111,7 +1110,7 @@ mod tests {
 
     impl UpdateTarget for Fake {
         fn pull(&self, def: &Manifest) -> Result<(), String> {
-            self.call(format!("pull {}", def.revision))
+            self.call(format!("pull {}", def.revision()))
         }
         fn pause_route(&self, id: &str) {
             let _ = self.call(format!("pause {id}"));
@@ -1141,8 +1140,8 @@ mod tests {
             if let Some(p) = &self.spoil_record {
                 std::fs::write(records::path(p, ID).unwrap(), br#"{"format":99,"definition":{"port":17150,"health_path":"/"}}"#).unwrap();
             }
-            self.ports.borrow_mut().push(def.port);
-            self.call(format!("render {}", def.revision))
+            self.ports.borrow_mut().push(def.port());
+            self.call(format!("render {}", def.revision()))
         }
         fn rewind(&self, id: &str, name: &str, old: &InstallRecord, app_name: &str, claimed: bool, up: bool) -> Result<Option<&'static str>, String> {
             assert_eq!((app_name, claimed), ("films", true));
@@ -1197,11 +1196,11 @@ mod tests {
 
     fn def(revision: u32, from: Option<u32>, breaking: bool) -> Manifest {
         let mut m = crate::catalog::get(ID).unwrap().clone();
-        m.revision = revision;
-        m.from = from;
-        m.breaking = breaking;
+        m.definition_mut().revision = revision;
+        m.definition_mut().from = from;
+        m.definition_mut().breaking = breaking;
         // A content entry, whose folder an update must keep.
-        m.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 1000, mode: "0770".into() });
+        m.definition_mut().storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 1000, mode: "0770".into() });
         m
     }
 
@@ -1263,7 +1262,7 @@ mod tests {
         // At the next start, from the operation record's old record (the file may hold either).
         let paths2 = konak("keeps-folders-recover");
         let defs = chain();
-        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision() == rev).cloned();
         let old = serde_json::to_value(with_folders()).unwrap();
         let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![], phase: "commit".into(), snapshot: None, old_record: old };
         settings::write_atomic(&inflight_file(&paths2), &serde_json::to_vec(&m).unwrap()).unwrap();
@@ -1288,10 +1287,10 @@ mod tests {
         let after = records::load(&paths, ID);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{r:?}");
-        assert!(chain().iter().all(|d| d.port == 0), "the catalog's definitions have no port");
+        assert!(chain().iter().all(|d| d.port() == 0), "the catalog's definitions have no port");
         assert_eq!(*t.ports.borrow(), [PORT, PORT], "every step");
         let Ok(Loaded::Known(after)) = after else { panic!("{after:?}") };
-        assert_eq!((after.revision, after.definition.port), (Some(3), PORT));
+        assert_eq!((after.revision, after.definition.port()), (Some(3), PORT));
     }
 
     /// An app installed before 2026-11-27 holds a port of the old block: an update and a rollback
@@ -1311,9 +1310,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths2.home);
         assert!(r.is_ok() && r2.is_err(), "{r:?}");
         assert_eq!(*t.ports.borrow(), [47101, 47101]);
-        assert!(matches!(after, Ok(Loaded::Known(r)) if r.definition.port == 47101 && r.revision == Some(3)));
-        assert_eq!(t2.rewound.borrow().iter().map(|r| r.definition.port).collect::<Vec<_>>(), [47101]);
-        assert!(matches!(after2, Ok(Loaded::Known(r)) if r.definition.port == 47101 && r.revision == Some(1)));
+        assert!(matches!(after, Ok(Loaded::Known(r)) if r.definition.port() == 47101 && r.revision == Some(3)));
+        assert_eq!(t2.rewound.borrow().iter().map(|r| r.definition.port()).collect::<Vec<_>>(), [47101]);
+        assert!(matches!(after2, Ok(Loaded::Known(r)) if r.definition.port() == 47101 && r.revision == Some(1)));
     }
 
     /// A failed step rolls back to the record from before the update, rendered on its port.
@@ -1326,8 +1325,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_err());
         assert_eq!(*t.ports.borrow(), [PORT, PORT]);
-        assert_eq!(t.rewound.borrow().iter().map(|r| r.definition.port).collect::<Vec<_>>(), [PORT]);
-        assert!(matches!(after, Ok(Loaded::Known(r)) if r.definition.port == PORT && r.revision == Some(1)));
+        assert_eq!(t.rewound.borrow().iter().map(|r| r.definition.port()).collect::<Vec<_>>(), [PORT]);
+        assert!(matches!(after, Ok(Loaded::Known(r)) if r.definition.port() == PORT && r.revision == Some(1)));
     }
 
     /// At start, an update that reached its commit is saved on the port of the operation record's
@@ -1335,13 +1334,13 @@ mod tests {
     #[test]
     fn recovery_gives_the_definition_the_old_records_port() {
         let defs = chain();
-        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision() == rev).cloned();
         let commit = |paths: &Paths, old: serde_json::Value| {
             let m = Inflight { id: ID.into(), from: Some(1), to: 3, steps_done: vec![2, 3], phase: "commit".into(), snapshot: None, old_record: old };
             settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(&m).unwrap()).unwrap();
             recover_with(paths, &Quiet, &Fake::new(), &def_of);
             match records::load(paths, ID) {
-                Ok(Loaded::Known(r)) => (r.revision, r.definition.port),
+                Ok(Loaded::Known(r)) => (r.revision, r.definition.port()),
                 other => panic!("{other:?}"),
             }
         };
@@ -1749,7 +1748,7 @@ mod tests {
     fn inflight_offline_tells_each_phase() {
         let paths = konak("offline-phases");
         let defs = chain();
-        let known = |_: &str, rev: u32| defs.iter().any(|d| d.revision == rev);
+        let known = |_: &str, rev: u32| defs.iter().any(|d| d.revision() == rev);
         let mut got = vec![];
         for (phase, snapshot) in [("commit", true), ("commit", false), ("rendered", true), ("pulled", false), ("undoing", true), ("undone", false), (SNAPSHOT_GONE, true)] {
             mark_phase(&paths, phase, snapshot);
@@ -1775,7 +1774,7 @@ mod tests {
         let (kept, rev, offline) = (inflight_file(&paths).exists(), revision(&paths), inflight_offline_with(&paths, &|_, _| false));
         let defs = chain();
         let t2 = Fake::new();
-        recover_with(&paths, &Quiet, &t2, &|_, rev| defs.iter().find(|d| d.revision == rev).cloned());
+        recover_with(&paths, &Quiet, &t2, &|_, rev| defs.iter().find(|d| d.revision() == rev).cloned());
         let (left, rev2) = (inflight_file(&paths).exists(), revision(&paths));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(t.calls(), s(&["pause jellyfin"]));
@@ -1822,7 +1821,7 @@ mod tests {
     #[test]
     fn a_commit_whose_record_save_fails_at_start_is_retried() {
         let defs = chain();
-        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision() == rev).cloned();
         let paths = konak("commit-retry");
         mark_phase(&paths, "commit", true);
         let file = records::path(&paths, ID).unwrap();
@@ -1886,7 +1885,7 @@ mod tests {
     #[test]
     fn recover_before_snapshot_starts_old() {
         let defs = chain();
-        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision() == rev).cloned();
         for phase in ["pulled", "stopped"] {
             let paths = konak(&format!("recover-{phase}"));
             mark_phase(&paths, phase, false);
@@ -1945,7 +1944,7 @@ mod tests {
         let paths = konak("other-commit");
         let other = crate::catalog::get("forgejo").unwrap();
         let old = serde_json::to_value(records::from_catalog(other)).unwrap();
-        let m = Inflight { id: "forgejo".into(), from: None, to: other.revision, steps_done: vec![other.revision], phase: "commit".into(), snapshot: None, old_record: old };
+        let m = Inflight { id: "forgejo".into(), from: None, to: other.revision(), steps_done: vec![other.revision()], phase: "commit".into(), snapshot: None, old_record: old };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         let t = Fake::new();
         let r = go(&paths, &t, &req(2, &[]));
@@ -1953,7 +1952,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(t.calls()[0], "resume forgejo");
-        assert!(matches!(saved, Loaded::Known(rec) if rec.revision == Some(other.revision)), "the other app's record is saved");
+        assert!(matches!(saved, Loaded::Known(rec) if rec.revision == Some(other.revision())), "the other app's record is saved");
     }
 
     #[test]
@@ -2060,7 +2059,7 @@ mod tests {
     fn undo_of_a_stopped_app_keeps_it_stopped() {
         let (paths, unix) = updated("undo-stopped");
         let mut before = old_record();
-        before.definition.after_state_rewind = Some("true".into());
+        before.definition.definition_mut().after_state_rewind = Some("true".into());
         crate::apps::update_state(&paths, |s| {
             s.apps[0].stopped = true;
             s.apps[0].last_update.as_mut().unwrap().old_record = serde_json::to_value(&before).unwrap();
@@ -2215,7 +2214,7 @@ mod tests {
         let now = 100 * DAY;
         let (ahead, soon) = (format!("update-{}", now + 2 * DAY), format!("update-{}", now + 3600));
         let mut gone = records::from_catalog(&chain()[0].with_port(PORT));
-        gone.definition.id = "oldapp".into();
+        gone.definition.definition_mut().id = "oldapp".into();
         records::save(&paths, &gone).unwrap();
         let old = format!("update-{}", now - UNDO_DAYS * DAY - 1);
         let listed = [(ID, ahead.as_str()), (ID, soon.as_str()), ("oldapp", old.as_str())];
@@ -2384,7 +2383,7 @@ mod tests {
     #[test]
     fn recover_at_commit_records_the_snapshot() {
         let defs = chain();
-        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision == rev).cloned();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision() == rev).cloned();
         let paths = konak("recover-commit-last");
         crate::apps::update_state(&paths, |s| s.apps[0].last_update = Some(last_update(None, 1, 1, "update-0"))).unwrap();
         mark_phase(&paths, "commit", true);

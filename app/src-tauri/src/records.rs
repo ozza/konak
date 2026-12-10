@@ -2,13 +2,12 @@
 //! catalog changes never silently change a running app. A record file is never overwritten by a
 //! Konak that does not understand its format, and never replaced when it cannot be read.
 
-use crate::catalog::{AppDefinition};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::Manifest;
+use crate::catalog::{AppDefinition, Manifest};
 use crate::paths::Paths;
 use crate::settings::write_atomic;
 
@@ -260,7 +259,7 @@ pub(crate) fn set_sensitive_places(places: Option<Sensitive>) {
 /// The Windows folder of each content entry: the one `saved` in the install record, else
 /// `<content root>\<default name>`.
 pub fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    m.storage
+    m.storage()
         .iter()
         .filter(|(_, s)| matches!(s, crate::catalog::Storage::Content { .. }))
         .map(|(var, _)| (var.clone(), saved.get(var).cloned().unwrap_or_else(|| default_content_folder(paths, m, var))))
@@ -270,8 +269,8 @@ pub fn content_folders(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, Str
 /// `<content root>\<default name>`, or `<content root>\<default name>\<var lowercased>` when the app
 /// has more than one content entry, so two entries never share a folder.
 fn default_content_folder(paths: &Paths, m: &Manifest, var: &str) -> String {
-    let app = paths.data.join(&m.default_name);
-    let several = m.storage.values().filter(|s| matches!(s, crate::catalog::Storage::Content { .. })).count() > 1;
+    let app = paths.data.join(m.default_name());
+    let several = m.storage().values().filter(|s| matches!(s, crate::catalog::Storage::Content { .. })).count() > 1;
     let folder = if several { app.join(var.to_lowercase()) } else { app };
     folder.to_string_lossy().into_owned()
 }
@@ -310,8 +309,8 @@ fn conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, back
     let overlap = |a: &str, b: &str| crate::settings::inside(Path::new(a), Path::new(b)) || crate::settings::inside(Path::new(b), Path::new(a));
     let own = content_folders(paths, m, chosen);
     let mut others = apps_with_folders(paths);
-    others.retain(|id| *id != m.id);
-    let defaults = crate::catalog::all().iter().filter(|c| c.id != m.id).map(|c| paths.data.join(&c.default_name));
+    others.retain(|id| *id != m.id());
+    let defaults = crate::catalog::all().iter().filter(|c| c.id() != m.id()).map(|c| paths.data.join(c.default_name()));
     let fixed: Vec<String> = crate::catalog::LIBRARIES
         .iter()
         .filter_map(|l| paths.library(l).cloned())
@@ -332,7 +331,7 @@ fn conflict(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, back
 /// The content folders on this PC for definition `m` of an installed or restored app: the app's
 /// own record here when it has one (its folders kept), else this PC's defaults. Never another PC's.
 pub fn local_storage_paths(paths: &Paths, m: &Manifest) -> BTreeMap<String, String> {
-    let here = match load(paths, &m.id) {
+    let here = match load(paths, m.id()) {
         Ok(Loaded::Known(r)) => r.storage_paths,
         _ => BTreeMap::new(),
     };
@@ -349,7 +348,7 @@ fn folders_keeping(paths: &Paths, m: &Manifest, saved: &BTreeMap<String, String>
     for (var, folder) in folders.iter_mut().filter(|(var, _)| !saved.contains_key(*var)) {
         let low = folder.to_lowercase();
         if kept.iter().any(|k| low.starts_with(&format!("{k}\\"))) {
-            *folder = paths.data.join(format!("{}-{}", m.default_name, var.to_lowercase())).to_string_lossy().into_owned();
+            *folder = paths.data.join(format!("{}-{}", m.default_name(), var.to_lowercase())).to_string_lossy().into_owned();
         }
     }
     folders
@@ -369,13 +368,13 @@ pub struct WizardFolders {
 /// wizard: content as `local_storage_paths` (a record kept after a removal wins, else the
 /// default), libraries as Konak's shared folders.
 pub fn wizard_folders(paths: &Paths, m: &Manifest) -> WizardFolders {
-    let libraries = m.storage.iter().filter_map(|(var, s)| match s {
+    let libraries = m.storage().iter().filter_map(|(var, s)| match s {
         crate::catalog::Storage::Library { library, .. } => Some((var.clone(), paths.library(library)?.to_string_lossy().into_owned())),
         _ => None,
     });
     // A kept record is what the reinstall renders: only its own content entries get a folder (an
     // entry a newer revision added gets its default with the update that brings it, `keeping`).
-    let (content, kept) = match load(paths, &m.id) {
+    let (content, kept) = match load(paths, m.id()) {
         Ok(Loaded::Known(r)) => (content_folders(paths, &r.definition, &r.storage_paths), true),
         _ => (local_storage_paths(paths, m), false),
     };
@@ -389,7 +388,7 @@ impl InstallRecord {
     /// The app's port stays `previous`'s too: an installed app never changes port.
     pub fn keeping(mut self, paths: &Paths, previous: &InstallRecord) -> InstallRecord {
         self.storage_paths = folders_keeping(paths, &self.definition, &previous.storage_paths);
-        self.definition.port = previous.definition.port;
+        self.definition = self.definition.with_port(previous.definition.port());
         self
     }
 }
@@ -454,11 +453,10 @@ pub fn read_installed_compose(paths: &Paths, id: &str) -> Result<(String, Option
 /// a port (`own_port`).
 pub fn backfill(catalog: Option<&Manifest>, installed_compose: &str, port: Option<u16>) -> Option<InstallRecord> {
     let m = &catalog?.with_port(port.filter(|p| own_port(*p))?);
-    if m.compose.trim_end() == installed_compose.trim_end() {
+    if m.compose().trim_end() == installed_compose.trim_end() {
         return Some(from_catalog(m));
     }
-    let mut definition = m.clone();
-    definition.compose = installed_compose.to_string();
+    let definition = m.with_compose(installed_compose);
     Some(InstallRecord { format: FORMAT, revision: None, definition, storage_paths: BTreeMap::new() })
 }
 
@@ -516,7 +514,7 @@ pub enum Backfilled {
 /// compose cannot be read.
 pub fn save_backfilled(paths: &Paths, rec: &InstallRecord) -> Result<Backfilled, String> {
     let reserved = crate::apps::PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let (id, port) = (&rec.definition.id, rec.definition.port);
+    let (id, port) = (rec.definition.id(), rec.definition.port());
     if let Some((other, _)) = ports_in_use(paths).into_iter().find(|(i, p)| *p == port && i != id) {
         return Ok(Backfilled::PortHeld(format!("port {port} held by {other}")));
     }
@@ -621,8 +619,8 @@ fn encode(rec: &InstallRecord) -> Result<Vec<u8>, String> {
 }
 
 pub fn save(paths: &Paths, rec: &InstallRecord) -> Result<(), String> {
-    let path = file(paths, &rec.definition.id)?;
-    match load(paths, &rec.definition.id)? {
+    let path = file(paths, rec.definition.id())?;
+    match load(paths, rec.definition.id())? {
         Loaded::Newer { .. } => return Err("record_newer".into()),
         // A legacy record is replaced too (a restore into the new layout), kept as `.prev`.
         Loaded::Known(_) | Loaded::Legacy { .. } => {
@@ -636,7 +634,7 @@ pub fn save(paths: &Paths, rec: &InstallRecord) -> Result<(), String> {
 /// Writes only when no file exists. The content goes to a temp file first, then a hard link
 /// creates the target, which fails when the target exists, so a concurrent writer is never replaced.
 pub fn save_new(paths: &Paths, rec: &InstallRecord) -> Result<bool, String> {
-    let path = file(paths, &rec.definition.id)?;
+    let path = file(paths, rec.definition.id())?;
     if path.exists() {
         return Ok(false);
     }
@@ -695,7 +693,7 @@ pub(crate) mod tests {
     }
 
     fn id() -> String {
-        crate::catalog::all()[0].id.clone()
+        crate::catalog::all()[0].id().to_string()
     }
 
     fn path(paths: &Paths) -> PathBuf {
@@ -709,13 +707,13 @@ pub(crate) mod tests {
         assert_eq!(FORMAT, 3);
         let mut r = from_catalog(&crate::catalog::all()[0]);
         // Every optional field present, so none is skipped in the output.
-        r.definition.claimed_env.insert("A".into(), "1".into());
-        r.definition.post_rename = Some("true".into());
-        r.definition.from = Some(1);
-        r.definition.migration_probe = Some("true".into());
-        r.definition.runs_as = Some((1, 1));
-        r.definition.after_state_rewind = Some("true".into());
-        r.definition.port = 17100;
+        r.definition.definition_mut().claimed_env.insert("A".into(), "1".into());
+        r.definition.definition_mut().post_rename = Some("true".into());
+        r.definition.definition_mut().from = Some(1);
+        r.definition.definition_mut().migration_probe = Some("true".into());
+        r.definition.definition_mut().runs_as = Some((1, 1));
+        r.definition.definition_mut().after_state_rewind = Some("true".into());
+        r.definition.definition_mut().port = 17100;
         let v = serde_json::to_value(&r).unwrap();
         let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&v), ["definition", "format", "revision"]);
@@ -762,16 +760,16 @@ pub(crate) mod tests {
         use crate::catalog::Storage;
         let paths = temp_paths("rec-keeping");
         let mut old = rec(1);
-        old.definition.storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        old.definition.definition_mut().storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
         old.storage_paths.insert("FILES".into(), r"D:\Files".into());
         let mut newer = old.definition.clone();
-        newer.storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
-        old.definition.port = 17123;
+        newer.definition_mut().storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        old.definition.definition_mut().port = 17123;
         let kept = from_catalog(&newer).keeping(&paths, &old);
         let _ = std::fs::remove_dir_all(&paths.home);
         // An update never changes the app's port.
-        assert_eq!(kept.definition.port, 17123);
-        let uploads = paths.data.join(&newer.default_name).join("uploads").to_string_lossy().into_owned();
+        assert_eq!(kept.definition.port(), 17123);
+        let uploads = paths.data.join(newer.default_name()).join("uploads").to_string_lossy().into_owned();
         assert_eq!(kept.storage_paths, [("FILES".to_string(), r"D:\Files".to_string()), ("UPLOADS".to_string(), uploads)].into_iter().collect());
     }
 
@@ -782,15 +780,15 @@ pub(crate) mod tests {
         use crate::catalog::Storage;
         let paths = temp_paths("rec-keeping-default");
         let mut old_def = rec(1).definition;
-        old_def.storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        old_def.definition_mut().storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
         let old = from_catalog(&old_def).keeping(&paths, &InstallRecord { storage_paths: BTreeMap::new(), ..rec(1) });
-        let app = paths.data.join(&old_def.default_name);
+        let app = paths.data.join(old_def.default_name());
         assert_eq!(old.storage_paths["FILES"], app.to_string_lossy(), "the single-entry default");
         let mut newer = old_def.clone();
-        newer.storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        newer.definition_mut().storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
         let kept = from_catalog(&newer).keeping(&paths, &old);
         let _ = std::fs::remove_dir_all(&paths.home);
-        let sibling = paths.data.join(format!("{}-uploads", newer.default_name)).to_string_lossy().into_owned();
+        let sibling = paths.data.join(format!("{}-uploads", newer.default_name())).to_string_lossy().into_owned();
         assert_eq!(kept.storage_paths, [("FILES".to_string(), app.to_string_lossy().into_owned()), ("UPLOADS".to_string(), sibling)].into_iter().collect());
     }
 
@@ -801,15 +799,15 @@ pub(crate) mod tests {
         use crate::catalog::Storage;
         let paths = temp_paths("rec-local-sibling");
         let mut old_def = rec(1).definition;
-        old_def.storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        old_def.definition_mut().storage.insert("FILES".into(), Storage::Content { owner: 33, mode: "0770".into() });
         let old = from_catalog(&old_def).keeping(&paths, &InstallRecord { storage_paths: BTreeMap::new(), ..rec(1) });
         save(&paths, &old).unwrap();
         let mut newer = old_def.clone();
-        newer.storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
+        newer.definition_mut().storage.insert("UPLOADS".into(), Storage::Content { owner: 33, mode: "0770".into() });
         let local = local_storage_paths(&paths, &newer);
         let _ = std::fs::remove_dir_all(&paths.home);
-        let app = paths.data.join(&old_def.default_name).to_string_lossy().into_owned();
-        let sibling = paths.data.join(format!("{}-uploads", newer.default_name)).to_string_lossy().into_owned();
+        let app = paths.data.join(old_def.default_name()).to_string_lossy().into_owned();
+        let sibling = paths.data.join(format!("{}-uploads", newer.default_name())).to_string_lossy().into_owned();
         assert_eq!(local, [("FILES".to_string(), app), ("UPLOADS".to_string(), sibling)].into_iter().collect());
     }
 
@@ -825,7 +823,7 @@ pub(crate) mod tests {
         for (var, folder) in [("NC_FILES", r"C:\a\..\b"), ("NC_FILES", "C:\\a\"b"), ("NC_FILES", r"\\nas\x"), ("nc_files", r"D:\Files"), ("NC-FILES", r"D:\Files")] {
             assert!(decode(with(var, folder)).is_err(), "{var} {folder}");
         }
-        let id = crate::catalog::all()[0].id.clone();
+        let id = crate::catalog::all()[0].id().to_string();
         std::fs::create_dir_all(paths.records_dir()).unwrap();
         std::fs::write(super::path(&paths, &id).unwrap(), serde_json::to_vec(&with("NC_FILES", "C:\\a\nb")).unwrap()).unwrap();
         let loaded = load(&paths, &id);
@@ -1021,7 +1019,7 @@ pub(crate) mod tests {
         let m = &crate::catalog::all()[0];
         let r = backfill(Some(m), &format!("{}
 
-", m.compose), Some(17150)).unwrap();
+", m.compose()), Some(17150)).unwrap();
         assert_eq!(r, from_catalog(&m.with_port(17150)));
     }
 
@@ -1031,10 +1029,10 @@ pub(crate) mod tests {
         let r = backfill(Some(m), "services: {}
 ", Some(17150)).unwrap();
         assert_eq!(r.revision, None);
-        assert_eq!(r.definition.compose, "services: {}
+        assert_eq!(r.definition.compose(), "services: {}
 ");
         let mut expected = m.with_port(17150);
-        expected.compose = "services: {}
+        expected.definition_mut().compose = "services: {}
 ".into();
         assert_eq!(r.definition, expected);
     }
@@ -1049,11 +1047,11 @@ pub(crate) mod tests {
     #[test]
     fn backfill_keeps_the_installed_port_and_needs_one() {
         let m = &crate::catalog::all()[0];
-        assert_eq!(backfill(Some(m), &m.compose, Some(17123)).map(|r| r.definition.port), Some(17123));
+        assert_eq!(backfill(Some(m), m.compose(), Some(17123)).map(|r| r.definition.port()), Some(17123));
         // An install made before 2026-11-27 runs on a port of the old 47100-47199 block: kept.
-        assert_eq!(backfill(Some(m), &m.compose, Some(47150)).map(|r| r.definition.port), Some(47150));
+        assert_eq!(backfill(Some(m), m.compose(), Some(47150)).map(|r| r.definition.port()), Some(47150));
         for port in [None, Some(0)] {
-            assert_eq!(backfill(Some(m), &m.compose, port), None, "{port:?}");
+            assert_eq!(backfill(Some(m), m.compose(), port), None, "{port:?}");
         }
     }
 
@@ -1063,7 +1061,7 @@ pub(crate) mod tests {
         let paths = temp_paths("rec-backfill-old-block");
         let id = id();
         installed(&paths, &[&id]);
-        let compose = crate::catalog::all()[0].compose.clone();
+        let compose = crate::catalog::all()[0].compose().to_string();
         backfill_all(&paths, &|_| Ok((compose.clone(), Some(47101))));
         let rec = load(&paths, &id);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -1143,7 +1141,7 @@ KONAK_PORT=
         let none = ports_in_use(&paths);
         let mut a = from_catalog(&crate::catalog::get("jellyfin").unwrap().with_port(17101));
         save(&paths, &a).unwrap();
-        a.definition.port = 17105;
+        a.definition.definition_mut().port = 17105;
         save(&paths, &a).unwrap();
         save(&paths, &from_catalog(&crate::catalog::get("forgejo").unwrap().with_port(17102))).unwrap();
         save(&paths, &from_catalog(crate::catalog::get("immich").unwrap())).unwrap();
@@ -1187,7 +1185,7 @@ KONAK_PORT=
         let paths = temp_paths("rec-backfill-write");
         let id = id();
         installed(&paths, &[&id]);
-        let compose = crate::catalog::all()[0].compose.clone();
+        let compose = crate::catalog::all()[0].compose().to_string();
         backfill_all(&paths, &|_| Ok((compose.clone(), Some(17150))));
         assert_eq!(load(&paths, &id), Ok(Loaded::Known(from_catalog(&crate::catalog::all()[0].with_port(17150)))));
     }
@@ -1200,9 +1198,9 @@ KONAK_PORT=
         let id = id();
         installed(&paths, &[&id]);
         let mut other = crate::catalog::get("forgejo").unwrap().with_port(17150);
-        other.id = "other-app".into();
+        other.definition_mut().id = "other-app".into();
         save(&paths, &from_catalog(&other)).unwrap();
-        let compose = crate::catalog::all()[0].compose.clone();
+        let compose = crate::catalog::all()[0].compose().to_string();
         backfill_all(&paths, &|_| Ok((compose.clone(), Some(17150))));
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let left = load(&paths, &id);
@@ -1219,7 +1217,7 @@ KONAK_PORT=
         let paths = temp_paths("rec-backfill-no-port");
         let id = id();
         installed(&paths, &[&id]);
-        let compose = crate::catalog::all()[0].compose.clone();
+        let compose = crate::catalog::all()[0].compose().to_string();
         backfill_all(&paths, &|_| Ok((compose.clone(), None)));
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let left = load(&paths, &id);
@@ -1306,7 +1304,7 @@ KONAK_PORT=
         let kept = wizard_folders(&paths, nextcloud);
         let _ = std::fs::remove_dir_all(&paths.home);
         let folder = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
-        assert_eq!(content, WizardFolders { folders: [("NC_FILES".to_string(), folder(paths.data.join(&nextcloud.default_name)))].into(), kept: false });
+        assert_eq!(content, WizardFolders { folders: [("NC_FILES".to_string(), folder(paths.data.join(nextcloud.default_name())))].into(), kept: false });
         assert_eq!(library, WizardFolders { folders: [("UPLOAD_LOCATION".to_string(), folder(paths.photos.clone()))].into(), kept: false });
         assert_eq!(kept, WizardFolders { folders: [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into(), kept: true });
     }
@@ -1318,7 +1316,7 @@ KONAK_PORT=
     fn a_kept_record_without_a_newer_content_entry_offers_no_folder_for_it() {
         let paths = temp_paths("rec-wizard-newer-entry");
         let mut newer = crate::catalog::get("nextcloud").unwrap().clone();
-        newer.storage.insert("UPLOADS".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        newer.definition_mut().storage.insert("UPLOADS".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
         let mut rec = from_catalog(crate::catalog::get("nextcloud").unwrap());
         rec.storage_paths = [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into();
         save(&paths, &rec).unwrap();
@@ -1436,8 +1434,12 @@ KONAK_PORT=
             let pin = entry.unwrap().path();
             let fixture = root.join("records/format3").join(pin.file_name().unwrap());
             let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
-            let rec = decode(value).unwrap_or_else(|e| panic!("{}: {e}", fixture.display()));
+            let rec = decode(value.clone()).unwrap_or_else(|e| panic!("{}: {e}", fixture.display()));
             assert_eq!(serde_json::to_string(&rec).unwrap(), std::fs::read_to_string(&pin).unwrap(), "{}", pin.display());
+            // A field this Konak does not know, in a definition of a known format, is still refused.
+            let mut extra = value;
+            extra["definition"]["future"] = 1.into();
+            assert!(decode(extra).is_err_and(|e| e.starts_with("unknown field `future`")), "{}", fixture.display());
             pinned += 1;
         }
         assert!(pinned > 0);
@@ -1456,10 +1458,10 @@ KONAK_PORT=
             let rec = decode(value).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             crate::catalog::validate(&rec.definition).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             // The fixture's own revision: a later revision of the app is a definition of its own.
-            let current = crate::catalog::definition(&rec.definition.id, rec.definition.revision).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
+            let current = crate::catalog::definition(rec.definition.id(), rec.definition.revision()).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
             assert!(crate::catalog::same_definition(current, &rec.definition), "{}", file.display());
-            assert_eq!(file.file_stem().and_then(|n| n.to_str()), Some(rec.definition.id.as_str()), "file name is the app id");
-            assert_eq!(rec.revision, Some(rec.definition.revision), "{}", file.display());
+            assert_eq!(file.file_stem().and_then(|n| n.to_str()), Some(rec.definition.id()), "file name is the app id");
+            assert_eq!(rec.revision, Some(rec.definition.revision()), "{}", file.display());
         }
     }
 }

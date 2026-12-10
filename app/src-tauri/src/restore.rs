@@ -40,11 +40,10 @@
 //! ends mid-turn (closed, crashed, a panic) finds it at its next start (`recover`): the turn is
 //! rolled back to the app's previous data, or, if it had reached the commit, the commit is redone.
 
-use crate::catalog::{AppDefinition, Moment};
 use crate::apps;
 use crate::backup::Guard;
 use crate::backup_format::{self as fmt, AppManifest, Entry, Manifest, VolumeManifest};
-use crate::catalog::{self, Manifest as AppDef};
+use crate::catalog::{self, AppDefinition, Manifest as AppDef, Moment};
 use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
 use crate::records::{self, InstallRecord};
@@ -1854,12 +1853,11 @@ impl Walk<'_> {
                 return skip;
             }
         };
-        let mut def = def;
-        def.port = port.port;
+        let def = def.with_port(port.port);
         // The content folders are this PC's (the render mounts them the same way), never the
         // backup's: those name another PC's folders.
         let mut record = record;
-        record.definition.port = port.port;
+        record.definition = record.definition.with_port(port.port);
         record.storage_paths = local_folders(self.ctx.paths, &def, self.req);
         let chosen = self.req.content_folders.get(id).filter(|_| new_here(self.ctx.paths, id)).cloned().unwrap_or_default();
         let (ignored_volumes, missing_volumes) = catalog_volumes(&def, &mut am);
@@ -2514,9 +2512,9 @@ mod tests {
             Ok(self.sink(format!("{id}/{}", v.podman_name)))
         }
         fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool, folders: &BTreeMap<String, String>) -> Result<(), String> {
-            let id = def.id.as_str();
-            self.defs.borrow_mut().push((id.to_string(), def.compose.clone()));
-            self.up_ports.borrow_mut().push((id.to_string(), def.port));
+            let id = def.id();
+            self.defs.borrow_mut().push((id.to_string(), def.compose().to_string()));
+            self.up_ports.borrow_mut().push((id.to_string(), def.port()));
             self.up_folders.borrow_mut().push((id.to_string(), folders.clone()));
             self.call(format!("up {id} {name} claimed={claimed} up={up}"));
             assert!(!self.panic_up, "a bug in the middle of a restore");
@@ -2542,7 +2540,7 @@ mod tests {
             !self.busy_ports.contains(&port)
         }
         fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
-            self.call(format!("rewind {} {hook}", def.id));
+            self.call(format!("rewind {} {hook}", def.id()));
             if let Some(e) = &self.rewind_error {
                 return Err(e.clone());
             }
@@ -2786,9 +2784,9 @@ mod tests {
     /// `after_state_rewind` hook, as a record of this PC's own backup (so it is trusted).
     fn app_with_content(name: &str, stopped: bool) -> AppManifest {
         let mut rec = foreign_record();
-        rec.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
-        rec.definition.runs_as = Some((33, 33));
-        rec.definition.after_state_rewind = Some("occ files:scan --all".into());
+        rec.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.definition.definition_mut().runs_as = Some((33, 33));
+        rec.definition.definition_mut().after_state_rewind = Some("occ files:scan --all".into());
         let mut a = app("vaultwarden", name, stopped, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
         a
@@ -2805,8 +2803,8 @@ mod tests {
     fn portless(saved: Result<crate::records::Loaded, String>) -> Result<crate::records::Loaded, String> {
         saved.map(|l| match l {
             crate::records::Loaded::Known(mut r) => {
-                assert!(records::has_port(r.definition.port), "{}", r.definition.port);
-                r.definition.port = 0;
+                assert!(records::has_port(r.definition.port()), "{}", r.definition.port());
+                r.definition.definition_mut().port = 0;
                 crate::records::Loaded::Known(r)
             }
             other => other,
@@ -2817,7 +2815,7 @@ mod tests {
     /// can be told from one from the catalog.
     fn frozen_record(id: &str) -> crate::records::InstallRecord {
         let mut rec = crate::records::from_catalog(catalog::get(id).unwrap());
-        rec.definition.compose.push_str("
+        rec.definition.definition_mut().compose.push_str("
 # frozen in the backup
 ");
         rec
@@ -2835,8 +2833,8 @@ mod tests {
         let saved = crate::records::load(&paths, "vaultwarden");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
-        assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
-        assert_ne!(rec.definition.compose, catalog::get("vaultwarden").unwrap().compose);
+        assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose().to_string())]);
+        assert_ne!(rec.definition.compose(), catalog::get("vaultwarden").unwrap().compose());
         assert_eq!(portless(saved), Ok(crate::records::Loaded::Known(rec)), "the record is written after the restore");
     }
 
@@ -2859,8 +2857,8 @@ mod tests {
     /// The catalog's vaultwarden record with a `post_rename` of its own (run as root on a rename).
     fn foreign_record() -> crate::records::InstallRecord {
         let mut rec = frozen_record("vaultwarden");
-        rec.definition.post_rename = Some("touch /root/not-from-this-catalog".into());
-        assert_ne!(rec.definition.post_rename, catalog::get("vaultwarden").unwrap().post_rename);
+        rec.definition.definition_mut().post_rename = Some("touch /root/not-from-this-catalog".into());
+        assert_ne!(rec.definition.hook(Moment::AfterRename), catalog::get("vaultwarden").unwrap().hook(Moment::AfterRename));
         rec
     }
 
@@ -2903,15 +2901,15 @@ mod tests {
             seen += 1;
             let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             let rec = records::decode(value.clone()).unwrap();
-            let m = catalog::definition(&rec.definition.id, rec.definition.revision).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
-            assert!(records::has_port(rec.definition.port), "{}", m.id);
-            let mut am = app(&m.id, &m.default_name, false, &[]);
+            let m = catalog::definition(rec.definition.id(), rec.definition.revision()).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
+            assert!(records::has_port(rec.definition.port()), "{}", m.id());
+            let mut am = app(m.id(), m.default_name(), false, &[]);
             am.record = Some(value);
-            let defs = catalog::definitions(&m.id);
+            let defs = catalog::definitions(m.id());
             let (def, saved) = restore_definition_with(&am, false, &defs).unwrap();
-            assert_eq!(def, m.with_port(rec.definition.port), "{}: the catalog's, on the backup's port", m.id);
-            assert_eq!(saved, records::from_catalog(&def), "{}", m.id);
-            assert_eq!(restore_definition_with(&am, true, &defs), Ok((rec.definition.clone(), rec)), "{}", m.id);
+            assert_eq!(def, m.with_port(rec.definition.port()), "{}: the catalog's, on the backup's port", m.id());
+            assert_eq!(saved, records::from_catalog(&def), "{}", m.id());
+            assert_eq!(restore_definition_with(&am, true, &defs), Ok((rec.definition.clone(), rec)), "{}", m.id());
         }
         assert!(seen >= 5, "the fixtures are read ({seen})");
     }
@@ -2932,7 +2930,7 @@ mod tests {
             let (host, target) = (FakeHost::default(), FakeTarget { busy_ports: busy.to_vec(), ..FakeTarget::default() });
             let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], !installed.is_empty(), false)).unwrap();
             let saved = match crate::records::load(&paths, "vaultwarden") {
-                Ok(crate::records::Loaded::Known(r)) => r.definition.port,
+                Ok(crate::records::Loaded::Known(r)) => r.definition.port(),
                 other => panic!("{tag}: {other:?}"),
             };
             let up: Vec<u16> = target.up_ports.borrow().iter().map(|(_, p)| *p).collect();
@@ -2959,10 +2957,10 @@ mod tests {
     #[test]
     fn every_database_image_of_the_catalog_has_a_migration_limit() {
         let mut seen = 0;
-        for m in catalog::all().iter().flat_map(|m| catalog::definitions(&m.id)) {
-            for repo in m.images.keys().filter(|r| catalog::is_db_image(r)) {
+        for m in catalog::all().iter().flat_map(|m| catalog::definitions(m.id())) {
+            for repo in m.images().keys().filter(|r| catalog::is_db_image(r)) {
                 seen += 1;
-                assert!(MIGRATION_LIMITS.iter().any(|(r, _)| r == repo), "{}: {repo} has no MIGRATION_LIMITS entry", m.id);
+                assert!(MIGRATION_LIMITS.iter().any(|(r, _)| r == repo), "{}: {repo} has no MIGRATION_LIMITS entry", m.id());
             }
         }
         assert!(seen > 0, "the catalog has database images");
@@ -2987,7 +2985,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
             match saved {
-                Ok(crate::records::Loaded::Known(r)) => r.definition.port,
+                Ok(crate::records::Loaded::Known(r)) => r.definition.port(),
                 other => panic!("{tag}: {other:?}"),
             }
         };
@@ -3003,7 +3001,7 @@ mod tests {
         let (paths, file) = setup("port-none", &[]);
         for (i, port) in catalog::PORT_RANGE.enumerate() {
             let mut m = catalog::get("jellyfin").unwrap().with_port(port);
-            m.id = format!("app{i}");
+            m.definition_mut().id = format!("app{i}");
             crate::records::save(&paths, &records::from_catalog(&m)).unwrap();
         }
         write_backup(&file, &[app("vaultwarden", "vault-none", false, &[])], None, &[]);
@@ -3029,7 +3027,7 @@ mod tests {
         let cat = catalog::parse_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/catalog")).unwrap();
         let defs = cat.definitions("demo");
         let r1 = defs[0];
-        assert!(cat.get("demo").unwrap().revision > 1, "demo has a newer revision than 1");
+        assert!(cat.get("demo").unwrap().revision() > 1, "demo has a newer revision than 1");
         let mut rec = records::from_catalog(r1);
         rec.revision = None;
         let mut am = app("demo", "films", false, &[]);
@@ -3049,7 +3047,7 @@ mod tests {
         let saved = crate::records::load(&paths, "vaultwarden");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
-        assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose.clone())]);
+        assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), rec.definition.compose().to_string())]);
         assert_eq!(portless(saved), Ok(crate::records::Loaded::Known(rec)));
     }
 
@@ -3134,10 +3132,10 @@ mod tests {
     fn a_restored_record_names_this_pcs_content_folders() {
         let backup_rec = || {
             let mut rec = foreign_record();
-            rec.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+            rec.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
             // Content comes with who the app runs as and its rewind hook (`catalog::check_contract`).
-            rec.definition.runs_as = Some((33, 33));
-            rec.definition.after_state_rewind = Some("true".into());
+            rec.definition.definition_mut().runs_as = Some((33, 33));
+            rec.definition.definition_mut().after_state_rewind = Some("true".into());
             rec.storage_paths.insert("FILES".into(), r"Z:\OtherPC\files".into());
             rec
         };
@@ -3154,7 +3152,7 @@ mod tests {
             let (host, target) = (FakeHost::default(), FakeTarget::default());
             let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], local.is_some(), false)).unwrap();
             let saved = crate::records::load(&paths, "vaultwarden");
-            let default = paths.data.join(&backup_rec().definition.default_name).to_string_lossy().into_owned();
+            let default = paths.data.join(backup_rec().definition.default_name()).to_string_lossy().into_owned();
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
             let Ok(crate::records::Loaded::Known(saved)) = saved else { panic!("{tag}: {saved:?}") };
@@ -3215,7 +3213,7 @@ mod tests {
     fn a_foreign_record_of_an_app_this_catalog_lacks_is_refused() {
         let (paths, file) = setup("record-foreign-unknown", &[]);
         let mut rec = foreign_record();
-        rec.definition.id = "gone-app".into();
+        rec.definition.definition_mut().id = "gone-app".into();
         let mut a = app("gone-app", "gone", false, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
         write_backup_from(&file, &[a], None, &[], false, Some("0".repeat(32)), None);
@@ -3236,7 +3234,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         let cat = catalog::get("vaultwarden").unwrap();
-        assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose.clone())]);
+        assert_eq!(*target.defs.borrow(), [("vaultwarden".to_string(), cat.compose().to_string())]);
         assert_eq!(portless(saved), Ok(crate::records::Loaded::Known(crate::records::from_catalog(cat))));
     }
 
@@ -3291,15 +3289,15 @@ mod tests {
     #[test]
     fn the_extract_is_given_the_state_folders_of_the_definition() {
         for m in catalog::all() {
-            let (paths, file) = setup(&format!("state-dirs-{}", m.id), &[]);
-            write_own_backup(&paths, &file, &[app(&m.id, &format!("{}-sd", m.id), false, &[])]);
+            let (paths, file) = setup(&format!("state-dirs-{}", m.id()), &[]);
+            write_own_backup(&paths, &file, &[app(m.id(), &format!("{}-sd", m.id()), false, &[])]);
             let (host, target) = (FakeHost::default(), FakeTarget::default());
-            let summary = restore(&paths, &host, &target, &request(&file, &[m.id.as_str()], false, false)).unwrap();
+            let summary = restore(&paths, &host, &target, &request(&file, &[m.id()], false, false)).unwrap();
             let _ = std::fs::remove_dir_all(&paths.home);
-            assert_eq!(summary.restored.len(), 1, "{}: {summary:?}", m.id);
+            assert_eq!(summary.restored.len(), 1, "{}: {summary:?}", m.id());
             let dirs = m.state_dirs();
-            assert!(!dirs.is_empty(), "{}", m.id);
-            assert_eq!(*target.folder_dirs.borrow(), [(m.id.clone(), dirs)]);
+            assert!(!dirs.is_empty(), "{}", m.id());
+            assert_eq!(*target.folder_dirs.borrow(), [(m.id().to_string(), dirs)]);
         }
     }
 
@@ -3324,7 +3322,7 @@ mod tests {
     fn the_backups_secret_names_are_masked_during_the_turn() {
         let (paths, file) = setup("record-secrets", &[]);
         let mut rec = frozen_record("vaultwarden");
-        rec.definition.secrets.push("ONLY_IN_THE_BACKUP".into());
+        rec.definition.definition_mut().secrets.push("ONLY_IN_THE_BACKUP".into());
         let mut a = app("vaultwarden", "vault-sec", false, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
         write_own_backup(&paths, &file, &[a]);
@@ -3358,9 +3356,9 @@ mod tests {
     #[test]
     fn a_record_that_is_not_valid_is_refused_as_damage_before_anything_is_touched() {
         for (tag, edit) in [
-            ("bad-id", Box::new(|r: &mut crate::records::InstallRecord| r.definition.id = "../x".into()) as Box<dyn Fn(&mut crate::records::InstallRecord)>),
-            ("unpinned", Box::new(|r| r.definition.compose = r.definition.compose.replace("@sha256:", "@sha000:"))),
-            ("bad-port", Box::new(|r| r.definition.port = 80)),
+            ("bad-id", Box::new(|r: &mut crate::records::InstallRecord| r.definition.definition_mut().id = "../x".into()) as Box<dyn Fn(&mut crate::records::InstallRecord)>),
+            ("unpinned", Box::new(|r| r.definition.definition_mut().compose = r.definition.compose().replace("@sha256:", "@sha000:"))),
+            ("bad-port", Box::new(|r| r.definition.definition_mut().port = 80)),
         ] {
             let (paths, file) = setup(&format!("record-invalid-{tag}"), &[]);
             let mut rec = frozen_record("vaultwarden");
@@ -3458,7 +3456,7 @@ mod tests {
             let calls = target.calls.borrow().clone();
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(recovered.as_deref(), Some("vaultwarden"));
-            assert!(matches!(loaded, Ok(crate::records::Loaded::Known(r)) if r.definition.compose == rec.definition.compose), "had_old={had_old}");
+            assert!(matches!(loaded, Ok(crate::records::Loaded::Known(r)) if r.definition.compose() == rec.definition.compose()), "had_old={had_old}");
             assert!(!marker_left, "had_old={had_old}");
             assert_eq!(calls, if had_old { vec!["commit vaultwarden".to_string()] } else { vec![] }, "had_old={had_old}");
         }
@@ -3728,7 +3726,7 @@ mod tests {
         let name = Path::new(&log_file).file_name().unwrap().to_string_lossy().to_string();
         assert!(Path::new(&log_file).starts_with(paths.log_dir()) && name.starts_with("restore-vaultwarden-") && name.ends_with(".log"), "{log_file}");
         assert!(saved.contains("Failed to read /data/.immich") && saved.contains("password=[redacted]") && !saved.contains("hunter22"), "{saved}");
-        let rewind = format!("rewind nextcloud {}", catalog::get("nextcloud").unwrap().after_state_rewind.as_deref().unwrap());
+        let rewind = format!("rewind nextcloud {}", catalog::get("nextcloud").unwrap().hook(Moment::AfterRewind).unwrap());
         assert_eq!(
             *target.calls.borrow(),
             [
@@ -3763,7 +3761,7 @@ mod tests {
     #[test]
     fn volume_names_come_from_the_catalog_not_the_manifest() {
         let mut def = catalog::get("nextcloud").unwrap().clone();
-        def.compose = "services: {}\nvolumes:\n  db:\n  nextcloud:\n".into();
+        def.definition_mut().compose = "services: {}\nvolumes:\n  db:\n  nextcloud:\n".into();
         // The manifest points nextcloud's db at Immich's volume and adds a volume of its own.
         let mut nc = app("nextcloud", "cloud-v", false, &["db", "nextcloud", "pgdata"]);
         nc.volumes[0].podman_name = "immich_pgdata".into();
@@ -4124,7 +4122,7 @@ mod tests {
         assert_eq!(image_major("ghcr.io/immich-app/postgres:14-vectorchord0.4.3@sha256:bc"), ("ghcr.io/immich-app/postgres", Some(14)));
         assert_eq!(image_major("docker.io/jellyfin/jellyfin@sha256:7d"), ("docker.io/jellyfin/jellyfin", None));
         assert_eq!(image_major("localhost:5000/x:2"), ("localhost:5000/x", Some(2)));
-        let ours = fmt::compose_images(&catalog::get("nextcloud").unwrap().compose);
+        let ours = fmt::compose_images(catalog::get("nextcloud").unwrap().compose());
         assert!(ours.iter().any(|i| i.starts_with("docker.io/library/postgres:18.")), "{ours:?}");
     }
 
@@ -4454,7 +4452,7 @@ mod tests {
     fn an_app_without_user_files_runs_no_rewind_hook() {
         let (paths, file) = setup("rewind-none", &[]);
         let mut rec = foreign_record();
-        rec.definition.after_state_rewind = Some("true".into());
+        rec.definition.definition_mut().after_state_rewind = Some("true".into());
         let mut a = app("vaultwarden", "vault-n", false, &[]);
         a.record = Some(serde_json::to_value(&rec).unwrap());
         write_own_backup(&paths, &file, &[a]);
@@ -4556,7 +4554,7 @@ mod tests {
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let summary = restore(&paths, &host, &target, &req).unwrap();
         let rec: InstallRecord = serde_json::from_value(app_with_content("vault-fo", false).record.unwrap()).unwrap();
-        let default = paths.data.join(&rec.definition.default_name);
+        let default = paths.data.join(rec.definition.default_name());
         let got = (std::fs::read_to_string(default.join("a.txt")).unwrap_or_default(), chosen.exists());
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
@@ -4798,7 +4796,7 @@ mod tests {
         rec.storage_paths.insert("FILES".into(), there.to_string_lossy().into_owned());
         crate::records::save(&paths, &rec).unwrap();
         let has_record = suggested_folders(&paths, &m(with_folder("v", &there.to_string_lossy())));
-        let default = paths.data.join(&rec.definition.default_name).to_string_lossy().into_owned();
+        let default = paths.data.join(rec.definition.default_name()).to_string_lossy().into_owned();
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(there.parent().unwrap());
         assert_eq!(exists, choice("vaultwarden", "FILES", &there));
@@ -5049,7 +5047,7 @@ mod tests {
         }
         // Revision 1, but changed: not trusted, and no other definition is rendered in its place.
         let mut changed = records::from_catalog(old);
-        changed.definition.post_rename = Some("touch /root/x".into());
+        changed.definition.definition_mut().post_rename = Some("touch /root/x".into());
         for label in [Some(1), None] {
             let rec = InstallRecord { revision: label, ..changed.clone() };
             assert_eq!(restore_definition_with(&demo_app(&rec), false, &defs).unwrap_err(), "restore_record_not_trusted", "{label:?}");
@@ -5079,8 +5077,8 @@ mod tests {
         rec.revision = Some(3);
         // A definition this Konak's checks refuse (unpinned image, unknown port): still "update Konak first".
         let mut odd = rec.clone();
-        odd.definition.port = 80;
-        odd.definition.compose = odd.definition.compose.replace("@sha256:", "@sha000:");
+        odd.definition.definition_mut().port = 80;
+        odd.definition.definition_mut().compose = odd.definition.compose().replace("@sha256:", "@sha000:");
         for own in [false, true] {
             assert_eq!(restore_definition_with(&demo_app(&rec), own, &defs).unwrap_err(), "restore_update_konak_first", "own {own}");
             assert_eq!(restore_definition_with(&demo_app(&odd), own, &defs).unwrap_err(), "restore_update_konak_first", "own {own}, not valid");
@@ -5088,7 +5086,7 @@ mod tests {
         // Through a restore: that app fails before anything of it is touched; the others are restored.
         let (paths, file) = setup("record-above-newest", &[]);
         let mut above = crate::records::from_catalog(catalog::get("vaultwarden").unwrap());
-        above.revision = Some(catalog::get("vaultwarden").unwrap().revision + 1);
+        above.revision = Some(catalog::get("vaultwarden").unwrap().revision() + 1);
         let mut a = app("vaultwarden", "vault-above", false, &[]);
         a.record = Some(serde_json::to_value(&above).unwrap());
         write_backup(&file, &[a, app("forgejo", "git-above", false, &[])], None, &[]);

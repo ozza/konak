@@ -1,6 +1,6 @@
 //! The install wizard's check of a content folder the user picks, before Install.
 
-use crate::catalog::{AppDefinition};
+use crate::catalog::AppDefinition;
 use crate::paths::Paths;
 use serde::Serialize;
 use std::path::Path;

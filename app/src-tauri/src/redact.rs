@@ -5,7 +5,7 @@
 //! `?state=...`, a `Cookie:`/`Set-Cookie:` value, a Nextcloud share link `/s/<token>` or an Immich
 //! shared link `/share/<key>`.
 
-use crate::catalog::{AppDefinition};
+use crate::catalog::AppDefinition;
 use crate::paths::Paths;
 use crate::records::{self, Loaded};
 use crate::{catalog, shell};
@@ -66,7 +66,7 @@ pub fn secret_names(paths: &Paths) -> Vec<String> {
             }
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             match records::load(paths, id) {
-                Ok(Loaded::Known(r)) => names.extend(r.definition.secrets().iter().cloned()),
+                Ok(Loaded::Known(r)) => names.extend_from_slice(r.definition.secrets()),
                 Ok(Loaded::Newer { serve, .. }) => names.extend(serve.secrets),
                 Ok(Loaded::Legacy { secrets, .. }) => names.extend(secrets),
                 _ => {}
@@ -199,7 +199,7 @@ mod tests {
     fn redactor_knows_record_secrets() {
         let paths = crate::settings::tests::temp_paths("redact-record");
         let mut rec = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
-        rec.definition.secrets.push("ONLY_IN_RECORD".into());
+        rec.definition.definition_mut().secrets.push("ONLY_IN_RECORD".into());
         crate::records::save(&paths, &rec).unwrap();
         let names = secret_names(&paths);
         assert!(names.iter().any(|n| n == "ONLY_IN_RECORD"));

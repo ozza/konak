@@ -58,7 +58,7 @@ fn text_of(app: &AppFiles, turkish: bool, key: &str) -> Option<String> {
 }
 
 /// The shell hooks of a definition, the contents of `hooks/<name>.sh` beside its `app.json`
-/// (`None`: no such file). They fill the `Manifest` fields of the same name.
+/// (`None`: no such file). They fill the `Definition` fields of the same name.
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
     pub after_state_rewind: Option<&'a str>,
@@ -121,79 +121,99 @@ pub enum Access {
     Rw,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub id: String,
-    /// The definition format this was written in; left out of the JSON at 1, so no hash changes.
-    #[serde(default = "format_1", skip_serializing_if = "is_format_1")]
-    pub format: u32,
-    pub default_name: String,
-    /// Bumped whenever this definition changes in a way an installed app must be able to tell.
-    pub revision: u32,
-    /// The host port on 127.0.0.1. 0 (left out of the JSON) in a published definition: Konak assigns it
-    /// at install (`apps::port_for`) and the install record keeps it.
-    #[serde(default, skip_serializing_if = "is_unassigned")]
-    pub port: u16,
-    #[serde(default)]
-    pub https: bool,
-    /// Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):
-    /// for apps whose first visitor gets no special rights and whose web app works only over HTTPS
-    /// (Vaultwarden refuses to create an account over http, even on localhost).
-    #[serde(default)]
-    pub claim_at_install: bool,
-    pub health_path: String,
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    /// Env var name -> what the app keeps at that path. The compose file binds only these
-    /// (`check_contract`).
-    #[serde(default)]
-    pub storage: BTreeMap<String, Storage>,
-    /// The uid/gid the app's processes run as; required with content or a writable library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runs_as: Option<(u32, u32)>,
-    /// Bash run in the app directory (like `post_rename`) after its state went back in time while
-    /// its content did not (rollback, Undo, restore of state only); required with content or a
-    /// writable library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_state_rewind: Option<String>,
-    /// How long `after_state_rewind` may run, in seconds: a rescan of a large content folder takes
-    /// a while (Nextcloud scanned about 300 files a second on the VM). Left out of the JSON at the
-    /// default, so the definitions without one keep their hash.
-    #[serde(default = "default_rewind_timeout_s", skip_serializing_if = "is_default_rewind_timeout_s")]
-    pub after_state_rewind_timeout_s: u32,
-    pub min_ram_mb: u32,
-    /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
-    /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Like `env`, but written only once the app is claimed (its admin account exists), e.g. to
-    /// close open registration. Compose files read these with a `${NAME:-default}` fallback.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub claimed_env: BTreeMap<String, String>,
-    /// Bash run in the app directory (with `.env` loaded) after a rename has recreated the containers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_rename: Option<String>,
-    /// Comes from `compose.yml`, never from `app.json`; serialized so an install record can keep it.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub compose: String,
-    /// The lowest revision this definition can be reached from directly; `None` for revision 1.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<u32>,
-    #[serde(default)]
-    pub breaking: bool,
-    #[serde(default)]
-    pub security: bool,
-    /// Image reference without digest -> authored version (`docker.io/library/postgres` -> `16.4`);
-    /// required for revision > 1.
-    #[serde(default)]
-    pub images: BTreeMap<String, String>,
-    /// Bash run in the app directory with `.env` exported; exit 0 means the data migration is done.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migration_probe: Option<String>,
-    #[serde(default = "default_health_timeout_s")]
-    pub health_timeout_s: u32,
+/// One app's definition: the parsed `app.json` with its compose file and hooks. Its fields are read
+/// only here, in `catalog`; the engine sees a `Manifest`, and reads it through `AppDefinition`.
+/// Reachable outside `catalog` only in tests, which build and edit definitions field by field.
+mod fields {
+    use super::*;
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Definition {
+        pub id: String,
+        /// The definition format this was written in; left out of the JSON at 1, so no hash changes.
+        #[serde(default = "format_1", skip_serializing_if = "is_format_1")]
+        pub format: u32,
+        pub default_name: String,
+        /// Bumped whenever this definition changes in a way an installed app must be able to tell.
+        pub revision: u32,
+        /// The host port on 127.0.0.1. 0 (left out of the JSON) in a published definition: Konak assigns it
+        /// at install (`apps::port_for`) and the install record keeps it.
+        #[serde(default, skip_serializing_if = "is_unassigned")]
+        pub port: u16,
+        #[serde(default)]
+        pub https: bool,
+        /// Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):
+        /// for apps whose first visitor gets no special rights and whose web app works only over HTTPS
+        /// (Vaultwarden refuses to create an account over http, even on localhost).
+        #[serde(default)]
+        pub claim_at_install: bool,
+        pub health_path: String,
+        #[serde(default)]
+        pub secrets: Vec<String>,
+        /// Env var name -> what the app keeps at that path. The compose file binds only these
+        /// (`check_contract`).
+        #[serde(default)]
+        pub storage: BTreeMap<String, Storage>,
+        /// The uid/gid the app's processes run as; required with content or a writable library.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub runs_as: Option<(u32, u32)>,
+        /// Bash run in the app directory (like `post_rename`) after its state went back in time while
+        /// its content did not (rollback, Undo, restore of state only); required with content or a
+        /// writable library.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub after_state_rewind: Option<String>,
+        /// How long `after_state_rewind` may run, in seconds: a rescan of a large content folder takes
+        /// a while (Nextcloud scanned about 300 files a second on the VM). Left out of the JSON at the
+        /// default, so the definitions without one keep their hash.
+        #[serde(default = "default_rewind_timeout_s", skip_serializing_if = "is_default_rewind_timeout_s")]
+        pub after_state_rewind_timeout_s: u32,
+        pub min_ram_mb: u32,
+        /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
+        /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
+        #[serde(default)]
+        pub env: BTreeMap<String, String>,
+        /// Like `env`, but written only once the app is claimed (its admin account exists), e.g. to
+        /// close open registration. Compose files read these with a `${NAME:-default}` fallback.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub claimed_env: BTreeMap<String, String>,
+        /// Bash run in the app directory (with `.env` loaded) after a rename has recreated the containers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub post_rename: Option<String>,
+        /// Comes from `compose.yml`, never from `app.json`; serialized so an install record can keep it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub compose: String,
+        /// The lowest revision this definition can be reached from directly; `None` for revision 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub from: Option<u32>,
+        #[serde(default)]
+        pub breaking: bool,
+        #[serde(default)]
+        pub security: bool,
+        /// Image reference without digest -> authored version (`docker.io/library/postgres` -> `16.4`);
+        /// required for revision > 1.
+        #[serde(default)]
+        pub images: BTreeMap<String, String>,
+        /// Bash run in the app directory with `.env` exported; exit 0 means the data migration is done.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub migration_probe: Option<String>,
+        #[serde(default = "default_health_timeout_s")]
+        pub health_timeout_s: u32,
+    }
 }
+
+#[cfg(not(test))]
+use fields::Definition;
+#[cfg(test)]
+pub use fields::Definition;
+
+/// An app as the engine sees it: a `Definition` read through `AppDefinition`, written only through the
+/// named methods below. Serialized as the definition itself, so its JSON (records, backups, update
+/// copies, `definition_hash`) is the definition's.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(transparent)]
+pub struct Manifest(Definition);
+
 
 /// A point in an app's life where Konak runs the app's own script, if it ships one. Closed: a new
 /// moment is added with the first app that needs it. The default for every moment is nothing.
@@ -283,73 +303,73 @@ pub trait AppDefinition {
 
 impl AppDefinition for Manifest {
     fn id(&self) -> &str {
-        &self.id
+        &self.0.id
     }
     fn default_name(&self) -> &str {
-        &self.default_name
+        &self.0.default_name
     }
     fn revision(&self) -> u32 {
-        self.revision
+        self.0.revision
     }
     fn format(&self) -> u32 {
-        self.format
+        self.0.format
     }
     fn port(&self) -> u16 {
-        self.port
+        self.0.port
     }
     fn https(&self) -> bool {
-        self.https
+        self.0.https
     }
     fn claim_at_install(&self) -> bool {
-        self.claim_at_install
+        self.0.claim_at_install
     }
     fn health_path(&self) -> &str {
-        &self.health_path
+        &self.0.health_path
     }
     fn health_timeout_s(&self) -> u32 {
-        self.health_timeout_s
+        self.0.health_timeout_s
     }
     fn secrets(&self) -> &[String] {
-        &self.secrets
+        &self.0.secrets
     }
     fn storage(&self) -> &BTreeMap<String, Storage> {
-        &self.storage
+        &self.0.storage
     }
     fn runs_as(&self) -> Option<(u32, u32)> {
-        self.runs_as
+        self.0.runs_as
     }
     fn min_ram_mb(&self) -> u32 {
-        self.min_ram_mb
+        self.0.min_ram_mb
     }
     fn env(&self) -> &BTreeMap<String, String> {
-        &self.env
+        &self.0.env
     }
     fn claimed_env(&self) -> &BTreeMap<String, String> {
-        &self.claimed_env
+        &self.0.claimed_env
     }
     fn compose(&self) -> &str {
-        &self.compose
+        &self.0.compose
     }
     fn from(&self) -> Option<u32> {
-        self.from
+        self.0.from
     }
     fn breaking(&self) -> bool {
-        self.breaking
+        self.0.breaking
     }
     fn security(&self) -> bool {
-        self.security
+        self.0.security
     }
     fn images(&self) -> &BTreeMap<String, String> {
-        &self.images
+        &self.0.images
     }
     fn after_state_rewind_timeout_s(&self) -> u32 {
-        self.after_state_rewind_timeout_s
+        self.0.after_state_rewind_timeout_s
     }
     fn hook(&self, moment: Moment) -> Option<&str> {
         match moment {
-            Moment::AfterRewind => self.after_state_rewind.as_deref(),
-            Moment::AfterRename => self.post_rename.as_deref(),
-            Moment::BeforeUpdate => self.migration_probe.as_deref(),
+            Moment::AfterRewind => self.0.after_state_rewind.as_deref(),
+            Moment::AfterRename => self.0.post_rename.as_deref(),
+            Moment::BeforeUpdate => self.0.migration_probe.as_deref(),
         }
     }
 }
@@ -454,17 +474,17 @@ pub fn parse_entry(e: &Entry) -> Result<Manifest, String> {
             return err(&format!("hooks/{name}.sh starts with a BOM; save it as UTF-8 without one"));
         }
     }
-    m.after_state_rewind = e.hooks.after_state_rewind.map(String::from);
-    m.post_rename = e.hooks.post_rename.map(String::from);
-    m.migration_probe = e.hooks.migration_probe.map(String::from);
-    if !m.compose.is_empty() {
+    m.0.after_state_rewind = e.hooks.after_state_rewind.map(String::from);
+    m.0.post_rename = e.hooks.post_rename.map(String::from);
+    m.0.migration_probe = e.hooks.migration_probe.map(String::from);
+    if !m.0.compose.is_empty() {
         return err("compose comes from compose.yml, not app.json");
     }
-    if m.port != 0 {
+    if m.0.port != 0 {
         return err("port is assigned at install, not in app.json");
     }
-    m.compose = e.compose.to_string();
-    if m.id != id {
+    m.0.compose = e.compose.to_string();
+    if m.0.id != id {
         return err("id must match its folder");
     }
     validate(&m).map_err(|e| format!("{id}: {e}"))?;
@@ -476,35 +496,35 @@ pub fn parse_entry(e: &Entry) -> Result<Manifest, String> {
 /// (`validate_storage`, `check_contract`), images pinned by digest, the app port on 127.0.0.1.
 pub fn validate(m: &Manifest) -> Result<(), String> {
     let err = |msg: &str| Err(msg.to_string());
-    if m.format == 0 {
+    if m.0.format == 0 {
         return err("format 0 is not a definition format");
     }
-    if !valid_label(&m.id) {
+    if !valid_label(&m.0.id) {
         return err("id must be a DNS label");
     }
-    if !valid_label(&m.default_name) || m.default_name == "konak" {
+    if !valid_label(&m.0.default_name) || m.0.default_name == "konak" {
         return err("default_name must be a DNS label other than konak");
     }
     // 0: a published definition, whose port is assigned at install. A record made before 2026-11-27
     // holds a port of the old block (`OLD_PORT_RANGE`), which the app keeps.
-    if m.port != 0 && !PORT_RANGE.contains(&m.port) && !OLD_PORT_RANGE.contains(&m.port) {
+    if m.0.port != 0 && !PORT_RANGE.contains(&m.0.port) && !OLD_PORT_RANGE.contains(&m.0.port) {
         return err("port must be inside 17100-17199 (or 47100-47199, before 2026-11-27)");
     }
     // It ends up in a curl URL inside the distro: no query strings, quotes or shell characters.
     let path_char = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-    if !m.health_path.starts_with('/') || !m.health_path.chars().all(path_char) {
+    if !m.0.health_path.starts_with('/') || !m.0.health_path.chars().all(path_char) {
         return err("health_path must be an absolute path of A-Z a-z 0-9 / . _ -");
     }
     // app-install.sh's deadline for the health check and the migration probe.
-    if !(1..=86400).contains(&m.health_timeout_s) {
+    if !(1..=86400).contains(&m.0.health_timeout_s) {
         return err("health_timeout_s must be 1-86400");
     }
     // HOOK_SH (apps.rs) takes at most six digits.
-    if !(1..=86400).contains(&m.after_state_rewind_timeout_s) {
+    if !(1..=86400).contains(&m.0.after_state_rewind_timeout_s) {
         return err("after_state_rewind_timeout_s must be 1-86400");
     }
     // KONAK_* names are set by Konak itself; reserved ones would change the shells and tools.
-    let mut names: Vec<&String> = m.secrets.iter().chain(m.storage.keys()).chain(m.env.keys()).chain(m.claimed_env.keys()).collect();
+    let mut names: Vec<&String> = m.0.secrets.iter().chain(m.0.storage.keys()).chain(m.0.env.keys()).chain(m.0.claimed_env.keys()).collect();
     if let Some(bad) = names.iter().find(|n| !valid_env_name(n) || n.starts_with("KONAK_") || reserved_env_name(n)) {
         return err(&format!("bad env var name {bad}"));
     }
@@ -516,27 +536,27 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         return err("an env var name is used twice");
     }
     validate_storage(m)?;
-    if m.env.values().chain(m.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
+    if m.0.env.values().chain(m.0.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
-    match (m.revision, m.from) {
+    match (m.0.revision, m.0.from) {
         (1, Some(_)) => return err("from must be empty for revision 1"),
         (r, Some(f)) if f == 0 || f >= r => return err("from must be a revision below this one"),
         _ => {}
     }
-    if m.revision > 1 && m.images.is_empty() {
+    if m.0.revision > 1 && m.0.images.is_empty() {
         return err("images must list the image versions above revision 1");
     }
     // Every image's version is authored above revision 1, so the breaking-diff floor sees a major
     // bump of any of them (a database image's too, not only the app's).
-    if m.revision > 1 {
-        if let Some(repo) = compose_images(&m.compose).iter().map(|i| image_repository(i)).find(|r| !m.images.contains_key(*r)) {
+    if m.0.revision > 1 {
+        if let Some(repo) = compose_images(&m.0.compose).iter().map(|i| image_repository(i)).find(|r| !m.0.images.contains_key(*r)) {
             return err(&format!("images must list the version of {repo} above revision 1"));
         }
     }
-    for line in m.compose.lines().map(str::trim) {
+    for line in m.0.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
-            if m.revision > 1 && m.migration_probe.is_none() && DB_IMAGES.iter().any(|db| image.contains(db)) {
+            if m.0.revision > 1 && m.0.migration_probe.is_none() && DB_IMAGES.iter().any(|db| image.contains(db)) {
                 return err(&format!("a database image above revision 1 needs a migration_probe: {}", image.trim()));
             }
         }
@@ -544,7 +564,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
             return err("the app port must bind 127.0.0.1");
         }
     }
-    check_images_and_ports(&m.compose)?;
+    check_images_and_ports(&m.0.compose)?;
     check_contract(m)
 }
 
@@ -554,7 +574,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
 fn validate_storage(m: &Manifest) -> Result<(), String> {
     let mode_ok = |mode: &str| mode.len() == 4 && mode.starts_with("07") && mode.bytes().skip(2).all(|b| (b'0'..=b'7').contains(&b));
     let path_ok = |p: &str| !p.is_empty() && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
-    for (var, s) in &m.storage {
+    for (var, s) in &m.0.storage {
         match s {
             Storage::State { path } | Storage::Cache { path, .. } if !path_ok(path) => {
                 return Err(format!("storage {var}: path must be relative, of A-Z a-z 0-9 . _ - and /, without . or .. steps"));
@@ -575,12 +595,12 @@ fn validate_storage(m: &Manifest) -> Result<(), String> {
             _ => {}
         }
     }
-    if !m.storage.values().any(|s| matches!(s, Storage::State { .. })) {
+    if !m.0.storage.values().any(|s| matches!(s, Storage::State { .. })) {
         return Err("storage needs at least one state entry".into());
     }
     // A path inside another of the same role would be bound twice and belong to two variables.
     let places: Vec<(&str, &str, &str)> = m
-        .storage
+        .0.storage
         .iter()
         .filter_map(|(var, s)| match s {
             Storage::State { path } => Some((var.as_str(), "state", path.as_str())),
@@ -601,7 +621,7 @@ fn validate_storage(m: &Manifest) -> Result<(), String> {
 
 /// The declared storage variables, sorted.
 pub fn storage_vars(m: &Manifest) -> Vec<&str> {
-    m.storage.keys().map(String::as_str).collect()
+    m.0.storage.keys().map(String::as_str).collect()
 }
 
 /// The largest compose file Konak reads; today's are a few KiB.
@@ -938,7 +958,7 @@ fn volume_target(item: &yaml_rust2::Yaml) -> Option<String> {
 #[cfg(test)]
 pub(crate) fn service_storage_targets(m: &Manifest) -> Result<Vec<(String, String, Vec<String>)>, String> {
     use yaml_rust2::Yaml;
-    let top = parse_compose(&m.compose)?;
+    let top = parse_compose(&m.0.compose)?;
     let mut out = vec![];
     for (name, service) in compose_services(&top)? {
         let image = service.get(&Yaml::String("image".into())).and_then(Yaml::as_str).ok_or_else(|| format!("service {name} has no image"))?;
@@ -946,7 +966,7 @@ pub(crate) fn service_storage_targets(m: &Manifest) -> Result<Vec<(String, Strin
         if let Some(Yaml::Array(items)) = service.get(&Yaml::String("volumes".into())) {
             for item in items {
                 let Some(source) = volume_source(item)? else { continue };
-                let declared = source.strip_prefix("${").and_then(|r| r.split_once('}')).is_some_and(|(var, _)| m.storage.contains_key(var));
+                let declared = source.strip_prefix("${").and_then(|r| r.split_once('}')).is_some_and(|(var, _)| m.0.storage.contains_key(var));
                 if let (true, Some(target)) = (declared, volume_target(item)) {
                     targets.push(target);
                 }
@@ -964,7 +984,7 @@ pub(crate) fn service_storage_targets(m: &Manifest) -> Result<Vec<(String, Strin
 /// that writes `${VAR}` could swap `sub` for a symlink, which the host resolves at the next start
 /// and so binds any distro path; an entry that needs a sub-folder declares it as its own variable.
 pub fn check_contract(m: &Manifest) -> Result<(), String> {
-    for source in compose_bind_sources(&m.compose)? {
+    for source in compose_bind_sources(&m.0.compose)? {
         let s = source.as_str();
         if s.starts_with("./") || s.starts_with("../") || s == "." || s == ".." {
             return Err(format!("bind source {s}: ./ paths are not allowed"));
@@ -978,15 +998,15 @@ pub fn check_contract(m: &Manifest) -> Result<(), String> {
         if !valid_env_name(var) {
             return Err(form());
         }
-        if !m.storage.contains_key(var) {
+        if !m.0.storage.contains_key(var) {
             return Err(format!("bind source {s}: {var} is not a declared storage variable"));
         }
     }
-    let user_files = m.storage.values().any(|s| matches!(s, Storage::Content { .. } | Storage::Library { access: Access::Rw, .. }));
-    if user_files && m.runs_as.is_none() {
+    let user_files = m.0.storage.values().any(|s| matches!(s, Storage::Content { .. } | Storage::Library { access: Access::Rw, .. }));
+    if user_files && m.0.runs_as.is_none() {
         return Err("content or a writable library needs runs_as".into());
     }
-    if user_files && m.after_state_rewind.is_none() {
+    if user_files && m.0.after_state_rewind.is_none() {
         return Err("content or a writable library needs after_state_rewind".into());
     }
     Ok(())
@@ -1007,19 +1027,19 @@ impl Catalog {
     }
 
     pub fn get(&self, id: &str) -> Option<&Manifest> {
-        self.current.iter().find(|m| m.id == id)
+        self.current.iter().find(|m| m.0.id == id)
     }
 
     /// Ascending revision; the last is the newest (`get`). Empty for an unknown app.
     pub fn definitions(&self, id: &str) -> Vec<&Manifest> {
-        let mut out: Vec<&Manifest> = self.old.iter().filter(|m| m.id == id).collect();
-        out.sort_by_key(|m| m.revision);
+        let mut out: Vec<&Manifest> = self.old.iter().filter(|m| m.0.id == id).collect();
+        out.sort_by_key(|m| m.0.revision);
         out.extend(self.get(id));
         out
     }
 
     pub fn definition(&self, id: &str, revision: u32) -> Option<&Manifest> {
-        self.definitions(id).into_iter().find(|m| m.revision == revision)
+        self.definitions(id).into_iter().find(|m| m.0.revision == revision)
     }
 }
 
@@ -1032,17 +1052,17 @@ pub fn parse_entries(entries: &[Entry]) -> Result<Catalog, String> {
         let m = parse_entry(e)?;
         match rev {
             None => cat.current.push(m),
-            Some(r) if *r != m.revision => return Err(format!("{id}: old/{r} holds revision {}", m.revision)),
+            Some(r) if *r != m.0.revision => return Err(format!("{id}: old/{r} holds revision {}", m.0.revision)),
             Some(_) => cat.old.push(m),
         }
     }
     for m in &cat.old {
-        let current = cat.get(&m.id).ok_or_else(|| format!("{}: old definitions but no current definition", m.id))?;
-        if m.revision >= current.revision {
-            return Err(format!("{}: old/{} must be below the current revision {}", m.id, m.revision, current.revision));
+        let current = cat.get(&m.0.id).ok_or_else(|| format!("{}: old definitions but no current definition", m.0.id))?;
+        if m.0.revision >= current.0.revision {
+            return Err(format!("{}: old/{} must be below the current revision {}", m.0.id, m.0.revision, current.0.revision));
         }
-        if cat.old.iter().filter(|o| o.id == m.id && o.revision == m.revision).count() > 1 {
-            return Err(format!("{}: revision {} defined twice", m.id, m.revision));
+        if cat.old.iter().filter(|o| o.0.id == m.0.id && o.0.revision == m.0.revision).count() > 1 {
+            return Err(format!("{}: revision {} defined twice", m.0.id, m.0.revision));
         }
     }
     Ok(cat)
@@ -1098,8 +1118,8 @@ fn embedded() -> &'static Catalog {
     CATALOG.get_or_init(|| {
         let mut cat = parse_entries(ENTRIES).expect("invalid catalog entry");
         cat.current.sort_by(|a, b| {
-            let order = |m: &Manifest| meta(&m.id).map(|x| x.order);
-            order(a).cmp(&order(b)).then_with(|| a.id.cmp(&b.id))
+            let order = |m: &Manifest| meta(&m.0.id).map(|x| x.order);
+            order(a).cmp(&order(b)).then_with(|| a.0.id.cmp(&b.0.id))
         });
         cat
     })
@@ -1138,7 +1158,7 @@ pub struct PanelStorage {
 impl From<&Manifest> for PanelApp {
     fn from(m: &Manifest) -> Self {
         let storage = m
-            .storage
+            .0.storage
             .iter()
             .filter_map(|(var, s)| match s {
                 Storage::Content { .. } => Some(PanelStorage { var: var.clone(), role: "content", library: None, access: None }),
@@ -1146,7 +1166,7 @@ impl From<&Manifest> for PanelApp {
                 Storage::State { .. } | Storage::Cache { .. } => None,
             })
             .collect();
-        PanelApp { id: m.id.clone(), default_name: m.default_name.clone(), https: m.https, min_ram_mb: m.min_ram_mb, claim_at_install: m.claim_at_install, storage }
+        PanelApp { id: m.0.id.clone(), default_name: m.0.default_name.clone(), https: m.0.https, min_ram_mb: m.0.min_ram_mb, claim_at_install: m.0.claim_at_install, storage }
     }
 }
 
@@ -1167,19 +1187,25 @@ pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
 impl Manifest {
     /// This definition with host port `port`: what an install record keeps of a published one.
     pub fn with_port(&self, port: u16) -> Manifest {
-        Manifest { port, ..self.clone() }
+        Manifest(Definition { port, ..self.0.clone() })
+    }
+
+    /// This definition running `compose` instead of its own: the record of an app installed before
+    /// records existed keeps the compose file it runs.
+    pub fn with_compose(&self, compose: &str) -> Manifest {
+        Manifest(Definition { compose: compose.to_string(), ..self.0.clone() })
     }
 
     /// Whether a storage entry mounts the `library` folder.
     pub fn uses_library(&self, library: &str) -> bool {
-        self.storage.values().any(|s| matches!(s, Storage::Library { library: l, .. } if l == library))
+        self.0.storage.values().any(|s| matches!(s, Storage::Library { library: l, .. } if l == library))
     }
 
     /// The named volumes compose.yml declares at its top level (`volumes:` / `  db:`).
     pub fn named_volumes(&self) -> Vec<String> {
         let mut out = vec![];
         let mut inside = false;
-        for line in self.compose.lines() {
+        for line in self.0.compose.lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') {
                 continue;
@@ -1200,7 +1226,7 @@ impl Manifest {
     /// backup of the app's state holds at the top, so they are what a restore's extract accepts.
     pub fn state_dirs(&self) -> Vec<String> {
         let mut out: Vec<String> = self
-            .storage
+            .0.storage
             .values()
             .filter_map(|s| match s {
                 Storage::State { path } => path.split('/').next().filter(|p| !p.is_empty()).map(String::from),
@@ -1213,12 +1239,24 @@ impl Manifest {
     }
 }
 
+/// Tests build a definition field by field, and edit one in place.
+#[cfg(test)]
+impl Manifest {
+    pub fn from_definition(definition: Definition) -> Self {
+        Manifest(definition)
+    }
+
+    pub fn definition_mut(&mut self) -> &mut Definition {
+        &mut self.0
+    }
+}
+
 /// Whether two definitions are the same apart from `images` and `port`: records of format 1 carry no
 /// images, and revision-1 definitions authored them later, so a record installed from a definition is
 /// still that definition. The images themselves are pinned in the compose, which is compared. The
 /// port is the one Konak assigned at install, which a published definition does not have.
 pub fn same_definition(a: &Manifest, b: &Manifest) -> bool {
-    let bare = |m: &Manifest| Manifest { images: BTreeMap::new(), port: 0, ..m.clone() };
+    let bare = |m: &Manifest| Definition { images: BTreeMap::new(), port: 0, ..m.0.clone() };
     bare(a) == bare(b)
 }
 
@@ -1300,15 +1338,15 @@ pub fn diff_requires_breaking(from: &Manifest, to: &Manifest) -> Vec<String> {
     let major = |v: &str| v.split('.').next().unwrap_or(v).to_string();
     // Only repositories both definitions author a version for: with no version on the `from` side
     // (revision 1 authors none) the major cannot be compared, so nothing is claimed.
-    for (repo, new) in &to.images {
-        if let Some(old) = from.images.get(repo) {
+    for (repo, new) in &to.0.images {
+        if let Some(old) = from.0.images.get(repo) {
             if major(old) != major(new) {
                 reasons.push(format!("image {repo} moves from major version {old} to {new}"));
             }
         }
     }
     let db_repos = |m: &Manifest| -> Vec<String> {
-        let mut r: Vec<String> = compose_images(&m.compose).iter().map(|i| image_repository(i).to_string()).filter(|r| is_db_image(r)).collect();
+        let mut r: Vec<String> = compose_images(&m.0.compose).iter().map(|i| image_repository(i).to_string()).filter(|r| is_db_image(r)).collect();
         r.sort();
         r.dedup();
         r
@@ -1324,11 +1362,11 @@ pub fn diff_requires_breaking(from: &Manifest, to: &Manifest) -> Vec<String> {
     for v in to.named_volumes().iter().filter(|v| !old_vols.contains(v)) {
         reasons.push(format!("new named volume {v}"));
     }
-    let old_ports = published_ports(&from.compose);
-    for p in published_ports(&to.compose).iter().filter(|p| !old_ports.contains(p)) {
+    let old_ports = published_ports(&from.0.compose);
+    for p in published_ports(&to.0.compose).iter().filter(|p| !old_ports.contains(p)) {
         reasons.push(format!("new or changed published port {p}"));
     }
-    for s in to.secrets.iter().filter(|s| !from.secrets.contains(s)) {
+    for s in to.0.secrets.iter().filter(|s| !from.0.secrets.contains(s)) {
         reasons.push(format!("new secret {s}"));
     }
     reasons
@@ -1347,27 +1385,27 @@ mod tests {
         // A definition that sets every field to a value of its own, so no method is checked only
         // against an empty value.
         let mut m = get("nextcloud").expect("nextcloud is in the catalog").clone();
-        m.id = "demo".into();
-        m.default_name = "demo-name".into();
-        m.revision = 7;
-        m.format = 2;
-        m.port = 17123;
-        m.https = true;
-        m.claim_at_install = true;
-        m.health_path = "/up".into();
-        m.health_timeout_s = 123;
-        m.secrets = vec!["S1".into(), "S2".into()];
-        m.storage = BTreeMap::from([("DATA".to_string(), Storage::State { path: "d".into() })]);
-        m.runs_as = Some((33, 44));
-        m.min_ram_mb = 777;
-        m.env = BTreeMap::from([("E".to_string(), "e".to_string())]);
-        m.claimed_env = BTreeMap::from([("C".to_string(), "c".to_string())]);
-        m.compose = "services: {}".into();
-        m.from = Some(5);
-        m.breaking = true;
-        m.security = true;
-        m.images = BTreeMap::from([("x/y".to_string(), "1.2".to_string())]);
-        m.after_state_rewind_timeout_s = 99;
+        m.0.id = "demo".into();
+        m.0.default_name = "demo-name".into();
+        m.0.revision = 7;
+        m.0.format = 2;
+        m.0.port = 17123;
+        m.0.https = true;
+        m.0.claim_at_install = true;
+        m.0.health_path = "/up".into();
+        m.0.health_timeout_s = 123;
+        m.0.secrets = vec!["S1".into(), "S2".into()];
+        m.0.storage = BTreeMap::from([("DATA".to_string(), Storage::State { path: "d".into() })]);
+        m.0.runs_as = Some((33, 44));
+        m.0.min_ram_mb = 777;
+        m.0.env = BTreeMap::from([("E".to_string(), "e".to_string())]);
+        m.0.claimed_env = BTreeMap::from([("C".to_string(), "c".to_string())]);
+        m.0.compose = "services: {}".into();
+        m.0.from = Some(5);
+        m.0.breaking = true;
+        m.0.security = true;
+        m.0.images = BTreeMap::from([("x/y".to_string(), "1.2".to_string())]);
+        m.0.after_state_rewind_timeout_s = 99;
         let d: &dyn AppDefinition = &m;
         assert_eq!(d.id(), "demo");
         assert_eq!(d.default_name(), "demo-name");
@@ -1396,12 +1434,12 @@ mod tests {
     fn a_hook_is_read_through_its_moment() {
         let with = get("nextcloud").unwrap();
         let rename = AppDefinition::hook(with, Moment::AfterRename).expect("nextcloud has post_rename.sh");
-        assert_eq!(Some(rename), with.post_rename.as_deref());
+        assert_eq!(Some(rename), with.0.post_rename.as_deref());
         assert!(rename.len() > 10, "the hook is the file's text");
-        assert_eq!(AppDefinition::hook(with, Moment::AfterRewind), with.after_state_rewind.as_deref());
-        assert_eq!(AppDefinition::hook(with, Moment::BeforeUpdate), with.migration_probe.as_deref());
+        assert_eq!(AppDefinition::hook(with, Moment::AfterRewind), with.0.after_state_rewind.as_deref());
+        assert_eq!(AppDefinition::hook(with, Moment::BeforeUpdate), with.0.migration_probe.as_deref());
         let without = get("vaultwarden").unwrap();
-        assert!(without.post_rename.is_none());
+        assert!(without.0.post_rename.is_none());
         assert_eq!(AppDefinition::hook(without, Moment::AfterRename), None);
     }
 
@@ -1413,7 +1451,7 @@ mod tests {
 
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
-        let skipping: Vec<&str> = all().iter().filter(|m| m.claim_at_install).map(|m| m.id.as_str()).collect();
+        let skipping: Vec<&str> = all().iter().filter(|m| m.0.claim_at_install).map(|m| m.0.id.as_str()).collect();
         // Nextcloud, Forgejo, Jellyfin and Immich give the first visitor the admin account.
         assert_eq!(skipping, ["vaultwarden"]);
     }
@@ -1423,11 +1461,11 @@ mod tests {
     #[test]
     fn the_panel_sees_content_and_library_entries() {
         let mut m = get("nextcloud").unwrap().clone();
-        m.storage.insert("MEDIA_DIR".into(), Storage::Library { library: "media".into(), access: Access::Ro, owner: 1000, mode: "0750".into() });
+        m.0.storage.insert("MEDIA_DIR".into(), Storage::Library { library: "media".into(), access: Access::Ro, owner: 1000, mode: "0750".into() });
         let json = serde_json::to_value(PanelApp::from(&m)).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "https": false, "min_ram_mb": m.min_ram_mb, "claim_at_install": false, "storage": [
+            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "https": false, "min_ram_mb": m.0.min_ram_mb, "claim_at_install": false, "storage": [
                 {"var": "MEDIA_DIR", "role": "library", "library": "media", "access": "ro"},
                 {"var": "NC_FILES", "role": "content"},
             ]})
@@ -1443,7 +1481,7 @@ mod tests {
     #[test]
     fn a_definition_without_format_is_format_1_and_stays_out_of_the_json() {
         let m = parse("demo", GOOD, COMPOSE).unwrap();
-        assert_eq!(m.format, 1);
+        assert_eq!(m.0.format, 1);
         assert!(serde_json::to_value(&m).unwrap().get("format").is_none());
         assert_eq!(definition_format(&serde_json::to_value(&m).unwrap()), 1);
         assert_eq!(definition_format(&serde_json::json!({"format": 2})), 2);
@@ -1465,7 +1503,7 @@ mod tests {
     #[test]
     fn validate_refuses_format_0() {
         let mut m = parse("demo", GOOD, COMPOSE).unwrap();
-        m.format = 0;
+        m.0.format = 0;
         assert_eq!(validate(&m).unwrap_err(), "format 0 is not a definition format");
     }
 
@@ -1482,10 +1520,10 @@ mod tests {
     #[test]
     fn a_published_definition_serialises_without_a_port() {
         for m in all() {
-            assert_eq!(m.port, 0, "{}", m.id);
-            assert!(serde_json::to_value(m).unwrap().get("port").is_none(), "{}", m.id);
+            assert_eq!(m.0.port, 0, "{}", m.0.id);
+            assert!(serde_json::to_value(m).unwrap().get("port").is_none(), "{}", m.0.id);
             let installed = serde_json::to_value(m.with_port(17123)).unwrap();
-            assert_eq!(installed["port"], 17123, "{}", m.id);
+            assert_eq!(installed["port"], 17123, "{}", m.0.id);
         }
     }
 
@@ -1494,7 +1532,7 @@ mod tests {
     #[test]
     fn validate_accepts_no_port_and_an_installed_apps_port() {
         let m = parse("demo", GOOD, COMPOSE).unwrap();
-        assert_eq!(m.port, 0);
+        assert_eq!(m.0.port, 0);
         assert_eq!(validate(&m), Ok(()));
         for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end(), *OLD_PORT_RANGE.start(), 47150, *OLD_PORT_RANGE.end()] {
             assert_eq!(validate(&m.with_port(port)), Ok(()), "{port}");
@@ -1510,15 +1548,15 @@ mod tests {
         for m in all() {
             let installed = m.with_port(17123);
             assert_ne!(&installed, m);
-            assert!(same_definition(m, &installed), "{}", m.id);
-            assert!(same_definition(&installed, &m.with_port(17124)), "{}", m.id);
+            assert!(same_definition(m, &installed), "{}", m.0.id);
+            assert!(same_definition(&installed, &m.with_port(17124)), "{}", m.0.id);
         }
     }
 
     #[test]
     fn every_app_has_a_revision() {
         for m in all() {
-            assert!(m.revision >= 1, "{}", m.id);
+            assert!(m.0.revision >= 1, "{}", m.0.id);
         }
     }
 
@@ -1538,13 +1576,13 @@ mod tests {
             f(&mut m);
             validate(&m).unwrap_err()
         };
-        assert!(bad(&|m| m.id = "../x".into()).contains("DNS label"));
-        assert!(bad(&|m| m.default_name = "a/b".into()).contains("default_name"));
-        assert!(bad(&|m| m.port = 80).contains("17100-17199"));
-        assert!(bad(&|m| m.compose = m.compose.replace("@sha256:", "@x:")).contains("not pinned"));
-        assert!(bad(&|m| m.env.insert("A".into(), "x
+        assert!(bad(&|m| m.0.id = "../x".into()).contains("DNS label"));
+        assert!(bad(&|m| m.0.default_name = "a/b".into()).contains("default_name"));
+        assert!(bad(&|m| m.0.port = 80).contains("17100-17199"));
+        assert!(bad(&|m| m.0.compose = m.0.compose.replace("@sha256:", "@x:")).contains("not pinned"));
+        assert!(bad(&|m| m.0.env.insert("A".into(), "x
 y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
-        assert!(bad(&|m| m.compose.push_str("    ports: [\"${KONAK_PORT}:80\"]
+        assert!(bad(&|m| m.0.compose.push_str("    ports: [\"${KONAK_PORT}:80\"]
 ")).contains("127.0.0.1"));
     }
 
@@ -1553,20 +1591,20 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for m in all() {
             let back: Manifest = serde_json::from_str(&serde_json::to_string(m).unwrap()).unwrap();
             assert_eq!(&back, m);
-            assert_eq!(back.compose, get(&m.id).unwrap().compose);
-            assert!(!back.compose.is_empty());
+            assert_eq!(back.0.compose, get(&m.0.id).unwrap().0.compose);
+            assert!(!back.0.compose.is_empty());
         }
     }
 
     #[test]
     fn parses_a_valid_manifest() {
         let m = parse("demo", GOOD, COMPOSE).unwrap();
-        assert_eq!(m.port, 0);
-        assert!(!m.https);
-        assert_eq!(m.storage["MEDIA_DIR"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
-        assert!(m.claimed_env.is_empty());
+        assert_eq!(m.0.port, 0);
+        assert!(!m.0.https);
+        assert_eq!(m.0.storage["MEDIA_DIR"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
+        assert!(m.0.claimed_env.is_empty());
         let closed = parse("demo", &GOOD.replace(r#""min_ram_mb""#, r#""claimed_env":{"CLOSED":"true"},"min_ram_mb""#), COMPOSE).unwrap();
-        assert_eq!(closed.claimed_env["CLOSED"], "true");
+        assert_eq!(closed.0.claimed_env["CLOSED"], "true");
     }
 
     #[test]
@@ -1607,7 +1645,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let all = all();
         assert!(!all.is_empty());
         for m in all {
-            assert!(m.compose.contains("@sha256:"), "{} has no pinned image", m.id);
+            assert!(m.0.compose.contains("@sha256:"), "{} has no pinned image", m.0.id);
         }
     }
 
@@ -1637,14 +1675,14 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
   second"), post_rename: Some("true
 "), migration_probe: Some("x") };
         let m = parse_entry(&Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks }).unwrap();
-        assert_eq!(m.after_state_rewind.as_deref(), Some("first
+        assert_eq!(m.0.after_state_rewind.as_deref(), Some("first
 
   second"));
-        assert_eq!(m.post_rename.as_deref(), Some("true
+        assert_eq!(m.0.post_rename.as_deref(), Some("true
 "));
-        assert_eq!(m.migration_probe.as_deref(), Some("x"));
+        assert_eq!(m.0.migration_probe.as_deref(), Some("x"));
         let none = parse("demo", GOOD, COMPOSE).unwrap();
-        assert_eq!((none.after_state_rewind, none.post_rename, none.migration_probe), (None, None, None));
+        assert_eq!((none.0.after_state_rewind, none.0.post_rename, none.0.migration_probe), (None, None, None));
     }
 
     #[test]
@@ -1675,13 +1713,13 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn the_embedded_hooks_are_the_files_next_to_app_json() {
         for m in all() {
-            for (name, got) in [("after_state_rewind", &m.after_state_rewind), ("post_rename", &m.post_rename), ("migration_probe", &m.migration_probe)] {
-                let file = manifest_dir().join("catalog").join(&m.id).join("hooks").join(format!("{name}.sh"));
-                assert_eq!(got.clone(), std::fs::read_to_string(&file).ok(), "{} {name}", m.id);
+            for (name, got) in [("after_state_rewind", &m.0.after_state_rewind), ("post_rename", &m.0.post_rename), ("migration_probe", &m.0.migration_probe)] {
+                let file = manifest_dir().join("catalog").join(&m.0.id).join("hooks").join(format!("{name}.sh"));
+                assert_eq!(got.clone(), std::fs::read_to_string(&file).ok(), "{} {name}", m.0.id);
             }
         }
-        assert!(get("nextcloud").unwrap().post_rename.is_some() && get("nextcloud").unwrap().after_state_rewind.is_some());
-        assert_eq!(testdata_catalog().get("demo").unwrap().migration_probe.as_deref(), Some("test -f ./migrated"));
+        assert!(get("nextcloud").unwrap().0.post_rename.is_some() && get("nextcloud").unwrap().0.after_state_rewind.is_some());
+        assert_eq!(testdata_catalog().get("demo").unwrap().0.migration_probe.as_deref(), Some("test -f ./migrated"));
     }
 
     #[test]
@@ -1750,9 +1788,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// above revision 1. `validate` cannot read the locale files, so the tests enforce these keys.
     fn missing_notes_keys(defs: &[&Manifest], locale: &dyn Fn(&str) -> serde_json::Value) -> Vec<String> {
         defs.iter()
-            .filter(|m| m.revision > 1)
-            .filter(|m| !locale(&m.id)["notes"][m.revision.to_string()].as_str().is_some_and(|s| !s.trim().is_empty()))
-            .map(|m| format!("apps.{}.notes.{}", m.id, m.revision))
+            .filter(|m| m.0.revision > 1)
+            .filter(|m| !locale(&m.0.id)["notes"][m.0.revision.to_string()].as_str().is_some_and(|s| !s.trim().is_empty()))
+            .map(|m| format!("apps.{}.notes.{}", m.0.id, m.0.revision))
             .collect()
     }
 
@@ -1771,18 +1809,18 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn every_app_has_its_meta() {
         let mut folders: Vec<&str> = APPS.iter().map(|a| a.id).collect();
-        let mut ids: Vec<&str> = all().iter().map(|m| m.id.as_str()).collect();
+        let mut ids: Vec<&str> = all().iter().map(|m| m.0.id.as_str()).collect();
         folders.sort();
         ids.sort();
         assert_eq!(folders, ids);
         let color = regex::Regex::new("^#[0-9a-f]{6}$").unwrap();
         let central = [locale("en"), locale("tr")];
         for m in all() {
-            let meta = meta(&m.id).unwrap_or_else(|| panic!("{}: no meta", m.id));
-            assert!(color.is_match(&meta.color), "{}: {}", m.id, meta.color);
-            assert!(white_contrast(&meta.color) >= 4.5, "{}: {} is too light for white text", m.id, meta.color);
+            let meta = meta(&m.0.id).unwrap_or_else(|| panic!("{}: no meta", m.0.id));
+            assert!(color.is_match(&meta.color), "{}: {}", m.0.id, meta.color);
+            assert!(white_contrast(&meta.color) >= 4.5, "{}: {} is too light for white text", m.0.id, meta.color);
             for l in &central {
-                assert!(l["panel"]["category"][&meta.category].is_string(), "{}: no panel.category.{}", m.id, meta.category);
+                assert!(l["panel"]["category"][&meta.category].is_string(), "{}: no panel.category.{}", m.0.id, meta.category);
             }
         }
         assert_eq!(meta("nope"), None);
@@ -1809,12 +1847,12 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// `wizard.folder.<content entry>`, `wizard.library.<used library>`, `wizard.address` and
     /// `notes.<revision>` are read.
     fn unread_app_keys(m: &Manifest, locale: &serde_json::Value) -> Vec<String> {
-        let revisions: Vec<String> = definitions(&m.id).iter().map(|d| d.revision.to_string()).collect();
+        let revisions: Vec<String> = definitions(&m.0.id).iter().map(|d| d.0.revision.to_string()).collect();
         let read = |key: &str| match key.split_once('.') {
             None => ["name", "description"].contains(&key),
             Some(("wizard", "address")) => true,
             Some(("wizard", rest)) => match rest.split_once('.') {
-                Some(("folder", var)) => matches!(m.storage.get(var), Some(Storage::Content { .. })),
+                Some(("folder", var)) => matches!(m.0.storage.get(var), Some(Storage::Content { .. })),
                 Some(("library", library)) => m.uses_library(library),
                 _ => false,
             },
@@ -1843,22 +1881,22 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn every_app_has_matching_texts() {
         for m in all() {
-            let (en, tr) = (app_locale(&m.id, "en"), app_locale(&m.id, "tr"));
+            let (en, tr) = (app_locale(&m.0.id, "en"), app_locale(&m.0.id, "tr"));
             let (mut en_keys, mut tr_keys) = (keys(&en, ""), keys(&tr, ""));
             en_keys.sort();
             tr_keys.sort();
-            assert_eq!(en_keys, tr_keys, "{}: en and tr keys differ", m.id);
+            assert_eq!(en_keys, tr_keys, "{}: en and tr keys differ", m.0.id);
             for l in [&en, &tr] {
                 for k in ["name", "description"] {
-                    assert!(l[k].as_str().is_some_and(|s| !s.trim().is_empty()), "{}: no {k}", m.id);
+                    assert!(l[k].as_str().is_some_and(|s| !s.trim().is_empty()), "{}: no {k}", m.0.id);
                 }
                 for var in l["wizard"]["folder"].as_object().into_iter().flat_map(|o| o.keys()) {
-                    assert!(matches!(m.storage.get(var), Some(Storage::Content { .. })), "{}: wizard.folder.{var} is no content entry", m.id);
+                    assert!(matches!(m.0.storage.get(var), Some(Storage::Content { .. })), "{}: wizard.folder.{var} is no content entry", m.0.id);
                 }
                 for library in l["wizard"]["library"].as_object().into_iter().flat_map(|o| o.keys()) {
-                    assert!(m.uses_library(library), "{}: wizard.library.{library} is not used", m.id);
+                    assert!(m.uses_library(library), "{}: wizard.library.{library} is not used", m.0.id);
                 }
-                assert_eq!(unread_app_keys(m, l), Vec::<String>::new(), "{}: keys the panel never reads", m.id);
+                assert_eq!(unread_app_keys(m, l), Vec::<String>::new(), "{}: keys the panel never reads", m.0.id);
             }
         }
     }
@@ -1867,8 +1905,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn text_reads_the_app_folder() {
         for m in all() {
-            assert_eq!(text(&m.id, false, "name"), app_locale(&m.id, "en")["name"].as_str().map(String::from));
-            assert_eq!(text(&m.id, true, "name"), app_locale(&m.id, "tr")["name"].as_str().map(String::from));
+            assert_eq!(text(&m.0.id, false, "name"), app_locale(&m.0.id, "en")["name"].as_str().map(String::from));
+            assert_eq!(text(&m.0.id, true, "name"), app_locale(&m.0.id, "tr")["name"].as_str().map(String::from));
         }
         assert_eq!(text("nope", false, "name"), None);
         let demo = AppFiles { id: "demo", meta: "{}", en: r#"{"name":"Demo","wizard":{"folder":{"X":"English only"}}}"#, tr: r#"{"name":"Demo TR"}"# };
@@ -1880,16 +1918,16 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
 
     #[test]
     fn definitions_are_ascending_and_newest_is_get() {
-        let ids: Vec<&str> = all().iter().map(|m| m.id.as_str()).collect();
+        let ids: Vec<&str> = all().iter().map(|m| m.0.id.as_str()).collect();
         let mut ordered = ids.clone();
         ordered.sort_by_key(|id| (meta(id).unwrap().order, *id));
         assert_eq!(ids, ordered, "the panel shows the catalog by (order, id)");
         for m in all() {
-            let defs = definitions(&m.id);
-            assert!(defs.windows(2).all(|w| w[0].revision < w[1].revision), "{}", m.id);
-            assert_eq!(defs.last().copied(), get(&m.id), "{}", m.id);
+            let defs = definitions(&m.0.id);
+            assert!(defs.windows(2).all(|w| w[0].0.revision < w[1].0.revision), "{}", m.0.id);
+            assert_eq!(defs.last().copied(), get(&m.0.id), "{}", m.0.id);
             for d in &defs {
-                assert_eq!(definition(&m.id, d.revision), Some(*d));
+                assert_eq!(definition(&m.0.id, d.0.revision), Some(*d));
             }
         }
         assert!(definitions("nope").is_empty());
@@ -1900,16 +1938,16 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn old_definition_dir_loads() {
         let cat = testdata_catalog();
         let defs = cat.definitions("demo");
-        assert_eq!(defs.iter().map(|m| m.revision).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(defs.iter().map(|m| m.0.revision).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(cat.get("demo"), Some(defs[1]));
-        assert_eq!(cat.all().iter().filter(|m| m.id == "demo").count(), 1, "an old definition is not a separate app");
+        assert_eq!(cat.all().iter().filter(|m| m.0.id == "demo").count(), 1, "an old definition is not a separate app");
         let (old, new) = (defs[0], defs[1]);
-        assert!(old.compose.contains("demo:1.0") && new.compose.contains("demo:2.0"));
-        assert_eq!((old.from, old.breaking, old.security, old.health_timeout_s), (None, false, false, 300));
-        assert!(old.images.is_empty() && old.migration_probe.is_none());
-        assert_eq!((new.from, new.breaking, new.security, new.health_timeout_s), (Some(1), true, false, 600));
-        assert_eq!(new.images["docker.io/library/postgres"], "16.4");
-        assert_eq!(new.migration_probe.as_deref(), Some("test -f ./migrated"));
+        assert!(old.0.compose.contains("demo:1.0") && new.0.compose.contains("demo:2.0"));
+        assert_eq!((old.0.from, old.0.breaking, old.0.security, old.0.health_timeout_s), (None, false, false, 300));
+        assert!(old.0.images.is_empty() && old.0.migration_probe.is_none());
+        assert_eq!((new.0.from, new.0.breaking, new.0.security, new.0.health_timeout_s), (Some(1), true, false, 600));
+        assert_eq!(new.0.images["docker.io/library/postgres"], "16.4");
+        assert_eq!(new.0.migration_probe.as_deref(), Some("test -f ./migrated"));
         assert_eq!(cat.definition("demo", 1), Some(old));
         assert_eq!(cat.definition("demo", 3), None);
     }
@@ -1928,7 +1966,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         };
         let (old_json, new_json) = (json(old), json(new));
         fn entry<'a>(rev: Option<u32>, app: &'a str, m: &'a Manifest) -> Entry<'a> {
-            Entry { id: "demo", rev, app, compose: &m.compose, hooks: Hooks { migration_probe: m.migration_probe.as_deref(), ..Hooks::default() } }
+            Entry { id: "demo", rev, app, compose: &m.0.compose, hooks: Hooks { migration_probe: m.0.migration_probe.as_deref(), ..Hooks::default() } }
         }
         let ok = [entry(None, new_json.as_str(), new), entry(Some(1), old_json.as_str(), old)];
         assert!(parse_entries(&ok).is_ok());
@@ -1949,26 +1987,26 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let demo = cat.get("demo").unwrap().clone();
         assert_eq!(validate(&demo), Ok(()));
         let mut m = demo.clone();
-        m.images.clear();
+        m.0.images.clear();
         assert!(validate(&m).unwrap_err().contains("images"));
         // One image without an authored version (the database's) is refused too.
         let mut m = demo.clone();
-        m.images.remove("docker.io/library/postgres");
+        m.0.images.remove("docker.io/library/postgres");
         let e = validate(&m).unwrap_err();
         assert!(e.contains("images") && e.contains("docker.io/library/postgres"), "{e}");
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no images");
         let mut m = demo.clone();
-        m.from = Some(2);
+        m.0.from = Some(2);
         assert!(validate(&m).unwrap_err().contains("from"));
         let mut m = cat.definition("demo", 1).unwrap().clone();
-        m.from = Some(1);
+        m.0.from = Some(1);
         assert!(validate(&m).unwrap_err().contains("from"));
 
         // Release notes keys live in the locale files, which validate cannot read.
         assert_eq!(missing_notes_keys(&[&demo], &|id| app_locale(id, "en")), ["apps.demo.notes.2"]);
         let with = serde_json::json!({"notes": {"2": "Notes."}});
         assert!(missing_notes_keys(&[&demo], &|_| with.clone()).is_empty());
-        let every: Vec<&Manifest> = all().iter().flat_map(|m| definitions(&m.id)).collect();
+        let every: Vec<&Manifest> = all().iter().flat_map(|m| definitions(&m.0.id)).collect();
         for lang in ["en", "tr"] {
             assert_eq!(missing_notes_keys(&every, &|id| app_locale(id, lang)), Vec::<String>::new(), "{lang}");
         }
@@ -1979,18 +2017,18 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let cat = testdata_catalog();
         let demo = cat.get("demo").unwrap();
         let mut m = demo.clone();
-        m.migration_probe = None;
+        m.0.migration_probe = None;
         assert!(validate(&m).unwrap_err().contains("migration_probe"));
         for db in ["postgres", "mariadb", "mysql", "mongo"] {
             let mut m = demo.clone();
-            m.migration_probe = None;
-            m.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
-            m.images = [(format!("example.test/{db}"), "1".to_string())].into();
+            m.0.migration_probe = None;
+            m.0.compose = format!("services:\n  db:\n    image: example.test/{db}:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+            m.0.images = [(format!("example.test/{db}"), "1".to_string())].into();
             assert!(validate(&m).unwrap_err().contains("migration_probe"), "{db}");
         }
         let mut m = demo.clone();
-        m.migration_probe = None;
-        m.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".into();
+        m.0.migration_probe = None;
+        m.0.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".into();
         assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
     }
@@ -2000,7 +2038,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let demo = testdata_catalog().get("demo").unwrap().clone();
         for (t, ok) in [(0, false), (1, true), (86400, true), (86401, false)] {
             let mut m = demo.clone();
-            m.health_timeout_s = t;
+            m.0.health_timeout_s = t;
             assert_eq!(validate(&m).is_ok(), ok, "{t}: {:?}", validate(&m));
         }
     }
@@ -2008,10 +2046,10 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn validate_bounds_the_rewind_hook_timeout() {
         let demo = testdata_catalog().get("demo").unwrap().clone();
-        assert_eq!(demo.after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S);
+        assert_eq!(demo.0.after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S);
         for (t, ok) in [(0, false), (1, true), (86400, true), (86401, false)] {
             let mut m = demo.clone();
-            m.after_state_rewind_timeout_s = t;
+            m.0.after_state_rewind_timeout_s = t;
             assert_eq!(validate(&m).is_ok(), ok, "{t}: {:?}", validate(&m));
         }
     }
@@ -2020,9 +2058,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// other apps keep the default, and the default stays out of the JSON (their hashes hold).
     #[test]
     fn nextcloud_gets_six_hours_for_its_rescan() {
-        assert_eq!(get("nextcloud").unwrap().after_state_rewind_timeout_s, 21600);
+        assert_eq!(get("nextcloud").unwrap().0.after_state_rewind_timeout_s, 21600);
         for id in ["immich", "jellyfin", "vaultwarden", "forgejo"] {
-            assert_eq!(get(id).unwrap().after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S, "{id}");
+            assert_eq!(get(id).unwrap().0.after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S, "{id}");
         }
         let v = serde_json::to_value(get("immich").unwrap()).unwrap();
         assert!(v.get("after_state_rewind_timeout_s").is_none());
@@ -2044,7 +2082,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     }
 
     fn every_definition() -> Vec<&'static Manifest> {
-        all().iter().flat_map(|m| definitions(&m.id)).collect()
+        all().iter().flat_map(|m| definitions(&m.0.id)).collect()
     }
 
     /// The JSON of a definition, as records, backups and update copies hold it, is the JSON it had when
@@ -2068,7 +2106,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     #[ignore]
     fn print_lock_lines() {
-        let mut lines: Vec<String> = every_definition().iter().map(|m| format!("{} {} {}", m.id, m.revision, definition_hash(m))).collect();
+        let mut lines: Vec<String> = every_definition().iter().map(|m| format!("{} {} {}", m.0.id, m.0.revision, definition_hash(m))).collect();
         lines.sort();
         println!("{}", lines.join("\n"));
     }
@@ -2084,15 +2122,15 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let test_cat;
         let definitions_of: Vec<&Manifest> = if std::env::var_os("KONAK_TEST_CATALOG").is_some() {
             test_cat = testdata_catalog();
-            test_cat.all().iter().flat_map(|m| test_cat.definitions(&m.id)).collect()
+            test_cat.all().iter().flat_map(|m| test_cat.definitions(&m.0.id)).collect()
         } else {
             every_definition()
         };
         for m in definitions_of {
             for (service, image, targets) in service_storage_targets(m).unwrap() {
-                let version = m.images.get(image_repository(&image)).map_or("-", String::as_str);
+                let version = m.0.images.get(image_repository(&image)).map_or("-", String::as_str);
                 let targets = if targets.is_empty() { "-".to_string() } else { targets.join(",") };
-                println!("KONAK-IMAGE {} {} {} {} {} {}", m.id, m.revision, service, image, version, targets);
+                println!("KONAK-IMAGE {} {} {} {} {} {}", m.0.id, m.0.revision, service, image, version, targets);
             }
         }
     }
@@ -2125,9 +2163,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn published_definitions_match_the_lock() {
         let lock = lock_lines();
         for m in every_definition() {
-            let line = lock.iter().find(|(id, rev, _)| *id == m.id && *rev == m.revision);
+            let line = lock.iter().find(|(id, rev, _)| *id == m.0.id && *rev == m.0.revision);
             if let Some((_, _, hash)) = line {
-                assert_eq!(*hash, definition_hash(m), "{} revision {} changed after it was published: add a new revision instead", m.id, m.revision);
+                assert_eq!(*hash, definition_hash(m), "{} revision {} changed after it was published: add a new revision instead", m.0.id, m.0.revision);
             }
         }
         for (id, rev, _) in &lock {
@@ -2143,10 +2181,10 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let lock = lock_lines();
         for m in every_definition() {
             assert!(
-                lock.iter().any(|(id, rev, _)| *id == m.id && *rev == m.revision),
+                lock.iter().any(|(id, rev, _)| *id == m.0.id && *rev == m.0.revision),
                 "{} {} has no line in catalog/revisions.lock (cargo test --lib print_lock_lines -- --ignored --nocapture)",
-                m.id,
-                m.revision
+                m.0.id,
+                m.0.revision
             );
         }
         let h = definition_hash(all().first().unwrap());
@@ -2161,7 +2199,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
 
     fn with_images(m: &Manifest, images: &[(&str, &str)]) -> Manifest {
         let mut m = m.clone();
-        m.images = images.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        m.0.images = images.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         m
     }
 
@@ -2193,7 +2231,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let (old, new) = demo_pair();
         let swap = |m: &Manifest, a: &str, b: &str| {
             let mut m = m.clone();
-            m.compose = m.compose.replace(a, b);
+            m.0.compose = m.0.compose.replace(a, b);
             m
         };
         let other_repo = swap(&new, "docker.io/library/postgres:", "ghcr.io/immich-app/postgres:");
@@ -2203,7 +2241,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let removed = swap(&new, "docker.io/library/postgres:", "docker.io/library/nginx:");
         assert_eq!(diff_requires_breaking(&old, &removed).len(), 1);
         let mut added = old.clone();
-        added.compose.push_str("  cache:\n    image: docker.io/library/mariadb:11@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        added.0.compose.push_str("  cache:\n    image: docker.io/library/mariadb:11@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
         let r = diff_requires_breaking(&old, &added);
         assert_eq!(r.len(), 1, "{r:?}");
         // A non-database image changing repository is not knowable and not flagged.
@@ -2215,41 +2253,41 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn diff_flags_new_volume_port_secret() {
         let (old, new) = demo_pair();
         let mut vol = new.clone();
-        vol.compose.push_str("volumes:\n  data:\n");
+        vol.0.compose.push_str("volumes:\n  data:\n");
         let r = diff_requires_breaking(&old, &vol);
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].contains("volume") && r[0].contains("data"), "{r:?}");
         let mut again = vol.clone();
-        again.revision += 1;
+        again.0.revision += 1;
         assert!(diff_requires_breaking(&vol, &again).is_empty(), "an existing volume is not new");
 
         let mut port = new.clone();
-        port.compose = port.compose.replace("80\n", "8080\n");
+        port.0.compose = port.0.compose.replace("80\n", "8080\n");
         let r = diff_requires_breaking(&old, &port);
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].contains("port"), "{r:?}");
         // The dash may sit at the same indent as its key.
         let mut flat = new.clone();
-        flat.compose = "services:
+        flat.0.compose = "services:
   web:
     image: x/y:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     ports:
     - 127.0.0.1:${KONAK_PORT}:80
 ".into();
-        assert_eq!(published_ports(&flat.compose), ["127.0.0.1:${KONAK_PORT}:80"]);
+        assert_eq!(published_ports(&flat.0.compose), ["127.0.0.1:${KONAK_PORT}:80"]);
         let mut flat2 = flat.clone();
-        flat2.compose = flat2.compose.replace(":80
+        flat2.0.compose = flat2.0.compose.replace(":80
 ", ":80
     - 9000:9000
 ");
         let r = diff_requires_breaking(&flat, &flat2);
         assert_eq!(r.len(), 1, "{r:?}");
         let mut port2 = new.clone();
-        port2.compose = port2.compose.replace("      - 127.0.0.1:${KONAK_PORT}:80\n", "      - 127.0.0.1:${KONAK_PORT}:80\n      - 127.0.0.1:9000:9000\n");
+        port2.0.compose = port2.0.compose.replace("      - 127.0.0.1:${KONAK_PORT}:80\n", "      - 127.0.0.1:${KONAK_PORT}:80\n      - 127.0.0.1:9000:9000\n");
         assert_eq!(diff_requires_breaking(&old, &port2).len(), 1);
 
         let mut secret = new.clone();
-        secret.secrets.push("API_KEY".into());
+        secret.0.secrets.push("API_KEY".into());
         let r = diff_requires_breaking(&old, &secret);
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].contains("API_KEY"), "{r:?}");
@@ -2259,24 +2297,24 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn authored_breaking_not_weaker_than_diff() {
         // The test catalog's demo 1 -> 2 changes nothing the floor knows, and is declared breaking anyway.
         let (old, new) = demo_pair();
-        assert!(new.breaking && diff_requires_breaking(&old, &new).is_empty());
+        assert!(new.0.breaking && diff_requires_breaking(&old, &new).is_empty());
         for m in all() {
-            let defs = definitions(&m.id);
-            for to in defs.iter().filter(|d| d.revision > 1) {
-                for from in defs.iter().filter(|s| s.revision >= to.from.unwrap_or(1) && s.revision < to.revision) {
+            let defs = definitions(&m.0.id);
+            for to in defs.iter().filter(|d| d.0.revision > 1) {
+                for from in defs.iter().filter(|s| s.0.revision >= to.0.from.unwrap_or(1) && s.0.revision < to.0.revision) {
                     // A repository both sides run needs a version on the `from` side too, or its
                     // major bump would be invisible to the floor.
-                    let from_repos: Vec<String> = compose_images(&from.compose).iter().map(|i| image_repository(i).to_string()).collect();
-                    for repo in to.images.keys().filter(|r| from_repos.contains(*r)) {
-                        assert!(from.images.contains_key(repo), "{} {} authors no version of {repo}, which {} also runs: author one", m.id, from.revision, to.revision);
+                    let from_repos: Vec<String> = compose_images(&from.0.compose).iter().map(|i| image_repository(i).to_string()).collect();
+                    for repo in to.0.images.keys().filter(|r| from_repos.contains(*r)) {
+                        assert!(from.0.images.contains_key(repo), "{} {} authors no version of {repo}, which {} also runs: author one", m.0.id, from.0.revision, to.0.revision);
                     }
                     let reasons = diff_requires_breaking(from, to);
                     assert!(
-                        reasons.is_empty() || to.breaking,
+                        reasons.is_empty() || to.0.breaking,
                         "{} {} -> {} must be breaking: {reasons:?}",
-                        m.id,
-                        from.revision,
-                        to.revision
+                        m.0.id,
+                        from.0.revision,
+                        to.0.revision
                     );
                 }
             }
@@ -2288,7 +2326,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn with_storage(storage: &str, extra: &str, compose: &str) -> Manifest {
         let json = format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":256,{extra}"storage":{storage}}}"#);
         let mut m: Manifest = serde_json::from_str(&json).unwrap();
-        m.compose = compose.to_string();
+        m.0.compose = compose.to_string();
         m
     }
 
@@ -2307,11 +2345,11 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn storage_roles_round_trip() {
         let storage = r#"{"CACHE":{"role":"cache","path":"cache/x"},"DATA":{"role":"state","path":"data"},"FILES":{"role":"content","owner":33,"mode":"0770"},"MEDIA":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}}"#;
         let m = with_storage(storage, "", "");
-        assert_eq!(m.storage["DATA"], Storage::State { path: "data".into() });
-        assert_eq!(m.storage["CACHE"], Storage::Cache { path: "cache/x".into(), seed: vec![] });
-        assert_eq!(m.storage["FILES"], Storage::Content { owner: 33, mode: "0770".into() });
-        assert_eq!(m.storage["MEDIA"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
-        let back = serde_json::to_value(&m.storage).unwrap();
+        assert_eq!(m.0.storage["DATA"], Storage::State { path: "data".into() });
+        assert_eq!(m.0.storage["CACHE"], Storage::Cache { path: "cache/x".into(), seed: vec![] });
+        assert_eq!(m.0.storage["FILES"], Storage::Content { owner: 33, mode: "0770".into() });
+        assert_eq!(m.0.storage["MEDIA"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
+        let back = serde_json::to_value(&m.0.storage).unwrap();
         assert_eq!(back, serde_json::from_str::<serde_json::Value>(storage).unwrap());
         assert_eq!(storage_vars(&m), ["CACHE", "DATA", "FILES", "MEDIA"]);
         assert!(serde_json::from_str::<Storage>(r#"{"role":"state","path":"a","owner":1}"#).is_err(), "unknown field");
@@ -2342,9 +2380,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(nested.contains("a state path is one folder name"), "{nested}");
         assert!(parse("demo", &json(r#"{"DATA":{"role":"state","path":"data"},"THUMBS":{"role":"cache","path":"thumbs/x"}}"#), MIN).is_ok());
         for m in all() {
-            for s in m.storage.values() {
+            for s in m.0.storage.values() {
                 if let Storage::State { path } = s {
-                    assert!(!path.contains('/'), "{}: {path}", m.id);
+                    assert!(!path.contains('/'), "{}: {path}", m.0.id);
                 }
             }
         }
@@ -2357,7 +2395,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let m = with_storage(STATE, "", &svc("      - ${DATA}:/data\n      - \"${DATA}:/y:ro\"\n"));
         assert_eq!(check_contract(&m), Ok(()));
         let m = with_storage(STATE, "", &svc("      - ${DATA}/db:/var/lib/db:rw\n"));
-        assert_eq!(compose_bind_sources(&m.compose), Ok(vec!["${DATA}/db".to_string()]));
+        assert_eq!(compose_bind_sources(&m.0.compose), Ok(vec!["${DATA}/db".to_string()]));
         for sub in ["/db", "/x/y", "/../x", "/a/../x", "/$X", "/${X}", "/a b", "//a", "/./a", "/a:b", "x"] {
             let m = with_storage(STATE, "", &svc(&format!("      - type: bind\n        source: ${{DATA}}{sub}\n        target: /x\n")));
             assert!(check_contract(&m).unwrap_err().contains("must be exactly ${VAR}"), "{sub}");
@@ -2627,7 +2665,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn cache_seed_names_are_plain_file_names() {
         let with_seed = |seed: &str| format!(r#"{{"DATA":{{"role":"state","path":"data"}},"T":{{"role":"cache","path":"thumbs","seed":{seed}}}}}"#);
         let m = with_storage(&with_seed(r#"[".immich","a_b-1.txt"]"#), "", MIN);
-        assert_eq!(m.storage["T"], Storage::Cache { path: "thumbs".into(), seed: vec![".immich".into(), "a_b-1.txt".into()] });
+        assert_eq!(m.0.storage["T"], Storage::Cache { path: "thumbs".into(), seed: vec![".immich".into(), "a_b-1.txt".into()] });
         assert_eq!(validate(&m), Ok(()));
         for bad in [r#"[""]"#, r#"["."]"#, r#"[".."]"#, r#"["a/b"]"#, r#"["/x"]"#, r#"["a b"]"#, r#"["a\\b"]"#, r#"["x","x"]"#] {
             let e = validate(&with_storage(&with_seed(bad), "", MIN)).unwrap_err();
@@ -2636,7 +2674,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         // Only a cache entry has seeds, and none is written out when it has none.
         assert!(serde_json::from_str::<Storage>(r#"{"role":"state","path":"a","seed":["x"]}"#).is_err());
         let plain = with_storage(r#"{"DATA":{"role":"state","path":"data"},"C":{"role":"cache","path":"c"}}"#, "", MIN);
-        assert_eq!(serde_json::to_value(&plain.storage["C"]).unwrap(), serde_json::json!({"role": "cache", "path": "c"}));
+        assert_eq!(serde_json::to_value(&plain.0.storage["C"]).unwrap(), serde_json::json!({"role": "cache", "path": "c"}));
     }
 
     /// Container targets may nest (a cache bound inside a library's mount, as Immich's thumbnails
@@ -2683,9 +2721,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn catalog_meets_storage_contract() {
         for m in every_definition() {
-            assert_eq!(check_contract(m), Ok(()), "{} {}", m.id, m.revision);
-            assert!(m.runs_as.is_some(), "{} declares runs_as", m.id);
-            assert!(m.named_volumes().is_empty(), "{}", m.id);
+            assert_eq!(check_contract(m), Ok(()), "{} {}", m.0.id, m.0.revision);
+            assert!(m.0.runs_as.is_some(), "{} declares runs_as", m.0.id);
+            assert!(m.named_volumes().is_empty(), "{}", m.0.id);
         }
     }
 
@@ -2703,8 +2741,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn default_names_are_unique_and_not_library_names() {
         let mut seen = std::collections::HashSet::new();
         for m in all() {
-            assert!(seen.insert(m.default_name.as_str()), "{}: default_name {} is used twice", m.id, m.default_name);
-            assert!(!LIBRARIES.contains(&m.default_name.as_str()), "{}: default_name {} is a library name", m.id, m.default_name);
+            assert!(seen.insert(m.0.default_name.as_str()), "{}: default_name {} is used twice", m.0.id, m.0.default_name);
+            assert!(!LIBRARIES.contains(&m.0.default_name.as_str()), "{}: default_name {} is a library name", m.0.id, m.0.default_name);
         }
     }
 
@@ -2736,7 +2774,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         ];
         for m in all() {
             for (name, text) in sources {
-                assert!(!names_word(text, &m.id), "{name} names the catalog id {}", m.id);
+                assert!(!names_word(text, &m.0.id), "{name} names the catalog id {}", m.0.id);
             }
         }
     }

@@ -1,9 +1,8 @@
 //! Update paths: from an install record's revision to the newest catalog definition.
 
-use crate::catalog::{AppDefinition};
 use serde::Serialize;
 
-use crate::catalog::{self, Manifest};
+use crate::catalog::{self, AppDefinition, Manifest};
 use crate::installer::State;
 use crate::paths::Paths;
 use crate::records::{self, Loaded};
@@ -187,10 +186,10 @@ mod tests {
 
     fn def(revision: u32, from: Option<u32>, breaking: bool, security: bool) -> Manifest {
         let mut m = catalog::all()[0].clone();
-        m.revision = revision;
-        m.from = from;
-        m.breaking = breaking;
-        m.security = security;
+        m.definition_mut().revision = revision;
+        m.definition_mut().from = from;
+        m.definition_mut().breaking = breaking;
+        m.definition_mut().security = security;
         m
     }
 
@@ -330,8 +329,8 @@ mod tests {
         assert_eq!(chain(Some(9), &refs, 3, &[]).unwrap_err(), "update_no_path");
         // The upper bound of the downtime: every step's health timeout.
         let mut timed = defs.clone();
-        timed[1].health_timeout_s = 100;
-        timed[2].health_timeout_s = 20;
+        timed[1].definition_mut().health_timeout_s = 100;
+        timed[2].definition_mut().health_timeout_s = 20;
         let refs: Vec<&Manifest> = timed.iter().collect();
         assert_eq!(downtime_s(&chain(Some(1), &refs, 3, &[2]).unwrap(), &refs), 120);
         assert_eq!(downtime_s(&chain(Some(1), &refs, 2, &[2]).unwrap(), &refs), 100);

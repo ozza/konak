@@ -6,7 +6,7 @@
 //! restart, rename, claim, update, backup_now) never act here: they forward the request over the pipe to the running
 //! Konak window (`pipe`), where a person approves or denies each one, and the call waits for that.
 
-use crate::catalog::{AppDefinition};
+use crate::catalog::AppDefinition;
 use crate::diag::{self, Distro};
 use crate::installer::{now, State, STEPS};
 use crate::paths::Paths;
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(v["apps"][1]["claimed"], false);
         assert!(v["heartbeat"].is_null());
         let listed: Vec<(String, bool)> = v["catalog"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_string(), c["installed"].as_bool().unwrap())).collect();
-        let want: Vec<(String, bool)> = crate::catalog::all().iter().map(|m| (m.id.clone(), ["jellyfin", "forgejo"].contains(&m.id.as_str()))).collect();
+        let want: Vec<(String, bool)> = crate::catalog::all().iter().map(|m| (m.id().to_string(), ["jellyfin", "forgejo"].contains(&m.id()))).collect();
         assert_eq!(listed, want);
     }
 
@@ -1025,7 +1025,7 @@ mod tests {
         std::fs::write(home.join("update-inflight.json"), inflight.to_string()).unwrap();
         let v = pending_updates(&paths);
         let _ = std::fs::remove_dir_all(&home);
-        let step = json!({"from": null, "to": newest.revision, "breaking": true, "security": newest.security});
+        let step = json!({"from": null, "to": newest.revision(), "breaking": true, "security": newest.security()});
         assert_eq!(
             v["apps"][0],
             json!({
@@ -1033,7 +1033,7 @@ mod tests {
                 "pending": {"kind": "unknown_version", "steps": [step]},
                 "last_update": null,
                 "skipped_revision": 7,
-                "estimate": {"downtime_s": newest.health_timeout_s, "disk_bytes": crate::update::disk_needed(0)},
+                "estimate": {"downtime_s": newest.health_timeout_s(), "disk_bytes": crate::update::disk_needed(0)},
                 "offline": false,
                 "offline_cause": null,
             })

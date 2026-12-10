@@ -22,7 +22,7 @@
 //! tokio runtime of its own to drive, the API takes raw security attributes directly, and one
 //! thread per instance is plenty for one request at a time.
 
-use crate::catalog::{AppDefinition};
+use crate::catalog::AppDefinition;
 use crate::installer::State;
 use crate::updates::{self, Step};
 use crate::{apps, catalog, mcp};
@@ -906,7 +906,7 @@ mod tests {
     fn update_requests() {
         let s = state();
         let newest = catalog::get("jellyfin").unwrap();
-        let (to, timeout) = (newest.revision, u64::from(newest.health_timeout_s));
+        let (to, timeout) = (newest.revision(), u64::from(newest.health_timeout_s()));
         // The record names no revision: one breaking step to the newest definition.
         let unknown = |_: &str| Ok(None);
         let v = |j: &str| validate(&s, &req(j).unwrap(), &unknown);
@@ -922,7 +922,7 @@ mod tests {
         let plan = UpdatePlan {
             from: None,
             to,
-            steps: vec![crate::updates::Step { from: None, to, breaking: true, security: newest.security }],
+            steps: vec![crate::updates::Step { from: None, to, breaking: true, security: newest.security() }],
             accepted_breaking: vec![to],
             downtime_s: timeout,
         };
