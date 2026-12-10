@@ -751,6 +751,11 @@ pub fn call(distro: &str, req: &Request) -> Result<Reply, String> {
 
 #[cfg(test)]
 mod tests {
+    /// The SID as Windows writes it in SDDL: the local Administrator (RID 500, the CI runner's
+    /// user) comes back as the alias `LA`.
+    fn written_sid(sid: &str) -> String {
+        if sid.ends_with("-500") { "LA".to_string() } else { sid.to_string() }
+    }
     use super::*;
     use crate::installer::InstalledApp;
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
@@ -938,7 +943,7 @@ mod tests {
         assert_eq!(ACCESS & (FILE_CREATE_PIPE_INSTANCE | WRITE_DAC), 0);
         assert_eq!(sddl(&sid), format!("D:P(A;;0x12018b;;;{sid})(A;;0x20000;;;OW)S:(ML;;NWNRNX;;;ME)"));
         let back = Descriptor::current_user_only().unwrap().sddl().unwrap();
-        assert_eq!(back, format!("D:P(A;;0x12018b;;;{sid})(A;;RC;;;OW)S:(ML;;NWNRNX;;;ME)"));
+        assert_eq!(back, format!("D:P(A;;0x12018b;;;{})(A;;RC;;;OW)S:(ML;;NWNRNX;;;ME)", written_sid(&sid)));
     }
 
     #[test]
@@ -1042,7 +1047,7 @@ mod tests {
         let sid = current_user_sid().unwrap();
         let acl = server.sddl().unwrap();
         println!("pipe descriptor: {acl}");
-        assert_eq!(acl, format!("D:P(A;;0x12018b;;;{sid})(A;;RC;;;OW)S:AI(ML;;NWNRNX;;;ME)"));
+        assert_eq!(acl, format!("D:P(A;;0x12018b;;;{})(A;;RC;;;OW)S:AI(ML;;NWNRNX;;;ME)", written_sid(&sid)));
         // Nobody may add an instance now, Konak included (the instance limit is unlimited, so this
         // is the DACL speaking), and the owner's implicit WRITE_DAC is gone.
         let w = wide(&name);
@@ -1149,7 +1154,7 @@ mod tests {
         let l = Listener::bind(&name, 3).unwrap();
         let sid = current_user_sid().unwrap();
         for p in &l.instances {
-            assert_eq!(p.sddl().unwrap(), format!("D:P(A;;0x12018b;;;{sid})(A;;RC;;;OW)S:AI(ML;;NWNRNX;;;ME)"));
+            assert_eq!(p.sddl().unwrap(), format!("D:P(A;;0x12018b;;;{})(A;;RC;;;OW)S:AI(ML;;NWNRNX;;;ME)", written_sid(&sid)));
             assert_eq!(set_dacl(p), Err(ERROR_ACCESS_DENIED));
         }
         assert_eq!(create(&wide(&name), &Descriptor::current_user_only().unwrap(), 0).err(), Some(5));
