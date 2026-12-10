@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use crate::catalog::{self, Manifest};
+use crate::catalog::{self, AppDefinition, Manifest};
 use crate::installer::State;
 use crate::paths::Paths;
 use crate::records::{self, Loaded};
@@ -33,15 +33,15 @@ pub enum Pending {
 /// Pure. `defs` are one app's definitions, ascending by revision. An edge `r -> d` exists when
 /// `d.from <= r < d.revision`; each hop takes the highest revision reachable from where it stands.
 pub fn path(installed: Option<u32>, defs: &[&Manifest]) -> Pending {
-    let Some(newest) = defs.iter().max_by_key(|m| m.revision) else {
+    let Some(newest) = defs.iter().max_by_key(|m| m.revision()) else {
         return Pending::NotInCatalog;
     };
     let Some(mut at) = installed else {
         return Pending::UnknownVersion {
-            steps: vec![Step { from: None, to: newest.revision, breaking: true, security: newest.security }],
+            steps: vec![Step { from: None, to: newest.revision(), breaking: true, security: newest.security() }],
         };
     };
-    if at == newest.revision {
+    if at == newest.revision() {
         return Pending::UpToDate;
     }
     let start = at;
@@ -49,21 +49,21 @@ pub fn path(installed: Option<u32>, defs: &[&Manifest]) -> Pending {
     // Every hop moves up, so there is at most one per definition: the bound keeps a hop that does
     // not move (a broken edge rule) from looping for ever.
     for _ in 0..defs.len() {
-        if at >= newest.revision {
+        if at >= newest.revision() {
             break;
         }
         let hop = defs
             .iter()
-            .filter(|d| d.revision > at && d.from.is_some_and(|f| f <= at))
-            .max_by_key(|d| d.revision);
+            .filter(|d| d.revision() > at && d.from().is_some_and(|f| f <= at))
+            .max_by_key(|d| d.revision());
         let Some(d) = hop else {
             return Pending::NoPath { installed: start };
         };
-        debug_assert!(d.revision > at, "a hop from {at} must move up, not to {}", d.revision);
-        steps.push(Step { from: Some(at), to: d.revision, breaking: d.breaking, security: d.security });
-        at = d.revision;
+        debug_assert!(d.revision() > at, "a hop from {at} must move up, not to {}", d.revision());
+        steps.push(Step { from: Some(at), to: d.revision(), breaking: d.breaking(), security: d.security() });
+        at = d.revision();
     }
-    if steps.is_empty() || at < newest.revision {
+    if steps.is_empty() || at < newest.revision() {
         // Installed revision above the newest definition, or the hops ran out below it.
         return Pending::NoPath { installed: start };
     }
@@ -90,7 +90,7 @@ pub fn chain(installed: Option<u32>, defs: &[&Manifest], to: u32, accepted: &[u3
 
 /// An upper bound of how long the app is down: the health timeout of every step's definition.
 pub fn downtime_s(steps: &[Step], defs: &[&Manifest]) -> u64 {
-    steps.iter().filter_map(|s| defs.iter().find(|d| d.revision == s.to)).map(|d| u64::from(d.health_timeout_s)).sum()
+    steps.iter().filter_map(|s| defs.iter().find(|d| d.revision() == s.to)).map(|d| u64::from(d.health_timeout_s())).sum()
 }
 
 /// What an update would cost; null when there is nothing to update or it could not be measured.
@@ -186,10 +186,10 @@ mod tests {
 
     fn def(revision: u32, from: Option<u32>, breaking: bool, security: bool) -> Manifest {
         let mut m = catalog::all()[0].clone();
-        m.revision = revision;
-        m.from = from;
-        m.breaking = breaking;
-        m.security = security;
+        m.definition_mut().revision = revision;
+        m.definition_mut().from = from;
+        m.definition_mut().breaking = breaking;
+        m.definition_mut().security = security;
         m
     }
 
@@ -329,8 +329,8 @@ mod tests {
         assert_eq!(chain(Some(9), &refs, 3, &[]).unwrap_err(), "update_no_path");
         // The upper bound of the downtime: every step's health timeout.
         let mut timed = defs.clone();
-        timed[1].health_timeout_s = 100;
-        timed[2].health_timeout_s = 20;
+        timed[1].definition_mut().health_timeout_s = 100;
+        timed[2].definition_mut().health_timeout_s = 20;
         let refs: Vec<&Manifest> = timed.iter().collect();
         assert_eq!(downtime_s(&chain(Some(1), &refs, 3, &[2]).unwrap(), &refs), 120);
         assert_eq!(downtime_s(&chain(Some(1), &refs, 2, &[2]).unwrap(), &refs), 100);

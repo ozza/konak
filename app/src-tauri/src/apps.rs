@@ -5,7 +5,7 @@
 //! Errors that the UI can explain are short codes (`invalid_name`, `name_in_use`, ...; see the
 //! `errors.*` locale keys). Other errors are technical text, already passed through the redactor.
 
-use crate::catalog::{self, Access, Manifest, Storage};
+use crate::catalog::{self, Access, AppDefinition, Manifest, Moment, Storage};
 use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
 use crate::records::{self, windows_folder_ok, Loaded, Serve};
@@ -293,7 +293,7 @@ fn parse_skipped(text: &str) -> HashMap<String, String> {
 
 /// The app's `.local` URL on `ports`: with the port on a fallback pair, no port on 80/443.
 pub fn url(m: &Manifest, name: &str, ports: WebPorts) -> String {
-    ports.url(m.https, name)
+    ports.url(m.https(), name)
 }
 
 /// Reads which apps konak-boot skipped at the distro's boot (`note_boot_skipped`), so their routes
@@ -345,7 +345,7 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 name: a.name.clone(),
                 url: m.as_ref().map(|m| ports.url(m.https, &a.name)),
                 local_url: m.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port)),
-                https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https)).unwrap_or(false),
+                https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https())).unwrap_or(false),
                 port: m.as_ref().map(|m| m.port),
                 installed_unix: a.installed_unix,
                 claimed: a.claimed,
@@ -377,7 +377,7 @@ pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<AppFolder> {
         },
     };
     let content = records::content_folders(paths, &m, &saved).into_iter().map(|(var, path)| AppFolder { var, role: "content", library: None, access: None, path });
-    let libraries = m.storage.iter().filter_map(|(var, s)| match s {
+    let libraries = m.storage().iter().filter_map(|(var, s)| match s {
         Storage::Library { library, access, .. } => paths
             .library(library)
             .map(|p| AppFolder { var: var.clone(), role: "library", library: Some(library.clone()), access: Some(*access), path: p.to_string_lossy().into_owned() }),
@@ -504,7 +504,7 @@ pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: 
     let held = records::ports_in_use(paths);
     let other_holds = |p: u16| held.iter().any(|(i, q)| *q == p && i != id);
     let own = match records::load(paths, id) {
-        Ok(Loaded::Known(r)) => Some(r.definition.port),
+        Ok(Loaded::Known(r)) => Some(r.definition.port()),
         Ok(Loaded::Newer { serve, .. }) => Some(serve.port),
         _ => None,
     };
@@ -526,7 +526,7 @@ pub(crate) fn port_free(port: u16) -> bool {
 /// it never reaches a script or a `.env`. Any other port is the app's own (`records::own_port`),
 /// also one outside the block that an install made before 2026-11-27 holds.
 pub(crate) fn port_of(m: &Manifest) -> Result<u16, String> {
-    Some(m.port).filter(|p| records::own_port(*p)).ok_or_else(|| "install_no_port".into())
+    Some(m.port()).filter(|p| records::own_port(*p)).ok_or_else(|| "install_no_port".into())
 }
 
 pub(crate) fn b64(s: &str) -> String {
@@ -552,16 +552,16 @@ pub const PROXY_NET: &str = "10.234.0.0/16";
 /// `KONAK_HOST` is always the bare name (trusted domains, Forgejo's DOMAIN).
 pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts) -> String {
     let (host, url) = (format!("{name}.local"), url(m, name, ports));
-    let hostport = format!("{host}{}", ports.suffix(m.https));
+    let hostport = format!("{host}{}", ports.suffix(m.https()));
     let mut lines = vec![
         format!("KONAK_HOST={host}"),
         format!("KONAK_HOSTPORT={hostport}"),
         format!("KONAK_URL={url}"),
-        format!("KONAK_PORT={}", m.port),
+        format!("KONAK_PORT={}", m.port()),
         format!("KONAK_PROXY_NET={PROXY_NET}"),
     ];
-    let claimed_env = m.claimed_env.iter().filter(|_| claimed);
-    for (k, v) in m.env.iter().chain(claimed_env) {
+    let claimed_env = m.claimed_env().iter().filter(|_| claimed);
+    for (k, v) in m.env().iter().chain(claimed_env) {
         let v = v.replace("${KONAK_HOSTPORT}", &hostport).replace("${KONAK_HOST}", &host).replace("${KONAK_URL}", &url).replace("${KONAK_PROXY_NET}", PROXY_NET);
         lines.push(format!("{k}={v}"));
     }
@@ -572,8 +572,8 @@ pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts) -> St
 /// store folder, cache under its cache folder, content and libraries at their mount points
 /// (`storage.sh mounts-write`).
 pub(crate) fn storage_env(m: &Manifest) -> Vec<(&str, String)> {
-    let id = &m.id;
-    m.storage
+    let id = m.id();
+    m.storage()
         .iter()
         .map(|(var, s)| {
             let path = match s {
@@ -591,7 +591,7 @@ pub(crate) fn storage_env(m: &Manifest) -> Vec<(&str, String)> {
 pub(crate) fn storage_lines(m: &Manifest) -> String {
     storage_env(m)
         .iter()
-        .map(|(var, path)| match &m.storage[*var] {
+        .map(|(var, path)| match &m.storage()[*var] {
             Storage::Cache { seed, .. } if !seed.is_empty() => format!("{var}\t{path}\t{}\n", seed.join(" ")),
             _ => format!("{var}\t{path}\n"),
         })
@@ -606,7 +606,7 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
 pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
     // Not a drive root, and not a file or a path below one (the nearest existing step is a folder).
     let no_folder = |f: &str| f.trim_end_matches('\\').len() == 2 || std::path::Path::new(f).ancestors().find(|a| a.exists()).is_some_and(|a| !a.is_dir());
-    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
+    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage().get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
         return Err(format!("install_folder_invalid: {folder}"));
     }
     for folder in chosen.values() {
@@ -656,7 +656,7 @@ pub fn memory_allows(paths: &Paths, id: &str) -> Result<(), String> {
         return Ok(());
     }
     let Some(m) = catalog::get(id) else { return Ok(()) };
-    match memory_fit(m.min_ram_mb, crate::diag::host_ram().map(|(_, total)| total), None) {
+    match memory_fit(m.min_ram_mb(), crate::diag::host_ram().map(|(_, total)| total), None) {
         MemoryFit::Low => Err("install_memory_low".into()),
         _ => Ok(()),
     }
@@ -685,13 +685,13 @@ impl Drop for FolderClaim {
 /// installs still running and the restores' holds (of this app too): `install_folder_conflict:
 /// <folder>` when they share files.
 pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
-    claim_as(paths, m, chosen, rec, m.id.clone())
+    claim_as(paths, m, chosen, rec, m.id().to_string())
 }
 
 /// `claim_folders` for a restore of app `m` new to this PC with `chosen` folders, held under
 /// `restore:<id>` from the restore's check to its end.
 pub(crate) fn hold_for_restore(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
-    claim_as(paths, m, chosen, rec, format!("restore:{}", m.id))
+    claim_as(paths, m, chosen, rec, format!("restore:{}", m.id()))
 }
 
 /// `claim_folders` under `key`: every other key's folders count.
@@ -738,7 +738,7 @@ fn checked_place(id: &str, folder: &str) -> Option<String> {
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, new: &BTreeMap<String, String>, start: bool) -> Result<String, String> {
     let content = records::content_folders(paths, m, saved.unwrap_or(new));
     let mut spec = String::new();
-    for (var, s) in &m.storage {
+    for (var, s) in m.storage() {
         let (folder, owner, mode, access, make) = match s {
             Storage::Content { owner, mode } => (content[var].clone(), owner, mode, "rw", saved.is_none_or(|p| !p.contains_key(var))),
             Storage::Library { library, access, owner, mode } => {
@@ -756,7 +756,7 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
         }
         // A new install mounts the folder its checks saw, not one a junction swapped in since.
         if saved.is_none() && matches!(s, Storage::Content { .. }) && new.contains_key(var) {
-            if let Some(place) = checked_place(&m.id, &folder) {
+            if let Some(place) = checked_place(m.id(), &folder) {
                 if place != crate::settings::norm(std::path::Path::new(&folder)) {
                     return Err(format!("install_folder_moved: {folder}"));
                 }
@@ -831,20 +831,20 @@ pub(crate) fn mounts_result(out: &shell::Out) -> Result<(), String> {
 /// starts them. `new`: the content folders of a new install (no record yet), as `mount_spec`.
 fn write_mounts(paths: &Paths, m: &Manifest, start: bool, new: &BTreeMap<String, String>) -> Result<(), String> {
     // No record yet is a new install; any other record keeps the folders it has (none made again).
-    let saved = match records::load(paths, &m.id) {
+    let saved = match records::load(paths, m.id()) {
         Ok(Loaded::Missing) => None,
         Ok(Loaded::Known(r)) => Some(r.storage_paths),
         _ => Some(BTreeMap::new()),
     };
     let spec = b64(&mount_spec(paths, m, saved.as_ref(), new, start)?);
-    let mut args = vec!["mounts-write", m.id.as_str(), spec.as_str()];
+    let mut args = vec!["mounts-write", m.id(), spec.as_str()];
     if start {
         args.push("start");
     }
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
-    crate::log(paths, &format!("mounts of {}: {}", m.id, tail(&out.text, 2)));
+    crate::log(paths, &format!("mounts of {}: {}", m.id(), tail(&out.text, 2)));
     // Started mounts clear a boot skip, as `mounts_start` does (storage.sh drops its reason file).
-    mounts_result(&out).inspect(|()| if start { clear_boot_skipped(&m.id) })
+    mounts_result(&out).inspect(|()| if start { clear_boot_skipped(m.id()) })
 }
 
 /// Rewrites app `id`'s mount units from its install record on disk (its definition and saved
@@ -960,23 +960,23 @@ pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool
 fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     let port = port_of(m)?;
     let storage = storage_lines(m);
-    let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
+    let secrets = if m.secrets().is_empty() { "-".to_string() } else { m.secrets().join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
     let mode = if up { "up" } else { "render" };
     // The definition's own health timeout and migration probe, for every render (an update's
     // steps need them; an install, rename or claim of a definition without a probe gets 300 s).
-    let timeout = m.health_timeout_s.to_string();
-    let probe = m.migration_probe.as_deref().unwrap_or("");
+    let timeout = m.health_timeout_s().to_string();
+    let probe = m.hook(Moment::MigrationCheck).unwrap_or("");
     let port_arg = port.to_string();
-    let args = [&m.id, port_arg.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
+    let args = [m.id(), port_arg.as_str(), m.health_path(), &b64(m.compose()), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
-    crate::log(paths, &format!("install {} as {name}: {}", m.id, redacted(paths, &tail(&out.text, 2))));
+    crate::log(paths, &format!("install {} as {name}: {}", m.id(), redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
-        return Err(redacted(paths, &format!("install of {} failed: {}", m.id, tail(&out.text, 6))));
+        return Err(redacted(paths, &format!("install of {} failed: {}", m.id(), tail(&out.text, 6))));
     }
     if up {
-        windows_side_check(&m.id, port, PORT_WINDOW)?;
-        crate::log(paths, &format!("install {}: 127.0.0.1:{port} answers from Windows", m.id));
+        windows_side_check(m.id(), port, PORT_WINDOW)?;
+        crate::log(paths, &format!("install {}: 127.0.0.1:{port} answers from Windows", m.id()));
     }
     Ok(())
 }
@@ -990,7 +990,7 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
 pub(crate) fn render_restored(paths: &Paths, m: &Manifest, name: &str, claimed: bool, up: bool, new: &BTreeMap<String, String>) -> Result<(), String> {
     let ports = render_ports(paths)?;
     write_mounts(paths, m, up, new)?;
-    render_app(paths, m, name, claimed, m.post_rename.as_deref(), ports, up)
+    render_app(paths, m, name, claimed, m.hook(Moment::AfterRename), ports, up)
 }
 
 /// Runs a definition hook (`after_state_rewind`) for an app that is up, the way app-install.sh runs
@@ -1021,8 +1021,8 @@ pub(crate) const HOOK_TIMEOUT: &str = "hook_timeout";
 /// `after_state_rewind_timeout_s`; its output, redacted, or why it failed (`hook_timeout: ...`
 /// when it ran out of time).
 pub(crate) fn run_hook(paths: &Paths, m: &Manifest, hook: &str) -> Result<String, String> {
-    let id = m.id.as_str();
-    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &m.after_state_rewind_timeout_s.to_string()]);
+    let id = m.id();
+    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &m.after_state_rewind_timeout_s().to_string()]);
     let text = redacted(paths, &tail(&out.text, 6));
     match out.code {
         _ if out.ok => Ok(text),
@@ -1048,8 +1048,8 @@ fn start_with_pending_rewind(paths: &Paths, a: &InstalledApp, up: &dyn Fn(&Manif
 /// The listed `after_state_rewind` of app `m`, which is up: unlisted once it worked (or when the
 /// definition has none); a failure is logged and stays listed for the next start.
 fn run_pending_rewind(paths: &Paths, m: &Manifest, hook: &dyn Fn(&Manifest, &str) -> Result<String, String>) -> Result<(), String> {
-    let id = m.id.as_str();
-    let Some(h) = m.after_state_rewind.as_deref() else {
+    let id = m.id();
+    let Some(h) = m.hook(Moment::AfterRewind) else {
         return update_state(paths, |s| s.rewind.retain(|r| r != id));
     };
     match hook(m, h) {
@@ -1212,7 +1212,7 @@ fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<
         Loaded::Missing => {
             let mut rec = new_record(paths, manifest(id)?, chosen)?;
             let lease = port_for(paths, id, None)?;
-            rec.definition.port = lease.port;
+            rec.definition = rec.definition.with_port(lease.port);
             Ok((rec.definition.clone(), Some(rec), Some(lease)))
         }
     }
@@ -1323,20 +1323,20 @@ echo writable
 /// new install's, else its record's or the default) when the app could not write in one, and
 /// `install_folder_no_case: <folder>` when it could but two names that differ only in case became one.
 fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>, run: &Run) -> Result<(), String> {
-    let vars: Vec<String> = m.storage.iter().filter(|(_, s)| matches!(s, Storage::Content { .. })).map(|(v, _)| v.to_lowercase()).collect();
-    let Some((uid, gid)) = m.runs_as.filter(|_| !vars.is_empty()) else { return Ok(()) };
+    let vars: Vec<String> = m.storage().iter().filter(|(_, s)| matches!(s, Storage::Content { .. })).map(|(v, _)| v.to_lowercase()).collect();
+    let Some((uid, gid)) = m.runs_as().filter(|_| !vars.is_empty()) else { return Ok(()) };
     let (uid, gid) = (uid.to_string(), gid.to_string());
-    let mut args = vec![m.id.as_str(), uid.as_str(), gid.as_str()];
+    let mut args = vec![m.id(), uid.as_str(), gid.as_str()];
     args.extend(vars.iter().map(String::as_str));
     let out = run(PROBE_SH, &args);
-    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id, tail(&out.text, 3)));
+    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id(), tail(&out.text, 3)));
     if out.ok {
         return Ok(());
     }
     let failed = out.text.lines().map(str::trim).find_map(|l| {
         l.strip_prefix("not writable: ").map(|v| ("install_folder_not_writable", v)).or_else(|| l.strip_prefix("no case: ").map(|v| ("install_folder_no_case", v)))
     });
-    let Some((code, var)) = failed.filter(|_| out.code == Some(7)) else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id, tail(&out.text, 4)))) };
+    let Some((code, var)) = failed.filter(|_| out.code == Some(7)) else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id(), tail(&out.text, 4)))) };
     let mut shown = records::local_storage_paths(paths, m);
     shown.extend(folders.clone());
     let folder = shown.into_iter().find(|(v, _)| v.to_lowercase() == var).map(|(_, f)| f).unwrap_or_else(|| var.to_string());
@@ -1434,7 +1434,7 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
                     validate_name(&state, id, chosen)?;
                     pick(&state, chosen, true)?
                 }
-                None => pick(&state, &m.default_name, false)?,
+                None => pick(&state, m.default_name(), false)?,
             };
             (name, false, Some(r))
         }
@@ -1542,7 +1542,7 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
             }
         }
     }
-    if !repair && m.claim_at_install {
+    if !repair && m.claim_at_install() {
         // The same claim as the panel's, with its LAN name check; when it fails the app stays
         // unclaimed and the panel offers the claim again.
         match claim(paths, id) {
@@ -1767,8 +1767,8 @@ pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
         return Err("name_taken_on_lan".into());
     }
     let ports = render_ports(paths)?;
-    if let Err(e) = run_install(paths, m, new_name, app.claimed, m.post_rename.as_deref(), ports, true) {
-        if let Err(back) = run_install(paths, m, &app.name, app.claimed, m.post_rename.as_deref(), ports, true) {
+    if let Err(e) = run_install(paths, m, new_name, app.claimed, m.hook(Moment::AfterRename), ports, true) {
+        if let Err(back) = run_install(paths, m, &app.name, app.claimed, m.hook(Moment::AfterRename), ports, true) {
             // The containers may still carry the new name: render the saved one again at next start.
             crate::log(paths, &format!("rename of {id}: restoring {} failed: {back}", app.name));
             let _ = update_state(paths, |s| {
@@ -1802,7 +1802,7 @@ pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
     let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     // The first render runs no hook; a follow-up for new ports is a re-render like a port switch's.
-    claim_with(paths, id, &|ports, again| run_install(paths, m, &app.name, true, if again { m.post_rename.as_deref() } else { None }, ports, true))
+    claim_with(paths, id, &|ports, again| run_install(paths, m, &app.name, true, if again { m.hook(Moment::AfterRename) } else { None }, ports, true))
 }
 
 /// `claim` with the render passed in (`again` is false for the first render), so the port-switch
@@ -1852,7 +1852,7 @@ pub fn rerender_for_ports(paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, 
         ports,
         on_app,
         &|i| records::read_installed_compose(paths, i),
-        &|m, a, ports| run_install(paths, m, &a.name, true, m.post_rename.as_deref(), ports, !a.stopped),
+        &|m, a, ports| run_install(paths, m, &a.name, true, m.hook(Moment::AfterRename), ports, !a.stopped),
     )
 }
 
@@ -1916,7 +1916,7 @@ fn rerender_for_ports_with(
 /// while an update held it) for the ports of now; called when that update's route resumes. A
 /// failure is logged and the app stays listed, so the next start repairs it.
 pub fn rerender_postponed(paths: &Paths, id: &str) {
-    rerender_postponed_with(paths, id, &|m, a| run_install(paths, m, &a.name, a.claimed, m.post_rename.as_deref(), render_ports(paths)?, !a.stopped))
+    rerender_postponed_with(paths, id, &|m, a| run_install(paths, m, &a.name, a.claimed, m.hook(Moment::AfterRename), render_ports(paths)?, !a.stopped))
 }
 
 /// `rerender_postponed` with the render of the app passed in, so it is tested without a distro.
@@ -2220,7 +2220,7 @@ pub(crate) mod tests {
             state_with(&[("jellyfin", "media")]).save(&paths);
             let mut rec = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
             crate::records::save(&paths, &rec).unwrap();
-            rec.definition.compose.push_str("\n# second\n");
+            rec.definition.definition_mut().compose.push_str("\n# second\n");
             crate::records::save(&paths, &rec).unwrap();
             let file = paths.records_dir().join("jellyfin.json");
             let prev = paths.records_dir().join("jellyfin.json.prev");
@@ -2356,7 +2356,7 @@ pub(crate) mod tests {
         let paths = crate::settings::tests::temp_paths("windows-folders-many");
         let mut m = catalog::get("nextcloud").unwrap().clone();
         let lib = |library: &str, access| Storage::Library { library: library.into(), access, owner: 1000, mode: "0750".into() };
-        m.storage = [
+        m.definition_mut().storage = [
             ("B_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
             ("A_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
             ("Z_PHOTOS", lib("photos", Access::Rw)),
@@ -2488,7 +2488,7 @@ pub(crate) mod tests {
         let state = state_with(&[]);
         // Removed with "keep data": not in state.json, its record kept.
         let mut kept = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
-        kept.definition.compose.push_str("\n# kept\n");
+        kept.definition.definition_mut().compose.push_str("\n# kept\n");
         crate::records::save(&paths, &kept).unwrap();
         let reinstall = install_definition(&paths, &state, "jellyfin", &BTreeMap::new());
         let fresh = install_definition(&paths, &state, "forgejo", &BTreeMap::new());
@@ -2513,13 +2513,13 @@ pub(crate) mod tests {
         st.done = true;
         st.save(&paths);
         let mut kept = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
-        kept.definition.compose.push_str("\n# kept\n");
+        kept.definition.definition_mut().compose.push_str("\n# kept\n");
         crate::records::save(&paths, &kept).unwrap();
         let file = paths.records_dir().join("jellyfin.json");
         let before = std::fs::read(&file).unwrap();
         let rendered = std::cell::RefCell::new(vec![]);
         let r = install_with(&paths, "jellyfin", &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, "jellyfin", base)?)), &|m, name, _, _, _| {
-            rendered.borrow_mut().push((m.compose.clone(), name.to_string()));
+            rendered.borrow_mut().push((m.compose().to_string(), name.to_string()));
             Ok(())
         }, &|_, _| ran_ok(), &no_hook);
         let after = std::fs::read(&file).unwrap();
@@ -2527,7 +2527,7 @@ pub(crate) mod tests {
         let listed = State::try_load(&paths).unwrap().apps.iter().any(|a| a.id == "jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{r:?}");
-        assert_eq!(*rendered.borrow(), [(kept.definition.compose.clone(), "jellyfin".to_string())]);
+        assert_eq!(*rendered.borrow(), [(kept.definition.compose().to_string(), "jellyfin".to_string())]);
         assert_eq!(after, before, "the kept record is not written again");
         assert!(!prev && listed);
     }
@@ -2728,7 +2728,7 @@ pub(crate) mod tests {
         crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("chosen-twice");
         let mut m = with_all_roles();
-        m.storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        m.definition_mut().storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
         let base = outside("chosen-twice");
         let folder = |p: &std::path::Path| p.to_string_lossy().into_owned();
         let choose = |a: &std::path::Path, b: &std::path::Path| -> BTreeMap<String, String> { [("NC_FILES".to_string(), folder(a)), ("UPLOADS".to_string(), folder(b))].into_iter().collect() };
@@ -2750,7 +2750,7 @@ pub(crate) mod tests {
         // Another installed app keeps its files in `<base>\Other`.
         state_with(&[("forgejo", "git")]).save(&paths);
         let mut other = records::from_catalog(catalog::get("forgejo").unwrap());
-        other.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
+        other.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
         other.storage_paths = [("FILES".to_string(), base.join("Other").to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &other).unwrap();
         // Backups go to `<base>\Store\Backups`: a content folder holding them breaks every backup run.
@@ -2804,7 +2804,7 @@ pub(crate) mod tests {
         let base = outside("chosen-root");
         paths.data = base.join("Data");
         let m = with_all_roles();
-        let other = paths.data.join(&catalog::get("forgejo").unwrap().default_name);
+        let other = paths.data.join(catalog::get("forgejo").unwrap().default_name());
         let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
         let conflict = |p: &std::path::Path| Err(format!("install_folder_conflict: {}", p.display()));
         let cases = [(paths.data.clone(), "the content root"), (base.clone(), "above the content root"), (other.clone(), "another app's default folder"), (other.join("sub"), "inside another app's default folder")];
@@ -2827,7 +2827,7 @@ pub(crate) mod tests {
         let paths = crate::settings::tests::temp_paths("chosen-kept");
         let base = outside("chosen-kept");
         let mut kept = records::from_catalog(catalog::get("forgejo").unwrap());
-        kept.definition.storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
+        kept.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
         kept.storage_paths = [("FILES".to_string(), base.join("Kept").to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &kept).unwrap();
         let m = with_all_roles();
@@ -2923,9 +2923,9 @@ pub(crate) mod tests {
         let base = outside("install-claims");
         // Ids of their own: the claims are process-wide, and other tests install the catalog apps.
         let mut m = with_all_roles();
-        m.id = "claims-first".into();
+        m.definition_mut().id = "claims-first".into();
         let mut other = m.clone();
-        other.id = "claims-other".into();
+        other.definition_mut().id = "claims-other".into();
         let first = new_record(&paths, &m, &content_choice("NC_FILES", &base.join("Shared")).content).unwrap();
         let second = new_record(&paths, &other, &content_choice("NC_FILES", &base.join("Shared").join("inner")).content).unwrap();
         let (first_choice, second_choice) = (content_choice("NC_FILES", &base.join("Shared")).content, content_choice("NC_FILES", &base.join("Shared").join("inner")).content);
@@ -2952,7 +2952,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&paths.media).unwrap();
         // An id of its own: the claims are process-wide, and other tests install the catalog apps.
         let mut m = with_all_roles();
-        m.id = "swapped-test".into();
+        m.definition_mut().id = "swapped-test".into();
         let choice = content_choice("NC_FILES", &chosen).content;
         let rec = new_record(&paths, &m, &choice).unwrap();
         let claim = claim_folders(&paths, &m, &choice, &rec).unwrap();
@@ -3239,9 +3239,9 @@ pub(crate) mod tests {
     fn definition_prefers_the_record() {
         let paths = crate::settings::tests::temp_paths("def-record");
         let mut rec = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
-        rec.definition.compose = "services: {frozen: {}}".into();
+        rec.definition.definition_mut().compose = "services: {frozen: {}}".into();
         crate::records::save(&paths, &rec).unwrap();
-        assert_eq!(definition(&paths, "jellyfin").unwrap().compose, "services: {frozen: {}}");
+        assert_eq!(definition(&paths, "jellyfin").unwrap().compose(), "services: {frozen: {}}");
     }
 
     #[test]
@@ -3259,9 +3259,9 @@ pub(crate) mod tests {
         let def = definition_with(&paths, "jellyfin", &|_| Ok((installed.clone(), Some(17150))));
         let rec = crate::records::load(&paths, "jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(def.map(|m| (m.compose, m.port)), Ok((installed.clone(), 17150)));
+        assert_eq!(def.map(|m| (m.compose().to_string(), m.port())), Ok((installed.clone(), 17150)));
         let Ok(Loaded::Known(rec)) = rec else { panic!("no record: {rec:?}") };
-        assert_eq!((rec.revision, rec.definition.compose, rec.definition.port), (None, installed, 17150));
+        assert_eq!((rec.revision, rec.definition.compose(), rec.definition.port()), (None, installed.as_str(), 17150));
     }
 
     /// The `.env`'s port is another record's (here a kept app's) or a running install's lease: no
@@ -3282,8 +3282,8 @@ pub(crate) mod tests {
         let rec = crate::records::load(&paths, "jellyfin");
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(by_record.map(|m| m.port), Ok(0));
-        assert_eq!(by_lease.map(|m| m.port), Ok(0));
+        assert_eq!(by_record.map(|m| m.port()), Ok(0));
+        assert_eq!(by_lease.map(|m| m.port()), Ok(0));
         assert_eq!(rec, Ok(Loaded::Missing));
         assert!(log.contains("read failed: port 17181 held by forgejo") && log.contains("port 17182 held by an install or restore that runs"), "{log}");
     }
@@ -3297,7 +3297,7 @@ pub(crate) mod tests {
         let def = definition_with(&paths, "jellyfin", &|_| Ok(("services: {installed: {}}\n".to_string(), None)));
         let rec = crate::records::load(&paths, "jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(def.as_ref().map(|m| m.port), Ok(0));
+        assert_eq!(def.as_ref().map(|m| m.port()), Ok(0));
         assert_eq!(def.and_then(|m| port_of(&m)), Err("install_no_port".to_string()));
         assert_eq!(rec, Ok(Loaded::Missing));
     }
@@ -3563,8 +3563,8 @@ pub(crate) mod tests {
         // The render's check from Windows reaches this port, one of the block (`port_of`).
         let answering = catalog::PORT_RANGE.rev().find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok()).unwrap();
         let mut old = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
-        old.definition.port = answering.local_addr().unwrap().port();
-        old.definition.after_state_rewind = Some("true".into());
+        old.definition.definition_mut().port = answering.local_addr().unwrap().port();
+        old.definition.definition_mut().after_state_rewind = Some("true".into());
         // The two renders that start the app check it once each.
         let server = std::thread::spawn(move || answer_within(answering, 2, std::time::Duration::from_secs(60)));
         let hook_fails = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -3870,7 +3870,7 @@ c");
         });
         let mut m = catalog::get("nextcloud").unwrap().clone();
         let long = run_hook(&paths, &m, "true");
-        m.after_state_rewind_timeout_s = 60;
+        m.definition_mut().after_state_rewind_timeout_s = 60;
         let short = run_hook(&paths, &m, "true");
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4030,8 +4030,8 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn env_is_templated() {
         let mut m = catalog::get("jellyfin").unwrap().with_port(17101);
-        m.env.insert("PUBLIC_URL".into(), "${KONAK_URL}/x".into());
-        m.env.insert("HOST".into(), "${KONAK_HOST}".into());
+        m.definition_mut().env.insert("PUBLIC_URL".into(), "${KONAK_URL}/x".into());
+        m.definition_mut().env.insert("HOST".into(), "${KONAK_HOST}".into());
         let env = env_lines(&m, "movies", true, WebPorts::STANDARD);
         assert!(env.contains("KONAK_HOST=movies.local\nKONAK_HOSTPORT=movies.local\nKONAK_URL=http://movies.local\nKONAK_PORT=17101\nKONAK_PROXY_NET=10.234.0.0/16"));
         assert!(env.contains("PUBLIC_URL=http://movies.local/x"));
@@ -4054,8 +4054,8 @@ time="2026-11-24" level=warning msg="something""#;
         // Vaultwarden is HTTPS: its DOMAIN (KONAK_URL in compose.yml) gets the HTTPS port.
         assert_eq!(line("vaultwarden", fb, "KONAK_URL").as_deref(), Some("https://x.local:18443"));
         assert_eq!(line("vaultwarden", fb, "KONAK_HOSTPORT").as_deref(), Some("x.local:18443"));
-        assert!(catalog::get("vaultwarden").unwrap().compose.contains("DOMAIN: ${KONAK_URL}"));
-        assert!(catalog::get("forgejo").unwrap().compose.contains("ROOT_URL=${KONAK_URL}/"));
+        assert!(catalog::get("vaultwarden").unwrap().compose().contains("DOMAIN: ${KONAK_URL}"));
+        assert!(catalog::get("forgejo").unwrap().compose().contains("ROOT_URL=${KONAK_URL}/"));
         // Back on 80/443 the port is dropped again.
         let std = WebPorts::STANDARD;
         assert_eq!(line("nextcloud", std, "OVERWRITEHOST").as_deref(), Some("x.local"));
@@ -4064,7 +4064,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(url(catalog::get("jellyfin").unwrap(), "movies", std), "http://movies.local");
         for m in catalog::all() {
             let env = env_lines(m, "x", true, fb);
-            assert!(!env.contains(".local:80") && !env.contains(".local:443") && !env.contains("${"), "{}: {env}", m.id);
+            assert!(!env.contains(".local:80") && !env.contains(".local:443") && !env.contains("${"), "{}: {env}", m.id());
         }
     }
 
@@ -4145,15 +4145,15 @@ time="2026-11-24" level=warning msg="something""#;
         s.rewind = vec!["forgejo".into()];
         s.save(&paths);
         let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
-        rec.definition.after_state_rewind = Some("rescan".into());
+        rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
         let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
-            calls.borrow_mut().push(format!("up {}", m.id));
+            calls.borrow_mut().push(format!("up {}", m.id()));
             Ok(())
         };
         let hook = |m: &Manifest, h: &str| -> Result<String, String> {
-            calls.borrow_mut().push(format!("hook {} {h}", m.id));
+            calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
         let r = install_with(&paths, "forgejo", &InstallChoices::default(), &|_, _, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
@@ -4174,7 +4174,7 @@ time="2026-11-24" level=warning msg="something""#;
         s.rewind = vec!["forgejo".into()];
         s.save(&paths);
         let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
-        rec.definition.after_state_rewind = Some("rescan".into());
+        rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
         let restarted = || -> Result<(), String> {
@@ -4182,7 +4182,7 @@ time="2026-11-24" level=warning msg="something""#;
             Ok(())
         };
         let hook = |m: &Manifest, h: &str| -> Result<String, String> {
-            calls.borrow_mut().push(format!("hook {} {h}", m.id));
+            calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
         let r = restart_with(&paths, "forgejo", &restarted, &hook);
@@ -4204,17 +4204,17 @@ time="2026-11-24" level=warning msg="something""#;
         s.rewind = vec!["forgejo".into()];
         s.save(&paths);
         let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
-        rec.definition.after_state_rewind = Some("rescan".into());
+        rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         remove_with(&paths, "forgejo", false, &|_, _| ran_ok()).unwrap();
         let kept = State::load(&paths).rewind;
         let calls = std::cell::RefCell::new(vec![]);
         let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
-            calls.borrow_mut().push(format!("up {}", m.id));
+            calls.borrow_mut().push(format!("up {}", m.id()));
             Ok(())
         };
         let hook = |m: &Manifest, h: &str| -> Result<String, String> {
-            calls.borrow_mut().push(format!("hook {} {h}", m.id));
+            calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
         let r = install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &render, &|_, _| ran_ok(), &hook);
@@ -4240,18 +4240,18 @@ time="2026-11-24" level=warning msg="something""#;
         s.rewind = vec!["forgejo".into()];
         s.save(&paths);
         let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
-        rec.definition.storage.insert("FILES".into(), Storage::Content { owner: 1000, mode: "0770".into() });
-        rec.definition.after_state_rewind = Some("rescan".into());
+        rec.definition.definition_mut().storage.insert("FILES".into(), Storage::Content { owner: 1000, mode: "0770".into() });
+        rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
         let up = |m: &Manifest| -> Result<(), String> {
-            calls.borrow_mut().push(format!("up {}", m.id));
+            calls.borrow_mut().push(format!("up {}", m.id()));
             Ok(())
         };
         let hook = |ok: bool| {
             let calls = &calls;
             move |m: &Manifest, h: &str| -> Result<String, String> {
-                calls.borrow_mut().push(format!("hook {} {h}", m.id));
+                calls.borrow_mut().push(format!("hook {} {h}", m.id()));
                 if ok { Ok("done".into()) } else { Err("occ failed".into()) }
             }
         };
@@ -4320,7 +4320,7 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = crate::settings::tests::temp_paths("backfill-race");
         state_with(&[("jellyfin", "media")]).save(&paths);
         let mut other = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
-        other.definition.compose = "services: {written-meanwhile: {}}".into();
+        other.definition.definition_mut().compose = "services: {written-meanwhile: {}}".into();
         // The reader plays the other thread: its record lands before this one's save_new.
         let known = {
             let read = |_: &str| -> Result<(String, Option<u16>), String> {
@@ -4329,7 +4329,7 @@ time="2026-11-24" level=warning msg="something""#;
             };
             backfill_now(&paths, "jellyfin", &read)
         };
-        assert_eq!(known.map(|m| m.map(|m| m.compose)), Ok(Some("services: {written-meanwhile: {}}".to_string())));
+        assert_eq!(known.map(|m| m.map(|m| m.compose().to_string())), Ok(Some("services: {written-meanwhile: {}}".to_string())));
 
         let paths = crate::settings::tests::temp_paths("backfill-race-newer");
         state_with(&[("jellyfin", "media")]).save(&paths);
@@ -4337,7 +4337,7 @@ time="2026-11-24" level=warning msg="something""#;
             write_newer_record(&paths, "jellyfin");
             Ok(("services: {mine: {}}\n".to_string(), Some(17150)))
         };
-        assert_eq!(backfill_now(&paths, "jellyfin", &read).map(|m| m.map(|m| m.id)), Err("record_newer".to_string()));
+        assert_eq!(backfill_now(&paths, "jellyfin", &read).map(|m| m.map(|m| m.id().to_string())), Err("record_newer".to_string()));
     }
 
     #[test]
@@ -4348,23 +4348,23 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(env("immich").lines().any(|l| l == "IMMICH_TRUSTED_PROXIES=10.234.0.0/16"));
         // The trusted range is the subnet pool engine.sh gives Konak's Podman.
         assert!(include_str!("../scripts/engine.sh").contains(&format!("{{\"base\" = \"{PROXY_NET}\", \"size\" = 24}}")));
-        let compose = |id: &str| catalog::get(id).unwrap().compose.as_str();
+        let compose = |id: &str| catalog::get(id).unwrap().compose();
         assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=${KONAK_PROXY_NET}"));
         assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_LIMIT=1"));
         assert!(compose("vaultwarden").contains("IP_HEADER: X-Forwarded-For"));
         for m in catalog::all() {
-            assert!(!m.compose.contains("0.0.0.0/0") && !m.env.values().any(|v| v.contains("0.0.0.0/0")), "{}", m.id);
+            assert!(!m.compose().contains("0.0.0.0/0") && !m.env().values().any(|v| v.contains("0.0.0.0/0")), "{}", m.id());
         }
     }
 
     #[test]
     fn claimed_env_only_after_claim() {
         let m = catalog::get("forgejo").unwrap();
-        assert_eq!(m.claimed_env["FORGEJO_DISABLE_REGISTRATION"], "true");
+        assert_eq!(m.claimed_env()["FORGEJO_DISABLE_REGISTRATION"], "true");
         assert!(!env_lines(m, "git", false, WebPorts::STANDARD).contains("FORGEJO_DISABLE_REGISTRATION"));
         assert!(env_lines(m, "git", true, WebPorts::STANDARD).lines().any(|l| l == "FORGEJO_DISABLE_REGISTRATION=true"));
         // The compose file falls back to open registration while the app is unclaimed.
-        assert!(m.compose.contains("FORGEJO__service__DISABLE_REGISTRATION=${FORGEJO_DISABLE_REGISTRATION:-false}"));
+        assert!(m.compose().contains("FORGEJO__service__DISABLE_REGISTRATION=${FORGEJO_DISABLE_REGISTRATION:-false}"));
     }
 
     #[test]
@@ -4384,7 +4384,7 @@ time="2026-11-24" level=warning msg="something""#;
     fn with_all_roles() -> Manifest {
         use catalog::{Access, Storage};
         let mut m = catalog::get("nextcloud").unwrap().clone();
-        m.storage = [
+        m.definition_mut().storage = [
             ("STATE_DIR", Storage::State { path: "state".into() }),
             ("THUMBS", Storage::Cache { path: "thumbs/x".into(), seed: vec![] }),
             ("NC_FILES", Storage::Content { owner: 33, mode: "0770".into() }),
@@ -4410,7 +4410,7 @@ time="2026-11-24" level=warning msg="something""#;
         );
         // app-install.sh's lines: a cache entry's seed files follow its path.
         let mut seeded = m.clone();
-        seeded.storage.insert("THUMBS".into(), catalog::Storage::Cache { path: "thumbs/x".into(), seed: vec![".immich".into(), "b".into()] });
+        seeded.definition_mut().storage.insert("THUMBS".into(), catalog::Storage::Cache { path: "thumbs/x".into(), seed: vec![".immich".into(), "b".into()] });
         let lines = storage_lines(&seeded);
         assert!(lines.contains("THUMBS\t/var/lib/konak/cache/nextcloud/thumbs/x\t.immich b\n"), "{lines}");
         assert!(lines.contains("STATE_DIR\t/var/lib/konak/apps/nextcloud/state\n"), "{lines}");
@@ -4545,7 +4545,7 @@ time="2026-11-24" level=warning msg="something""#;
         let rendered = render_restored(&paths, &m, "cloud", true, false, &new);
         drop(fake);
         let made = chosen.is_dir();
-        let default_made = paths.data.join(&m.default_name).exists();
+        let default_made = paths.data.join(m.default_name()).exists();
         let specs = specs.borrow().clone();
         let _ = std::fs::remove_dir_all(&paths.home);
         let _ = std::fs::remove_dir_all(chosen.parent().unwrap());
@@ -4657,15 +4657,15 @@ time="2026-11-24" level=warning msg="something""#;
         let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths = crate::settings::tests::temp_paths("mounts-write-skip");
         let mut m = catalog::get("jellyfin").unwrap().clone();
-        m.id = "skip-write-test".into();
+        m.definition_mut().id = "skip-write-test".into();
         let fake = shell::fake::distro(|_, _| ran_ok());
-        BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(m.id.clone());
+        BOOT_SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(m.id().to_string());
         let written = write_mounts(&paths, &m, false, &BTreeMap::new());
-        let after_write = boot_skipped(&m.id);
+        let after_write = boot_skipped(m.id());
         let started = write_mounts(&paths, &m, true, &BTreeMap::new());
-        let after_start = boot_skipped(&m.id);
+        let after_start = boot_skipped(m.id());
         drop(fake);
-        clear_boot_skipped(&m.id);
+        clear_boot_skipped(m.id());
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((written, started), (Ok(()), Ok(())));
         assert!(after_write, "units written without starting them leave the skip");
@@ -4677,7 +4677,7 @@ time="2026-11-24" level=warning msg="something""#;
     fn two_content_entries_get_their_own_folders() {
         let paths = crate::settings::tests::temp_paths("storage-paths-two");
         let mut m = with_all_roles();
-        m.storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        m.definition_mut().storage.insert("UPLOADS".into(), catalog::Storage::Content { owner: 33, mode: "0770".into() });
         let rec = new_record(&paths, &m, &BTreeMap::new()).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let app = paths.data.join("nextcloud");
@@ -4912,7 +4912,7 @@ time="2026-11-24" level=warning msg="something""#;
 
     fn save_with_port(paths: &Paths, id: &str, port: u16) {
         let mut m = catalog::get("jellyfin").unwrap().with_port(port);
-        m.id = id.to_string();
+        m.definition_mut().id = id.to_string();
         records::save(paths, &records::from_catalog(&m)).unwrap();
     }
 
@@ -5008,12 +5008,12 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = set_up("port-installs");
         let seen = std::cell::RefCell::new(vec![]);
         let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
-            seen.borrow_mut().push((m.id.clone(), m.port));
+            seen.borrow_mut().push((m.id().to_string(), m.port()));
             Ok(())
         };
         let install = |id: &'static str| install_with(&paths, id, &InstallChoices::default(), &take(&paths, id), &render, &created, &no_hook).map(|_| ());
         let port = |id: &str| match records::load(&paths, id) {
-            Ok(Loaded::Known(r)) => r.definition.port,
+            Ok(Loaded::Known(r)) => r.definition.port(),
             other => panic!("{id}: {other:?}"),
         };
         let mut in_use = vec![];
@@ -5049,14 +5049,14 @@ time="2026-11-24" level=warning msg="something""#;
         records::save(&paths, &records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17177))).unwrap();
         let seen = std::cell::Cell::new(0);
         let r = install_with(&paths, "jellyfin", &InstallChoices::default(), &take(&paths, "jellyfin"), &|m, _, _, _, _| {
-            seen.set(m.port);
+            seen.set(m.port());
             Ok(())
         }, &created, &no_hook);
         let rec = records::load(&paths, "jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(seen.get(), 17177);
-        assert!(matches!(rec, Ok(Loaded::Known(r)) if r.definition.port == 17177));
+        assert!(matches!(rec, Ok(Loaded::Known(r)) if r.definition.port() == 17177));
     }
 
     /// A failed new install saves no record and holds no port afterwards.
@@ -5069,13 +5069,13 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = set_up("port-failed");
         for (i, port) in (17100..=17189).enumerate() {
             let mut m = catalog::get("forgejo").unwrap().with_port(port);
-            m.id = format!("other{i}");
+            m.definition_mut().id = format!("other{i}");
             records::save(&paths, &records::from_catalog(&m)).unwrap();
         }
         let seen = std::cell::Cell::new(0);
         let r = install_with(&paths, "jellyfin", &InstallChoices::default(), &take(&paths, "jellyfin"), &|m, _, _, _, _| {
-            seen.set(m.port);
-            assert!(PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains(&m.port), "held while the install runs");
+            seen.set(m.port());
+            assert!(PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains(&m.port()), "held while the install runs");
             Err("jellyfin did not answer on /health within 300 seconds".into())
         }, &created, &no_hook);
         let reserved = PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains(&seen.get());

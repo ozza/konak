@@ -152,6 +152,81 @@ Then:
 3. `npm run check` (in `app`) checks that `en.json` and `tr.json` match, centrally and in every app folder.
 CI runs both on every pull request. A published definition never changes: see the next section.
 
+### The app interface
+The engine reads an app only through one trait, `AppDefinition` in `src-tauri/src/catalog.rs`: its name, port,
+storage, env, compose file, update facts, and a `hook(Moment)` for each point of its life where it may ship a
+script. The only implementation is the parsed definition folder, so an app stays data; Konak's logic names no app
+(the few exceptions are listed under "Adding an app": the migration limits per database image, redaction
+patterns for secrets in URLs, and the claim-at-install test). The trait's doc comments are the contract.
+
+`src-tauri/catalog/app.schema.json` is the JSON Schema of an `app.json`, generated from the definition type
+(`catalog::app_json_schema`; the field descriptions are its doc comments). It leaves out what `app.json` may not
+carry (`port`, `compose`, the hook keys) and refuses unknown keys, as the parser does. A test fails when the file
+is stale; regenerate it with `cargo test --lib print_app_schema -- --ignored --nocapture` (run in `src-tauri`)
+and keep the printed JSON from the first `{` line to the last `}` line.
+
+The repository's `.vscode/settings.json` maps every `catalog/*/app.json` (and `old/*/app.json`) to the schema, so
+VS Code completes keys and flags mistakes while you write one. Another editor needs the same mapping: schema file
+`app/src-tauri/catalog/app.schema.json`, files `app/src-tauri/catalog/*/app.json` and
+`app/src-tauri/catalog/*/old/*/app.json`.
+
+### Lifecycle
+A hook is a bash script in the app's `hooks/` folder that Konak runs at one moment of the app's life. Each runs as
+root in the app's directory with its `.env` exported, and must be safe to run again. These moments exist today:
+
+| Moment | File | When | Gets | Time limit | A failure |
+|---|---|---|---|---|---|
+| `AfterRewind` | `after_state_rewind.sh` | The app's state went back in time but its files did not (Undo, a failed update, a restore). Only for an app with content or a writable library, and only while the app is up (a stopped app runs it at its next start). | The app's `.env`, exported. | `after_state_rewind_timeout_s` in `app.json` (default 1800 s) | In an Undo, update or restore: shown as a note. At a start: only logged, and it runs again at the next start. |
+| `AfterRename` | `post_rename.sh` | After the containers were recreated by a rename, a re-render after a claim, a postponed re-render, a restore, or an update's rewind (even with the name unchanged). | The app's `.env` with the current name. | None of its own | Fails that operation (a rename is rendered back to the old name). |
+| `MigrationCheck` | `migration_probe.sh` | On every render that starts the app (install, rename, claim, restore, update), after the health check and before `AfterRename`, to tell a data migration is done: exit 0 means done. Retried every 5 s. | The app's `.env`, exported. | Shares one deadline of `health_timeout_s` with the health wait | If it never passes, the render fails (an update is rolled back). |
+
+Designed, not available yet: a moment is built with the first app that needs it, never ahead of that. What is
+designed, and may still change when one is built:
+- `AfterInstall`: once, after the first successful start of a new install; a failure rolls the install back.
+- `AfterStart`: after every start and restart, once healthy; a failure is logged and the app stays up.
+- `BeforeStop`: before a stop, a remove or an update step (a backup runs `BeforeBackup` instead); a failure is logged and the stop goes on.
+- `BeforeBackup`: before the app's snapshot in a backup, for example to dump a database; a failure leaves the app out of that backup, with a reason.
+- `AfterRestore`: after a restore brought the app back, before it is served; a failure fails and rolls back that app's restore.
+- `AfterUpdate`: after the last step of a successful update; a failure rolls the update back.
+
+### When an app needs something special
+Konak's logic never names an app (see "Adding an app" for the few exceptions). An app's own need (where it keeps a cache, a setting it must be given, a step
+after a restore) is written in its folder with the building blocks every app has:
+- `app.json` `storage`: each folder the app writes, by role. `state` is in snapshots and backups, `cache` is
+  never (rebuildable), `content` is the user's own Windows folder, `library` a shared one (Photos, Media), with
+  access, owner and mode. Konak makes each folder and hands its path to the compose file as the entry's variable
+  (`${NAME}` in `compose.yml`).
+- `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
+  extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
+  filled in at render.
+- `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
+  and the migration check that runs on every start, after the health check); see "Lifecycle". Everything an app can tell Konak is one method of the
+  `AppDefinition` trait (see "The app interface").
+- The other `app.json` fields: memory, health path, HTTPS, claim at install, secrets to redact.
+
+When no block fits, the answer is a new block every app can use (a new hook moment, storage role or field),
+built as a Konak feature with its own design and review, never code that names one app.
+
+### Checklist for a new app
+Read the upstream compose file, the documentation and the image's Dockerfile, then answer each question; the
+answer goes into the folder (or, when no block fits, into a proposal for a new block):
+1. Which folders does it write? For each: settings and databases (`state`), rebuildable data such as caches,
+   thumbnails or downloaded artwork (`cache`), the user's own files (`content`), a shared folder (`library`).
+   Watch for rebuildable data kept inside a `state` folder (mount a `cache` entry over that sub-folder).
+2. Which user does it run as (`runs_as`), and which owner and mode do its content and library folders need?
+3. Which settings come from the environment (`env`), and which need Konak's values (`${KONAK_HOST}`,
+   `${KONAK_URL}`, `${KONAK_PROXY_NET}` for trusted proxies)?
+4. Its web port inside the container, its health path, its memory need, whether it needs HTTPS.
+5. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
+   (`claim_at_install: false`).
+6. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
+   `migration_probe` hook from revision 2 on.)
+7. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?
+8. Does it put secrets in URLs (share links, reset codes)? (A pattern in `redact.rs`.)
+9. Images pinned by digest; no host network, no privileged container, no named volumes.
+Then try it on the VM: install, watch which folders grow, and run a backup, a restore, an update, an Undo and a
+rename. Rebuildable data that grows inside `state` is found here.
+
 ## Adding a catalog revision
 A published definition never changes; a change to an app is a new revision.
 1. Move the app's current `app.json`, `compose.yml` and `hooks/` folder to `src-tauri/catalog/<id>/old/<rev>/`.
@@ -160,7 +235,7 @@ A published definition never changes; a change to an app is a new revision.
 2. Write the new files: `revision` one higher; `from`, the lowest revision that can update to it directly;
    `breaking` when the person must agree (a major version or database change, a new volume, port or
    secret; the tests check it against the diff); `security` for a security fix; `images`, the version of
-   every image (required above revision 1); a `migration_probe` for a database image (in `hooks/`);
+   every image (required above revision 1); a `migration_probe.sh` for a database image (in `hooks/`, the `MigrationCheck` moment);
    `health_timeout_s` when the first start migrates for long; `after_state_rewind_timeout_s` (default 1800 s)
    when the app's rescan of a large folder takes longer.
 3. Add `notes.<rev>` (the release notes) to both of the app's own locale files

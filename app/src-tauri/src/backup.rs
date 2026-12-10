@@ -18,6 +18,7 @@
 //! (decrypt and checksums), and only then renames it to `.konakbackup`. A failure removes the
 //! partial file. Errors the panel explains are short codes (`backup_no_location`, ...).
 
+use crate::catalog::AppDefinition;
 use crate::backup_format::{self as fmt, AppManifest, Manifest, VolumeManifest, Writer};
 use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
@@ -1358,7 +1359,7 @@ pub(crate) fn known_app(paths: &Paths, id: &str) -> bool {
 }
 
 fn catalog_images(id: &str) -> Vec<String> {
-    crate::catalog::get(id).map(|m| fmt::compose_images(&m.compose)).unwrap_or_default()
+    crate::catalog::get(id).map(|m| fmt::compose_images(m.compose())).unwrap_or_default()
 }
 
 /// The app's record for the manifest, and the images it ran with. A record of this Konak's format
@@ -1368,7 +1369,7 @@ fn catalog_images(id: &str) -> Vec<String> {
 fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>) {
     use crate::records::Loaded;
     match crate::records::load(paths, id) {
-        Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(&r.definition.compose)),
+        Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(r.definition.compose())),
         Ok(Loaded::Newer { .. }) => {
             let raw = crate::records::path(paths, id).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
             (raw, catalog_images(id))
@@ -3048,7 +3049,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(dir.join("sub")).unwrap();
             std::fs::write(dir.join("sub").join("doc.txt"), b"document").unwrap();
             let mut rec = crate::records::from_catalog(crate::catalog::get(id).unwrap());
-            rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+            rec.definition.definition_mut().storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
             rec.storage_paths.insert("FILES".into(), dir.to_string_lossy().into_owned());
             crate::records::save(&paths, &rec).unwrap();
             folders.push(dir);
@@ -3129,7 +3130,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&files).unwrap();
         std::fs::write(files.join("doc.txt"), b"doc").unwrap();
         let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
-        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.definition.definition_mut().storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
         rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
         crate::records::save(&paths, &rec).unwrap();
         let mut s = settings::load(&paths);
@@ -3525,7 +3526,7 @@ pub(crate) mod tests {
     fn backup_includes_record() {
         let (paths, out) = konak_with_apps("run-record", &["jellyfin"]);
         let mut rec = crate::records::from_catalog(crate::catalog::get("jellyfin").unwrap());
-        rec.definition.compose = "services:
+        rec.definition.definition_mut().compose = "services:
   web:
     image: example.test/frozen:7
 ".into();
@@ -3566,7 +3567,7 @@ pub(crate) mod tests {
     fn backup_keeps_an_app_the_catalog_lacks() {
         let paths = crate::settings::tests::temp_paths("included-record-only");
         let mut rec = crate::records::from_catalog(crate::catalog::get("jellyfin").unwrap());
-        rec.definition.id = "ghost".into();
+        rec.definition.definition_mut().id = "ghost".into();
         crate::records::save(&paths, &rec).unwrap();
         let st = State { apps: ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect(), ..State::default() };
         let ids: Vec<&str> = included(&paths, &st, &[]).iter().map(|a| a.id.as_str()).collect();
@@ -3710,7 +3711,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("doc.txt"), b"document").unwrap();
         let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
-        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.definition.definition_mut().storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
         rec.storage_paths.insert("FILES".into(), dir.to_string_lossy().into_owned());
         crate::records::save(&paths, &rec).unwrap();
         let own = settings::Include { apps: vec![], libraries: vec![], content: vec!["nextcloud".into()] };
@@ -3745,7 +3746,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&files).unwrap();
         std::fs::write(files.join("a.txt"), b"12345").unwrap();
         let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
-        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.definition.definition_mut().storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
         rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
         crate::records::save(&paths, &rec).unwrap();
         let list = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect());

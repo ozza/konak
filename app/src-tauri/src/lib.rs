@@ -20,6 +20,7 @@ pub mod uninstall;
 pub mod update;
 pub mod updates;
 
+use crate::catalog::AppDefinition;
 use installer::{Flow, Preflight, State, STEPS};
 use paths::Paths;
 use serde::Serialize;
@@ -572,7 +573,7 @@ async fn check_name(app: AppHandle, name: String) -> Result<(), String> {
 /// The install wizard's first name for catalog app `id`: the first free one from its default name.
 #[tauri::command]
 async fn suggest_name(app: AppHandle, id: String) -> Result<Option<String>, String> {
-    let base = catalog::get(&id).ok_or("unknown_app")?.default_name.clone();
+    let base = catalog::get(&id).ok_or("unknown_app")?.default_name().to_string();
     blocking(app, move |p| apps::suggest_name(p, &base)).await
 }
 
@@ -1956,8 +1957,8 @@ mod tests {
     #[test]
     fn ui_text_reads_app_texts_from_the_catalog_folder() {
         for m in catalog::all() {
-            let name = ui_text(&format!("apps.{}.name", m.id));
-            assert!(name == catalog::text(&m.id, false, "name").unwrap() || name == catalog::text(&m.id, true, "name").unwrap(), "{}: {name}", m.id);
+            let name = ui_text(&format!("apps.{}.name", m.id()));
+            assert!(name == catalog::text(m.id(), false, "name").unwrap() || name == catalog::text(m.id(), true, "name").unwrap(), "{}: {name}", m.id());
         }
         assert_eq!(ui_text("apps.nosuchapp.name"), "apps.nosuchapp.name");
         assert_ne!(ui_text("tray.open"), "tray.open");

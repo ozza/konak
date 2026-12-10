@@ -614,7 +614,7 @@ fn extract_takes_the_backup_of_every_catalog_apps_folder() {
         return;
     };
     for m in catalog::all() {
-        let id = m.id.as_str();
+        let id = m.id();
         let base = temp(&format!("extract-layout-{id}"));
         // The app's folder as an install leaves it, in its own root, as a backup's snapshot of it.
         let src = base.join("src");
@@ -623,7 +623,7 @@ fn extract_takes_the_backup_of_every_catalog_apps_folder() {
         std::fs::write(app.join(".env"), "A=1\n").unwrap();
         std::fs::write(app.join("compose.yml"), "services: {}\n").unwrap();
         let mut files = vec![];
-        for s in m.storage.values() {
+        for s in m.storage().values() {
             if let catalog::Storage::State { path } = s {
                 std::fs::create_dir_all(app.join(path)).unwrap();
                 std::fs::write(app.join(path).join("kept"), path.as_bytes()).unwrap();
@@ -1053,7 +1053,7 @@ fn nextcloud_rescans_only_when_it_is_set_up() {
     .unwrap();
     let first = base.join("path-first.sh");
     std::fs::write(&first, format!("PATH=\"$(cygpath -u '{}'):$PATH\"\n", slash(&shim))).unwrap();
-    let hook = crate::catalog::get("nextcloud").unwrap().after_state_rewind.clone().unwrap();
+    let hook = crate::catalog::get("nextcloud").unwrap().hook(crate::catalog::Moment::AfterRewind).unwrap().to_string();
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &hook);
     let log = base.join("fake.log");
     let go = |status: &str, fail: &str| {

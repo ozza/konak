@@ -1,5 +1,6 @@
 //! The install wizard's check of a content folder the user picks, before Install.
 
+use crate::catalog::AppDefinition;
 use crate::paths::Paths;
 use serde::Serialize;
 use std::path::Path;
@@ -32,7 +33,7 @@ pub struct FolderCheck {
 /// its nearest existing parent and is not made.
 pub fn check(paths: &Paths, id: &str, var: &str, path: &str) -> Result<FolderCheck, String> {
     let m = crate::catalog::get(id).ok_or("unknown_app")?;
-    if !matches!(m.storage.get(var), Some(crate::catalog::Storage::Content { .. })) {
+    if !matches!(m.storage().get(var), Some(crate::catalog::Storage::Content { .. })) {
         // A backup of a revision that had it: the restore puts its files in the default folder.
         return Err("folder_entry_unknown".into());
     }
