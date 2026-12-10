@@ -2,8 +2,8 @@
 //! through it. It masks the secret values generated for installed apps (read from their `.env`
 //! files inside the distro) and anything that looks like `password=...`, `token: ...`,
 //! `scheme://user:password@host`, `Authorization: <scheme> <credentials>`, `?key=...`, `?code=...`,
-//! `?state=...`, a `Cookie:`/`Set-Cookie:` value, a Nextcloud share link `/s/<token>` or an Immich
-//! shared link `/share/<key>`.
+//! `?state=...`, a `Cookie:`/`Set-Cookie:` value, a Nextcloud share link `/s/<token>`, an Immich
+//! shared link `/share/<key>` or an Uptime Kuma push URL `/api/push/<token>`.
 
 use crate::catalog::AppDefinition;
 use crate::paths::Paths;
@@ -21,8 +21,8 @@ pub struct Redactor {
 
 /// Each pattern captures (1) the text kept before the secret, (2) the secret, and optionally (3) the
 /// text kept after it.
-fn patterns() -> &'static [Regex; 8] {
-    static P: OnceLock<[Regex; 8]> = OnceLock::new();
+fn patterns() -> &'static [Regex; 9] {
+    static P: OnceLock<[Regex; 9]> = OnceLock::new();
     P.get_or_init(|| {
         [
             // key=value / key: value / "key": "value", where the key mentions a secret-ish word.
@@ -37,6 +37,8 @@ fn patterns() -> &'static [Regex; 8] {
             Regex::new(r"(/s/)([A-Za-z0-9]{10,})").unwrap(),
             // Immich shared links, `/share/<key>`.
             Regex::new(r"(/share/)([A-Za-z0-9_-]{16,})").unwrap(),
+            // Uptime Kuma push monitors, `/api/push/<token>`.
+            Regex::new(r"(/api/push/)([A-Za-z0-9_-]{8,})").unwrap(),
             // Reset, activation and OAuth codes in query strings (Forgejo `/user/recover_account?code=`).
             Regex::new(r#"(?i)([?&](?:code|state)=)([^\s&#"']+)"#).unwrap(),
             // Session cookies: the whole header value.
@@ -241,6 +243,9 @@ mod tests {
             // Immich shared links; short paths stay.
             ("GET /share/AbCdEf0123456789_-xyz HTTP/1.1", "GET /share/[redacted] HTTP/1.1"),
             ("/share/albums", "/share/albums"),
+            // Uptime Kuma push URLs; short paths stay.
+            ("GET /api/push/Xk3vQ9pL2mZ8?status=up&msg=OK HTTP/1.1", "GET /api/push/[redacted]?status=up&msg=OK HTTP/1.1"),
+            ("/api/push/abc", "/api/push/abc"),
             // Reset, activation and OAuth codes.
             ("GET /user/recover_account?code=9f8e7d6c5b4a HTTP/1.1", "GET /user/recover_account?code=[redacted] HTTP/1.1"),
             ("/user/activate?code=abc123&lang=en", "/user/activate?code=[redacted]&lang=en"),
