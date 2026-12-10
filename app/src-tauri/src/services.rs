@@ -1,6 +1,8 @@
 //! Keeps Konak's runtime pieces alive while the app runs (in the tray):
 //! - a keepalive session so WSL never idles the distro out;
-//! - Caddy on the LAN IP: `konak.local` (home page and root certificate) plus one name per app;
+//! - Caddy on the LAN IP: `konak.local` (home page and root certificate) plus one name per app, and by
+//!   the IP itself: the home page on the web port, and each claimed HTTP app with `lan_access` on its
+//!   own port;
 //! - the mDNS responder announcing all those names.
 //!
 //! Spike step 3 showed that checking only at logon is not enough (an external `wsl --terminate`
@@ -197,6 +199,9 @@ pub struct Route {
     pub name: String,
     pub port: u16,
     pub https: bool,
+    /// Also served by the LAN IP on its own port (`apps::lan_url`): the definition has `lan_access`
+    /// and the app is not HTTPS (Konak's CA covers `.local` names only).
+    pub lan: bool,
 }
 
 impl Route {
@@ -225,7 +230,7 @@ pub fn routes_checked(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> (
             continue;
         }
         seen.push(a.name.clone());
-        routes.push(Route { id: a.id.clone(), name: a.name.clone(), port: m.port, https: m.https });
+        routes.push(Route { id: a.id.clone(), name: a.name.clone(), port: m.port, https: m.https, lan: m.lan_access && !m.https });
     }
     (routes, skipped)
 }
@@ -253,7 +258,11 @@ pub fn caddyfile(ip: &str, routes: &[Route], f: &CaddyFiles, ports: WebPorts) ->
         s += &format!("\tpki {{\n\t\tca local {{\n\t\t\troot {{\n\t\t\t\tcert {}\n\t\t\t\tkey {}\n\t\t\t}}\n\t\t}}\n\t}}\n", q(cert), q(key));
     }
     s += "}\n";
-    s += &format!("http://{HOME_NAME}.local:{http} {{\n\tbind {ip}\n\troot * {}\n\tfile_server\n}}\n", q(f.site));
+    // The home page answers by its name and by the bare LAN IP (on the web port, the fallback one
+    // included), for a device that cannot resolve `.local` names.
+    for home in [format!("http://{HOME_NAME}.local:{http}"), crate::apps::lan_url(ip, http)] {
+        s += &format!("{home} {{\n\tbind {ip}\n\troot * {}\n\tfile_server\n}}\n", q(f.site));
+    }
     // Caddy already replaces X-Forwarded-For with the client address; X-Real-IP it would pass through
     // as the client sent it, and some apps (Nextcloud's Apache, Vaultwarden's default) trust it.
     let proxy = |port: u16| format!("reverse_proxy 127.0.0.1:{port} {{\n\t\theader_up X-Real-IP {{remote_host}}\n\t}}");
@@ -265,8 +274,13 @@ pub fn caddyfile(ip: &str, routes: &[Route], f: &CaddyFiles, ports: WebPorts) ->
             s += &format!("https://{host}:{https} {{\n\tbind {ip}\n\ttls internal\n\t{}\n}}\n", proxy(r.port));
             s += &format!("http://{host}:{http} {{\n\tbind {ip}\n\tredir https://{host}{}{{uri}} permanent\n}}\n", ports.suffix(true));
         }
+        // The app's own port on the LAN IP; the app itself stays on 127.0.0.1. The proxy keeps the
+        // request's Host, which the app allows through `${KONAK_LAN_URL}`.
+        if r.lan && !r.https {
+            s += &format!("{} {{\n\tbind {ip}\n\t{}\n}}\n", crate::apps::lan_url(ip, r.port), proxy(r.port));
+        }
     }
-    // Any other name (or the bare IP) gets a 404 instead of Caddy's empty 200. Caddy matches the
+    // Any other name or address gets a 404 instead of Caddy's empty 200. Caddy matches the
     // named sites first. On 443 only when HTTPS sites exist, so the catch-all never brings up a
     // listener of its own; it issues no certificate, so an unknown SNI still fails the handshake
     // and only a request whose Host differs from its SNI reaches it.
@@ -281,10 +295,12 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// The static `konak.local` page: installed apps with links, and the root certificate download. It is
-/// served over plain HTTP, so it never shows the fingerprint (a LAN attacker could change both the
-/// file and the number); it points the user at the Konak window on the PC instead.
-pub fn home_page(routes: &[Route], ports: WebPorts, text: &dyn Fn(&str) -> String) -> String {
+/// The static `konak.local` page (also served by the bare LAN IP): installed apps with links, each
+/// with its IP address when it is served by one (`Route::lan`, with the LAN `ip`), and the root
+/// certificate download. It is served over plain HTTP, so it never shows the fingerprint (a LAN
+/// attacker could change both the file and the number); it points the user at the Konak window on
+/// the PC instead.
+pub fn home_page(routes: &[Route], ports: WebPorts, ip: Option<&str>, text: &dyn Fn(&str) -> String) -> String {
     let items: String = if routes.is_empty() {
         format!("<li>{}</li>", esc(&text("home.no_apps")))
     } else {
@@ -292,7 +308,11 @@ pub fn home_page(routes: &[Route], ports: WebPorts, text: &dyn Fn(&str) -> Strin
             .iter()
             .map(|r| {
                 let label = text(&format!("apps.{}.name", r.id));
-                format!("<li><a href=\"{0}\">{1}</a> <span>{0}</span></li>", esc(&r.url(ports)), esc(&label))
+                let by_ip = match ip.filter(|_| r.lan && !r.https) {
+                    Some(ip) => format!("<br><small>{} <a href=\"{1}\">{1}</a></small>", esc(&text("home.by_ip")), esc(&crate::apps::lan_url(ip, r.port))),
+                    None => String::new(),
+                };
+                format!("<li><a href=\"{0}\">{1}</a> <span>{0}</span>{2}</li>", esc(&r.url(ports)), esc(&label), by_ip)
             })
             .collect()
     };
@@ -669,7 +689,7 @@ impl Supervisor {
         let site = p.site_dir();
         let _ = std::fs::create_dir_all(&site);
         let _ = std::fs::create_dir_all(p.caddy_storage());
-        let _ = std::fs::write(site.join("index.html"), home_page(routes, ports, &crate::ui_text));
+        let _ = std::fs::write(site.join("index.html"), home_page(routes, ports, Some(ip), &crate::ui_text));
         if https {
             let _ = std::fs::copy(p.ca_cert(), site.join("konak-root.crt"));
         }
@@ -955,7 +975,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn route(name: &str, port: u16, https: bool) -> Route {
-        Route { id: name.into(), name: name.into(), port, https }
+        Route { id: name.into(), name: name.into(), port, https, lan: false }
     }
 
     /// A tick re-renders for new web ports first; then, for a LAN IP the apps were not rendered for.
@@ -1136,7 +1156,7 @@ mod tests {
         assert_eq!(route("vault", 17104, true).url(fb), "https://vault.local:28443");
         assert!(!WebPorts::STANDARD.is_fallback() && WebPorts::FALLBACKS.iter().all(|p| p.is_fallback()));
         assert_eq!(WebPorts::default(), WebPorts::STANDARD);
-        let page = home_page(&[route("movies", 17101, false)], fb, &|k: &str| k.to_string());
+        let page = home_page(&[route("movies", 17101, false)], fb, None, &|k: &str| k.to_string());
         assert!(page.contains("<a href=\"http://movies.local:28080\">"));
     }
 
@@ -1192,7 +1212,7 @@ mod tests {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
         let s = State { apps: vec![app("gone-from-catalog", "old"), app("other", "other")], ..State::default() };
-        let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![] });
+        let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![], lan_access: false });
         let (r, skipped) = routes_checked(&s, &serve);
         assert!(skipped.is_empty());
         assert_eq!(r.len(), 1);
@@ -1260,16 +1280,83 @@ mod tests {
     #[test]
     fn home_page_lists_apps_escaped() {
         let text = |k: &str| if k == "apps.jellyfin.name" { "Jelly<fin>".to_string() } else { k.to_string() };
-        let page = home_page(&[route("jellyfin", 17101, false)], WebPorts::STANDARD, &text);
+        let page = home_page(&[route("jellyfin", 17101, false)], WebPorts::STANDARD, None, &text);
         assert!(page.contains("<a href=\"http://jellyfin.local\">Jelly&lt;fin&gt;</a>"));
         assert!(page.contains("/konak-root.crt"));
-        assert!(home_page(&[], WebPorts::STANDARD, &text).contains("home.no_apps"));
+        assert!(home_page(&[], WebPorts::STANDARD, None, &text).contains("home.no_apps"));
+    }
+
+    fn lan_route(name: &str, port: u16) -> Route {
+        Route { lan: true, ..route(name, port, false) }
+    }
+
+    /// A claimed, running HTTP app with `lan_access` gets a site on `<LAN IP>:<its port>` that keeps
+    /// its port on 127.0.0.1; an app without it, or an HTTPS app, gets none. The bare IP on the web
+    /// port serves the home page, on the fallback port while Konak uses one.
+    #[test]
+    fn caddyfile_serves_lan_apps_and_the_home_page_by_ip() {
+        let (storage, site, cert, key) = (PathBuf::from("s"), PathBuf::from(r"C:\K\site"), PathBuf::from("c"), PathBuf::from("k"));
+        let files = CaddyFiles { storage: &storage, site: &site, ca: Some((&cert, &key)) };
+        let routes = [lan_route("movies", 17101), route("cloud", 17102, false), Route { lan: true, ..route("vault", 17103, true) }];
+        let c = caddyfile("192.168.1.5", &routes, &files, WebPorts::STANDARD);
+        let proxy = |port: u16| format!("\treverse_proxy 127.0.0.1:{port} {{\n\t\theader_up X-Real-IP {{remote_host}}\n\t}}\n}}");
+        assert!(c.contains(&format!("{} {{\n\tbind 192.168.1.5\n{}", crate::apps::lan_url("192.168.1.5", 17101), proxy(17101))), "{c}");
+        assert!(c.contains("http://192.168.1.5:17101 {\n"), "{c}");
+        assert!(!c.contains("192.168.1.5:17102") && !c.contains("192.168.1.5:17103"), "{c}");
+        assert!(c.contains("http://192.168.1.5:80 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{c}");
+        // Never on every address: each site binds the LAN IP.
+        assert_eq!(c.matches("\tbind 192.168.1.5\n").count(), c.matches(" {\n\tbind").count());
+        assert!(!c.contains("0.0.0.0"));
+        assert_eq!(c.matches('{').count(), c.matches('}').count());
+
+        let fb = caddyfile("192.168.1.5", &routes, &files, WebPorts::FALLBACKS[0]);
+        assert!(fb.contains("http://192.168.1.5:18080 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{fb}");
+        assert!(fb.contains("http://192.168.1.5:17101 {\n\tbind 192.168.1.5\n"), "{fb}");
+        assert!(!fb.contains("http://192.168.1.5:80 "), "{fb}");
+    }
+
+    /// Only a claimed, running app whose definition has `lan_access` and is not HTTPS is served by IP.
+    #[test]
+    fn routes_are_served_by_ip_only_with_lan_access_over_http() {
+        use crate::installer::InstalledApp;
+        let app = |id: &str, claimed, stopped| InstalledApp { id: id.into(), name: id.into(), installed_unix: 0, claimed, stopped, last_update: None, skipped_revision: None };
+        let s = State { apps: vec![app("lan", true, false), app("plain", true, false), app("tls", true, false), app("unclaimed", false, false), app("stopped", true, true)], ..State::default() };
+        let serve = |id: &str| {
+            let (https, lan_access) = match id {
+                "plain" => (false, false),
+                "tls" => (true, true),
+                _ => (false, true),
+            };
+            Some(crate::records::Serve { port: 17150, https, health_path: "/".into(), secrets: vec![], lan_access })
+        };
+        let r = routes(&s, &serve);
+        assert_eq!(r.iter().map(|r| (r.id.as_str(), r.lan)).collect::<Vec<_>>(), [("lan", true), ("plain", false), ("tls", false)]);
+        // The definition's `lan_access` reaches the route through `Serve`.
+        use crate::catalog::AppDefinition;
+        let mut m = catalog::all().iter().find(|m| !m.https()).unwrap().clone();
+        assert!(!crate::records::Serve::from(&m).lan_access);
+        m.definition_mut().lan_access = true;
+        assert!(crate::records::Serve::from(&m).lan_access);
+    }
+
+    /// The home page lists each app with its `.local` address and, when it has one, its IP address.
+    #[test]
+    fn home_page_lists_the_ip_address_where_there_is_one() {
+        let routes = [lan_route("movies", 17101), route("cloud", 17102, false)];
+        let page = home_page(&routes, WebPorts::STANDARD, Some("192.168.1.5"), &|k: &str| k.to_string());
+        assert!(page.contains("<a href=\"http://movies.local\">"), "{page}");
+        assert!(page.contains("<a href=\"http://192.168.1.5:17101\">http://192.168.1.5:17101</a>"), "{page}");
+        assert!(page.contains("<a href=\"http://cloud.local\">"), "{page}");
+        assert!(!page.contains(":17102"), "{page}");
+        assert_eq!(page.matches("home.by_ip").count(), 1, "{page}");
+        let no_ip = home_page(&routes, WebPorts::STANDARD, None, &|k: &str| k.to_string());
+        assert!(!no_ip.contains("17101") && !no_ip.contains("home.by_ip"), "{no_ip}");
     }
 
     #[test]
     fn home_page_has_no_fingerprint_and_points_at_the_pc() {
         // Plain HTTP: a fingerprint here would come from the same attacker as the file.
-        let page = home_page(&[], WebPorts::STANDARD, &|k: &str| k.to_string());
+        let page = home_page(&[], WebPorts::STANDARD, None, &|k: &str| k.to_string());
         assert!(!page.contains("fingerprint") && !page.contains("<code>"));
         assert!(page.contains("<p>home.cert_check</p>"));
     }

@@ -193,6 +193,7 @@
   "home": {
     "apps": "Uygulamalar",
     "no_apps": "Henüz kurulu uygulama yok. Bilgisayardaki Konak penceresinden kurabilirsiniz.",
+    "by_ip": "Bir cihaz adı açamıyorsa:",
     "cert_title": "Güvenli bağlantılar",
     "cert_body": "Bazı uygulamalar Konak'ın kendi sertifikasıyla HTTPS kullanır. Onlara güvenmek için bu sertifikayı her cihaza bir kez kurun.",
     "cert_link": "Konak sertifikasını indir",

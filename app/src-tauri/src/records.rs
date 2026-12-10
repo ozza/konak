@@ -61,11 +61,13 @@ pub struct Serve {
     pub health_path: String,
     #[serde(default)]
     pub secrets: Vec<String>,
+    #[serde(default)]
+    pub lan_access: bool,
 }
 
 impl From<&Manifest> for Serve {
     fn from(m: &Manifest) -> Self {
-        Serve { port: m.port(), https: m.https(), health_path: m.health_path().to_string(), secrets: m.secrets().to_vec() }
+        Serve { port: m.port(), https: m.https(), health_path: m.health_path().to_string(), secrets: m.secrets().to_vec(), lan_access: m.lan_access() }
     }
 }
 
