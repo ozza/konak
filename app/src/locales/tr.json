@@ -930,7 +930,7 @@
         "check_failed": "Konak bu klasörü kontrol edemedi.",
         "free": "Bu sürücüdeki boş alan: {free} / {total}.",
         "exists": "Bu klasör zaten var. Konak onu olduğu gibi kullanır.",
-        "exists_empty": "Bu klasör zaten var ve boş. Konak kurulumda onu yalnızca sizin Windows hesabınızın açabileceği hale getirir.",
+        "exists_empty": "Bu klasör zaten var ve boş. Kurulum sırasında Konak onu Windows hesabınıza özel hale getirir.",
         "made": "Bu klasör henüz yok. Kurulum sırasında Konak oluşturur.",
         "cloud_synced": "Bu klasör, OneDrive gibi bir bulut uygulamasının eşitlediği bir klasörün içinde. {app} bu klasörü kullanabilir, ancak bulut uygulaması {app} uygulamasının buraya kaydettiği her dosyayı karşıya yükleyebilir ve yalnızca çevrimiçi tuttuğu bir dosya {app} için açılmayabilir. Eşitlenen klasörlerin dışında bir klasör daha güvenlidir.",
         "holds_files": "Bu klasörde zaten dosyalar var. {app} bunları okuyabilir ve değiştirebilir; bu dosyalar {app} için değilse boş bir klasör seçin. Konak'ın kendisi klasörü asla silmez ya da boşaltmaz.",

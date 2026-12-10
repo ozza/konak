@@ -364,7 +364,8 @@ fn volume_root(existing: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// Whether the install makes the existing folder `dir`, chosen for an app's files, private
 /// (`make_private`): a plain folder (not a link or junction), with no entries at all (an empty
-/// subfolder counts), on a local disk that keeps permissions. The wizard's folder check asks the
+/// subfolder counts), on a local disk that keeps permissions, whose permissions this account may
+/// change. The wizard's folder check asks the
 /// same, so what it says and what the install does cannot differ.
 pub fn becomes_private(dir: &std::path::Path) -> bool {
     private_refusal(dir).is_none()
@@ -379,10 +380,31 @@ fn private_refusal(dir: &std::path::Path) -> Option<&'static str> {
         return Some("it is not empty");
     }
     match volume_of(dir) {
-        Volume::Remote => Some("a network folder keeps the server's permissions"),
-        Volume::NoAcls => Some("the disk keeps no permissions (FAT or exFAT)"),
-        Volume::Local => None,
+        Volume::Remote => return Some("a network folder keeps the server's permissions"),
+        Volume::NoAcls => return Some("the disk keeps no permissions (FAT or exFAT)"),
+        Volume::Local => {}
     }
+    (!may_change_permissions(dir)).then_some("Windows does not let this account change its permissions")
+}
+
+/// Whether this account may change the permissions of folder `dir`: it opens for WRITE_DAC, never
+/// through a link, and is closed at once.
+fn may_change_permissions(dir: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC};
+    let Ok(p) = long_path(dir) else {
+        return false;
+    };
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated path; the handle is closed right away.
+    let h = unsafe { CreateFileW(wide.as_ptr(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    // SAFETY: `h` is the handle opened above.
+    unsafe { CloseHandle(h) };
+    true
 }
 
 /// Gives the empty folder `dir`, one the user chose for an app's files, the private permissions
@@ -985,6 +1007,26 @@ mod tests {
         assert!(linked.status.success(), "{linked:?}");
         assert_eq!(got, (true, false, false, false), "(empty, empty subfolder, junction, missing)");
         assert!(!remote && !fat);
+    }
+
+    /// L1: an empty folder whose permissions the user may not change (no WRITE_DAC, and the owner's
+    /// implicit right taken away by an OWNER RIGHTS entry) does not become private: the wizard
+    /// does not promise what the install cannot do.
+    #[test]
+    fn a_folder_the_user_cannot_change_does_not_become_private() {
+        let base = std::env::temp_dir().join(format!("konak-acl-nodac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let locked = base.join("locked");
+        let u = crate::pipe::current_user_sid().unwrap();
+        // Modify (read, write, execute, delete) without WRITE_DAC; the owner only reads the ACL.
+        let sd = crate::pipe::Descriptor::from_sddl(&format!("D:P(A;OICI;0x1301bf;;;{u})(A;;RC;;;OW)")).unwrap();
+        create_dir_with(&locked, &sd).unwrap();
+        let got = becomes_private(&locked);
+        let made = make_private(&locked);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!got, "the user may not change its permissions");
+        assert!(made.is_err(), "{made:?}");
     }
 
     #[test]
