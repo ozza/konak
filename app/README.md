@@ -169,6 +169,26 @@ after a restore) is written in its folder with the building blocks every app has
 When no block fits, the answer is a new block every app can use (a new hook moment, storage role or field),
 built as a Konak feature with its own design and review, never code that names one app.
 
+### Checklist for a new app
+Read the upstream compose file, the documentation and the image's Dockerfile, then answer each question; the
+answer goes into the folder (or, when no block fits, into a proposal for a new block):
+1. Which folders does it write? For each: settings and databases (`state`), rebuildable data such as caches,
+   thumbnails or downloaded artwork (`cache`), the user's own files (`content`), a shared folder (`library`).
+   Watch for rebuildable data kept inside a `state` folder (mount a `cache` entry over that sub-folder).
+2. Which user does it run as (`runs_as`), and which owner and mode do its content and library folders need?
+3. Which settings come from the environment (`env`), and which need Konak's values (`${KONAK_HOST}`,
+   `${KONAK_URL}`, `${KONAK_PROXY_NET}` for trusted proxies)?
+4. Its web port inside the container, its health path, its memory need, whether it needs HTTPS.
+5. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
+   (`claim_at_install: false`).
+6. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
+   `migration_probe` hook from revision 2 on.)
+7. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?
+8. Does it put secrets in URLs (share links, reset codes)? (A pattern in `redact.rs`.)
+9. Images pinned by digest; no host network, no privileged container, no named volumes.
+Then try it on the VM: install, watch which folders grow, and run a backup, a restore, an update, an Undo and a
+rename. Rebuildable data that grows inside `state` is found here.
+
 ## Adding a catalog revision
 A published definition never changes; a change to an app is a new revision.
 1. Move the app's current `app.json`, `compose.yml` and `hooks/` folder to `src-tauri/catalog/<id>/old/<rev>/`.
