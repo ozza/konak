@@ -812,9 +812,9 @@ mod tests {
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State { done: true, completed: vec!["preflight".into(), "network".into()], ..State::default() };
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 2, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 2, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
-        for (id, port) in [("jellyfin", 17101), ("forgejo", 17102)] {
+        for (id, port) in [("jellyfin", 17101), ("nextcloud", 17102)] {
             crate::records::save(&paths, &crate::records::from_catalog(&crate::catalog::get(id).unwrap().with_port(port))).unwrap();
         }
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(v["apps"][1]["claimed"], false);
         assert!(v["heartbeat"].is_null());
         let listed: Vec<(String, bool)> = v["catalog"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_string(), c["installed"].as_bool().unwrap())).collect();
-        let want: Vec<(String, bool)> = crate::catalog::all().iter().map(|m| (m.id().to_string(), ["jellyfin", "forgejo"].contains(&m.id()))).collect();
+        let want: Vec<(String, bool)> = crate::catalog::all().iter().map(|m| (m.id().to_string(), ["jellyfin", "nextcloud"].contains(&m.id()))).collect();
         assert_eq!(listed, want);
     }
 
@@ -856,12 +856,12 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-mcp-no-port-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
         let v = status(&paths, &d);
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(v["apps"][0], json!({"id": "forgejo", "name": "git", "url": null, "claimed": true, "status": "distro_not_running"}));
+        assert_eq!(v["apps"][0], json!({"id": "nextcloud", "name": "git", "url": null, "claimed": true, "status": "distro_not_running"}));
     }
 
     #[test]
@@ -901,7 +901,7 @@ mod tests {
         assert_eq!(sent(json!({})), Request { op: Op::Backup, app: String::new(), name: None, delete_data: None, to: None, accept_breaking: None, include: None });
         // Given empty is sent empty (every installed app, for `apps`); omitted is not sent.
         assert_eq!(sent(json!({"apps": []})).include, own(list(&[]), None, None));
-        assert_eq!(sent(json!({"apps": ["forgejo"]})).include, own(list(&["forgejo"]), None, None));
+        assert_eq!(sent(json!({"apps": ["nextcloud"]})).include, own(list(&["nextcloud"]), None, None));
         assert_eq!(sent(json!({"libraries": []})).include, own(None, list(&[]), None));
         assert_eq!(sent(json!({"content": [], "libraries": ["media"]})).include, own(None, list(&["media"]), list(&[])));
         assert_eq!(sent(json!({"apps": null})).include, None, "null is omitted");
@@ -1013,10 +1013,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State { done: true, ..State::default() };
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: Some(7) });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: Some(7) });
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
-        let newest = catalog::get("forgejo").unwrap();
+        let newest = catalog::get("nextcloud").unwrap();
         // A record without a revision: one breaking step to the newest definition.
         crate::records::save(&paths, &crate::records::InstallRecord { revision: None, ..crate::records::from_catalog(newest) }).unwrap();
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
@@ -1029,7 +1029,7 @@ mod tests {
         assert_eq!(
             v["apps"][0],
             json!({
-                "id": "forgejo",
+                "id": "nextcloud",
                 "pending": {"kind": "unknown_version", "steps": [step]},
                 "last_update": null,
                 "skipped_revision": 7,

@@ -199,9 +199,9 @@ mod tests {
     fn pending_apps_measures_the_state_only_in_a_running_distro() {
         let paths = crate::settings::tests::temp_paths("pending-measure");
         let mut s = crate::installer::State { done: true, ..crate::installer::State::default() };
-        s.apps.push(crate::installer::InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(crate::installer::InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
-        let newest = catalog::get("forgejo").unwrap();
+        let newest = catalog::get("nextcloud").unwrap();
         crate::records::save(&paths, &crate::records::InstallRecord { revision: None, ..crate::records::from_catalog(newest) }).unwrap();
         let asked = std::cell::RefCell::new(vec![]);
         let measure = |id: &str| {
@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(asked_stopped, 0, "no distro call while it is stopped");
         assert_eq!(checked.get(), 1, "the running check is made once");
         assert_eq!(stopped[0].estimate.disk_bytes, Some(crate::update::disk_needed(0)));
-        assert_eq!(*asked.borrow(), ["forgejo"]);
+        assert_eq!(*asked.borrow(), ["nextcloud"]);
         assert_eq!(running[0].estimate.disk_bytes, Some(crate::update::disk_needed(3 << 30)));
     }
 

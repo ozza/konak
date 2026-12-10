@@ -1141,7 +1141,7 @@ mod tests {
     fn stopped_and_boot_skipped_apps_get_no_route_until_they_start() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, stopped| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped, last_update: None, skipped_revision: None };
-        let s = State { apps: vec![app("jellyfin", "movies", false), app("forgejo", "git", true)], ..State::default() };
+        let s = State { apps: vec![app("jellyfin", "movies", false), app("nextcloud", "git", true)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin"]);
         let paths = crate::settings::tests::temp_paths("route-skipped");
@@ -1161,7 +1161,7 @@ mod tests {
     fn unclaimed_apps_get_no_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false, last_update: None, skipped_revision: None };
-        let s = State { apps: vec![app("jellyfin", "movies", true), app("forgejo", "git", false)], ..State::default() };
+        let s = State { apps: vec![app("jellyfin", "movies", true), app("nextcloud", "git", false)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].name, "movies");
@@ -1171,10 +1171,10 @@ mod tests {
     fn a_duplicate_name_drops_only_the_later_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
-        let s = State { apps: vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")], ..State::default() };
+        let s = State { apps: vec![app("jellyfin", "media"), app("immich", "media"), app("vaultwarden", "konak"), app("nextcloud", "cloud")], ..State::default() };
         let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin", "nextcloud"]);
-        assert_eq!(skipped, ["immich", "forgejo"]);
+        assert_eq!(skipped, ["immich", "vaultwarden"]);
         let files = CaddyFiles { storage: Path::new("s"), site: Path::new("w"), ca: None };
         assert_eq!(caddyfile("10.0.0.2", &r, &files, WebPorts::STANDARD).matches("http://media.local:80").count(), 1);
     }

@@ -2271,18 +2271,18 @@ pub(crate) mod tests {
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
         let p = &paths;
         let pick = |id: &'static str| move |_: &State, base: &str, _: bool| Ok((base.to_string(), reserve(p, id, base)?));
-        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Err("forgejo did not answer on / within 300 seconds".into()) };
+        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Err("nextcloud did not answer on / within 300 seconds".into()) };
         let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Ok(()) };
         // app-create says whether it made the subvolume now.
         let run_ok = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "created\n".into() } } else { ran_ok() };
         let existed = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "existed\n".into() } } else { ran_ok() };
 
         let fresh = Calls::default();
-        let r_fresh = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &failing, &recorder(&fresh, &run_ok), &no_hook);
-        let fresh_record = crate::records::load(&paths, "forgejo");
+        let r_fresh = install_with(&paths, "nextcloud", &InstallChoices::default(), &pick("nextcloud"), &failing, &recorder(&fresh, &run_ok), &no_hook);
+        let fresh_record = crate::records::load(&paths, "nextcloud");
         // No record, but the subvolume was there before this install (a leftover): never deleted.
         let leftover = Calls::default();
-        let r_leftover = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &failing, &recorder(&leftover, &existed), &no_hook);
+        let r_leftover = install_with(&paths, "nextcloud", &InstallChoices::default(), &pick("nextcloud"), &failing, &recorder(&leftover, &existed), &no_hook);
         let kept = Calls::default();
         let r_kept = install_with(&paths, "jellyfin", &InstallChoices::default(), &pick("jellyfin"), &failing, &recorder(&kept, &run_ok), &no_hook);
         let kept_record = crate::records::load(&paths, "jellyfin");
@@ -2295,21 +2295,21 @@ pub(crate) mod tests {
         // The store not mounted (storage.sh's exit 5 with its line) is the gate's code, for the panel.
         let r_not_ready = install_with(&paths, "vaultwarden", &InstallChoices::default(), &pick("vaultwarden"), &|_, _, _, _, _| Ok(()), &|_, _| shell::Out { ok: false, code: Some(5), text: "storage_not_ready: the state store is not mounted at /var/lib/konak/apps".into() }, &no_hook);
         let good = Calls::default();
-        let r_good = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &ok, &recorder(&good, &run_ok), &no_hook);
+        let r_good = install_with(&paths, "nextcloud", &InstallChoices::default(), &pick("nextcloud"), &ok, &recorder(&good, &run_ok), &no_hook);
         let listed: Vec<String> = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
 
         assert!(r_fresh.is_err());
         assert_eq!(
             *fresh.borrow(),
-            [call("storage", &["app-create", "forgejo"]), call("remove", &["forgejo", "--delete-data"]), call("storage", &["mounts-remove", "forgejo"]), call("storage", &["app-delete", "forgejo"])]
+            [call("storage", &["app-create", "nextcloud"]), call("remove", &["nextcloud", "--delete-data"]), call("storage", &["mounts-remove", "nextcloud"]), call("storage", &["app-delete", "nextcloud"])]
         );
         assert_eq!(fresh_record, Ok(Loaded::Missing));
         assert!(r_leftover.is_err());
         assert!(!leftover.borrow().iter().any(|(_, a)| a[0] == "app-delete"), "{:?}", leftover.borrow());
         assert_eq!(
             *leftover.borrow(),
-            [call("storage", &["app-create", "forgejo"]), call("remove", &["forgejo", "keep"]), call("storage", &["mounts-disable", "forgejo"]), call("storage", &["cache-delete", "forgejo"])]
+            [call("storage", &["app-create", "nextcloud"]), call("remove", &["nextcloud", "keep"]), call("storage", &["mounts-disable", "nextcloud"]), call("storage", &["cache-delete", "nextcloud"])]
         );
         assert!(r_kept.is_err());
         assert_eq!(
@@ -2325,8 +2325,8 @@ pub(crate) mod tests {
         assert_eq!(*refused.borrow(), [call("storage", &["app-create", "vaultwarden"])]);
         assert_eq!(r_not_ready.map(|_| ()), Err("storage_not_ready".to_string()));
         assert!(r_good.is_ok(), "{r_good:?}");
-        assert_eq!(*good.borrow(), [call("storage", &["app-create", "forgejo"])]);
-        assert_eq!(listed, ["immich", "forgejo"]);
+        assert_eq!(*good.borrow(), [call("storage", &["app-create", "nextcloud"])]);
+        assert_eq!(listed, ["immich", "nextcloud"]);
     }
 
     /// The Windows folders an app uses, which a removal (any mode) keeps: its content folders from
@@ -2396,7 +2396,7 @@ pub(crate) mod tests {
         };
         let install = |id: &str| install_with(&paths, id, &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
         let repaired = install("jellyfin");
-        let other = install("forgejo");
+        let other = install("nextcloud");
         let ran_other = ran.get();
         let refused = [start(&paths, "jellyfin"), restart(&paths, "jellyfin"), rename(&paths, "jellyfin", "films"), claim(&paths, "jellyfin")];
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2454,7 +2454,7 @@ pub(crate) mod tests {
         };
         let install = |id: &str| install_with(&paths, id, &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
         let repaired = install("jellyfin");
-        let other = install("forgejo");
+        let other = install("nextcloud");
         let ran_before_remove = ran.get();
         // "Keep data" would keep the half-migrated state (or none, when Konak ended inside the
         // revert) under the old record, and the prune would later delete the only good copy.
@@ -2491,16 +2491,16 @@ pub(crate) mod tests {
         kept.definition.definition_mut().compose.push_str("\n# kept\n");
         crate::records::save(&paths, &kept).unwrap();
         let reinstall = install_definition(&paths, &state, "jellyfin", &BTreeMap::new());
-        let fresh = install_definition(&paths, &state, "forgejo", &BTreeMap::new());
+        let fresh = install_definition(&paths, &state, "vaultwarden", &BTreeMap::new());
         write_newer_record(&paths, "immich");
-        write_record(&paths, "vaultwarden", "{oops");
-        let (newer, unreadable) = (install_definition(&paths, &state, "immich", &BTreeMap::new()), install_definition(&paths, &state, "vaultwarden", &BTreeMap::new()));
+        write_record(&paths, "nextcloud", "{oops");
+        let (newer, unreadable) = (install_definition(&paths, &state, "immich", &BTreeMap::new()), install_definition(&paths, &state, "nextcloud", &BTreeMap::new()));
         let _ = std::fs::remove_dir_all(&paths.home);
         let (reinstall, fresh) = (reinstall.map(|(m, r, l)| (m, r, l.is_some())), fresh.map(|(m, r, l)| (m, r, l.map(|l| l.port))));
         assert_eq!(reinstall, Ok((kept.definition.clone(), None, false)), "rendered from the kept record, which is kept as it is");
         let Ok((_, _, Some(port))) = fresh else { panic!("no port: {fresh:?}") };
         // A new install renders and saves the catalog's definition with the port it was given.
-        let cat = catalog::get("forgejo").unwrap().with_port(port);
+        let cat = catalog::get("vaultwarden").unwrap().with_port(port);
         assert_eq!(fresh, Ok((cat.clone(), Some(crate::records::from_catalog(&cat)), Some(port))));
         assert_eq!(newer.map(|_| ()), Err("record_newer".to_string()));
         assert_eq!(unreadable.map(|_| ()), Err("record_unreadable".to_string()));
@@ -2648,7 +2648,7 @@ pub(crate) mod tests {
         let paths = set_up("install-during-restore");
         let calls = std::cell::RefCell::new(0);
         let try_install = || {
-            install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &|_, _, _, _, _| {
+            install_with(&paths, "nextcloud", &InstallChoices::default(), &take(&paths, "nextcloud"), &|_, _, _, _, _| {
                 *calls.borrow_mut() += 1;
                 Ok(())
             }, &|s, a| {
@@ -2657,7 +2657,7 @@ pub(crate) mod tests {
             }, &no_hook)
             .map(|_| ())
         };
-        let restoring = crate::restore::Restoring::new(&paths, &["forgejo".to_string()]);
+        let restoring = crate::restore::Restoring::new(&paths, &["nextcloud".to_string()]);
         let refused = try_install();
         let ran_during = *calls.borrow();
         drop(restoring);
@@ -2748,8 +2748,8 @@ pub(crate) mod tests {
         let base = outside("chosen-overlap");
         paths.media = base.join("Media");
         // Another installed app keeps its files in `<base>\Other`.
-        state_with(&[("forgejo", "git")]).save(&paths);
-        let mut other = records::from_catalog(catalog::get("forgejo").unwrap());
+        state_with(&[("vaultwarden", "git")]).save(&paths);
+        let mut other = records::from_catalog(catalog::get("vaultwarden").unwrap());
         other.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
         other.storage_paths = [("FILES".to_string(), base.join("Other").to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &other).unwrap();
@@ -2804,7 +2804,7 @@ pub(crate) mod tests {
         let base = outside("chosen-root");
         paths.data = base.join("Data");
         let m = with_all_roles();
-        let other = paths.data.join(catalog::get("forgejo").unwrap().default_name());
+        let other = paths.data.join(catalog::get("vaultwarden").unwrap().default_name());
         let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
         let conflict = |p: &std::path::Path| Err(format!("install_folder_conflict: {}", p.display()));
         let cases = [(paths.data.clone(), "the content root"), (base.clone(), "above the content root"), (other.clone(), "another app's default folder"), (other.join("sub"), "inside another app's default folder")];
@@ -2826,7 +2826,7 @@ pub(crate) mod tests {
         crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("chosen-kept");
         let base = outside("chosen-kept");
-        let mut kept = records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut kept = records::from_catalog(catalog::get("vaultwarden").unwrap());
         kept.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
         kept.storage_paths = [("FILES".to_string(), base.join("Kept").to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &kept).unwrap();
@@ -3016,13 +3016,13 @@ pub(crate) mod tests {
         let asked = std::cell::RefCell::new(vec![]);
         let pick = |_: &State, name: &str, exact: bool| {
             asked.borrow_mut().push((name.to_string(), exact));
-            Ok((name.to_string(), reserve(&paths, "forgejo", name)?))
+            Ok((name.to_string(), reserve(&paths, "nextcloud", name)?))
         };
         let named = |name: &str| InstallChoices { name: Some(name.into()), ..Default::default() };
         let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
-        let bad = install_with(&paths, "forgejo", &named("Media-Box"), &pick, &ok, &created, &no_hook);
-        let reserved = install_with(&paths, "forgejo", &named("konak"), &pick, &ok, &created, &no_hook);
-        let kept = install_with(&paths, "forgejo", &named("media-box"), &pick, &ok, &created, &no_hook);
+        let bad = install_with(&paths, "nextcloud", &named("Media-Box"), &pick, &ok, &created, &no_hook);
+        let reserved = install_with(&paths, "nextcloud", &named("konak"), &pick, &ok, &created, &no_hook);
+        let kept = install_with(&paths, "nextcloud", &named("media-box"), &pick, &ok, &created, &no_hook);
         let listed = State::try_load(&paths).unwrap().apps;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(bad.map(|a| a.app.name), Err("invalid_name".to_string()));
@@ -3271,7 +3271,7 @@ pub(crate) mod tests {
         let _t = port_test();
         let paths = crate::settings::tests::temp_paths("def-backfill-held");
         state_with(&[("jellyfin", "media")]).save(&paths);
-        save_with_port(&paths, "forgejo", 17181);
+        save_with_port(&paths, "nextcloud", 17181);
         let read = |port: u16| move |_: &str| -> Result<(String, Option<u16>), String> { Ok(("services: {installed: {}}
 ".to_string(), Some(port))) };
         let by_record = definition_with(&paths, "jellyfin", &read(17181));
@@ -3285,7 +3285,7 @@ pub(crate) mod tests {
         assert_eq!(by_record.map(|m| m.port()), Ok(0));
         assert_eq!(by_lease.map(|m| m.port()), Ok(0));
         assert_eq!(rec, Ok(Loaded::Missing));
-        assert!(log.contains("read failed: port 17181 held by forgejo") && log.contains("port 17182 held by an install or restore that runs"), "{log}");
+        assert!(log.contains("read failed: port 17181 held by nextcloud") && log.contains("port 17182 held by an install or restore that runs"), "{log}");
     }
 
     /// Without the port its `.env` holds there is no record: the catalog's entry, which has no port,
@@ -3317,19 +3317,19 @@ pub(crate) mod tests {
     fn definition_refuses_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("def-refuse");
         write_newer_record(&paths, "jellyfin");
-        write_record(&paths, "forgejo", "{oops");
+        write_record(&paths, "nextcloud", "{oops");
         assert_eq!(definition(&paths, "jellyfin"), Err("record_newer".to_string()));
-        assert_eq!(definition(&paths, "forgejo"), Err("record_unreadable".to_string()));
+        assert_eq!(definition(&paths, "nextcloud"), Err("record_unreadable".to_string()));
     }
 
     #[test]
     fn serve_survives_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("serve-survive");
         write_newer_record(&paths, "jellyfin");
-        write_record(&paths, "forgejo", "{oops");
+        write_record(&paths, "nextcloud", "{oops");
         assert_eq!(serve(&paths, "jellyfin").unwrap().port, 17150);
         // Its port cannot be read: nothing to route to (the catalog's entry has no port).
-        assert_eq!(serve(&paths, "forgejo"), None);
+        assert_eq!(serve(&paths, "nextcloud"), None);
         assert_eq!(serve(&paths, "no-such-app"), None);
     }
 
@@ -3339,8 +3339,8 @@ pub(crate) mod tests {
     fn serve_needs_a_port() {
         let paths = crate::settings::tests::temp_paths("serve-port");
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
-        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("forgejo").unwrap().with_port(17123))).unwrap();
-        let got = (serve(&paths, "jellyfin"), serve(&paths, "immich"), serve(&paths, "forgejo").map(|s| s.port));
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("nextcloud").unwrap().with_port(17123))).unwrap();
+        let got = (serve(&paths, "jellyfin"), serve(&paths, "immich"), serve(&paths, "nextcloud").map(|s| s.port));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(got, (None, None, Some(17123)));
     }
@@ -3397,11 +3397,11 @@ pub(crate) mod tests {
         let home = std::env::temp_dir().join(format!("konak-claim-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = claim(&paths, "immich").unwrap_err();
         // The distro does not exist, so the re-render with claimed_env fails.
-        let failed = claim(&paths, "forgejo");
+        let failed = claim(&paths, "nextcloud");
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
@@ -3729,12 +3729,12 @@ backup-2
         let home = std::env::temp_dir().join(format!("konak-stop-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = stop(&paths, "immich").unwrap_err();
         // The distro does not exist, so `down` and `up -d` fail.
-        let stop_failed = stop(&paths, "forgejo").is_err();
+        let stop_failed = stop(&paths, "nextcloud").is_err();
         let start_failed = start(&paths, "jellyfin").is_err();
         let restart_failed = restart(&paths, "jellyfin").unwrap_err();
         let after = State::load(&paths);
@@ -3780,11 +3780,11 @@ backup-2
         let home = std::env::temp_dir().join(format!("konak-live-{distro}"));
         let res = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
         let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let app = install(&paths, "forgejo", &InstallChoices::default()).unwrap();
+        let app = install(&paths, "nextcloud", &InstallChoices::default()).unwrap();
         println!("installed as {}", app.app.name);
-        let script = "for n in $(podman inspect forgejo --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
+        let script = "for n in $(podman inspect nextcloud --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
         let net = shell::distro_script(&distro, script, &[]);
-        println!("forgejo networks: {}", net.text.trim());
+        println!("nextcloud networks: {}", net.text.trim());
         assert!(net.ok && net.text.trim().starts_with("10.234."), "{}", net.text);
         let mut s = std::net::TcpStream::connect("127.0.0.1:17105").unwrap();
         s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
@@ -3975,7 +3975,7 @@ c");
           {"Names":["immich_server"],"State":"running","Status":"Up 1 minute (unhealthy)","Labels":{"com.docker.compose.project":"immich"}},
           {"Names":["immich_db"],"State":"running","Status":"Up 1 minute","Labels":{"com.docker.compose.project":"immich"}},
           {"Names":["vw"],"State":"exited","Status":"Exited (0) 1 minute ago","Labels":{"com.docker.compose.project":"vault"}},
-          {"Names":["fj"],"State":"running","Status":"Up 3 seconds (starting)","Labels":{"com.docker.compose.project":"forgejo"}},
+          {"Names":["fj"],"State":"running","Status":"Up 3 seconds (starting)","Labels":{"com.docker.compose.project":"nextcloud"}},
           {"Names":["other"],"State":"running","Status":"Up","Labels":null}
         ]"#;
         let p = parse_ps(json).unwrap();
@@ -3983,7 +3983,7 @@ c");
         assert_eq!(status_of(&p["jellyfin"]), "running");
         assert_eq!(status_of(&p["immich"]), "unhealthy");
         assert_eq!(status_of(&p["vault"]), "stopped");
-        assert_eq!(status_of(&p["forgejo"]), "starting");
+        assert_eq!(status_of(&p["nextcloud"]), "starting");
         assert_eq!(status_of(&[]), "missing");
         assert_eq!(p["jellyfin"][0].health.as_deref(), Some("healthy"));
         assert!(parse_ps("[]").unwrap().is_empty());
@@ -4047,15 +4047,14 @@ time="2026-11-24" level=warning msg="something""#;
         let fb = WebPorts::FALLBACKS[0];
         assert_eq!(line("nextcloud", fb, "OVERWRITEHOST").as_deref(), Some("x.local:18080"));
         assert_eq!(line("nextcloud", fb, "OVERWRITECLIURL").as_deref(), Some("http://x.local:18080"));
-        // Nextcloud checks trusted domains without the port; Forgejo's DOMAIN is a bare host too.
+        // Nextcloud checks trusted domains without the port.
         assert_eq!(line("nextcloud", fb, "NEXTCLOUD_TRUSTED_DOMAINS").as_deref(), Some("x.local"));
-        assert_eq!(line("forgejo", fb, "KONAK_HOST").as_deref(), Some("x.local"));
-        assert_eq!(line("forgejo", fb, "KONAK_URL").as_deref(), Some("http://x.local:18080"));
+        assert_eq!(line("nextcloud", fb, "KONAK_HOST").as_deref(), Some("x.local"));
+        assert_eq!(line("nextcloud", fb, "KONAK_URL").as_deref(), Some("http://x.local:18080"));
         // Vaultwarden is HTTPS: its DOMAIN (KONAK_URL in compose.yml) gets the HTTPS port.
         assert_eq!(line("vaultwarden", fb, "KONAK_URL").as_deref(), Some("https://x.local:18443"));
         assert_eq!(line("vaultwarden", fb, "KONAK_HOSTPORT").as_deref(), Some("x.local:18443"));
         assert!(catalog::get("vaultwarden").unwrap().compose().contains("DOMAIN: ${KONAK_URL}"));
-        assert!(catalog::get("forgejo").unwrap().compose().contains("ROOT_URL=${KONAK_URL}/"));
         // Back on 80/443 the port is dropped again.
         let std = WebPorts::STANDARD;
         assert_eq!(line("nextcloud", std, "OVERWRITEHOST").as_deref(), Some("x.local"));
@@ -4076,7 +4075,7 @@ time="2026-11-24" level=warning msg="something""#;
         let render = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Err("render failed".into()) };
         let rerender_for_ports = |paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)| rerender_for_ports_with(paths, ports, on_app, &read, &render);
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let seen = std::cell::RefCell::new(vec![]);
         let on_app = |id: &str, _: &Result<(), String>| seen.borrow_mut().push(id.to_string());
@@ -4098,7 +4097,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(failed.is_err());
         assert_eq!(after.rendered_ports, WebPorts::FALLBACKS[0], "retried as a whole later");
         assert!(after.apps[0].stopped, "a stopped app stays stopped");
-        assert_eq!(*seen.borrow(), ["forgejo"]);
+        assert_eq!(*seen.borrow(), ["nextcloud"]);
     }
 
     /// An app a port re-render postponed is rendered when its update's route resumes, and unlisted
@@ -4106,10 +4105,10 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_postponed_rerender_runs_once_listed_and_stays_listed_on_failure() {
         let paths = crate::settings::tests::temp_paths("rerender-postponed");
-        let mut s = state_with(&[("forgejo", "git"), ("jellyfin", "films")]);
-        s.rerender = vec!["forgejo".into()];
+        let mut s = state_with(&[("nextcloud", "git"), ("jellyfin", "films")]);
+        s.rerender = vec!["nextcloud".into()];
         s.save(&paths);
-        for id in ["forgejo", "jellyfin"] {
+        for id in ["nextcloud", "jellyfin"] {
             crate::records::save(&paths, &crate::records::from_catalog(catalog::get(id).unwrap())).unwrap();
         }
         let rendered = std::cell::RefCell::new(vec![]);
@@ -4121,13 +4120,13 @@ time="2026-11-24" level=warning msg="something""#;
             }
         };
         rerender_postponed_with(&paths, "jellyfin", &render(true));
-        rerender_postponed_with(&paths, "forgejo", &render(false));
+        rerender_postponed_with(&paths, "nextcloud", &render(false));
         let failed = State::load(&paths).rerender;
-        rerender_postponed_with(&paths, "forgejo", &render(true));
+        rerender_postponed_with(&paths, "nextcloud", &render(true));
         let done = State::load(&paths).rerender;
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(*rendered.borrow(), ["forgejo", "forgejo"]);
-        assert_eq!(failed, ["forgejo"]);
+        assert_eq!(*rendered.borrow(), ["nextcloud", "nextcloud"]);
+        assert_eq!(failed, ["nextcloud"]);
         assert!(done.is_empty());
     }
 
@@ -4140,11 +4139,11 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_repair_runs_a_pending_rewind() {
         let paths = crate::settings::tests::temp_paths("repair-rewind");
-        let mut s = state_with(&[("forgejo", "git")]);
+        let mut s = state_with(&[("nextcloud", "git")]);
         s.done = true;
-        s.rewind = vec!["forgejo".into()];
+        s.rewind = vec!["nextcloud".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
@@ -4156,11 +4155,11 @@ time="2026-11-24" level=warning msg="something""#;
             calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
-        let r = install_with(&paths, "forgejo", &InstallChoices::default(), &|_, _, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
+        let r = install_with(&paths, "nextcloud", &InstallChoices::default(), &|_, _, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
         let left = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{:?}", r.err());
-        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert_eq!(*calls.borrow(), ["up nextcloud", "hook nextcloud rescan"]);
         assert!(left.is_empty());
     }
 
@@ -4169,11 +4168,11 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_restart_runs_a_pending_rewind() {
         let paths = crate::settings::tests::temp_paths("restart-rewind");
-        let mut s = state_with(&[("forgejo", "git")]);
+        let mut s = state_with(&[("nextcloud", "git")]);
         s.done = true;
-        s.rewind = vec!["forgejo".into()];
+        s.rewind = vec!["nextcloud".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
@@ -4185,12 +4184,12 @@ time="2026-11-24" level=warning msg="something""#;
             calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
-        let r = restart_with(&paths, "forgejo", &restarted, &hook);
+        let r = restart_with(&paths, "nextcloud", &restarted, &hook);
         let left = State::load(&paths).rewind;
-        let again = restart_with(&paths, "forgejo", &restarted, &hook);
+        let again = restart_with(&paths, "nextcloud", &restarted, &hook);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok() && again.is_ok(), "{r:?} {again:?}");
-        assert_eq!(*calls.borrow(), ["restart", "hook forgejo rescan", "restart"], "the hook runs once, after the restart");
+        assert_eq!(*calls.borrow(), ["restart", "hook nextcloud rescan", "restart"], "the hook runs once, after the restart");
         assert!(left.is_empty());
     }
 
@@ -4199,14 +4198,14 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_kept_data_reinstall_runs_a_pending_rewind() {
         let paths = crate::settings::tests::temp_paths("reinstall-rewind");
-        let mut s = state_with(&[("forgejo", "git")]);
+        let mut s = state_with(&[("vaultwarden", "git")]);
         s.done = true;
-        s.rewind = vec!["forgejo".into()];
+        s.rewind = vec!["vaultwarden".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("vaultwarden").unwrap());
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
-        remove_with(&paths, "forgejo", false, &|_, _| ran_ok()).unwrap();
+        remove_with(&paths, "vaultwarden", false, &|_, _| ran_ok()).unwrap();
         let kept = State::load(&paths).rewind;
         let calls = std::cell::RefCell::new(vec![]);
         let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
@@ -4217,15 +4216,15 @@ time="2026-11-24" level=warning msg="something""#;
             calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
-        let r = install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &render, &|_, _| ran_ok(), &hook);
+        let r = install_with(&paths, "vaultwarden", &InstallChoices::default(), &take(&paths, "vaultwarden"), &render, &|_, _| ran_ok(), &hook);
         let left = State::load(&paths).rewind;
-        update_state(&paths, |s| s.rewind = vec!["forgejo".into()]).unwrap();
-        remove_with(&paths, "forgejo", true, &|_, _| ran_ok()).unwrap();
+        update_state(&paths, |s| s.rewind = vec!["vaultwarden".into()]).unwrap();
+        remove_with(&paths, "vaultwarden", true, &|_, _| ran_ok()).unwrap();
         let deleted = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(kept, ["forgejo"], "kept with the data");
+        assert_eq!(kept, ["vaultwarden"], "kept with the data");
         assert!(r.is_ok(), "{:?}", r.err());
-        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert_eq!(*calls.borrow(), ["up vaultwarden", "hook vaultwarden rescan"]);
         assert!(left.is_empty());
         assert!(deleted.is_empty(), "dropped with the data");
     }
@@ -4236,10 +4235,10 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_pending_rewind_runs_at_the_next_start() {
         let paths = crate::settings::tests::temp_paths("rewind-pending");
-        let mut s = state_with(&[("forgejo", "git"), ("jellyfin", "films")]);
-        s.rewind = vec!["forgejo".into()];
+        let mut s = state_with(&[("nextcloud", "git"), ("jellyfin", "films")]);
+        s.rewind = vec!["nextcloud".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
         rec.definition.definition_mut().storage.insert("FILES".into(), Storage::Content { owner: 1000, mode: "0770".into() });
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
@@ -4257,14 +4256,14 @@ time="2026-11-24" level=warning msg="something""#;
         };
         let app = |id: &str| State::load(&paths).apps.into_iter().find(|a| a.id == id).unwrap();
         let not_listed = start_with_pending_rewind(&paths, &app("jellyfin"), &up, &hook(true));
-        let failed = start_with_pending_rewind(&paths, &app("forgejo"), &up, &hook(false));
+        let failed = start_with_pending_rewind(&paths, &app("nextcloud"), &up, &hook(false));
         let still = State::load(&paths).rewind;
-        let done = start_with_pending_rewind(&paths, &app("forgejo"), &up, &hook(true));
+        let done = start_with_pending_rewind(&paths, &app("nextcloud"), &up, &hook(true));
         let after = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((not_listed, failed, done), (Ok(false), Ok(true), Ok(true)));
-        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan", "up forgejo", "hook forgejo rescan"]);
-        assert_eq!(still, ["forgejo"], "a failed hook is tried again");
+        assert_eq!(*calls.borrow(), ["up nextcloud", "hook nextcloud rescan", "up nextcloud", "hook nextcloud rescan"]);
+        assert_eq!(still, ["nextcloud"], "a failed hook is tried again");
         assert!(after.is_empty());
     }
 
@@ -4275,10 +4274,10 @@ time="2026-11-24" level=warning msg="something""#;
         let none = |_: &str, _: &Result<(), String>| {};
         let setup = |name: &str, record: Option<&str>| {
             let paths = crate::settings::tests::temp_paths(name);
-            state_with(&[("forgejo", "git")]).save(&paths);
+            state_with(&[("nextcloud", "git")]).save(&paths);
             match record {
-                Some("newer") => write_newer_record(&paths, "forgejo"),
-                Some(raw) => write_record(&paths, "forgejo", raw),
+                Some("newer") => write_newer_record(&paths, "nextcloud"),
+                Some(raw) => write_record(&paths, "nextcloud", raw),
                 None => {}
             }
             paths
@@ -4289,13 +4288,13 @@ time="2026-11-24" level=warning msg="something""#;
         let res = rerender_for_ports_with(&paths, target, &none, &read, &ok);
         assert!(res.as_ref().is_err_and(|e| e.contains("record_unreadable")), "{res:?}");
         assert_eq!(State::load(&paths).rendered_ports, before, "retried by the supervisor");
-        assert_eq!(crate::records::load(&paths, "forgejo"), Err("record_unreadable".to_string()));
+        assert_eq!(crate::records::load(&paths, "nextcloud"), Err("record_unreadable".to_string()));
 
         // An app an unfinished update names is not rendered meanwhile, and fails nothing: the
         // others are rendered and the ports recorded; it is listed for `rerender_postponed`.
         let paths = crate::settings::tests::temp_paths("rerender-updating");
-        state_with(&[("forgejo", "git"), ("jellyfin", "films")]).save(&paths);
-        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"forgejo"}"#).unwrap();
+        state_with(&[("nextcloud", "git"), ("jellyfin", "films")]).save(&paths);
+        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"nextcloud"}"#).unwrap();
         let before = State::load(&paths).rendered_ports;
         let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
         let rendered = std::cell::RefCell::new(vec![]);
@@ -4306,7 +4305,7 @@ time="2026-11-24" level=warning msg="something""#;
         let after = State::load(&paths);
         assert_eq!(res, Ok(()));
         assert_eq!(*rendered.borrow(), ["jellyfin"]);
-        assert_eq!((after.rendered_ports, after.rerender), (target, vec!["forgejo".to_string()]));
+        assert_eq!((after.rendered_ports, after.rerender), (target, vec!["nextcloud".to_string()]));
 
         let paths = setup("rerender-newer", Some("newer"));
         let before = State::load(&paths).rendered_ports;
@@ -4349,8 +4348,6 @@ time="2026-11-24" level=warning msg="something""#;
         // The trusted range is the subnet pool engine.sh gives Konak's Podman.
         assert!(include_str!("../scripts/engine.sh").contains(&format!("{{\"base\" = \"{PROXY_NET}\", \"size\" = 24}}")));
         let compose = |id: &str| catalog::get(id).unwrap().compose();
-        assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=${KONAK_PROXY_NET}"));
-        assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_LIMIT=1"));
         assert!(compose("vaultwarden").contains("IP_HEADER: X-Forwarded-For"));
         for m in catalog::all() {
             assert!(!m.compose().contains("0.0.0.0/0") && !m.env().values().any(|v| v.contains("0.0.0.0/0")), "{}", m.id());
@@ -4359,12 +4356,10 @@ time="2026-11-24" level=warning msg="something""#;
 
     #[test]
     fn claimed_env_only_after_claim() {
-        let m = catalog::get("forgejo").unwrap();
-        assert_eq!(m.claimed_env()["FORGEJO_DISABLE_REGISTRATION"], "true");
-        assert!(!env_lines(m, "git", false, WebPorts::STANDARD).contains("FORGEJO_DISABLE_REGISTRATION"));
-        assert!(env_lines(m, "git", true, WebPorts::STANDARD).lines().any(|l| l == "FORGEJO_DISABLE_REGISTRATION=true"));
-        // The compose file falls back to open registration while the app is unclaimed.
-        assert!(m.compose().contains("FORGEJO__service__DISABLE_REGISTRATION=${FORGEJO_DISABLE_REGISTRATION:-false}"));
+        let m = catalog::get("nextcloud").unwrap();
+        assert_eq!(m.claimed_env()["OVERWRITEHOST"], "${KONAK_HOSTPORT}");
+        assert!(!env_lines(m, "git", false, WebPorts::STANDARD).contains("OVERWRITEHOST"));
+        assert!(env_lines(m, "git", true, WebPorts::STANDARD).lines().any(|l| l == "OVERWRITEHOST=git.local"));
     }
 
     #[test]
@@ -4565,18 +4560,18 @@ time="2026-11-24" level=warning msg="something""#;
     fn the_list_names_an_app_whose_rewind_hook_is_pending() {
         let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths = crate::settings::tests::temp_paths("list-rewind-pending");
-        let mut s = state_with(&[("jellyfin", "films"), ("forgejo", "git")]);
+        let mut s = state_with(&[("jellyfin", "films"), ("nextcloud", "git")]);
         s.rewind = vec!["jellyfin".into()];
         s.save(&paths);
         // Listed from their records, which know their ports.
-        for (id, port) in [("jellyfin", 17101), ("forgejo", 17102)] {
+        for (id, port) in [("jellyfin", 17101), ("nextcloud", 17102)] {
             records::save(&paths, &records::from_catalog(&catalog::get(id).unwrap().with_port(port))).unwrap();
         }
         let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]\n## skipped\n".into() });
         let listed: Vec<(String, bool)> = list(&paths).into_iter().map(|a| (a.id, a.rewind_pending)).collect();
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(listed, [("jellyfin".to_string(), true), ("forgejo".to_string(), false)]);
+        assert_eq!(listed, [("jellyfin".to_string(), true), ("nextcloud".to_string(), false)]);
     }
 
     /// Repeated polls of a distro that does not answer write one line to install.log, not one per
@@ -4615,9 +4610,9 @@ time="2026-11-24" level=warning msg="something""#;
     fn the_list_shows_an_app_without_a_known_port_without_an_address() {
         let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths = crate::settings::tests::temp_paths("list-no-port");
-        state_with(&[("jellyfin", "films"), ("forgejo", "git"), ("immich", "pics")]).save(&paths);
+        state_with(&[("jellyfin", "films"), ("nextcloud", "git"), ("immich", "pics")]).save(&paths);
         records::save(&paths, &records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17101))).unwrap();
-        write_record(&paths, "forgejo", "{oops");
+        write_record(&paths, "nextcloud", "{oops");
         let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]
 ## skipped
 ".into() });
@@ -4628,7 +4623,7 @@ time="2026-11-24" level=warning msg="something""#;
             listed,
             [
                 ("jellyfin".to_string(), Some("http://films.local".to_string()), Some("http://127.0.0.1:17101".to_string()), Some(17101)),
-                ("forgejo".to_string(), None, None, None),
+                ("nextcloud".to_string(), None, None, None),
                 ("immich".to_string(), None, None, None),
             ]
         );
@@ -4639,9 +4634,9 @@ time="2026-11-24" level=warning msg="something""#;
     fn an_app_without_a_known_port_can_be_removed() {
         for delete_data in [false, true] {
             let paths = crate::settings::tests::temp_paths(&format!("remove-no-port-{delete_data}"));
-            state_with(&[("forgejo", "git"), ("immich", "pics")]).save(&paths);
-            write_record(&paths, "forgejo", "{oops");
-            let removed = [remove_with(&paths, "forgejo", delete_data, &|_, _| ran_ok()), remove_with(&paths, "immich", delete_data, &|_, _| ran_ok())];
+            state_with(&[("nextcloud", "git"), ("immich", "pics")]).save(&paths);
+            write_record(&paths, "nextcloud", "{oops");
+            let removed = [remove_with(&paths, "nextcloud", delete_data, &|_, _| ran_ok()), remove_with(&paths, "immich", delete_data, &|_, _| ran_ok())];
             let left = State::load(&paths).apps.len();
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(removed, [Ok(()), Ok(())], "delete data {delete_data}");
@@ -4751,19 +4746,19 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn forget_pending() {
         for (file, body, refused) in [
-            ("update-inflight.json", r#"{"id":"forgejo"}"#, true),
-            ("restore-inflight.json", r#"{"app":"forgejo","had_old":false,"old":null,"phase":"restore"}"#, true),
+            ("update-inflight.json", r#"{"id":"vaultwarden"}"#, true),
+            ("restore-inflight.json", r#"{"app":"vaultwarden","had_old":false,"old":null,"phase":"restore"}"#, true),
             ("restore-inflight.json", r#"{"app":"nextcloud","had_old":false,"old":null,"phase":"restore"}"#, false),
             // A marker that cannot be read may name this app: refused, fail closed.
             ("update-inflight.json", "not json", true),
             ("restore-inflight.json", "", true),
         ] {
             let paths = set_up("forget-pending");
-            crate::records::save(&paths, &crate::records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+            crate::records::save(&paths, &crate::records::from_catalog(catalog::get("vaultwarden").unwrap())).unwrap();
             std::fs::write(paths.home.join(file), body).unwrap();
             let calls = Calls::default();
-            let r = forget_kept_with(&paths, "forgejo", &recorder(&calls, &|_, _| ran_ok()));
-            let record = crate::records::load(&paths, "forgejo");
+            let r = forget_kept_with(&paths, "vaultwarden", &recorder(&calls, &|_, _| ran_ok()));
+            let record = crate::records::load(&paths, "vaultwarden");
             let _ = std::fs::remove_dir_all(&paths.home);
             if refused {
                 assert_eq!(r, Err("forget_pending".to_string()), "{file}");
@@ -4792,7 +4787,7 @@ time="2026-11-24" level=warning msg="something""#;
         kept.storage_paths = [("NC_FILES".to_string(), folder.to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &kept).unwrap();
         records::save(&paths, &kept).unwrap();
-        update_state(&paths, |s| s.rewind = vec!["nextcloud".into(), "forgejo".into()]).unwrap();
+        update_state(&paths, |s| s.rewind = vec!["nextcloud".into(), "vaultwarden".into()]).unwrap();
         crate::settings::update(&paths, |s| {
             s.backup.include.content = vec!["nextcloud".into(), "jellyfin".into()];
             s.backup.include.apps = vec!["nextcloud".into(), "jellyfin".into()];
@@ -4825,7 +4820,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(calls.borrow().iter().flat_map(|(_, a)| a).all(|a| !a.contains('\\') && !a.contains(':')), "no Windows path: {:?}", calls.borrow());
         assert_eq!(record, Ok(Loaded::Missing));
         assert!(!prev_left);
-        assert_eq!(rewind, ["forgejo"]);
+        assert_eq!(rewind, ["vaultwarden"]);
         assert_eq!(include.content, ["jellyfin"]);
         assert_eq!(include.apps, ["jellyfin"]);
         assert_eq!(files_left.as_deref(), Some(&b"mine"[..]), "the Windows folder and its files stay");
@@ -4842,18 +4837,18 @@ time="2026-11-24" level=warning msg="something""#;
         for id in ["jellyfin", "nextcloud"] {
             records::save(&paths, &records::from_catalog(catalog::get(id).unwrap())).unwrap();
         }
-        write_record(&paths, "forgejo", "not json");
+        write_record(&paths, "vaultwarden", "not json");
         let got = kept_apps(&paths);
         let nextcloud: Vec<String> = records::content_folders(&paths, catalog::get("nextcloud").unwrap(), &BTreeMap::new()).into_values().collect();
         let mut moved = records::from_catalog(catalog::get("nextcloud").unwrap());
         moved.storage_paths = [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into_iter().collect();
         records::save(&paths, &moved).unwrap();
-        let elsewhere = kept_apps(&paths).pop();
+        let elsewhere = kept_apps(&paths).into_iter().find(|k| k.id == "nextcloud");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(elsewhere, Some(KeptApp { id: "nextcloud".into(), folders: vec![r"D:\Cloud".into()], default_folders: vec![] }));
         assert_eq!(
             got,
-            [KeptApp { id: "forgejo".into(), folders: vec![], default_folders: vec![] }, KeptApp { id: "nextcloud".into(), folders: nextcloud.clone(), default_folders: nextcloud }],
+            [KeptApp { id: "nextcloud".into(), folders: nextcloud.clone(), default_folders: nextcloud }, KeptApp { id: "vaultwarden".into(), folders: vec![], default_folders: vec![] }],
             "a kept folder that is the default is suggested again by a new install"
         );
     }
@@ -4863,14 +4858,14 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn forget_kept_with_unreadable_settings_is_refused_and_retryable() {
         let paths = set_up("forget-settings");
-        records::save(&paths, &records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+        records::save(&paths, &records::from_catalog(catalog::get("nextcloud").unwrap())).unwrap();
         let settings = paths.home.join("settings.json");
         std::fs::write(&settings, "not json").unwrap();
         let calls = Calls::default();
-        let refused = forget_kept_with(&paths, "forgejo", &recorder(&calls, &|_, _| ran_ok()));
-        let record = records::load(&paths, "forgejo");
+        let refused = forget_kept_with(&paths, "nextcloud", &recorder(&calls, &|_, _| ran_ok()));
+        let record = records::load(&paths, "nextcloud");
         std::fs::remove_file(&settings).unwrap();
-        let retried = forget_kept_with(&paths, "forgejo", &|_, _| ran_ok());
+        let retried = forget_kept_with(&paths, "nextcloud", &|_, _| ran_ok());
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(refused.as_ref().is_err_and(|e| e.starts_with("forget_settings_failed: ")), "{refused:?}");
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
@@ -4883,17 +4878,17 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn forget_kept_never_turns_an_app_selection_into_all_apps() {
         let paths = set_up("forget-selection");
-        records::save(&paths, &records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+        records::save(&paths, &records::from_catalog(catalog::get("nextcloud").unwrap())).unwrap();
         crate::settings::update(&paths, |s| {
-            s.backup.include.apps = vec!["forgejo".into()];
-            s.backup.include.content = vec!["forgejo".into()];
+            s.backup.include.apps = vec!["nextcloud".into()];
+            s.backup.include.content = vec!["nextcloud".into()];
         })
         .unwrap();
-        let r = forget_kept_with(&paths, "forgejo", &|_, _| ran_ok());
+        let r = forget_kept_with(&paths, "nextcloud", &|_, _| ran_ok());
         let include = crate::settings::load(&paths).backup.include;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r, Ok(()));
-        assert_eq!(include.apps, ["forgejo"]);
+        assert_eq!(include.apps, ["nextcloud"]);
         assert!(include.content.is_empty());
     }
 
@@ -4924,8 +4919,8 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = set_up("port-own");
         save_with_port(&paths, "jellyfin", 17101);
         let own = port_for_with(&paths, "jellyfin", Some(17190), &|_| false).map(|l| l.port);
-        write_record(&paths, "forgejo", &format!(r#"{{"format":{},"definition":{{"port":17102,"health_path":"/h"}}}}"#, records::FORMAT + 1));
-        let newer = port_for_with(&paths, "forgejo", None, &|_| false).map(|l| l.port);
+        write_record(&paths, "nextcloud", &format!(r#"{{"format":{},"definition":{{"port":17102,"health_path":"/h"}}}}"#, records::FORMAT + 1));
+        let newer = port_for_with(&paths, "nextcloud", None, &|_| false).map(|l| l.port);
         save_with_port(&paths, "immich", 17101);
         let shared = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4940,7 +4935,7 @@ time="2026-11-24" level=warning msg="something""#;
     fn port_for_gives_the_wanted_port_when_it_is_free() {
         let _t = port_test();
         let paths = set_up("port-wanted");
-        save_with_port(&paths, "forgejo", 17185);
+        save_with_port(&paths, "nextcloud", 17185);
         let got = |wanted: u16| port_for_with(&paths, "jellyfin", Some(wanted), &high).map(|l| l.port);
         let (free, held, busy, outside) = (got(17190), got(17185), got(17150), got(8080));
         let held_by_a_lease = {
@@ -4961,7 +4956,7 @@ time="2026-11-24" level=warning msg="something""#;
         let _t = port_test();
         let paths = set_up("port-lowest");
         // Removed with its data kept: not installed, its port still taken.
-        save_with_port(&paths, "forgejo", 17180);
+        save_with_port(&paths, "nextcloud", 17180);
         let got = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
         let kept_wanted = port_for_with(&paths, "jellyfin", Some(17180), &high).map(|l| l.port);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4990,7 +4985,7 @@ time="2026-11-24" level=warning msg="something""#;
         let _t = port_test();
         let paths = set_up("port-leases");
         let a = port_for_with(&paths, "jellyfin", None, &high).unwrap();
-        let b = port_for_with(&paths, "forgejo", None, &high).unwrap();
+        let b = port_for_with(&paths, "nextcloud", None, &high).unwrap();
         let (pa, pb) = (a.port, b.port);
         drop(a);
         let c = port_for_with(&paths, "immich", None, &high).map(|l| l.port);
@@ -5017,23 +5012,23 @@ time="2026-11-24" level=warning msg="something""#;
             other => panic!("{id}: {other:?}"),
         };
         let mut in_use = vec![];
-        let mut steps = vec![install("jellyfin"), install("forgejo")];
+        let mut steps = vec![install("jellyfin"), install("vaultwarden")];
         in_use.push(records::ports_in_use(&paths));
-        let (jellyfin, forgejo) = (port("jellyfin"), port("forgejo"));
-        steps.push(remove_with(&paths, "forgejo", false, &|_, _| ran_ok()));
+        let (jellyfin, vaultwarden) = (port("jellyfin"), port("vaultwarden"));
+        steps.push(remove_with(&paths, "vaultwarden", false, &|_, _| ran_ok()));
         steps.push(install("immich"));
         in_use.push(records::ports_in_use(&paths));
-        steps.push(install("forgejo"));
+        steps.push(install("vaultwarden"));
         in_use.push(records::ports_in_use(&paths));
-        let (immich, forgejo_again) = (port("immich"), port("forgejo"));
+        let (immich, vaultwarden_again) = (port("immich"), port("vaultwarden"));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(steps.iter().all(Result::is_ok), "{steps:?}");
-        assert_eq!(*seen.borrow(), [("jellyfin".to_string(), jellyfin), ("forgejo".to_string(), forgejo), ("immich".to_string(), immich), ("forgejo".to_string(), forgejo)]);
-        for p in [jellyfin, forgejo, immich] {
+        assert_eq!(*seen.borrow(), [("jellyfin".to_string(), jellyfin), ("vaultwarden".to_string(), vaultwarden), ("immich".to_string(), immich), ("vaultwarden".to_string(), vaultwarden)]);
+        for p in [jellyfin, vaultwarden, immich] {
             assert!(catalog::PORT_RANGE.contains(&p), "{p}");
         }
-        assert!(jellyfin != forgejo && immich != jellyfin && immich != forgejo);
-        assert_eq!(forgejo_again, forgejo, "the reinstall over kept data keeps its port");
+        assert!(jellyfin != vaultwarden && immich != jellyfin && immich != vaultwarden);
+        assert_eq!(vaultwarden_again, vaultwarden, "the reinstall over kept data keeps its port");
         for ports in in_use {
             let mut only: Vec<u16> = ports.iter().map(|(_, p)| *p).collect();
             only.sort();
@@ -5068,7 +5063,7 @@ time="2026-11-24" level=warning msg="something""#;
         let _t = port_test();
         let paths = set_up("port-failed");
         for (i, port) in (17100..=17189).enumerate() {
-            let mut m = catalog::get("forgejo").unwrap().with_port(port);
+            let mut m = catalog::get("nextcloud").unwrap().with_port(port);
             m.definition_mut().id = format!("other{i}");
             records::save(&paths, &records::from_catalog(&m)).unwrap();
         }
@@ -5148,7 +5143,7 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = set_up("port-own-old-block");
         save_with_port(&paths, "jellyfin", 47101);
         let own = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
-        let wanted = port_for_with(&paths, "forgejo", Some(47102), &high).map(|l| l.port);
+        let wanted = port_for_with(&paths, "nextcloud", Some(47102), &high).map(|l| l.port);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(own, Ok(47101));
         assert_eq!(wanted, Ok(17180));
@@ -5157,7 +5152,7 @@ time="2026-11-24" level=warning msg="something""#;
     /// `.env` carries the port of the record the app is rendered from.
     #[test]
     fn env_carries_the_record_port() {
-        let env = env_lines(&catalog::get("forgejo").unwrap().with_port(17142), "git", false, WebPorts::STANDARD);
+        let env = env_lines(&catalog::get("nextcloud").unwrap().with_port(17142), "git", false, WebPorts::STANDARD);
         assert!(env.lines().any(|l| l == "KONAK_PORT=17142"), "{env}");
     }
 }

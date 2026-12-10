@@ -230,8 +230,8 @@ rename. Rebuildable data that grows inside `state` is found here.
 ## Adding a catalog revision
 A published definition never changes; a change to an app is a new revision.
 1. Move the app's current `app.json`, `compose.yml` and `hooks/` folder to `src-tauri/catalog/<id>/old/<rev>/`.
-   Old definitions stay, hooks included: an install on any of them still needs its update path, so the lock
-   never drops a line.
+   Old definitions stay, hooks included: an install on any of them still needs its update path, so while the
+   app is in the catalog the lock never drops a line.
 2. Write the new files: `revision` one higher; `from`, the lowest revision that can update to it directly;
    `breaking` when the person must agree (a major version or database change, a new volume, port or
    secret; the tests check it against the diff); `security` for a security fix; `images`, the version of
@@ -244,6 +244,12 @@ A published definition never changes; a change to an app is a new revision.
    `src-tauri/catalog/revisions.lock`, keeping it sorted.
 5. Run `cargo test`, then `powershell -File scripts/release-check.ps1` (network) to check every image
    digest and authored version against its registry.
+
+An app that leaves the catalog drops its folder and, with it, its lock lines (the one exception to the rule
+above). Its frozen fixtures under `src/testdata` stay: the tests only check that they still decode and
+validate, and skip the comparison with a catalog definition. An install of it keeps running from its record,
+and can be removed and backed up; it gets no updates, and a backup of it restores only on the Konak install
+that made it (another install refuses it with `unknown_app`, as no definition can vouch for the record).
 
 ## Uninstall
 Run the uninstaller from Windows Settings. Before it removes any file, it asks one question: also

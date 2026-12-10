@@ -1143,7 +1143,7 @@ KONAK_PORT=
         save(&paths, &a).unwrap();
         a.definition.definition_mut().port = 17105;
         save(&paths, &a).unwrap();
-        save(&paths, &from_catalog(&crate::catalog::get("forgejo").unwrap().with_port(17102))).unwrap();
+        save(&paths, &from_catalog(&crate::catalog::get("nextcloud").unwrap().with_port(17102))).unwrap();
         save(&paths, &from_catalog(crate::catalog::get("immich").unwrap())).unwrap();
         std::fs::write(paths.records_dir().join("vaultwarden.json"), format!(r#"{{"format":{},"definition":{{"port":17103,"health_path":"/"}}}}"#, FORMAT + 1)).unwrap();
         std::fs::write(paths.records_dir().join("notes.txt"), "17104").unwrap();
@@ -1151,7 +1151,7 @@ KONAK_PORT=
         let _ = std::fs::remove_dir_all(&paths.home);
         got.sort();
         assert!(none.is_empty());
-        assert_eq!(got, [("forgejo".to_string(), 17102), ("jellyfin".to_string(), 17105), ("vaultwarden".to_string(), 17103)]);
+        assert_eq!(got, [("jellyfin".to_string(), 17105), ("nextcloud".to_string(), 17102), ("vaultwarden".to_string(), 17103)]);
     }
 
     /// The start takes the run guard for the record upkeep only when this says there is some; a
@@ -1197,7 +1197,7 @@ KONAK_PORT=
         let paths = temp_paths("rec-backfill-port-held");
         let id = id();
         installed(&paths, &[&id]);
-        let mut other = crate::catalog::get("forgejo").unwrap().with_port(17150);
+        let mut other = crate::catalog::get("nextcloud").unwrap().with_port(17150);
         other.definition_mut().id = "other-app".into();
         save(&paths, &from_catalog(&other)).unwrap();
         let compose = crate::catalog::all()[0].compose().to_string();
@@ -1445,7 +1445,8 @@ KONAK_PORT=
         assert!(pinned > 0);
     }
 
-    /// Records written before the catalog folder existed still read and still match the catalog.
+    /// Records written before the catalog folder existed still read and still match the catalog (an app that
+    /// left the catalog only has to read and validate).
     #[test]
     fn format3_records_from_before_the_catalog_folder_still_match() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/records/format3");
@@ -1457,6 +1458,11 @@ KONAK_PORT=
             let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             let rec = decode(value).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             crate::catalog::validate(&rec.definition).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            // An app that left the catalog keeps its fixture; there is no definition to equal.
+            if crate::catalog::definitions(rec.definition.id()).is_empty() {
+                assert_eq!(file.file_stem().and_then(|n| n.to_str()), Some(rec.definition.id()), "file name is the app id");
+                continue;
+            }
             // The fixture's own revision: a later revision of the app is a definition of its own.
             let current = crate::catalog::definition(rec.definition.id(), rec.definition.revision()).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
             assert!(crate::catalog::same_definition(current, &rec.definition), "{}", file.display());

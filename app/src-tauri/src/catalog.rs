@@ -1475,7 +1475,7 @@ mod tests {
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
         let skipping: Vec<&str> = all().iter().filter(|m| m.0.claim_at_install).map(|m| m.0.id.as_str()).collect();
-        // Nextcloud, Forgejo, Jellyfin and Immich give the first visitor the admin account.
+        // Nextcloud, Jellyfin and Immich give the first visitor the admin account.
         assert_eq!(skipping, ["vaultwarden"]);
     }
 
@@ -2082,7 +2082,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn nextcloud_gets_six_hours_for_its_rescan() {
         assert_eq!(get("nextcloud").unwrap().0.after_state_rewind_timeout_s, 21600);
-        for id in ["immich", "jellyfin", "vaultwarden", "forgejo"] {
+        for id in ["immich", "jellyfin", "vaultwarden"] {
             assert_eq!(get(id).unwrap().0.after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S, "{id}");
         }
         let v = serde_json::to_value(get("immich").unwrap()).unwrap();
@@ -2109,7 +2109,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     }
 
     /// The JSON of a definition, as records, backups and update copies hold it, is the JSON it had when
-    /// its pin was written (`testdata/manifest-json/catalog/<id>-<rev>.json`, never regenerated).
+    /// its pin was written (`testdata/manifest-json/catalog/<id>-<rev>.json`, never regenerated). The pin of
+    /// an app that left the catalog is kept, and only has to be read.
     #[test]
     fn definitions_serialize_as_their_pins() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/manifest-json/catalog");
@@ -2118,8 +2119,14 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             let file = entry.unwrap().path();
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap().to_string();
             let (id, rev) = stem.rsplit_once('-').unwrap_or_else(|| panic!("{stem}: not <id>-<rev>"));
+            let pin = std::fs::read_to_string(&file).unwrap();
+            // An app that left the catalog keeps its pin (never deleted); there is no definition to compare.
+            if definitions(id).is_empty() {
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&pin).unwrap()["id"], id, "{stem}");
+                continue;
+            }
             let m = definition(id, rev.parse().unwrap()).unwrap_or_else(|| panic!("{stem}: no such definition"));
-            assert_eq!(serde_json::to_string(m).unwrap(), std::fs::read_to_string(&file).unwrap(), "{stem}");
+            assert_eq!(serde_json::to_string(m).unwrap(), pin, "{stem}");
             pinned += 1;
         }
         assert!(pinned > 0);

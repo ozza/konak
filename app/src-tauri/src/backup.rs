@@ -2263,7 +2263,7 @@ pub(crate) mod tests {
         assert_eq!(*a.calls.borrow(), ["running immich", "stop immich", "start immich"]);
         // A start that fails after a good archive is still a failure, and says so.
         let a = FakeApps { fail_start: true, ..FakeApps::new(true) };
-        let e = with_stopped(&a, "forgejo", || Ok(())).unwrap_err();
+        let e = with_stopped(&a, "vaultwarden", || Ok(())).unwrap_err();
         assert!(e.contains("did not start again") && e.contains("start failed"), "{e}");
     }
 
@@ -2674,7 +2674,7 @@ pub(crate) mod tests {
         // install), one it does not.
         let mut other = m.clone();
         other.created_unix = 5;
-        other.apps = vec![AppManifest { id: "forgejo".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![], record: None, older_than_installed: false }];
+        other.apps = vec![AppManifest { id: "nextcloud".into(), name: "git".into(), claimed: true, stopped: false, size_bytes: 1, volumes: vec![], images: vec![], record: None, older_than_installed: false }];
         for (name, password) in [("konak-20250101-000000.konakbackup", "a long enough secret"), ("konak-20240101-000000.konakbackup", "another password!")] {
             let w = std::io::BufWriter::new(std::fs::File::create(out.join(name)).unwrap());
             let (mut f, _) = Writer::new(w, &SecretString::from(password.to_string()), &other, 10).unwrap().finish(5).unwrap();
@@ -2698,7 +2698,7 @@ pub(crate) mod tests {
         assert_eq!((listed[0].status, listed[0].error.as_deref()), ("ok", None));
         let row = |name: &str| unknown.iter().find(|e| e.file.ends_with(name)).cloned().unwrap();
         let (copied, foreign) = (row("konak-20250101-000000.konakbackup"), row("konak-20240101-000000.konakbackup"));
-        assert_eq!((copied.status, copied.created_unix, copied.apps.as_slice()), ("unverified", 5, &["forgejo".to_string()][..]), "the manifest's time and apps");
+        assert_eq!((copied.status, copied.created_unix, copied.apps.as_slice()), ("unverified", 5, &["nextcloud".to_string()][..]), "the manifest's time and apps");
         assert_eq!(foreign.status, "unverified");
         assert!(foreign.created_unix > 1_000_000_000 && foreign.apps.is_empty(), "the file's write time: {foreign:?}");
         let steps: Vec<&str> = host.events.borrow().iter().map(|e| e.step).collect();
@@ -2915,7 +2915,7 @@ pub(crate) mod tests {
             ("apps/nextcloud@backup-1/.env", "X=1"),
             ("apps/nextcloud/live-only", "written after the snapshot"),
             ("cache/nextcloud/thumbs/a-thumbnail.jpg", "thumb"),
-            ("apps/forgejo/state/repo", "r"),
+            ("apps/vaultwarden/state/repo", "r"),
         ] {
             let f = root.join(rel);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -2935,7 +2935,7 @@ pub(crate) mod tests {
         let members: Vec<String> = tar::Archive::new(out.as_bytes()).entries().unwrap().map(|e| String::from_utf8_lossy(&e.unwrap().path_bytes()).into_owned()).collect();
         assert_eq!(members.iter().filter(|m| !m.starts_with("nextcloud/")).count(), 0, "named by the app: {members:?}");
         assert!(!out.contains("live-only"), "read from the snapshot: {out}");
-        assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("forgejo"), "nothing else: {out}");
+        assert!(!out.contains("thumbnail") && !out.contains("cache") && !out.contains("vaultwarden"), "nothing else: {out}");
         assert_eq!(bad, [2, 2, 3], "an update snapshot or a bad name is refused, a missing snapshot named");
     }
 
@@ -2965,9 +2965,9 @@ pub(crate) mod tests {
     /// mid-write. An app without volumes runs again as soon as its snapshot is taken.
     #[test]
     fn named_volumes_are_exported_while_the_app_is_stopped() {
-        let (paths, out) = konak_with_apps("run-volumes-stopped", &["nextcloud", "forgejo"]);
+        let (paths, out) = konak_with_apps("run-volumes-stopped", &["nextcloud", "vaultwarden"]);
         let mut apps = FakeApps::new(true);
-        apps.sizes = vec![size("nextcloud", &["db"]), size("forgejo", &[])];
+        apps.sizes = vec![size("nextcloud", &["db"]), size("vaultwarden", &[])];
         let host = fake_host();
         let guard = test_guard();
         run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
@@ -2976,7 +2976,7 @@ pub(crate) mod tests {
         let calls = apps.calls.borrow().clone();
         let at = |c: &str| calls.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c} in {calls:?}"));
         assert!(at("read volume nextcloud_db") < at("start nextcloud"), "{calls:?}");
-        assert!(at("start forgejo") < at("read folder forgejo@backup-1"), "{calls:?}");
+        assert!(at("start vaultwarden") < at("read folder vaultwarden@backup-1"), "{calls:?}");
     }
 
     /// A backup snapshot whose drop fails (busy for a moment) is tried again at the end of the run,
@@ -3008,14 +3008,14 @@ pub(crate) mod tests {
             let base = temp("nested-noted");
             let root = base.join("root");
             std::fs::create_dir_all(root.join("apps").join("nextcloud@backup-1").join("data").join("sub")).unwrap();
-            for rel in ["nextcloud/data/sub/deep", "forgejo/x"] {
+            for rel in ["nextcloud/data/sub/deep", "vaultwarden/x"] {
                 std::fs::create_dir_all(root.join("apps").join(rel)).unwrap();
             }
             let apps = slash(&root.join("apps"));
             // The app's subvolume holds data/sub, which holds data/sub/deep (subvol.sh's walk:
             // inode 256 folders); a path outside the app that the walk named is never taken.
             let fake = format!(
-                "btrfs() {{ case \"$1 $2 ${{@: -1}}\" in\n  'subvolume show {apps}/nextcloud'|'subvolume show {apps}/nextcloud/data/sub'|'subvolume show {apps}/nextcloud/data/sub/deep'|'subvolume show {apps}/forgejo/x') return 0 ;;\n  *) return 1 ;;\n  esac; }}\nfind() {{ case \" $* \" in *' -inum 256 '*) ;; *) command find \"$@\"; return ;; esac\n  case \"$1\" in\n  {apps}/nextcloud) printf '%s\\0' {apps}/nextcloud/data/sub {apps}/forgejo/x ;;\n  {apps}/nextcloud/data/sub) printf '%s\\0' {apps}/nextcloud/data/sub/deep ;;\n  esac; }}\n"
+                "btrfs() {{ case \"$1 $2 ${{@: -1}}\" in\n  'subvolume show {apps}/nextcloud'|'subvolume show {apps}/nextcloud/data/sub'|'subvolume show {apps}/nextcloud/data/sub/deep'|'subvolume show {apps}/vaultwarden/x') return 0 ;;\n  *) return 1 ;;\n  esac; }}\nfind() {{ case \" $* \" in *' -inum 256 '*) ;; *) command find \"$@\"; return ;; esac\n  case \"$1\" in\n  {apps}/nextcloud) printf '%s\\0' {apps}/nextcloud/data/sub {apps}/vaultwarden/x ;;\n  {apps}/nextcloud/data/sub) printf '%s\\0' {apps}/nextcloud/data/sub/deep ;;\n  esac; }}\n"
             );
             std::fs::write(base.join("fake.sh"), fake).unwrap();
             let env = [("KONAK_ROOT", slash(&root)), ("BASH_ENV", slash(&base.join("fake.sh")))];
@@ -3042,9 +3042,9 @@ pub(crate) mod tests {
     /// state, each library once, each app's content from this PC's folders of it; the manifest lists them.
     #[test]
     fn user_files_are_in_only_when_chosen() {
-        let (paths, out) = konak_with_apps("run-files", &["nextcloud", "forgejo"]);
+        let (paths, out) = konak_with_apps("run-files", &["nextcloud", "vaultwarden"]);
         let mut folders = vec![];
-        for id in ["nextcloud", "forgejo"] {
+        for id in ["nextcloud", "vaultwarden"] {
             let dir = paths.home.join(format!("{id}-files"));
             std::fs::create_dir_all(dir.join("sub")).unwrap();
             std::fs::write(dir.join("sub").join("doc.txt"), b"document").unwrap();
@@ -3060,7 +3060,7 @@ pub(crate) mod tests {
         s.backup.include.content = vec!["nextcloud".into()];
         settings::save(&paths, &s).unwrap();
         let mut apps = FakeApps::new(true);
-        apps.sizes = vec![size("nextcloud", &[]), size("forgejo", &[])];
+        apps.sizes = vec![size("nextcloud", &[]), size("vaultwarden", &[])];
         let host = fake_host();
         let guard = test_guard();
         let r = run(&paths, &host, &apps, &guard, 10, false, None);
@@ -3070,7 +3070,7 @@ pub(crate) mod tests {
         let steps: Vec<(&str, Option<String>)> = host.events.borrow().iter().map(|e| (e.step, e.app.clone())).collect();
         cleanup(&paths, &out);
         let order: Vec<&str> = sums.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(order, ["manifest.json", "konak/state.json", "konak/settings.json", "apps/nextcloud/folder/000000", "apps/forgejo/folder/000000", "content/nextcloud/FILES/sub/doc.txt", "photos/p.jpg"]);
+        assert_eq!(order, ["manifest.json", "konak/state.json", "konak/settings.json", "apps/nextcloud/folder/000000", "apps/vaultwarden/folder/000000", "content/nextcloud/FILES/sub/doc.txt", "photos/p.jpg"]);
         assert_eq!(m.content, BTreeMap::from([("nextcloud".to_string(), 8)]));
         assert_eq!(m.libraries, BTreeMap::from([("photos".to_string(), 4)]), "Media is not ticked");
         assert!(steps.contains(&("content", Some("nextcloud".to_string()))), "{steps:?}");
@@ -3655,14 +3655,14 @@ pub(crate) mod tests {
     /// A run given its own choice archives exactly that, and leaves the settings file alone.
     #[test]
     fn a_run_with_its_own_include_holds_exactly_that() {
-        let (paths, out) = konak_with_apps("run-own-include", &["nextcloud", "forgejo"]);
-        // The settings say: every app plus Photos. This run says: forgejo and Media only.
+        let (paths, out) = konak_with_apps("run-own-include", &["nextcloud", "vaultwarden"]);
+        // The settings say: every app plus Photos. This run says: vaultwarden and Media only.
         std::fs::create_dir_all(&paths.media).unwrap();
         std::fs::write(paths.media.join("film.mkv"), b"film").unwrap();
         let before = std::fs::read(paths.home.join("settings.json")).unwrap();
-        let own = settings::Include { apps: vec!["forgejo".into()], libraries: vec!["media".into()], content: vec![] };
+        let own = settings::Include { apps: vec!["vaultwarden".into()], libraries: vec!["media".into()], content: vec![] };
         let mut apps = FakeApps::new(true);
-        apps.sizes = vec![size("nextcloud", &[]), size("forgejo", &[])];
+        apps.sizes = vec![size("nextcloud", &[]), size("vaultwarden", &[])];
         let host = fake_host();
         let guard = test_guard();
         let file = run(&paths, &host, &apps, &guard, 10, false, Some(&own)).unwrap();
@@ -3672,10 +3672,10 @@ pub(crate) mod tests {
         let history = load_history(&paths);
         cleanup(&paths, &out);
         let order: Vec<&str> = sums.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(order, ["manifest.json", "konak/state.json", "konak/settings.json", "apps/forgejo/folder/000000", "media/film.mkv"]);
+        assert_eq!(order, ["manifest.json", "konak/state.json", "konak/settings.json", "apps/vaultwarden/folder/000000", "media/film.mkv"]);
         assert_eq!(m.libraries, BTreeMap::from([("media".to_string(), 4)]));
         assert_eq!(before, after, "settings.json must not change");
-        assert_eq!(history[0].apps, ["forgejo"], "the history records what it held");
+        assert_eq!(history[0].apps, ["vaultwarden"], "the history records what it held");
     }
 
     #[test]
@@ -3690,9 +3690,9 @@ pub(crate) mod tests {
             check_include(&paths, &inc(&["nextcloud"], &["photos", "media"], &["nextcloud"])),
             check_include(&paths, &inc(&[], &[], &[])),
             check_include(&paths, &inc(&["no-such-app"], &[], &[])),
-            check_include(&paths, &inc(&["forgejo"], &[], &[])),
+            check_include(&paths, &inc(&["vaultwarden"], &[], &[])),
             check_include(&paths, &inc(&[], &["music"], &[])),
-            check_include(&paths, &inc(&[], &[], &["forgejo"])),
+            check_include(&paths, &inc(&[], &[], &["vaultwarden"])),
         );
         cleanup(&paths, &out);
         assert_eq!(r.0, Ok(()));
@@ -3756,7 +3756,7 @@ pub(crate) mod tests {
         // Its own: one app, its files, no library; the content of an app it leaves out is not held.
         let own = choice(&paths, Some(&inc(&["nextcloud"], &[], &["nextcloud"])));
         let other_content = choice(&paths, Some(&inc(&["jellyfin"], &["media"], &["nextcloud"])));
-        let bad = (choice(&paths, Some(&inc(&["no-such-app"], &[], &[]))), choice(&paths, Some(&inc(&[], &["music"], &[]))), choice(&paths, Some(&inc(&[], &[], &["forgejo"]))));
+        let bad = (choice(&paths, Some(&inc(&["no-such-app"], &[], &[]))), choice(&paths, Some(&inc(&[], &["music"], &[]))), choice(&paths, Some(&inc(&[], &[], &["vaultwarden"]))));
         let sizes = estimate_bytes(&paths, &own.clone().unwrap());
         let photos = estimate_bytes(&paths, &from_settings.clone().unwrap());
         // No location, then no password: refused with the panel's codes.
@@ -3795,15 +3795,15 @@ pub(crate) mod tests {
     fn a_partial_choice_takes_the_other_fields_from_the_settings() {
         let (paths, out) = konak_with_apps("mcp-partial", &["nextcloud", "jellyfin"]);
         let mut s = settings::load(&paths);
-        // `forgejo` was removed with its data kept: still in the settings, no longer installed.
-        s.backup.include = settings::Include { apps: vec!["nextcloud".into(), "forgejo".into()], libraries: vec!["photos".into()], content: vec!["forgejo".into()] };
+        // `vaultwarden` was removed with its data kept: still in the settings, no longer installed.
+        s.backup.include = settings::Include { apps: vec!["nextcloud".into(), "vaultwarden".into()], libraries: vec!["photos".into()], content: vec!["vaultwarden".into()] };
         settings::save(&paths, &s).unwrap();
         let libraries_only = crate::pipe::RunChoice { libraries: Some(vec!["media".into()]), ..Default::default() };
         let changed = choice(&paths, Some(&libraries_only));
         let unchanged = choice(&paths, None);
         // The agent's own field is still checked.
-        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["forgejo".into()]), ..Default::default() }));
-        let content = choice(&paths, Some(&crate::pipe::RunChoice { content: Some(vec!["forgejo".into()]), ..Default::default() }));
+        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["vaultwarden".into()]), ..Default::default() }));
+        let content = choice(&paths, Some(&crate::pipe::RunChoice { content: Some(vec!["vaultwarden".into()]), ..Default::default() }));
         cleanup(&paths, &out);
         let want = |libraries: &[&str], from_settings| crate::confirm::BackupChoice {
             apps: vec!["nextcloud".into()],
@@ -3827,8 +3827,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(paths.records_dir()).unwrap();
         std::fs::write(crate::records::path(&paths, "jellyfin").unwrap(), old).unwrap();
         let mut s = settings::load(&paths);
-        // `forgejo` was removed with its data kept; `jellyfin` has an old record.
-        s.backup.include.apps = vec!["forgejo".into(), "jellyfin".into()];
+        // `vaultwarden` was removed with its data kept; `jellyfin` has an old record.
+        s.backup.include.apps = vec!["vaultwarden".into(), "jellyfin".into()];
         settings::save(&paths, &s).unwrap();
         let none = choice(&paths, None);
         let libraries_only = choice(&paths, Some(&crate::pipe::RunChoice { libraries: Some(vec![]), ..Default::default() }));
