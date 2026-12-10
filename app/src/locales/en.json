@@ -509,7 +509,9 @@
       "passwords": "Passwords",
       "notes": "Notes",
       "developer": "Developer",
-      "monitoring": "Monitoring"
+      "monitoring": "Monitoring",
+      "recipes": "Recipes",
+      "tasks": "Tasks"
     },
     "port80": {
       "title": "Port 80 is used by another program",

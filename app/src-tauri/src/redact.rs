@@ -3,7 +3,7 @@
 //! files inside the distro) and anything that looks like `password=...`, `token: ...`,
 //! `scheme://user:password@host`, `Authorization: <scheme> <credentials>`, `?key=...`, `?code=...`,
 //! `?state=...`, a `Cookie:`/`Set-Cookie:` value, a Nextcloud share link `/s/<token>`, an Immich
-//! shared link `/share/<key>` or an Uptime Kuma push URL `/api/push/<token>`.
+//! shared link `/share/<key>`, an Uptime Kuma push URL `/api/push/<token>` or a Mealie recipe share link.
 
 use crate::catalog::AppDefinition;
 use crate::paths::Paths;
@@ -21,8 +21,8 @@ pub struct Redactor {
 
 /// Each pattern captures (1) the text kept before the secret, (2) the secret, and optionally (3) the
 /// text kept after it.
-fn patterns() -> &'static [Regex; 9] {
-    static P: OnceLock<[Regex; 9]> = OnceLock::new();
+fn patterns() -> &'static [Regex; 10] {
+    static P: OnceLock<[Regex; 10]> = OnceLock::new();
     P.get_or_init(|| {
         [
             // key=value / key: value / "key": "value", where the key mentions a secret-ish word.
@@ -41,6 +41,8 @@ fn patterns() -> &'static [Regex; 9] {
             Regex::new(r"(/api/push/)([A-Za-z0-9_-]{8,})").unwrap(),
             // Reset, activation and OAuth codes in query strings (Forgejo `/user/recover_account?code=`).
             Regex::new(r#"(?i)([?&](?:code|state)=)([^\s&#"']+)"#).unwrap(),
+            // Mealie recipe share links, `/g/<group>/shared/r/<uuid>` and `/api/recipes/shared/<uuid>`.
+            Regex::new(r"(/shared/(?:r/|recipes/)?)([0-9a-fA-F-]{36})").unwrap(),
             // Session cookies: the whole header value.
             Regex::new(r#"(?i)(\b(?:set-)?cookie["']?\s*[:=]\s*["']?)([^\r\n"]+)"#).unwrap(),
         ]
@@ -251,6 +253,10 @@ mod tests {
             ("/user/activate?code=abc123&lang=en", "/user/activate?code=[redacted]&lang=en"),
             ("/login/oauth/callback?state=xyz&code=q1w2e3", "/login/oauth/callback?state=[redacted]&code=[redacted]"),
             ("?zipcode=12345", "?zipcode=12345"),
+            // Mealie recipe share links; a short or other path stays.
+            ("GET /g/home/shared/r/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b HTTP/1.1", "GET /g/home/shared/r/[redacted] HTTP/1.1"),
+            ("/api/recipes/shared/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b", "/api/recipes/shared/[redacted]"),
+            ("/g/home/shared/r", "/g/home/shared/r"),
             // Session cookies.
             ("Cookie: i_like_gitea=0a1b2c3d; lang=en-US", "Cookie: [redacted]"),
             ("set-cookie: oc_sessionPassphrase=Zx9; path=/; HttpOnly", "set-cookie: [redacted]"),

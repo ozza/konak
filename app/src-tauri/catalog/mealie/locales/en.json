@@ -1,0 +1,5 @@
+{
+  "name": "Mealie",
+  "description": "Keep your family's recipes in one place, plan the week's meals and make shopping lists.",
+  "setup": "Mealie starts with a ready-made account that everyone knows: the e-mail changeme@example.com and the password MyPassword. Sign in with them, then change the password, or make your own administrator account and delete the ready-made one. Do this before you click \"Done, make it available\", because after that everyone on your home network can reach the sign-in page."
+}

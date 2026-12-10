@@ -1,0 +1,22 @@
+# Mealie 3.32.0: the SQLite example of upstream's installation guide (port 9000, one folder at /app/data),
+# with the image pinned by digest (the multi-platform index of v3.32.0) and the port bound to
+# 127.0.0.1:${KONAK_PORT} so the LAN reaches Mealie only through Caddy. /app/data (the SQLite database, the
+# generated .secret, recipe images, Mealie's own backups) is state, in Konak's storage instead of a named
+# volume. The entrypoint starts as root, chowns /app and drops to its own user (911). ALLOW_SIGNUP is
+# false as upstream's default; new family members come from the admin's invitation links or Admin > Users.
+# BASE_URL is only used for links Mealie writes itself (e-mails, share previews, the OIDC callback), not
+# for serving, so the page works from the .local name and from the LAN IP alike. mem_limit is upstream's
+# own advice (Python would otherwise pre-allocate more memory than it needs).
+services:
+  mealie:
+    image: ghcr.io/mealie-recipes/mealie:v3.32.0@sha256:fcf6e2da559d9cc5f8409218c735a5d95d41ba3dfb1796013807acea8258a112
+    container_name: mealie
+    restart: unless-stopped
+    mem_limit: 1000m
+    environment:
+      ALLOW_SIGNUP: "false"
+      BASE_URL: ${KONAK_URL}
+    volumes:
+      - ${MEALIE_DATA}:/app/data
+    ports:
+      - 127.0.0.1:${KONAK_PORT}:9000

@@ -1,0 +1,17 @@
+{
+  "id": "mealie",
+  "default_name": "mealie",
+  "revision": 1,
+  "lan_access": true,
+  "https": false,
+  "claim_at_install": false,
+  "health_path": "/api/app/about",
+  "secrets": [],
+  "storage": {
+    "MEALIE_DATA": { "role": "state", "path": "data" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 512,
+  "env": {},
+  "images": { "ghcr.io/mealie-recipes/mealie": "3.32.0" }
+}
