@@ -19,7 +19,7 @@
 //! LAN IP: the apps whose settings carry their address by the LAN IP (`${KONAK_LAN_URL}`) are
 //! re-rendered when it changes (`apps::rerender_for_lan_ip`), after any re-render for new ports.
 
-use crate::installer::State;
+use crate::installer::{InstalledApp, State};
 use crate::paths::Paths;
 use crate::records::Serve;
 use crate::shell;
@@ -230,9 +230,15 @@ pub fn routes_checked(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> (
             continue;
         }
         seen.push(a.name.clone());
-        routes.push(Route { id: a.id.clone(), name: a.name.clone(), port: m.port, https: m.https, lan: m.lan_access && !m.https });
+        routes.push(Route { id: a.id.clone(), name: a.name.clone(), port: m.port, https: m.https, lan: served_by_ip(a, &m) });
     }
     (routes, skipped)
+}
+
+/// Whether app `a` gets a site by the LAN IP (`Route.lan`): claimed and not stopped, like its name
+/// site, and an HTTP app with `lan_access` (Konak's CA covers `.local` names only).
+pub fn served_by_ip(a: &InstalledApp, m: &Serve) -> bool {
+    a.claimed && !a.stopped && m.lan_access && !m.https
 }
 
 /// Files the generated Caddyfile points at.
@@ -354,6 +360,8 @@ struct Heartbeat<'a> {
     port80_owner: Option<String>,
     /// Caddy and mDNS are kept off the LAN: Konak's firewall rules are missing (`set_lan_blocked`).
     lan_blocked: bool,
+    /// The apps whose IP site Caddy runs without (`Procs::ip_sites_dropped`).
+    ip_sites_dropped: Vec<String>,
 }
 
 #[derive(Default)]
@@ -378,6 +386,16 @@ struct Procs {
     ip_sites_off: bool,
     choice: PortChoice,
     last_port_test: Option<Instant>,
+}
+
+impl Procs {
+    /// The apps whose IP site the running config leaves out (`ip_sites_off`), for the heartbeat.
+    fn ip_sites_dropped(&self) -> Vec<String> {
+        match &self.config {
+            Some((_, routes, _, _)) if self.ip_sites_off => routes.iter().filter(|r| r.lan).map(|r| r.id.clone()).collect(),
+            _ => vec![],
+        }
+    }
 }
 
 /// A Caddy that exits within this long of its start did not get its listeners up. Two ticks apart,
@@ -968,6 +986,7 @@ impl Supervisor {
             web_ports: p.config.as_ref().map(|c| c.3).unwrap_or_default(),
             port80_owner: self.web.lock().unwrap().port80_owner.clone(),
             lan_blocked: blocked,
+            ip_sites_dropped: p.ip_sites_dropped(),
         };
         // Written before any re-render starts, so an app operation reads the new ports from it.
         if let Err(e) = write_atomic(&self.paths.supervisor_file(), &serde_json::to_string_pretty(&beat).unwrap()) {
@@ -1328,6 +1347,15 @@ mod tests {
         Route { lan: true, ..route(name, port, false) }
     }
 
+    /// The heartbeat the supervisor writes carries the dropped IP sites in the form
+    /// `diag::read_heartbeat` reads.
+    #[test]
+    fn the_heartbeat_carries_the_dropped_ip_sites() {
+        let beat = Heartbeat { last_tick_unix: 1, lan_ip: Some("10.0.0.2"), names: vec![], pids: Pids::default(), https_available: false, caddy_failures: 0, web_ports: WebPorts::STANDARD, port80_owner: None, lan_blocked: false, ip_sites_dropped: vec!["movies".into()] };
+        let read: crate::diag::Heartbeat = serde_json::from_str(&serde_json::to_string(&beat).unwrap()).unwrap();
+        assert_eq!(read.ip_sites_dropped, ["movies"]);
+    }
+
     /// A claimed, running HTTP app with `lan_access` gets a site on `<LAN IP>:<its port>` that keeps
     /// its port on 127.0.0.1; an app without it, or an HTTPS app, gets none. The bare IP on the web
     /// port serves the home page, on the fallback port while Konak uses one.
@@ -1399,9 +1427,11 @@ mod tests {
         let mut p = Procs::default();
         sup.take_config(&mut p, lan_config());
         let first = std::fs::read_to_string(paths.caddyfile()).unwrap();
+        let live_first = p.ip_sites_dropped();
         p.caddy = exited_caddy();
         p.caddy_started = Some(Instant::now());
         sup.keep_caddy(&mut p);
+        let dropped_ids = p.ip_sites_dropped();
         let dropped = std::fs::read_to_string(paths.caddyfile()).unwrap();
         let page = std::fs::read_to_string(paths.site_dir().join("index.html")).unwrap();
         let (off, failures) = (p.ip_sites_off, p.caddy_failures);
@@ -1414,7 +1444,11 @@ mod tests {
         // A new config (apps, ports or LAN IP changed) tries them again.
         sup.take_config(&mut p, lan_config());
         let again = std::fs::read_to_string(paths.caddyfile()).unwrap();
+        let live_again = p.ip_sites_dropped();
         let _ = std::fs::remove_dir_all(&paths.home);
+        // The heartbeat names the dropped sites, so the panel and MCP hide their addresses.
+        assert!(live_first.is_empty() && live_again.is_empty());
+        assert_eq!(dropped_ids, ["movies"]);
         assert!(first.contains("http://127.0.0.1:17101 {"), "{first}");
         assert!(off && !dropped.contains("http://127.0.0.1:17101 {"), "{dropped}");
         assert!(dropped.contains("http://movies.local:80 {") && dropped.contains("http://cloud.local:80 {") && dropped.contains("http://127.0.0.1:80 {"), "{dropped}");

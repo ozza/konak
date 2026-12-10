@@ -67,6 +67,12 @@ pub struct AppInfo {
     /// first-run setup (a browser secure context, so Vaultwarden's web vault works there too).
     pub local_url: Option<String>,
     pub https: bool,
+    /// The app can be served by the LAN IP (its definition's `lan_access`). With `https` false it
+    /// gets `lan_url` while its site is live; without it the panel says it works only by its name.
+    pub lan_access: bool,
+    /// `http://<LAN IP>:<port>` while Caddy serves the app by the LAN IP (`live_lan_url`), for a
+    /// device that cannot resolve `.local` names. The panel and MCP show only this value.
+    pub lan_url: Option<String>,
     pub port: Option<u16>,
     pub installed_unix: u64,
     pub claimed: bool,
@@ -309,6 +315,7 @@ pub fn note_skips(paths: &Paths) {
 pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let state = State::load(paths);
     let ports = active_ports(paths);
+    let beat = crate::diag::heartbeat(paths);
     let ps = podman_ps(paths);
     // The panel polls every few seconds: a failing listing is logged once per streak.
     match (&ps, ps_streak(paths, ps.is_err())) {
@@ -346,6 +353,8 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 url: m.as_ref().map(|m| ports.url(m.https, &a.name)),
                 local_url: m.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port)),
                 https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https())).unwrap_or(false),
+                lan_access: m.as_ref().map(|m| m.lan_access).or_else(|| catalog::get(&a.id).map(|c| c.lan_access())).unwrap_or(false),
+                lan_url: m.as_ref().and_then(|m| live_lan_url(a, m, beat.as_ref())),
                 port: m.as_ref().map(|m| m.port),
                 installed_unix: a.installed_unix,
                 claimed: a.claimed,
@@ -589,6 +598,15 @@ pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts, lan_i
 /// HTTP (Konak's certificates cover `.local` names only), on the app's own port.
 pub fn lan_url(ip: &str, port: u16) -> String {
     format!("http://{ip}:{port}")
+}
+
+/// App `a`'s address by the LAN IP while its Caddy site is live: the app has one
+/// (`services::served_by_ip`), the supervisor's heartbeat holds a LAN IP, Caddy did not drop the
+/// site (`ip_sites_dropped`), and the LAN is not blocked. `None` otherwise, with no reason.
+pub fn live_lan_url(a: &InstalledApp, m: &Serve, beat: Option<&crate::diag::Heartbeat>) -> Option<String> {
+    let beat = beat.filter(|b| !b.lan_blocked && !b.ip_sites_dropped.contains(&a.id))?;
+    let ip = beat.lan_ip.as_deref()?;
+    crate::services::served_by_ip(a, m).then(|| lan_url(ip, m.port))
 }
 
 /// Whether the app's settings carry its LAN address (`${KONAK_LAN_URL}` in `env` or `claimed_env`;
@@ -4356,6 +4374,28 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(second, ["nextcloud", "immich"]);
         assert!(third.is_empty(), "already rendered for this IP");
         assert_eq!(*seen.borrow(), ["nextcloud", "immich", "nextcloud", "immich"]);
+    }
+
+    /// An app's IP address is given only while its Caddy site is live: claimed, not stopped, an
+    /// HTTP app with `lan_access`, a LAN IP in the heartbeat, the site not dropped, the LAN not blocked.
+    #[test]
+    fn the_lan_url_is_given_only_while_its_site_is_live() {
+        let app = |claimed: bool, stopped: bool| InstalledApp { id: "movies".into(), name: "movies".into(), installed_unix: 1, claimed, stopped, last_update: None, skipped_revision: None };
+        let serve = |lan_access: bool, https: bool| Serve { port: 17101, https, health_path: "/".into(), secrets: vec![], lan_access };
+        let beat = |v: serde_json::Value| -> crate::diag::Heartbeat { serde_json::from_value(v).unwrap() };
+        let live = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": "192.168.1.5"}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&live)).as_deref(), Some("http://192.168.1.5:17101"));
+        assert_eq!(live_lan_url(&app(false, false), &serve(true, false), Some(&live)), None, "unclaimed");
+        assert_eq!(live_lan_url(&app(true, true), &serve(true, false), Some(&live)), None, "stopped");
+        assert_eq!(live_lan_url(&app(true, false), &serve(false, false), Some(&live)), None, "no lan_access");
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, true), Some(&live)), None, "HTTPS");
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), None), None, "no heartbeat");
+        let no_ip = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": null}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&no_ip)), None, "no LAN IP");
+        let dropped = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": "192.168.1.5", "ip_sites_dropped": ["movies"]}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&dropped)), None, "dropped by Caddy");
+        let blocked = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": "192.168.1.5", "lan_blocked": true}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&blocked)), None, "LAN blocked");
     }
 
     /// The supervisor heartbeat with `ip` as the LAN IP, on 80/443.

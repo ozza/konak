@@ -317,6 +317,7 @@ fn status(paths: &Paths, d: &Distro) -> Value {
         })
         .collect();
     let ports = active_ports(paths);
+    let beat = diag::heartbeat(paths);
     let apps = if d.running {
         apps_json(apps::list(paths))
     } else {
@@ -325,7 +326,11 @@ fn status(paths: &Paths, d: &Distro) -> Value {
             // An app without a known port (no readable record) is listed without an address, as in
             // `apps::list`; a legacy record's app is not.
             .filter(|a| apps::serve(paths, &a.id).is_some() || !matches!(crate::records::load(paths, &a.id), Ok(crate::records::Loaded::Legacy { .. })))
-            .map(|a| json!({"id": a.id, "name": a.name, "url": apps::serve(paths, &a.id).map(|m| ports.url(m.https, &a.name)), "claimed": a.claimed, "status": "distro_not_running"}))
+            .map(|a| {
+                let m = apps::serve(paths, &a.id);
+                let lan_url = m.as_ref().and_then(|m| apps::live_lan_url(a, m, beat.as_ref()));
+                json!({"id": a.id, "name": a.name, "url": m.map(|m| ports.url(m.https, &a.name)), "lan_url": lan_url, "claimed": a.claimed, "status": "distro_not_running"})
+            })
             .collect()
     };
     let catalog: Vec<Value> = crate::catalog::all().iter().map(|m| json!({"id": m.id(), "installed": s.apps.iter().any(|a| a.id == m.id())})).collect();
@@ -439,7 +444,7 @@ impl Server {
         .map_err(|e| e.to_string())?
     }
 
-    #[tool(description = "Konak overview: setup steps and whether setup is done, the distro state, installed apps with live status, URL, containers and whether they are claimed (unclaimed apps are reachable only from this PC until their admin account exists, and have no .local name yet), and the supervisor heartbeat age (stale after 60 s).")]
+    #[tool(description = "Konak overview: setup steps and whether setup is done, the distro state, installed apps with live status, URL, the IP address URL while the app is served by the PC's LAN IP (lan_url, for devices that cannot open .local names), containers and whether they are claimed (unclaimed apps are reachable only from this PC until their admin account exists, and have no .local name yet), and the supervisor heartbeat age (stale after 60 s).")]
     async fn konak_status(&self) -> Result<String, String> {
         self.run(|p, d| Ok(status(p, d))).await
     }
@@ -655,6 +660,8 @@ mod tests {
             url: Some("http://cloud.local".into()),
             local_url: Some("http://127.0.0.1:17103".into()),
             https: false,
+            lan_access: true,
+            lan_url: Some("http://192.168.1.5:17103".into()),
             port: Some(17103),
             installed_unix: 0,
             claimed: true,
@@ -669,6 +676,8 @@ mod tests {
         assert_eq!(v[0]["id"], "nextcloud");
         assert!(v[0].get("folders").is_none(), "{v}");
         assert_eq!(v[0]["blocked"], "storage_folder_missing");
+        // The IP address is not a secret and holds no folder: it stays.
+        assert_eq!(v[0]["lan_url"], "http://192.168.1.5:17103");
         assert!(!v.to_string().contains("someone"), "{v}");
     }
 
@@ -825,7 +834,7 @@ mod tests {
         assert_eq!(v["setup"]["done"], true);
         assert_eq!(v["setup"]["steps"][0], json!({"id": "preflight", "state": "done"}));
         assert_eq!(v["setup"]["steps"][1], json!({"id": "admin", "state": "pending"}));
-        assert_eq!(v["apps"][0], json!({"id": "jellyfin", "name": "movies", "url": "http://movies.local", "claimed": true, "status": "distro_not_running"}));
+        assert_eq!(v["apps"][0], json!({"id": "jellyfin", "name": "movies", "url": "http://movies.local", "lan_url": null, "claimed": true, "status": "distro_not_running"}));
         assert_eq!(v["apps"][1]["claimed"], false);
         assert!(v["heartbeat"].is_null());
         let listed: Vec<(String, bool)> = v["catalog"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_string(), c["installed"].as_bool().unwrap())).collect();
@@ -849,6 +858,31 @@ mod tests {
         assert_eq!(v["heartbeat"]["web_ports"], json!({"http": 18080, "https": 18443}));
     }
 
+    /// Each app carries its IP address (`lan_url`) while its Caddy site is live, from the same rule as
+    /// the panel's (`apps::live_lan_url`): not for an app whose site Caddy dropped (the heartbeat).
+    #[test]
+    fn status_carries_the_live_ip_address_of_each_app() {
+        let home = std::env::temp_dir().join(format!("konak-mcp-lan-test-{}", std::process::id()));
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
+        let mut s = State::default();
+        for (id, name) in [("jellyfin", "movies"), ("immich", "photos"), ("nextcloud", "cloud")] {
+            s.apps.push(InstalledApp { id: id.into(), name: name.into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        }
+        s.save(&paths);
+        for (id, port, lan) in [("jellyfin", 17101, true), ("immich", 17102, true), ("nextcloud", 17103, false)] {
+            let mut m = crate::catalog::get(id).unwrap().with_port(port);
+            m.definition_mut().lan_access = lan;
+            crate::records::save(&paths, &crate::records::from_catalog(&m)).unwrap();
+        }
+        std::fs::write(paths.supervisor_file(), r#"{"last_tick_unix":1,"lan_ip":"192.168.1.5","ip_sites_dropped":["immich"]}"#).unwrap();
+        let d = Distro { name: paths.distro.clone(), ..Default::default() };
+        let v = status(&paths, &d);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(v["apps"][0]["lan_url"], "http://192.168.1.5:17101");
+        assert_eq!(v["apps"][1]["lan_url"], Value::Null, "dropped by Caddy");
+        assert_eq!(v["apps"][2]["lan_url"], Value::Null, "no lan_access");
+    }
+
     /// An installed app whose record is missing (no known port) is still in the status, without an
     /// address, so an agent sees it and can remove it.
     #[test]
@@ -861,7 +895,7 @@ mod tests {
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
         let v = status(&paths, &d);
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(v["apps"][0], json!({"id": "nextcloud", "name": "git", "url": null, "claimed": true, "status": "distro_not_running"}));
+        assert_eq!(v["apps"][0], json!({"id": "nextcloud", "name": "git", "url": null, "lan_url": null, "claimed": true, "status": "distro_not_running"}));
     }
 
     #[test]

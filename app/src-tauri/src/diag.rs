@@ -108,6 +108,10 @@ pub struct Heartbeat {
     /// Caddy and mDNS kept off the LAN until Repair (Konak's firewall rules are missing).
     #[serde(default)]
     pub lan_blocked: bool,
+    /// Apps whose IP site Caddy runs without (one of their addresses was held at its start), until
+    /// the next config; their IP address is not shown (`apps::live_lan_url`).
+    #[serde(default)]
+    pub ip_sites_dropped: Vec<String>,
 }
 
 impl Heartbeat {
@@ -1280,7 +1284,7 @@ hook forward policy accept; secret-from-the-distro
         Facts {
             now: 1000,
             distro: Distro { name: "konak".into(), exists: true, running: true, state: Some("Running".into()), version: Some(2) },
-            heartbeat: Some(Heartbeat { last_tick_unix: 995, lan_ip: Some("192.168.1.5".into()), names: vec!["konak".into()], pids: Pids { keepalive: Some(11), caddy: Some(22), mdns: Some(33) }, https_available: true, caddy_failures: 0, web_ports: WebPorts::STANDARD, port80_owner: None, lan_blocked: false }),
+            heartbeat: Some(Heartbeat { last_tick_unix: 995, lan_ip: Some("192.168.1.5".into()), names: vec!["konak".into()], pids: Pids { keepalive: Some(11), caddy: Some(22), mdns: Some(33) }, https_available: true, caddy_failures: 0, web_ports: WebPorts::STANDARD, port80_owner: None, lan_blocked: false, ip_sites_dropped: vec![] }),
             lan_ip: Some("192.168.1.5".into()),
             net: Ok(NetFacts {
                 adapter: Some(Adapter { alias: "Ethernet".into(), description: "Intel(R) Ethernet I225-V".into(), index: 7, category: "Private".into() }),
@@ -1797,6 +1801,15 @@ port nextcloud-app-1 17103
         let hb: Heartbeat = serde_json::from_str(r#"{"last_tick_unix":5,"lan_ip":"10.0.0.2","names":["konak"],"pids":{"keepalive":1,"caddy":2,"mdns":3},"https_available":true,"caddy_failures":0}"#).unwrap();
         assert_eq!(hb.web_ports, WebPorts::STANDARD);
         assert!(hb.port80_owner.is_none());
+    }
+
+    /// The IP sites Caddy dropped (`ip_sites_dropped`) read as none from an older heartbeat.
+    #[test]
+    fn heartbeat_carries_the_dropped_ip_sites() {
+        let old: Heartbeat = serde_json::from_str(r#"{"last_tick_unix":5,"lan_ip":"10.0.0.2"}"#).unwrap();
+        assert!(old.ip_sites_dropped.is_empty());
+        let new: Heartbeat = serde_json::from_str(r#"{"last_tick_unix":5,"lan_ip":"10.0.0.2","ip_sites_dropped":["movies"]}"#).unwrap();
+        assert_eq!(new.ip_sites_dropped, ["movies"]);
     }
 
     #[test]

@@ -13,6 +13,8 @@ Konak has no published release yet. Until the first one, every change goes under
   the app's catalog entry: what the app does and the memory it needs, where its files live (any folder on
   any drive, checked before Install), which shared folders it uses (Photos, Media), its `.local` address,
   and whether its files go into backups. A summary page lists every choice before anything is installed.
+- **Apps by IP address.** Apps that allow it can now be opened by the PC's IP address and port, from
+  devices that cannot open `.local` names. The app page and AI agents show the address while it works.
 - **Files and backups on the app page.** Each app's page shows its folders (with "Show in File
   Explorer"), whether its files are backed up, and where each choice can be changed.
 - **Backups for AI agents.** AI agents can show what a backup would hold and, after you approve it in the

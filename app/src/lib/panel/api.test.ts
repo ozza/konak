@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, type AppInfo, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -254,5 +254,34 @@ describe("backupLines", () => {
     for (const k of ["files_of", "estimate", "estimate_unknown", "from_settings", "this_run", "always"]) expect((tr as any).panel.mcp.backup[k]).toBeTruthy();
     expect((tr as any).panel.mcp.effect.backup).toBeTruthy();
     expect((tr as any).errors.backup_changed).toBeTruthy();
+  });
+});
+
+describe("ipAccess", () => {
+  const app = (over: Partial<AppInfo>) =>
+    ({ id: "x", name: "x", url: "http://x.local", local_url: "http://127.0.0.1:17101", https: false, lan_access: true, lan_url: null, port: 17101, installed_unix: 0, claimed: true, stopped: false, status: "running", containers: [], folders: [], blocked: null, rewind_pending: false, ...over }) as AppInfo;
+  it("a live IP site is its address, as the backend gave it", () => {
+    expect(ipAccess(app({ lan_url: "http://192.168.1.5:17101" }))).toEqual({ url: "http://192.168.1.5:17101" });
+  });
+  it("an HTTPS app says it needs its name", () => {
+    expect(ipAccess(app({ https: true, lan_access: false }))).toEqual({ reason: "https" });
+  });
+  it("an app without lan_access says it works only with its name", () => {
+    expect(ipAccess(app({ lan_access: false }))).toEqual({ reason: "name_only" });
+  });
+  it("an app that could have an address but has no live site shows nothing", () => {
+    // Stopped, no LAN IP, or its site dropped by Caddy: the backend gives no lan_url.
+    expect(ipAccess(app({}))).toBeNull();
+    expect(ipAccess(app({ stopped: true }))).toBeNull();
+  });
+  it("an unclaimed app, or one without a known port, shows no line", () => {
+    expect(ipAccess(app({ claimed: false, lan_access: false }))).toBeNull();
+    expect(ipAccess(app({ url: null, https: true }))).toBeNull();
+  });
+  it("the texts exist in both languages", () => {
+    expect(t("panel.detail.ip_hint")).toBe("If a phone cannot open the name, use this address");
+    expect(t("panel.detail.ip_https")).toBe("This app needs a secure connection, which works only with its name.");
+    expect(t("panel.detail.ip_name_only")).toBe("This app works only with its name.");
+    for (const k of ["ip_hint", "ip_https", "ip_name_only"]) expect((tr as any).panel.detail[k]).toBeTruthy();
   });
 });

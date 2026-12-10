@@ -14,6 +14,10 @@ export type AppInfo = {
   /** http://127.0.0.1:<port>, reachable from this PC only; used to finish setup before claiming. */
   local_url: string | null;
   https: boolean;
+  /** The app can be served by the PC's LAN IP (its definition's `lan_access`). */
+  lan_access: boolean;
+  /** http://<LAN IP>:<port> while Konak serves the app by the LAN IP; the backend decides when, never the panel. */
+  lan_url: string | null;
   port: number | null;
   installed_unix: number;
   claimed: boolean;
@@ -248,6 +252,17 @@ export type WebPorts = { http: number; https: number; port80_owner: string | nul
 /** Used until the backend reports the home page URL, which carries the port on the fallback. */
 export const DEFAULT_HOME_URL = "http://konak.local";
 export const certUrl = (home: string) => `${home}/konak-root.crt`;
+/** What the app page shows under the `.local` address: the IP address while it is served, or why a
+ *  claimed app can never have one. Nothing for an app that could have one but has no live site now
+ *  (stopped, no LAN IP, its site dropped), nor before the app is claimed. */
+export type IpAccess = { url: string } | { reason: "https" | "name_only" } | null;
+export function ipAccess(app: AppInfo): IpAccess {
+  if (app.lan_url) return { url: app.lan_url };
+  if (!app.claimed || !app.url) return null;
+  if (app.https) return { reason: "https" };
+  if (!app.lan_access) return { reason: "name_only" };
+  return null;
+}
 export const hostOf = (url: string) => url.replace(/^https?:\/\//, "");
 /** ":18080" while Caddy is on its fallback port, "" on port 80. */
 export const portSuffix = (ports: WebPorts | null) => (ports && ports.http !== 80 ? `:${ports.http}` : "");
