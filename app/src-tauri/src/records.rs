@@ -450,9 +450,9 @@ pub fn read_installed_compose(paths: &Paths, id: &str) -> Result<(String, Option
 /// The record for an app installed before records existed, on the `port` its `.env` holds. A compose
 /// file equal to the catalog's (trailing whitespace aside) is that revision; anything else keeps the
 /// installed compose and has no revision. `None` when the catalog no longer knows the app, or without
-/// a port in `catalog::PORT_RANGE` (`has_port`).
+/// a port (`own_port`).
 pub fn backfill(catalog: Option<&Manifest>, installed_compose: &str, port: Option<u16>) -> Option<InstallRecord> {
-    let m = &catalog?.with_port(port.filter(|p| has_port(*p))?);
+    let m = &catalog?.with_port(port.filter(|p| own_port(*p))?);
     if m.compose.trim_end() == installed_compose.trim_end() {
         return Some(from_catalog(m));
     }
@@ -475,7 +475,7 @@ pub fn backfill_all(paths: &Paths, read_compose: &ReadCompose) {
             Ok(Loaded::Missing) => Some(match read_compose(id) {
                 Err(e) => format!("read failed: {e}"),
                 Ok((compose, _)) if compose.trim().is_empty() => "read failed: empty compose".to_string(),
-                Ok((_, port)) if !port.is_some_and(has_port) => "read failed: no port".to_string(),
+                Ok((_, port)) if !port.is_some_and(own_port) => "read failed: no port".to_string(),
                 Ok((compose, port)) => match backfill(crate::catalog::get(id), &compose, port) {
                     None => "not in catalog".to_string(),
                     Some(rec) => match save_backfilled(paths, &rec) {
@@ -525,9 +525,16 @@ pub fn save_backfilled(paths: &Paths, rec: &InstallRecord) -> Result<Backfilled,
     Ok(if save_new(paths, rec)? { Backfilled::Written } else { Backfilled::Existed })
 }
 
-/// Whether `port` is one an app may be given (`catalog::PORT_RANGE`; 0 is none).
+/// Whether `port` is one Konak may give an app (`catalog::PORT_RANGE`; 0 is none).
 pub fn has_port(port: u16) -> bool {
     crate::catalog::PORT_RANGE.contains(&port)
+}
+
+/// Whether `port` can be an app's own port, the one its record or `.env` holds: any but 0 (none).
+/// The block (`has_port`) applies only when Konak assigns a port: an install made before
+/// 2026-11-27 runs on a port of the old 47100-47199 block and keeps it.
+pub fn own_port(port: u16) -> bool {
+    port != 0
 }
 
 /// (app id, port) of every record file, installed or kept; a record without a port is left out.
@@ -1042,9 +1049,24 @@ pub(crate) mod tests {
     fn backfill_keeps_the_installed_port_and_needs_one() {
         let m = &crate::catalog::all()[0];
         assert_eq!(backfill(Some(m), &m.compose, Some(17123)).map(|r| r.definition.port), Some(17123));
-        for port in [None, Some(0), Some(80), Some(47150)] {
+        // An install made before 2026-11-27 runs on a port of the old 47100-47199 block: kept.
+        assert_eq!(backfill(Some(m), &m.compose, Some(47150)).map(|r| r.definition.port), Some(47150));
+        for port in [None, Some(0)] {
             assert_eq!(backfill(Some(m), &m.compose, port), None, "{port:?}");
         }
+    }
+
+    /// The start's backfill gives an app on an old-block port its record on that port.
+    #[test]
+    fn backfill_all_keeps_an_old_block_port() {
+        let paths = temp_paths("rec-backfill-old-block");
+        let id = id();
+        installed(&paths, &[&id]);
+        let compose = crate::catalog::all()[0].compose.clone();
+        backfill_all(&paths, &|_| Ok((compose.clone(), Some(47101))));
+        let rec = load(&paths, &id);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(rec, Ok(Loaded::Known(from_catalog(&crate::catalog::all()[0].with_port(47101)))));
     }
 
     /// `KONAK-PORT=<port>`, printed before the compose markers, is read; stray output around it is not.

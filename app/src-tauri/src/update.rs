@@ -1293,6 +1293,28 @@ mod tests {
         assert_eq!((after.revision, after.definition.port), (Some(3), PORT));
     }
 
+    /// An app installed before 2026-11-27 holds a port of the old block: an update and a rollback
+    /// keep it (the real render's `port_of` accepts it: `apps::a_record_on_an_old_block_port_is_rendered_on_it`).
+    #[test]
+    fn an_update_and_a_rollback_keep_an_old_block_port() {
+        let old_block = |tag: &str| {
+            let paths = konak(tag);
+            records::save(&paths, &records::from_catalog(&chain()[0].with_port(47101))).unwrap();
+            paths
+        };
+        let (paths, paths2) = (old_block("old-block-update"), old_block("old-block-rollback"));
+        let (t, t2) = (Fake::new(), Fake::failing(&["render 3"]));
+        let (r, r2) = (go(&paths, &t, &req(3, &[3])), go(&paths2, &t2, &req(3, &[3])));
+        let (after, after2) = (records::load(&paths, ID), records::load(&paths2, ID));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(&paths2.home);
+        assert!(r.is_ok() && r2.is_err(), "{r:?}");
+        assert_eq!(*t.ports.borrow(), [47101, 47101]);
+        assert!(matches!(after, Ok(Loaded::Known(r)) if r.definition.port == 47101 && r.revision == Some(3)));
+        assert_eq!(t2.rewound.borrow().iter().map(|r| r.definition.port).collect::<Vec<_>>(), [47101]);
+        assert!(matches!(after2, Ok(Loaded::Known(r)) if r.definition.port == 47101 && r.revision == Some(1)));
+    }
+
     /// A failed step rolls back to the record from before the update, rendered on its port.
     #[test]
     fn a_rollback_renders_the_old_port() {

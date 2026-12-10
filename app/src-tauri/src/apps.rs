@@ -444,6 +444,15 @@ pub(crate) struct PortLease {
     pub port: u16,
 }
 
+impl PortLease {
+    /// Keeps the port reserved for the life of the process: an app runs on it, but no record holds
+    /// it (a restore whose record save failed). The next start backfills the record from the app's
+    /// `.env`, and the reservation list starts empty.
+    pub(crate) fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for PortLease {
     fn drop(&mut self) {
         let mut reserved = PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner());
@@ -460,8 +469,8 @@ pub(crate) fn port_for(paths: &Paths, id: &str, wanted: Option<u16>) -> Result<P
 }
 
 /// `port_for` with the probe passed in. In this order: the port of the app's own record on this PC
-/// (installed or kept, a newer record's too) when no other record holds it, never probed (the app
-/// may run on it); `wanted` when it is in the block, no other record or lease holds it and `free`
+/// (installed or kept, a newer record's too; also one outside the block, `records::own_port`) when
+/// no other record holds it, never probed (the app may run on it); `wanted` when it is in the block, no other record or lease holds it and `free`
 /// says so; the lowest port of the block no record or lease holds that `free` says is free. Records
 /// and leases are read under the lease lock, and the chosen port is leased under it.
 pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: &dyn Fn(u16) -> bool) -> Result<PortLease, String> {
@@ -474,7 +483,7 @@ pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: 
         _ => None,
     };
     let port = own
-        .filter(|p| records::has_port(*p) && !other_holds(*p))
+        .filter(|p| records::own_port(*p) && !other_holds(*p))
         .or_else(|| wanted.filter(|p| records::has_port(*p) && !other_holds(*p) && !reserved.contains(p) && free(*p)))
         .or_else(|| catalog::PORT_RANGE.into_iter().find(|p| !held.iter().any(|(_, q)| q == p) && !reserved.contains(p) && free(*p)))
         .ok_or("install_no_free_port")?;
@@ -487,10 +496,11 @@ pub(crate) fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-/// The port a definition is rendered on: `install_no_port` for a published definition (port 0) or
-/// a port outside the block, so neither ever reaches a script or a `.env`.
+/// The port a definition is rendered on: `install_no_port` for a published definition (port 0), so
+/// it never reaches a script or a `.env`. Any other port is the app's own (`records::own_port`),
+/// also one outside the block that an install made before 2026-11-27 holds.
 pub(crate) fn port_of(m: &Manifest) -> Result<u16, String> {
-    Some(m.port).filter(|p| records::has_port(*p)).ok_or_else(|| "install_no_port".into())
+    Some(m.port).filter(|p| records::own_port(*p)).ok_or_else(|| "install_no_port".into())
 }
 
 pub(crate) fn b64(s: &str) -> String {
@@ -1085,7 +1095,7 @@ fn backfill_now(paths: &Paths, id: &str, read_compose: &records::ReadCompose) ->
             crate::log(paths, &format!("record backfill {id}: read failed: empty compose; using the catalog's entry"));
             return Ok(None);
         }
-        Ok((_, port)) if !port.is_some_and(records::has_port) => {
+        Ok((_, port)) if !port.is_some_and(records::own_port) => {
             crate::log(paths, &format!("record backfill {id}: read failed: no port; using the catalog's entry"));
             return Ok(None);
         }
@@ -1209,8 +1219,10 @@ pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<Inst
         id,
         choices,
         &|state, name, exact| if exact { take_name(paths, id, name) } else { pick_name(paths, state, id, name) },
-        // The mounts are started, then written in as the app's user, before the containers start.
+        // The mounts are started, then written in as the app's user, before the containers start. A
+        // definition without a port is refused first, as `run_install` does, before any unit changes.
         &|m, name, claimed, ports, folders| {
+            port_of(m)?;
             write_mounts(paths, m, true, folders)?;
             probe_mounts(paths, m, folders, &|script, args| shell::distro_script(&paths.distro, script, args))?;
             render_app(paths, m, name, claimed, None, ports, true)
@@ -4973,13 +4985,71 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(rec, Ok(Loaded::Missing));
     }
 
-    /// Port 0 (a published definition) and a port outside the block never reach a script.
+    /// Port 0 (a published definition) never reaches a script. A record's own port does, also one
+    /// outside the block: installs made before 2026-11-27 hold a port of the old 47100-47199 block,
+    /// and the block applies only when Konak assigns a port.
     #[test]
     fn port_of_refuses_a_definition_without_a_port() {
         let m = catalog::get("jellyfin").unwrap();
         assert_eq!(port_of(m), Err("install_no_port".to_string()));
-        assert_eq!(port_of(&m.with_port(80)), Err("install_no_port".to_string()));
+        assert_eq!(port_of(&m.with_port(47101)), Ok(47101));
         assert_eq!(port_of(&m.with_port(17123)), Ok(17123));
+    }
+
+    /// A repair whose definition has no port (no record, and the `.env` gave none) is refused before
+    /// it writes or starts any mount unit: those would point at default folders, not the user's.
+    #[test]
+    fn a_repair_without_a_port_touches_no_mount() {
+        let paths = set_up("repair-no-port");
+        let mut s = State::load(&paths);
+        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = seen.clone();
+        let _fake = shell::fake::distro(move |_, args| {
+            log.borrow_mut().push(args.first().map(|a| a.to_string()).unwrap_or_default());
+            shell::Out { ok: true, code: Some(0), text: String::new() }
+        });
+        let r = install(&paths, "jellyfin", &InstallChoices::default());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.map(|_| ()), Err("install_no_port".to_string()));
+        assert!(!seen.borrow().iter().any(|a| a.starts_with("mounts")), "{:?}", seen.borrow());
+    }
+
+    /// An app installed before 2026-11-27 (record port 47101) is rendered on it, by a repair,
+    /// rename or update step (`run_install`) and by a rollback (`render_restored`).
+    #[test]
+    fn a_record_on_an_old_block_port_is_rendered_on_it() {
+        let paths = set_up("port-old-block");
+        let m = catalog::get("jellyfin").unwrap().with_port(47101);
+        records::save(&paths, &records::from_catalog(&m)).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = seen.clone();
+        let _fake = shell::fake::distro(move |script, args| {
+            if script == INSTALL_SH {
+                log.borrow_mut().push(args[1].to_string());
+            }
+            shell::Out { ok: true, code: Some(0), text: String::new() }
+        });
+        let render = run_install(&paths, &m, "movies", true, None, WebPorts::STANDARD, false);
+        let rollback = render_restored(&paths, &m, "movies", true, false, &BTreeMap::new());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((render, rollback), (Ok(()), Ok(())));
+        assert_eq!(*seen.borrow(), ["47101", "47101"]);
+    }
+
+    /// The app's own record port outside the block is kept by `port_for` (an update with an
+    /// unreadable saved record, a restore onto this PC); a port Konak assigns comes from the block.
+    #[test]
+    fn port_for_keeps_an_old_block_port_of_the_apps_own_record() {
+        let _t = port_test();
+        let paths = set_up("port-own-old-block");
+        save_with_port(&paths, "jellyfin", 47101);
+        let own = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
+        let wanted = port_for_with(&paths, "forgejo", Some(47102), &high).map(|l| l.port);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(own, Ok(47101));
+        assert_eq!(wanted, Ok(17180));
     }
 
     /// `.env` carries the port of the record the app is rendered from.

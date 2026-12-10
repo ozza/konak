@@ -1663,8 +1663,9 @@ struct Turn {
     name: String,
     renamed_from: Option<String>,
     _reservation: apps::Reservation,
-    /// The app's port on this PC (`def.port`, `record.definition.port`), held until the record is saved.
-    _port: apps::PortLease,
+    /// The app's port on this PC (`def.port`, `record.definition.port`), held until the record is
+    /// saved; when the save fails, for the life of the process (`end_current`).
+    port: Option<apps::PortLease>,
     /// The content folders chosen for it, an app new here (`Request::content_folders`): its mounts
     /// are written from them, as a new install's. Empty for any other app.
     chosen: BTreeMap<String, String>,
@@ -1906,7 +1907,7 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, _port: port, chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, port: Some(port), chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -1987,8 +1988,9 @@ impl Walk<'_> {
                 // The record is written only once the turn can no longer be rolled back, so a crash
                 // never leaves the backup's record next to rolled-back data. The mark that says so
                 // carries the record, so a crash from here on still ends with it (`recover`). A save
-                // that fails is logged and noted: the app runs and falls back to the catalog's entry
-                // (or keeps the record already here).
+                // that fails is logged and noted: the app runs, but no record holds its port (or the
+                // record already here keeps its own), so it is unrouted until the next start backfills
+                // the record from its `.env`; its port stays reserved until then.
                 let record = match serde_json::to_value(&t.record) {
                     Ok(v) => Some(v),
                     Err(e) => {
@@ -2010,6 +2012,13 @@ impl Walk<'_> {
                 // repeat at every start, and a mark that stays blocks every later restore.
                 if !saved && !self.summary.notes.contains(&"restore_record_not_saved") {
                     self.summary.notes.push("restore_record_not_saved");
+                }
+                if !saved {
+                    // The app runs on this port and no record holds it: no install or restore of this
+                    // process may be given it.
+                    if let Some(lease) = t.port.take() {
+                        lease.keep();
+                    }
                 }
                 if t.had_old {
                     match self.target.commit(&id) {
@@ -2927,6 +2936,34 @@ mod tests {
         assert_eq!(run("port-replaced", &[("vaultwarden", "vault", false)], &[("vaultwarden", 17167)], &[17167]), 17167);
     }
 
+    /// A backup of an app installed before 2026-11-27 holds a port of the old 47100-47199 block: it
+    /// restores. Over the app on this PC it keeps the port of its own record; on another PC it gets
+    /// one from the block, as any port Konak assigns.
+    #[test]
+    fn a_backup_on_an_old_block_port_restores() {
+        let run = |tag: &str, installed: &[(&str, &str, bool)], here: &[(&str, u16)]| {
+            let (paths, file) = setup(tag, installed);
+            for (id, port) in here {
+                crate::records::save(&paths, &records::from_catalog(&catalog::get(id).unwrap().with_port(*port))).unwrap();
+            }
+            let mut a = app("vaultwarden", &format!("vault-{tag}"), false, &[]);
+            a.record = Some(serde_json::to_value(records::from_catalog(&catalog::get("vaultwarden").unwrap().with_port(47101))).unwrap());
+            write_backup(&file, &[a], None, &[]);
+            let (host, target) = (FakeHost::default(), FakeTarget::default());
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], !installed.is_empty(), false)).unwrap();
+            let saved = crate::records::load(&paths, "vaultwarden");
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(summary.restored.len(), 1, "{tag}: {summary:?}");
+            match saved {
+                Ok(crate::records::Loaded::Known(r)) => r.definition.port,
+                other => panic!("{tag}: {other:?}"),
+            }
+        };
+        assert_eq!(run("old-block-here", &[("vaultwarden", "vault", false)], &[("vaultwarden", 47101)]), 47101);
+        let elsewhere = run("old-block-elsewhere", &[], &[]);
+        assert!(catalog::PORT_RANGE.contains(&elsewhere), "{elsewhere}");
+    }
+
     /// No port left on this PC: that app fails with `install_no_free_port` before anything of it
     /// changes (no busy mark, no marker, nothing in the distro, no record).
     #[test]
@@ -3419,6 +3456,31 @@ mod tests {
         assert_eq!(summary.restored.len(), 1, "{summary:?}");
         assert!(summary.notes.contains(&"restore_record_not_saved"), "{:?}", summary.notes);
         assert!(!marker_after);
+    }
+
+    /// A restored app whose record could not be saved runs on its port with no record holding it:
+    /// the port stays reserved for the life of the process, so no install or restore is given it
+    /// meanwhile. The next start backfills the record from the app's `.env`.
+    #[test]
+    fn failed_record_save_keeps_the_port_reserved() {
+        let (paths, file) = setup("record-port-kept", &[]);
+        write_backup(&file, &[app("vaultwarden", "vault-pk", false, &[])], None, &[]);
+        let target = FakeTarget { block_record: Some(paths.records_dir().join("vaultwarden.json")), ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], false, false)).unwrap();
+        let up: Vec<u16> = target.up_ports.borrow().iter().map(|(_, p)| *p).collect();
+        let held = {
+            let mut reserved = apps::PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+            let held = up.first().and_then(|p| reserved.iter().position(|q| q == p));
+            // The test's own reservation goes, so other tests are not short of a port.
+            if let Some(i) = held {
+                reserved.remove(i);
+            }
+            held.is_some()
+        };
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(summary.notes.contains(&"restore_record_not_saved"), "{:?}", summary.notes);
+        assert_eq!(up.len(), 1, "{up:?}");
+        assert!(held, "port {up:?} is still reserved");
     }
 
     #[test]

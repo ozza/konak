@@ -87,6 +87,9 @@ pub struct Entry<'a> {
 /// `excludedportrange` entries (5357, 13508, blocks from 50000 up); away from the fallback web ports
 /// and from ports other software commonly holds (3000, 8080, 8096, ...).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
+/// The app port block before 2026-11-27. Records made then hold one of its ports, and keep it: only a
+/// port Konak assigns comes from `PORT_RANGE`.
+pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
 
 /// Collections the user owns and several apps may use: what a `library` storage entry names.
 pub const LIBRARIES: [&str; 2] = ["media", "photos"];
@@ -316,9 +319,10 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if !valid_label(&m.default_name) || m.default_name == "konak" {
         return err("default_name must be a DNS label other than konak");
     }
-    // 0: a published definition, whose port is assigned at install.
-    if m.port != 0 && !PORT_RANGE.contains(&m.port) {
-        return err("port must be inside 17100-17199");
+    // 0: a published definition, whose port is assigned at install. A record made before 2026-11-27
+    // holds a port of the old block (`OLD_PORT_RANGE`), which the app keeps.
+    if m.port != 0 && !PORT_RANGE.contains(&m.port) && !OLD_PORT_RANGE.contains(&m.port) {
+        return err("port must be inside 17100-17199 (or 47100-47199, before 2026-11-27)");
     }
     // It ends up in a curl URL inside the distro: no query strings, quotes or shell characters.
     let path_char = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
@@ -1249,16 +1253,17 @@ mod tests {
         }
     }
 
-    /// `validate` takes a published definition (port 0) and an installed one (a port of the block).
+    /// `validate` takes a published definition (port 0) and an installed one: a port of the block, or
+    /// of the old 47100-47199 block that records made before 2026-11-27 hold.
     #[test]
-    fn validate_accepts_no_port_and_any_port_of_the_block() {
+    fn validate_accepts_no_port_and_an_installed_apps_port() {
         let m = parse("demo", GOOD, COMPOSE).unwrap();
         assert_eq!(m.port, 0);
         assert_eq!(validate(&m), Ok(()));
-        for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end()] {
+        for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end(), *OLD_PORT_RANGE.start(), 47150, *OLD_PORT_RANGE.end()] {
             assert_eq!(validate(&m.with_port(port)), Ok(()), "{port}");
         }
-        for port in [80, 8096, 17099, 17200, 47150] {
+        for port in [80, 8096, 17099, 17200, 47099, 47200] {
             assert!(validate(&m.with_port(port)).unwrap_err().contains("17100-17199"), "{port}");
         }
     }
