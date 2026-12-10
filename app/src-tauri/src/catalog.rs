@@ -102,7 +102,7 @@ pub enum Storage {
     /// Settings and databases the app cannot rebuild; `path` is relative to the app's state store.
     State { path: String },
     /// What the app rebuilds (thumbnails, transcodes, models); `path` is relative to its cache dir.
-    /// `seed`: empty files app-install.sh makes in that folder when missing, before the app starts
+    /// `seed`: empty files Konak makes in that folder when missing, before the app starts
     /// (marker files an app checks for at start, which an emptied cache would lack).
     Cache {
         path: String,
@@ -133,7 +133,7 @@ mod fields {
     pub struct Definition {
         /// The app's id: a DNS label, also its folder name in the catalog.
         pub id: String,
-        /// The definition format this was written in; left out of the JSON at 1, so no hash changes.
+        /// The definition format this app is written in. Leave it out for the current format (1).
         #[serde(default = "format_1", skip_serializing_if = "is_format_1")]
         pub format: u32,
         /// The name the app announces on the LAN until the user renames it: a DNS label other than `konak`.
@@ -144,12 +144,12 @@ mod fields {
         /// at install (`apps::port_for`) and the install record keeps it.
         #[serde(default, skip_serializing_if = "is_unassigned")]
         pub port: u16,
-        #[serde(default)]
         /// Whether the app must be served over HTTPS (Konak's local certificate authority).
+        #[serde(default)]
         pub https: bool,
         /// Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):
         /// for apps whose first visitor gets no special rights and whose web app works only over HTTPS
-        /// (Vaultwarden refuses to create an account over http, even on localhost).
+        /// (for example, one that refuses to create an account over plain http, even on localhost).
         #[serde(default)]
         pub claim_at_install: bool,
         /// The web path Konak polls to know the app is healthy: absolute, of A-Z a-z 0-9 / . _ - only.
@@ -157,8 +157,7 @@ mod fields {
         /// The env variable names Konak generates random secrets for.
         #[serde(default)]
         pub secrets: Vec<String>,
-        /// Env var name -> what the app keeps at that path. The compose file binds only these
-        /// (`check_contract`).
+        /// Env var name -> what the app keeps at that path. The compose file may bind only these.
         #[serde(default)]
         pub storage: BTreeMap<String, Storage>,
         /// The uid/gid the app's processes run as; required with content or a writable library.
@@ -169,9 +168,8 @@ mod fields {
         /// writable library.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub after_state_rewind: Option<String>,
-        /// How long `after_state_rewind` may run, in seconds: a rescan of a large content folder takes
-        /// a while (Nextcloud scanned about 300 files a second on the VM). Left out of the JSON at the
-        /// default, so the definitions without one keep their hash.
+        /// How long the after-rewind script (`hooks/after_state_rewind.sh`) may run, in seconds (1-86400):
+        /// a rescan of a large content folder can take a long time. Leave it out for the default (1800).
         #[serde(default = "default_rewind_timeout_s", skip_serializing_if = "is_default_rewind_timeout_s")]
         pub after_state_rewind_timeout_s: u32,
         /// The memory the app needs, in MB: a PC with less memory than this cannot install it.
@@ -190,7 +188,7 @@ mod fields {
         /// Comes from `compose.yml`, never from `app.json`; serialized so an install record can keep it.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub compose: String,
-        /// The lowest revision this definition can be reached from directly; `None` for revision 1.
+        /// The lowest revision this one can be updated from directly. Leave it out for revision 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from: Option<u32>,
         /// Whether updating to this revision changes the app in a way the user must confirm.

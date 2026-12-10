@@ -30,7 +30,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "What the app rebuilds (thumbnails, transcodes, models); `path` is relative to its cache dir.\n`seed`: empty files app-install.sh makes in that folder when missing, before the app starts\n(marker files an app checks for at start, which an emptied cache would lack).",
+          "description": "What the app rebuilds (thumbnails, transcodes, models); `path` is relative to its cache dir.\n`seed`: empty files Konak makes in that folder when missing, before the app starts\n(marker files an app checks for at start, which an emptied cache would lack).",
           "properties": {
             "path": {
               "type": "string"
@@ -116,7 +116,7 @@
   "description": "One app's definition: the `app.json` in `catalog/<id>/`.",
   "properties": {
     "after_state_rewind_timeout_s": {
-      "description": "How long `after_state_rewind` may run, in seconds: a rescan of a large content folder takes\na while (Nextcloud scanned about 300 files a second on the VM). Left out of the JSON at the\ndefault, so the definitions without one keep their hash.",
+      "description": "How long the after-rewind script (`hooks/after_state_rewind.sh`) may run, in seconds (1-86400):\na rescan of a large content folder can take a long time. Leave it out for the default (1800).",
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
@@ -128,7 +128,7 @@
     },
     "claim_at_install": {
       "default": false,
-      "description": "Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):\nfor apps whose first visitor gets no special rights and whose web app works only over HTTPS\n(Vaultwarden refuses to create an account over http, even on localhost).",
+      "description": "Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):\nfor apps whose first visitor gets no special rights and whose web app works only over HTTPS\n(for example, one that refuses to create an account over plain http, even on localhost).",
       "type": "boolean"
     },
     "claimed_env": {
@@ -151,13 +151,13 @@
       "type": "object"
     },
     "format": {
-      "description": "The definition format this was written in; left out of the JSON at 1, so no hash changes.",
+      "description": "The definition format this app is written in. Leave it out for the current format (1).",
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
     },
     "from": {
-      "description": "The lowest revision this definition can be reached from directly; `None` for revision 1.",
+      "description": "The lowest revision this one can be updated from directly. Leave it out for revision 1.",
       "format": "uint32",
       "minimum": 0,
       "type": [
@@ -244,7 +244,7 @@
         "$ref": "#/$defs/Storage"
       },
       "default": {},
-      "description": "Env var name -> what the app keeps at that path. The compose file binds only these\n(`check_contract`).",
+      "description": "Env var name -> what the app keeps at that path. The compose file may bind only these.",
       "type": "object"
     }
   },
