@@ -111,13 +111,13 @@ export type Failure = ErrorText & { op: Op | "repair" };
 
 /** A poll that is skipped while its previous call has not answered: a hung distro would otherwise
  *  gain a stuck call (a wsl.exe and a thread in Konak) at every tick. */
-export function oneAtATime(f: () => Promise<unknown>): () => Promise<void> {
+export function oneAtATime<A extends unknown[]>(f: (...args: A) => Promise<unknown>): (...args: A) => Promise<void> {
   let running = false;
-  return async () => {
+  return async (...args: A) => {
     if (running) return;
     running = true;
     try {
-      await f();
+      await f(...args);
     } finally {
       running = false;
     }

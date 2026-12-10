@@ -185,5 +185,14 @@ describe("oneAtATime", () => {
     await poll().catch(() => {});
     await poll();
     expect(calls).toBe(2);
+  });  it("passes its arguments, so a first load and the polls after it share one guard", () => {
+    const seen: boolean[] = [];
+    const load = oneAtATime((quiet: boolean) => {
+      seen.push(quiet);
+      return new Promise<void>(() => {});
+    });
+    load(false);
+    load(true);
+    expect(seen).toEqual([false]);
   });
 });

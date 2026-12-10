@@ -49,6 +49,7 @@
     "mb": "{n} MB"
   },
   "errors": {
+    "distro_not_responding": "Konak's Linux environment does not answer right now. Wait a minute and try again. If it lasts, run diagnostics on the This PC page.",
     "forget_run_running": "A backup, restore or update is running. Use Start afresh again when it is done.",
     "forget_running": "Konak is deleting the data a removed app left behind. Try again when it is done.",
     "restore_running_for_app": "A restore is bringing this app back right now. Install it after the restore, if it is still needed.",
@@ -545,7 +546,7 @@
       }
     },
     "diag_fix": {
-      "distro_hung": "Restart Windows. If you know WSL: quit Konak from the tray, run wsl --shutdown in a terminal (it also stops your other WSL distributions) and start Konak again.",
+      "distro_hung": "Wait a minute and run diagnostics again: right after Windows starts, the environment can be slow. If it still does not answer, restart Windows. If you know WSL: quit Konak from the tray, run wsl --shutdown in a terminal (it also stops your other WSL distributions) and start Konak again.",
       "distro_down": "Start Konak from the tray icon, then run the diagnostics again.",
       "no_network": "Connect this PC to your home network.",
       "forward_policy": {

@@ -166,6 +166,21 @@ fn tool_reply(r: &Redactor, result: Result<Value, String>) -> Result<String, Str
     }
 }
 
+/// What a tool replies when the secret values could not be read in time: its own reply is not sent.
+const DISTRO_HUNG: &str = "distro_hung: Konak's Linux environment runs but did not answer in time, so this reply (which could hold a secret) is not shown. Wait a minute and call the tool again; the diagnose tool tells more.";
+
+/// `tool_reply` with the secret values of a running distro, read within `limit`. When they cannot
+/// be read, the reply fails closed (`DISTRO_HUNG`): nothing the distro said is sent unredacted.
+fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: std::time::Duration) -> Result<String, String> {
+    if !d.running {
+        return tool_reply(&Redactor::new(vec![]), result);
+    }
+    match Redactor::load_within(paths, limit) {
+        Ok(r) => tool_reply(&r, result),
+        Err(_) => Err(DISTRO_HUNG.to_string()),
+    }
+}
+
 /// Masks every string in `v`, keys included.
 pub fn redact_value(r: &Redactor, v: Value) -> Value {
     match v {
@@ -328,8 +343,7 @@ impl Server {
         tokio::task::spawn_blocking(move || {
             let d = diag::distro(&paths);
             let result = f(&paths, &d);
-            let r = if d.running { Redactor::load(&paths) } else { Redactor::new(vec![]) };
-            tool_reply(&r, result)
+            redacted_reply(&paths, &d, result, shell::STATUS_LIMIT)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -362,7 +376,15 @@ impl Server {
 
     #[tool(description = "Runs the known failure checks and reports ok/warn/fail with evidence and a one-line suggested fix each: shared-namespace FORWARD policy, stale netavark rules, distro keepalive, port 80 owner, LAN adapter choice, WSL networking mode (nat or mirrored) and its reserved port range, and the app store (mounted, btrfs, writable). Never fixes anything.")]
     async fn diagnose(&self) -> Result<String, String> {
-        self.run(|p, _| Ok(json!({"checks": diag::diagnose(&diag::gather(p))}))).await
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            // Redacted with the secret values by `redacted_checks`, which tells a hung distro
+            // instead of failing (`run` would fail closed).
+            let checks = diag::redacted_checks(&paths, diag::gather(&paths), shell::STATUS_LIMIT);
+            tool_reply(&Redactor::new(vec![]), Ok(json!({"checks": checks})))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     #[tool(description = "Pending app updates: for each installed app, its update state (up to date, the steps to the newest revision with their breaking and security flags, or why there is no update), its last update (Undo is in the Konak window only, within 7 days), a revision the person skipped, and an estimate (downtime upper bound in seconds, free room kept for downloading the new images, in bytes). Read-only; never starts the distro.")]
@@ -610,6 +632,26 @@ mod tests {
         let paths = Paths { home: home.clone(), distro: format!("konak-nopipe-{}", std::process::id()), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let err = forward(&paths, Request { op: Op::Start, app: "jellyfin".into(), name: None, delete_data: None, to: None, accept_breaking: None }).unwrap_err();
         assert_eq!(err, pipe::NOT_RUNNING);
+    }
+
+    /// A tool's reply holds text from the distro (logs, container names): when the secret values
+    /// cannot be read in time, the reply is not sent unredacted; the tool says the distro is hung.
+    #[test]
+    fn a_reply_without_the_secret_values_is_not_sent() {
+        let paths = crate::settings::tests::temp_paths("mcp-redact-hung");
+        let hang = shell::fake::hanging_wsl("mcp");
+        let d = Distro { name: paths.distro.clone(), exists: true, running: true, ..Default::default() };
+        let started = std::time::Instant::now();
+        let reply = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            redacted_reply(&paths, &d, Ok(json!({"log": "db up with secret-from-the-distro"})), std::time::Duration::from_secs(2))
+        });
+        while !reply.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(reply.is_finished(), "the tool still runs after {:?}", started.elapsed());
+        let err = reply.join().unwrap().unwrap_err();
+        assert!(err.starts_with("distro_hung") && !err.contains("secret-from-the-distro"), "{err}");
     }
 
     #[test]

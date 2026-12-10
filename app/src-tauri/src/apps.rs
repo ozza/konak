@@ -2058,11 +2058,21 @@ fn restart_with(paths: &Paths, id: &str, restart: &dyn Fn() -> Result<(), String
 
 /// Last `lines` log lines of all the app's containers together (at most `MAX_LOG_LINES`), redacted.
 pub fn logs(paths: &Paths, id: &str, lines: u32) -> Result<String, String> {
+    logs_within(paths, id, lines, shell::STATUS_LIMIT)
+}
+
+/// `logs` with the read and the secret values it is redacted with each limited to `limit`, as a
+/// status read: a hung distro fails the call (`distro_not_responding`), and nothing is returned
+/// unredacted.
+fn logs_within(paths: &Paths, id: &str, lines: u32, limit: std::time::Duration) -> Result<String, String> {
     installed(paths, id)?;
     let n = lines.clamp(1, MAX_LOG_LINES);
     // `--tail` counts per container, so the merged output is cut to `n` here.
-    let out = compose(paths, id, &format!("logs --no-color --timestamps --tail {n}"));
-    let text = redacted(paths, &out.text);
+    let out = shell::distro_script_within(&paths.distro, &compose_script(&format!("logs --no-color --timestamps --tail {n}")), &[id], limit);
+    if !out.ok && out.text == "distro_not_responding" {
+        return Err("distro_not_responding".into());
+    }
+    let text = Redactor::load_within(paths, limit)?.apply(&out.text);
     if !out.ok {
         return Err(format!("logs of {id} failed: {}", tail(&text, 6)));
     }
@@ -3707,6 +3717,27 @@ backup-2
         let _ = s.read_to_string(&mut reply);
         println!("{}", reply.lines().next().unwrap_or(""));
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+
+    /// The log preview and MCP `app_logs` end on a hung distro: the read and the secret values it is
+    /// redacted with are both limited, and nothing unredacted is returned.
+    #[test]
+    fn logs_of_a_hung_distro_end_at_their_limit() {
+        let paths = crate::settings::tests::temp_paths("logs-hung");
+        let mut s = State::default();
+        s.apps.push(InstalledApp { id: "immich".into(), name: "photos".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let hang = shell::fake::hanging_wsl("logs");
+        let started = std::time::Instant::now();
+        let out = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            logs_within(&paths, "immich", 8, std::time::Duration::from_secs(2))
+        });
+        while !out.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(out.is_finished(), "the log read still runs after {:?}", started.elapsed());
+        assert_eq!(out.join().unwrap().unwrap_err(), "distro_not_responding");
     }
 
     #[test]

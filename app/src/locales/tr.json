@@ -49,6 +49,7 @@
     "mb": "{n} MB"
   },
   "errors": {
+    "distro_not_responding": "Konak'ın Linux ortamı şu anda cevap vermiyor. Bir dakika bekleyip yeniden deneyin. Sürerse Bu bilgisayar sayfasında tanılamayı çalıştırın.",
     "forget_run_running": "Şu anda bir yedekleme, geri yükleme ya da güncelleme sürüyor. Bittiğinde Sıfırdan başlat'ı yeniden kullanın.",
     "forget_running": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor. Bittiğinde yeniden deneyin.",
     "restore_running_for_app": "Bu uygulama şu anda bir yedekten geri yükleniyor. Hâlâ gerekiyorsa geri yükleme bittikten sonra kurun.",
@@ -545,7 +546,7 @@
       }
     },
     "diag_fix": {
-      "distro_hung": "Windows'u yeniden başlatın. WSL'i biliyorsanız: sistem tepsisinden Konak'ı kapatın, bir terminalde wsl --shutdown çalıştırın (diğer WSL dağıtımlarınızı da durdurur) ve Konak'ı yeniden başlatın.",
+      "distro_hung": "Bir dakika bekleyip tanılamayı yeniden çalıştırın: Windows açıldıktan hemen sonra bu ortam yavaş olabilir. Hâlâ cevap vermiyorsa Windows'u yeniden başlatın. WSL'i biliyorsanız: sistem tepsisinden Konak'ı kapatın, bir terminalde wsl --shutdown çalıştırın (diğer WSL dağıtımlarınızı da durdurur) ve Konak'ı yeniden başlatın.",
       "distro_down": "Konak'ı sistem tepsisindeki simgesinden başlatın, sonra tanılamayı yeniden çalıştırın.",
       "no_network": "Bu bilgisayarı ev ağınıza bağlayın.",
       "forward_policy": {

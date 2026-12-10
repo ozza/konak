@@ -140,6 +140,8 @@ fn script_run(distro: &str, script: &str, args: &[&str], limit: Option<std::time
         let _ = tx.send(collect(child.wait_with_output()));
     });
     match rx.recv_timeout(limit) {
+        // The distro's `timeout` ended the script (124; 137 after its kill): it did not answer.
+        Ok(out) if matches!(out.code, Some(124 | 137)) => Out { ok: false, code: out.code, text: "distro_not_responding".into() },
         Ok(out) => out,
         Err(_) => {
             // Closing the job kills the whole tree; the waiting thread then ends by itself.
@@ -560,6 +562,14 @@ mod tests {
         let _wsl = fake::wsl_program(&path.to_string_lossy());
         let out = distro_script_within("konak", "echo hi", &[], std::time::Duration::from_secs(20));
         assert!(out.ok && out.text.contains("answered"), "{}", out.text);
+        // The distro's own `timeout` ended the script (exit 124, or 137 after its kill): not answering.
+        for code in [124, 137] {
+            let path = dir.join(format!("timeout{code}.cmd"));
+            std::fs::write(&path, format!("@echo partial\r\n@exit /b {code}\r\n")).unwrap();
+            let _wsl = fake::wsl_program(&path.to_string_lossy());
+            let out = distro_script_within("konak", "echo hi", &[], std::time::Duration::from_secs(20));
+            assert_eq!((out.ok, out.text.as_str()), (false, "distro_not_responding"), "exit {code}");
+        }
     }
 
     /// Every command Konak runs in its distro starts at `/`: wsl.exe never translates Konak's
