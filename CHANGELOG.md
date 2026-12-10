@@ -51,6 +51,10 @@ Konak has no published release yet. Until the first one, every change goes under
 - **One folder per catalog app.** An app's definition, its texts in both languages, its category
   and colour and its hooks now live in one folder, checked by the tests and by CI on every pull
   request (see *Adding an app* in `app/README.md`).
+- **One interface for every app.** Konak reads each app only through one interface, so an app's special
+  needs are written in its folder, never in Konak's code. `app.json` has a schema that editors use to
+  explain each field and flag mistakes, and `app/README.md` documents the interface, the moments of an
+  app's life its scripts can use, and a checklist for adding an app.
 - MCP: `konak_status` lists the catalog's app ids; the tool texts no longer name apps.
 
 ### Fixed

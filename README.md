@@ -22,7 +22,9 @@ containers, the network names, the firewall and the certificates, and it can bac
   a local certificate authority. It does not need Docker Desktop, and it runs side by side with it
   and with your other WSL distributions.
 - **An app catalog.** The catalog is not decided yet; the apps in it today are there for testing. Each
-  app is a compose file with images pinned by digest. Konak checks memory and network before an
+  app is one folder: its definition, a compose file with images pinned by digest, its texts in both
+  languages and, when it needs them, scripts for moments of its life. Konak reads every app through
+  one interface and never names an app in its own code, so adding an app means adding a folder. Konak checks memory and network before an
   install. You finish most apps' own setup on this PC before other devices can reach them.
 - **App updates with Undo.** When a newer revision of an installed app is in the catalog, Konak shows
   each step and asks before any step that needs your agreement. It keeps a copy of the app first, puts
@@ -89,8 +91,9 @@ powershell -File scripts/prepare-bins.ps1   # fetches Caddy, builds the mDNS res
 npm run tauri build                          # per-user NSIS installer in src-tauri/target/release/bundle/nsis/
 ```
 
-[`app/README.md`](app/README.md) covers development runs, where Konak keeps its files, the MCP server
-and uninstalling.
+[`app/README.md`](app/README.md) covers development runs, where Konak keeps its files, the MCP server,
+adding an app to the catalog (the app interface, its lifecycle, a checklist and the schema for
+`app.json`) and uninstalling.
 
 ## Roadmap
 

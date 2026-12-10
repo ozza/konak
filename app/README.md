@@ -235,7 +235,7 @@ A published definition never changes; a change to an app is a new revision.
 2. Write the new files: `revision` one higher; `from`, the lowest revision that can update to it directly;
    `breaking` when the person must agree (a major version or database change, a new volume, port or
    secret; the tests check it against the diff); `security` for a security fix; `images`, the version of
-   every image (required above revision 1); a `migration_probe` for a database image (in `hooks/`);
+   every image (required above revision 1); a `migration_probe.sh` for a database image (in `hooks/`, the `MigrationCheck` moment);
    `health_timeout_s` when the first start migrates for long; `after_state_rewind_timeout_s` (default 1800 s)
    when the app's rescan of a large folder takes longer.
 3. Add `notes.<rev>` (the release notes) to both of the app's own locale files
