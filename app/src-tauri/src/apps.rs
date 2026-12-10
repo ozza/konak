@@ -242,6 +242,22 @@ for f in /var/lib/konak/boot-skipped/*; do if [ -f "$f" ]; then printf "%s\t%s\n
 /// Containers by app, and why konak-boot skipped an app (`parse_skipped`).
 type Ps = (HashMap<String, Vec<Container>>, HashMap<String, String>);
 
+/// Konak homes whose last `apps::list` listing failed (`ps_streak`).
+static PS_FAILING: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Records whether the listing of `paths` failed now; true when that changed (a streak of failures
+/// starts or ends).
+fn ps_streak(paths: &Paths, failed: bool) -> bool {
+    let mut failing = PS_FAILING.lock().unwrap_or_else(|e| e.into_inner());
+    let was = failing.contains(&paths.home);
+    if failed && !was {
+        failing.push(paths.home.clone());
+    } else if !failed && was {
+        failing.retain(|h| h != &paths.home);
+    }
+    failed != was
+}
+
 fn podman_ps(paths: &Paths) -> Result<Ps, String> {
     podman_ps_with(paths, std::time::Duration::from_secs(2))
 }
@@ -252,7 +268,10 @@ fn podman_ps(paths: &Paths) -> Result<Ps, String> {
 fn podman_ps_with(paths: &Paths, wait: std::time::Duration) -> Result<Ps, String> {
     let mut out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
     if !out.ok && out.text != "distro_not_responding" {
-        crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
+        // Within a streak of failures (`ps_streak`), not logged at every poll.
+        if !PS_FAILING.lock().unwrap_or_else(|e| e.into_inner()).contains(&paths.home) {
+            crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
+        }
         std::thread::sleep(wait);
         out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
     }
@@ -290,7 +309,14 @@ pub fn note_skips(paths: &Paths) {
 pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let state = State::load(paths);
     let ports = active_ports(paths);
-    let ps = podman_ps(paths).map_err(|e| crate::log(paths, &e)).ok();
+    let ps = podman_ps(paths);
+    // The panel polls every few seconds: a failing listing is logged once per streak.
+    match (&ps, ps_streak(paths, ps.is_err())) {
+        (Err(e), true) => crate::log(paths, &format!("{e} (logged again only after a listing works)")),
+        (Ok(_), true) => crate::log(paths, "podman ps works again"),
+        _ => {}
+    }
+    let ps = ps.ok();
     let skipped = ps.as_ref().map(|p| p.1.clone()).unwrap_or_default();
     // Only from a listing that worked: a failed one says nothing about the skips.
     if ps.is_some() {
@@ -4513,6 +4539,35 @@ time="2026-11-24" level=warning msg="something""#;
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(listed, [("jellyfin".to_string(), true), ("forgejo".to_string(), false)]);
+    }
+
+    /// Repeated polls of a distro that does not answer write one line to install.log, not one per
+    /// poll; a listing that works ends the streak.
+    #[test]
+    fn a_failing_podman_ps_is_logged_once_per_streak() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("list-ps-streak");
+        state_with(&[("jellyfin", "films")]).save(&paths);
+        let log = || std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let fails = shell::fake::distro(|_, _| shell::Out { ok: false, code: None, text: "distro_not_responding".into() });
+        for _ in 0..3 {
+            list(&paths);
+        }
+        drop(fails);
+        let streak = log();
+        let works = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]
+## skipped
+".into() });
+        list(&paths);
+        drop(works);
+        let fails = shell::fake::distro(|_, _| shell::Out { ok: false, code: None, text: "distro_not_responding".into() });
+        list(&paths);
+        drop(fails);
+        let after = log();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(streak.matches("podman ps failed").count(), 1, "{streak}");
+        assert_eq!(after.matches("podman ps failed").count(), 2, "a new streak is logged again: {after}");
+        assert_eq!(after.matches("podman ps works again").count(), 1, "{after}");
     }
 
     /// An installed app whose record is missing or unreadable has no known port: it is listed (so the
