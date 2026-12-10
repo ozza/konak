@@ -958,10 +958,17 @@ async fn set_backup_password(app: AppHandle, current: Option<String>, new: Strin
 
 /// `backup::Host` for the running Konak: `backup-progress` events, and the panel's busy set (op
 /// `backup`, reported through `app-progress` like any app operation).
-struct BackupHost(AppHandle);
+/// It also keeps the run's final state (`done`/`partial`: `Ok`; `failed`/`cancelled`: the code the
+/// progress carries) for `start_backup`'s `done` sender.
+struct BackupHost(AppHandle, std::sync::Mutex<Option<Result<(), String>>>);
 
 impl backup::Host for BackupHost {
     fn progress(&self, p: &backup::Progress) {
+        match p.state {
+            "done" | "partial" => *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Ok(())),
+            "failed" | "cancelled" => *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(p.error.clone().unwrap_or_else(|| "backup_failed".into()))),
+            _ => {}
+        }
         let _ = self.0.emit("backup-progress", p);
     }
     fn try_busy(&self, id: &str) -> bool {
@@ -985,11 +992,17 @@ impl backup::Host for BackupHost {
 
 /// Starts a backup on its own thread; `why` is for the log (`manual`, `scheduled`). A scheduled
 /// run marks its slot as done only here, once it has passed the checks and holds the run guard.
-fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
+/// `include` is this run's own choice of what to hold (`None`: the settings' choice; `backup::check_include`
+/// refuses a bad one before anything starts). `done`, when given, gets the run's final state: `Ok(())`
+/// for `done` or `partial`, `Err(code)` for a failed or cancelled run (or `backup_failed` if it panics).
+fn start_backup(app: AppHandle, why: &'static str, include: Option<settings::Include>, done: Option<std::sync::mpsc::Sender<Result<(), String>>>) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
     backup::precheck(&paths)?;
+    if let Some(i) = &include {
+        backup::check_include(&paths, i)?;
+    }
     let guard = backup::Guard::acquire("backup").map_err(|_| backup::busy_code())?;
     let scheduled = why == "scheduled";
     if scheduled {
@@ -999,10 +1012,12 @@ fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
     std::thread::spawn(move || {
         let _awake = backup::KeepAwake::new();
         let k = app.state::<Konak>();
-        let host = BackupHost(app.clone());
+        let host = BackupHost(app.clone(), std::sync::Mutex::new(None));
         let apps = backup::DistroApps(&k.paths);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::run(&k.paths, &host, &apps, &guard, backup_format::SCRYPT_LOG_N, scheduled)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::run(&k.paths, &host, &apps, &guard, backup_format::SCRYPT_LOG_N, scheduled, include.as_ref())));
+        let mut outcome = host.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_else(|| Err("backup_failed".into()));
         if r.is_err() {
+            outcome = Err("backup_failed".into());
             // The app being archived, if any, is started again and released, as at the next start.
             log(&k.paths, "backup: the run panicked");
             if let Some(id) = backup::recover(&k.paths, &apps) {
@@ -1011,6 +1026,9 @@ fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
             let _ = app.emit("backup-progress", backup::Progress { state: "failed", step: "prepare", app: None, done_bytes: None, total_bytes: None, error: Some("backup_failed".into()), detail: Some("internal error".into()), skipped: None, notes: None });
         }
         drop(guard);
+        if let Some(done) = done {
+            let _ = done.send(outcome);
+        }
     });
     Ok(())
 }
@@ -1162,7 +1180,7 @@ fn undo_update(app: AppHandle, id: String) -> Result<(), String> {
 /// Starts a backup; progress arrives as `backup-progress` events.
 #[tauri::command]
 fn backup_now(app: AppHandle) -> Result<(), String> {
-    start_backup(app, "manual")
+    start_backup(app, "manual", None, None)
 }
 
 #[tauri::command]
@@ -1494,7 +1512,7 @@ pub fn run() {
                 let Some(k) = handle.try_state::<Konak>() else { return };
                 if backup::scheduled_due(&k.paths) {
                     // The slot stays due, so this is retried every tick: logged once per slot.
-                    if let Err(e) = start_backup(handle.clone(), "scheduled") {
+                    if let Err(e) = start_backup(handle.clone(), "scheduled", None, None) {
                         backup::log_once_per_slot(&k.paths, &format!("scheduled backup not started: {e}"));
                     }
                 }
