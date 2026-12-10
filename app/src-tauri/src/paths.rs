@@ -362,10 +362,33 @@ fn volume_root(existing: &std::path::Path) -> Option<std::path::PathBuf> {
     })
 }
 
+/// Whether the install makes the existing folder `dir`, chosen for an app's files, private
+/// (`make_private`): a plain folder (not a link or junction), with no entries at all (an empty
+/// subfolder counts), on a local disk that keeps permissions. The wizard's folder check asks the
+/// same, so what it says and what the install does cannot differ.
+pub fn becomes_private(dir: &std::path::Path) -> bool {
+    private_refusal(dir).is_none()
+}
+
+/// Why `make_private` leaves `dir` with its own permissions, by path; `None` when it changes them.
+fn private_refusal(dir: &std::path::Path) -> Option<&'static str> {
+    if !is_plain_folder(dir) {
+        return Some("not a plain folder");
+    }
+    if std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some()) {
+        return Some("it is not empty");
+    }
+    match volume_of(dir) {
+        Volume::Remote => Some("a network folder keeps the server's permissions"),
+        Volume::NoAcls => Some("the disk keeps no permissions (FAT or exFAT)"),
+        Volume::Local => None,
+    }
+}
+
 /// Gives the empty folder `dir`, one the user chose for an app's files, the private permissions
 /// of `create_private_dir` in place of its own. A folder holding anything, a link or junction, a
-/// network folder or a disk without permissions is left as it is (an error says why). The folder
-/// is opened once, never through a link (as `set_case_sensitive` does), and held without delete
+/// network folder or a disk without permissions is left as it is (`private_refusal`; an error says
+/// why). The checks are made again on the folder, which is opened once, never through a link (as `set_case_sensitive` does), and held without delete
 /// sharing, so it cannot be swapped for a junction between the checks and the change: every check
 /// and the change are made on that handle.
 pub fn make_private(dir: &std::path::Path) -> Result<(), String> {
@@ -378,10 +401,8 @@ pub fn make_private(dir: &std::path::Path) -> Result<(), String> {
         FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
     let left = |why: &str| Err(format!("{}: left with its own permissions: {why}", dir.display()));
-    match volume_of(dir) {
-        Volume::Remote => return left("a network folder keeps the server's permissions"),
-        Volume::NoAcls => return left("the disk keeps no permissions (FAT or exFAT)"),
-        Volume::Local => {}
+    if let Some(why) = private_refusal(dir) {
+        return left(why);
     }
     let sd = private_descriptor()?;
     let (mut present, mut defaulted) = (0, 0);
@@ -940,6 +961,30 @@ mod tests {
         let drive = std::env::temp_dir().to_string_lossy()[..3].to_string();
         assert_eq!(got, Some(std::path::PathBuf::from(&drive)));
         assert_eq!(volume_root(std::path::Path::new(r"Q:\\no\such")).map(|p| p.to_string_lossy().to_uppercase()), Some(r"Q:\".to_string()));
+    }
+
+    /// The shared predicate of the install (before `make_private`) and the wizard's check: only an
+    /// existing, plain, entirely empty folder on a local disk that keeps permissions.
+    #[test]
+    fn which_chosen_folders_become_private() {
+        let base = std::env::temp_dir().join(format!("konak-acl-becomes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (empty, with_sub, target, link) = (base.join("empty"), base.join("with-sub"), base.join("target"), base.join("link"));
+        for d in [&empty, &with_sub.join("sub"), &target] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let linked = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        let got = (becomes_private(&empty), becomes_private(&with_sub), becomes_private(&link), becomes_private(&base.join("missing")));
+        set_volume_hook(Some(Volume::Remote));
+        let remote = becomes_private(&empty);
+        set_volume_hook(Some(Volume::NoAcls));
+        let fat = becomes_private(&empty);
+        set_volume_hook(None);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(linked.status.success(), "{linked:?}");
+        assert_eq!(got, (true, false, false, false), "(empty, empty subfolder, junction, missing)");
+        assert!(!remote && !fat);
     }
 
     #[test]

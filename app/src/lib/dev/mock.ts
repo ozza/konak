@@ -266,12 +266,12 @@ export function installMock() {
         }
         case "check_folder": {
           await wait(500);
-          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: q.has("keptsensitive") ? "folder_sensitive" : null, cloud_synced: false };
-          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict", cloud_synced: false };
+          if (a.path === KEPT) return { exists: !q.has("keptmissing"), holds_files: !q.has("keptmissing"), free_bytes: 1210 * GB, total_bytes: 1863 * GB, problem: q.has("keptsensitive") ? "folder_sensitive" : null, cloud_synced: false, becomes_private: false };
+          if (q.has("folderproblem")) return { exists: false, holds_files: false, free_bytes: null, total_bytes: null, problem: "folder_conflict", cloud_synced: false, becomes_private: false };
           const picked = !a.path.startsWith(DATA);
           const full = picked || q.has("holdsfiles");
           const space = picked ? { free_bytes: 1210 * GB, total_bytes: 1863 * GB } : { free_bytes: 412 * GB, total_bytes: 953 * GB };
-          return { exists: full, holds_files: full, ...space, problem: null, cloud_synced: q.has("cloudsynced") };
+          return { exists: full, holds_files: full, ...space, problem: null, cloud_synced: q.has("cloudsynced"), becomes_private: false };
         }
         case "folder_size":
           await wait(3000);

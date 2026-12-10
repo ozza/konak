@@ -770,8 +770,9 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
             // too; one holding files is left as it is (Windows refuses the flag there).
             let empty = matches!(s, Storage::Content { .. }) && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
             // A new install's empty chosen folder is the app's from now on: private, as one Konak
-            // makes. A library, or a folder holding anything, keeps its permissions.
-            if empty && saved.is_none() && new.contains_key(var) {
+            // makes (`becomes_private`, as the wizard's folder check told the user). A library, or a
+            // folder holding anything, keeps its permissions.
+            if matches!(s, Storage::Content { .. }) && saved.is_none() && new.contains_key(var) && crate::paths::becomes_private(dir) {
                 if let Err(e) = crate::paths::make_private(dir) {
                     crate::log(paths, &format!("storage {var}: {e}"));
                 }

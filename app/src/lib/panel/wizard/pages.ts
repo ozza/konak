@@ -45,10 +45,10 @@ export function memoryFits(entry: Manifest, pcBytes: number | null, wslBytes: nu
   return wslBytes < need ? "wsl_short" : "fits";
 }
 
-/** What the folder page says about a chosen folder: made at install, existing and empty (Konak makes it
- *  private at install), or existing with files (used as it is). */
-export function folderStateKey(result: { exists: boolean; holds_files: boolean }): string {
-  return !result.exists ? "panel.wizard.folder.made" : result.holds_files ? "panel.wizard.folder.exists" : "panel.wizard.folder.exists_empty";
+/** What the folder page says about a chosen folder: made at install, existing and made private at install
+ *  (`becomes_private`, the install's own test), or existing and used as it is. */
+export function folderStateKey(result: { exists: boolean; becomes_private: boolean }): string {
+  return !result.exists ? "panel.wizard.folder.made" : result.becomes_private ? "panel.wizard.folder.exists_empty" : "panel.wizard.folder.exists";
 }
 
 /** The folder page's text for a check's problem. A kept folder cannot be changed, so a clash, or a folder

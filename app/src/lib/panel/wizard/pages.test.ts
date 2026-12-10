@@ -96,14 +96,15 @@ describe("memoryStatus (wizard page 1 and the catalog card)", () => {
 });
 
 describe("folderStateKey (what the folder page says about a chosen folder)", () => {
-  it("an existing empty folder is said to become private at install", () => {
-    expect(folderStateKey({ exists: true, holds_files: false })).toBe("panel.wizard.folder.exists_empty");
+  it("an existing folder the install makes private says so", () => {
+    expect(folderStateKey({ exists: true, becomes_private: true })).toBe("panel.wizard.folder.exists_empty");
   });
-  it("a folder that holds files keeps the text that Konak uses it as it is", () => {
-    expect(folderStateKey({ exists: true, holds_files: true })).toBe("panel.wizard.folder.exists");
+  it("every other existing folder keeps the text that Konak uses it as it is", () => {
+    // Holding files, or only empty subfolders, or on a network drive or FAT disk: the field is false.
+    expect(folderStateKey({ exists: true, becomes_private: false })).toBe("panel.wizard.folder.exists");
   });
   it("a missing folder is made at install", () => {
-    expect(folderStateKey({ exists: false, holds_files: false })).toBe("panel.wizard.folder.made");
+    expect(folderStateKey({ exists: false, becomes_private: false })).toBe("panel.wizard.folder.made");
   });
   it("every text is in both languages", () => {
     for (const lang of ["en", "tr"] as const) {
