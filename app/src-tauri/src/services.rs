@@ -2,7 +2,7 @@
 //! - a keepalive session so WSL never idles the distro out;
 //! - Caddy on the LAN IP: `konak.local` (home page and root certificate) plus one name per app, and by
 //!   the IP itself: the home page on the web port, and each claimed HTTP app with `lan_access` on its
-//!   own port;
+//!   IP port (the app port + 100);
 //! - the mDNS responder announcing all those names.
 //!
 //! Spike step 3 showed that checking only at logon is not enough (an external `wsl --terminate`
@@ -199,7 +199,7 @@ pub struct Route {
     pub name: String,
     pub port: u16,
     pub https: bool,
-    /// Also served by the LAN IP on its own port (`apps::lan_url`): the definition has `lan_access`
+    /// Also served by the LAN IP on its IP port (`apps::lan_url`): the definition has `lan_access`
     /// and the app is not HTTPS (Konak's CA covers `.local` names only).
     pub lan: bool,
 }
@@ -266,7 +266,7 @@ pub fn caddyfile(ip: &str, routes: &[Route], f: &CaddyFiles, ports: WebPorts) ->
     s += "}\n";
     // The home page answers by its name and by the bare LAN IP (on the web port, the fallback one
     // included), for a device that cannot resolve `.local` names.
-    for home in [format!("http://{HOME_NAME}.local:{http}"), crate::apps::lan_url(ip, http)] {
+    for home in [format!("http://{HOME_NAME}.local:{http}"), format!("http://{ip}:{http}")] {
         s += &format!("{home} {{\n\tbind {ip}\n\troot * {}\n\tfile_server\n}}\n", q(f.site));
     }
     // Caddy already replaces X-Forwarded-For with the client address; X-Real-IP it would pass through
@@ -280,8 +280,8 @@ pub fn caddyfile(ip: &str, routes: &[Route], f: &CaddyFiles, ports: WebPorts) ->
             s += &format!("https://{host}:{https} {{\n\tbind {ip}\n\ttls internal\n\t{}\n}}\n", proxy(r.port));
             s += &format!("http://{host}:{http} {{\n\tbind {ip}\n\tredir https://{host}{}{{uri}} permanent\n}}\n", ports.suffix(true));
         }
-        // The app's own port on the LAN IP; the app itself stays on 127.0.0.1. The proxy keeps the
-        // request's Host, which the app allows through `${KONAK_LAN_URL}`.
+        // The app's IP port (`catalog::lan_port`) on the LAN IP; the app itself stays on 127.0.0.1.
+        // The proxy keeps the request's Host, which the app allows through `${KONAK_LAN_URL}`.
         if r.lan && !r.https {
             s += &format!("{} {{\n\tbind {ip}\n\t{}\n}}\n", crate::apps::lan_url(ip, r.port), proxy(r.port));
         }
@@ -1367,8 +1367,8 @@ mod tests {
         let c = caddyfile("192.168.1.5", &routes, &files, WebPorts::STANDARD);
         let proxy = |port: u16| format!("\treverse_proxy 127.0.0.1:{port} {{\n\t\theader_up X-Real-IP {{remote_host}}\n\t}}\n}}");
         assert!(c.contains(&format!("{} {{\n\tbind 192.168.1.5\n{}", crate::apps::lan_url("192.168.1.5", 17101), proxy(17101))), "{c}");
-        assert!(c.contains("http://192.168.1.5:17101 {\n"), "{c}");
-        assert!(!c.contains("192.168.1.5:17102") && !c.contains("192.168.1.5:17103"), "{c}");
+        assert!(c.contains("http://192.168.1.5:17201 {\n\tbind 192.168.1.5\n\treverse_proxy 127.0.0.1:17101 {"), "{c}");
+        assert!(!c.contains("192.168.1.5:17101") && !c.contains("192.168.1.5:17202") && !c.contains("192.168.1.5:17203"), "{c}");
         assert!(c.contains("http://192.168.1.5:80 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{c}");
         // Never on every address: each site binds the LAN IP.
         assert_eq!(c.matches("\tbind 192.168.1.5\n").count(), c.matches(" {\n\tbind").count());
@@ -1377,7 +1377,7 @@ mod tests {
 
         let fb = caddyfile("192.168.1.5", &routes, &files, WebPorts::FALLBACKS[0]);
         assert!(fb.contains("http://192.168.1.5:18080 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{fb}");
-        assert!(fb.contains("http://192.168.1.5:17101 {\n\tbind 192.168.1.5\n"), "{fb}");
+        assert!(fb.contains("http://192.168.1.5:17201 {\n\tbind 192.168.1.5\n"), "{fb}");
         assert!(!fb.contains("http://192.168.1.5:80 "), "{fb}");
     }
 
@@ -1449,16 +1449,16 @@ mod tests {
         // The heartbeat names the dropped sites, so the panel and MCP hide their addresses.
         assert!(live_first.is_empty() && live_again.is_empty());
         assert_eq!(dropped_ids, ["movies"]);
-        assert!(first.contains("http://127.0.0.1:17101 {"), "{first}");
-        assert!(off && !dropped.contains("http://127.0.0.1:17101 {"), "{dropped}");
+        assert!(first.contains("http://127.0.0.1:17201 {"), "{first}");
+        assert!(off && !dropped.contains("http://127.0.0.1:17201 {"), "{dropped}");
         assert!(dropped.contains("http://movies.local:80 {") && dropped.contains("http://cloud.local:80 {") && dropped.contains("http://127.0.0.1:80 {"), "{dropped}");
-        assert!(!page.contains("127.0.0.1:17101"), "{page}");
+        assert!(!page.contains("127.0.0.1:17201"), "{page}");
         // Only the start that followed (no caddy.exe in a test home) counted as a failure.
         assert_eq!(failures, 1, "{log}");
-        assert!(log.contains("without the IP sites") && log.contains("movies (http://127.0.0.1:17101)"), "{log}");
+        assert!(log.contains("without the IP sites") && log.contains("movies (http://127.0.0.1:17201)"), "{log}");
         assert!(still_off && retry, "{log}");
         assert_eq!(log.matches("without the IP sites").count(), 1, "{log}");
-        assert!(!p.ip_sites_off && again.contains("http://127.0.0.1:17101 {"), "{again}");
+        assert!(!p.ip_sites_off && again.contains("http://127.0.0.1:17201 {"), "{again}");
     }
 
     /// Two ticks back to back (an app operation ticks right after another tick) check a Caddy that
@@ -1509,7 +1509,7 @@ mod tests {
         let no_sites = p.ip_sites_off;
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert!(!ran.0 && ran.1.contains("http://127.0.0.1:17101 {"), "{}", ran.1);
+        assert!(!ran.0 && ran.1.contains("http://127.0.0.1:17201 {"), "{}", ran.1);
         assert!(!no_sites);
         assert!(!log.contains("without the IP sites"), "{log}");
     }
@@ -1520,7 +1520,7 @@ mod tests {
         let routes = [lan_route("movies", 17101), route("cloud", 17102, false)];
         let page = home_page(&routes, WebPorts::STANDARD, Some("192.168.1.5"), &|k: &str| k.to_string());
         assert!(page.contains("<a href=\"http://movies.local\">"), "{page}");
-        assert!(page.contains("<a href=\"http://192.168.1.5:17101\">http://192.168.1.5:17101</a>"), "{page}");
+        assert!(page.contains("<a href=\"http://192.168.1.5:17201\">http://192.168.1.5:17201</a>"), "{page}");
         assert!(page.contains("<a href=\"http://cloud.local\">"), "{page}");
         assert!(!page.contains(":17102"), "{page}");
         assert_eq!(page.matches("home.by_ip").count(), 1, "{page}");

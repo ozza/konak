@@ -99,7 +99,7 @@ function info(id: string, name: string, status: AppInfo["status"], claimed = tru
   const local_url = known ? `http://127.0.0.1:${appPort}` : null;
   // Stands in for the backend's `apps::live_lan_url`: one HTTP app is served by the LAN IP while it runs.
   const lan_access = id === "jellyfin";
-  const lan_url = lan_access && known && claimed && status !== "stopped" ? `http://192.168.1.5:${appPort}` : null;
+  const lan_url = lan_access && known && claimed && status !== "stopped" ? `http://192.168.1.5:${(appPort ?? 0) + 100}` : null;
   return { id, name, url: known ? url : null, local_url, https: m.https, lan_access, lan_url, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
 }
 

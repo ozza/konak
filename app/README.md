@@ -199,8 +199,8 @@ after a restore) is written in its folder with the building blocks every app has
 - `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
   filled in at render.
-- `app.json` `lan_access`: the app can also be served by the PC's LAN IP, `http://<LAN IP>:<port>`, for devices
-  that cannot resolve `.local` names (once claimed, HTTP apps only; left out, it is false). An app that pins its
+- `app.json` `lan_access`: the app can also be served by the PC's LAN IP, `http://<LAN IP>:<IP port>` (the IP port is the
+  app port + 100, 17200-17299), for devices that cannot resolve `.local` names (once claimed, HTTP apps only; left out, it is false). An app that pins its
   own address (allowed hosts, trusted origins, a public URL) adds `${KONAK_LAN_URL}` to that setting in `env` or
   `claimed_env`: Konak fills in that address (empty while the PC has no LAN IP) and re-renders the claimed apps
   that use it when the LAN IP changes. It is read only there; `compose.yml` and the hooks may not name it, and
@@ -223,7 +223,7 @@ answer goes into the folder (or, when no block fits, into a proposal for a new b
 3. Which settings come from the environment (`env`), and which need Konak's values (`${KONAK_HOST}`,
    `${KONAK_URL}`, `${KONAK_PROXY_NET}` for trusted proxies)?
 4. Its web port inside the container, its health path, its memory need, whether it needs HTTPS.
-5. Can it be served by a second address, `http://<LAN IP>:<port>` (`lan_access`)? Which env lists its allowed
+5. Can it be served by a second address, `http://<LAN IP>:<IP port>` (`lan_access`)? Which env lists its allowed
    hosts or origins (add `${KONAK_LAN_URL}` there)?
 6. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
    (`claim_at_install: false`).

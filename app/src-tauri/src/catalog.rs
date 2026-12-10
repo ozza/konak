@@ -91,6 +91,15 @@ pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 /// The app port block before 2026-11-27. Records made then hold one of its ports, and keep it: only a
 /// port Konak assigns comes from `PORT_RANGE`.
 pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
+/// An app served by the LAN IP (`lan_access`) is served there on its app port plus this, so
+/// `PORT_RANGE` maps to 17200-17299 (`lan_port`). Not on the app port itself: in mirrored WSL mode a
+/// distro listener on 127.0.0.1 (the app's own publish) holds its port on the Windows LAN IP too.
+pub const LAN_PORT_OFFSET: u16 = 100;
+
+/// The port an app is served on by the LAN IP: its app port plus `LAN_PORT_OFFSET`.
+pub const fn lan_port(app_port: u16) -> u16 {
+    app_port.saturating_add(LAN_PORT_OFFSET)
+}
 
 /// Collections the user owns and several apps may use: what a `library` storage entry names.
 pub const LIBRARIES: [&str; 2] = ["media", "photos"];
@@ -1728,6 +1737,16 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(hi < 44620 || lo > 48715, "outside the range mirrored WSL reserves on Windows");
         for ports in crate::services::WebPorts::FALLBACKS {
             assert!(!PORT_RANGE.contains(&ports.http) && !PORT_RANGE.contains(&ports.https), "{ports:?}");
+        }
+        // The IP ports (`lan_port`): the same rules, and apart from the app ports.
+        let (lan_lo, lan_hi) = (lan_port(lo), lan_port(hi));
+        assert_eq!((lan_lo, lan_hi), (17200, 17299));
+        assert!(lan_hi < 32768, "IP ports below Linux's default ephemeral range (NAT mode)");
+        assert!(lan_hi < 49152, "IP ports below the Windows dynamic range");
+        assert!(lan_hi < 44620 || lan_lo > 48715, "IP ports outside the range mirrored WSL reserves on Windows");
+        assert!(lan_lo > hi, "IP ports apart from the app ports");
+        for ports in crate::services::WebPorts::FALLBACKS {
+            assert!(!(lan_lo..=lan_hi).contains(&ports.http) && !(lan_lo..=lan_hi).contains(&ports.https), "{ports:?}");
         }
     }
 

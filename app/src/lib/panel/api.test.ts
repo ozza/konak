@@ -261,7 +261,7 @@ describe("ipAccess", () => {
   const app = (over: Partial<AppInfo>) =>
     ({ id: "x", name: "x", url: "http://x.local", local_url: "http://127.0.0.1:17101", https: false, lan_access: true, lan_url: null, port: 17101, installed_unix: 0, claimed: true, stopped: false, status: "running", containers: [], folders: [], blocked: null, rewind_pending: false, ...over }) as AppInfo;
   it("a live IP site is its address, as the backend gave it", () => {
-    expect(ipAccess(app({ lan_url: "http://192.168.1.5:17101" }))).toEqual({ url: "http://192.168.1.5:17101" });
+    expect(ipAccess(app({ lan_url: "http://192.168.1.5:17201" }))).toEqual({ url: "http://192.168.1.5:17201" });
   });
   it("an HTTPS app says it needs its name", () => {
     expect(ipAccess(app({ https: true, lan_access: false }))).toEqual({ reason: "https" });

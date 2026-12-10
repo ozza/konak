@@ -531,16 +531,17 @@ pub(crate) fn port_free(port: u16) -> bool {
     port_free_on(port, crate::services::lan_ip().as_deref())
 }
 
-/// Whether nothing holds `port` on Windows: on 127.0.0.1 (where Caddy reaches the apps), on the
-/// wildcard address and on the LAN IP (where Caddy serves an app by IP). Windows lets 127.0.0.1 be
-/// bound over a wildcard holder, and under mirrored WSL a Linux service holds the port without a
-/// Windows listener, so only a bind on each address shows it. Off loopback the probe binds and never
-/// listens (`services::can_bind`), so the firewall never asks.
+/// Whether app `port` can be used on Windows: nothing holds it on 127.0.0.1 (where Caddy reaches the
+/// app), and nothing holds its IP port (`catalog::lan_port`) on the wildcard address or the LAN IP
+/// (where Caddy serves the app by IP). Windows lets a specific address be bound over a wildcard
+/// holder, and under mirrored WSL a distro listener holds a port without a Windows listener, so only
+/// a bind on each address shows it. Off loopback the probe binds and never listens
+/// (`services::can_bind`), so the firewall never asks.
 pub(crate) fn port_free_on(port: u16, lan_ip: Option<&str>) -> bool {
-    // Held, by name, for the whole probe: Windows lets the wildcard and the LAN IP be bound next to
-    // Konak's own 127.0.0.1 socket, and keeping it makes the probe's order explicit.
+    let ip_port = catalog::lan_port(port);
+    // Held, by name, for the whole probe.
     let loopback = std::net::TcpListener::bind(("127.0.0.1", port));
-    let free = loopback.is_ok() && crate::services::can_bind("0.0.0.0", port) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, port));
+    let free = loopback.is_ok() && crate::services::can_bind("0.0.0.0", ip_port) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, ip_port));
     drop(loopback);
     free
 }
@@ -594,10 +595,11 @@ pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts, lan_i
     lines.join("\n")
 }
 
-/// An app's address by the PC's LAN IP: the one rule for `${KONAK_LAN_URL}` and the panel. Plain
-/// HTTP (Konak's certificates cover `.local` names only), on the app's own port.
+/// An app's address by the PC's LAN IP, from its app `port`: the one rule for `${KONAK_LAN_URL}`,
+/// Caddy's IP site, the home page, the panel and MCP. Plain HTTP (Konak's certificates cover `.local`
+/// names only), on the app's IP port (`catalog::lan_port`).
 pub fn lan_url(ip: &str, port: u16) -> String {
-    format!("http://{ip}:{port}")
+    format!("http://{ip}:{}", catalog::lan_port(port))
 }
 
 /// App `a`'s address by the LAN IP while its Caddy site is live: the app has one
@@ -3752,42 +3754,55 @@ pub(crate) mod tests {
         (calls, guard)
     }
 
-    /// A port held on the wildcard address (by another program, or under mirrored WSL by a Linux
-    /// service) is not free for an app: Caddy binds the app's port on the LAN IP, and that bind would
-    /// fail. The test holds the port itself, bound but not listening (no firewall prompt).
-    #[test]
-    fn a_port_held_on_the_wildcard_address_is_not_free() {
+    /// A socket bound (never listening: no firewall prompt) on `ip` at a port of its own whose app
+    /// port (the IP port - 100) is a valid port; the port is returned with it.
+    fn hold_ip_port(ip: &str) -> (socket2::Socket, u16) {
         use socket2::{Domain, Socket, Type};
-        let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        held.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
-        let port = held.local_addr().unwrap().as_socket().unwrap().port();
-        assert!(!port_free_on(port, None), "held on 0.0.0.0:{port}");
-        drop(held);
-        assert!(port_free_on(port, None));
-        // Held on the address Caddy would bind (loopback stands in for the LAN IP here).
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        assert!(!port_free_on(port, Some("127.0.0.1")));
+        loop {
+            let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            held.bind(&format!("{ip}:0").parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+            let port = held.local_addr().unwrap().as_socket().unwrap().port();
+            if port > 1024 + catalog::LAN_PORT_OFFSET && port <= u16::MAX - catalog::LAN_PORT_OFFSET {
+                return (held, port);
+            }
+        }
     }
 
-    /// A port held on the LAN IP alone (where Caddy serves an app by IP) is not free: only the LAN IP
-    /// leg of the probe sees it. The test holds a port of its own on this PC's non-loopback IPv4,
-    /// bound but not listening (no firewall prompt); without such an address it skips.
+    /// The app port must be free on 127.0.0.1, where Caddy reaches the app; its IP port (app port +
+    /// 100) must be free on the wildcard address, where another program or (in mirrored WSL) a
+    /// distro listener holds it. A holder of the app port on the wildcard alone does not matter:
+    /// Caddy never binds the app port off loopback. The test holds ports of its own.
     #[test]
-    fn a_port_held_on_the_lan_ip_is_not_free() {
-        use socket2::{Domain, Socket, Type};
+    fn the_ip_port_must_be_free_on_the_wildcard_address() {
+        let (held, ip_port) = hold_ip_port("0.0.0.0");
+        let app_port = ip_port - catalog::LAN_PORT_OFFSET;
+        assert_eq!(catalog::lan_port(app_port), ip_port);
+        assert!(!port_free_on(app_port, None), "its IP port {ip_port} is held on 0.0.0.0");
+        drop(held);
+        assert!(port_free_on(app_port, None));
+        let (held, port) = hold_ip_port("0.0.0.0");
+        assert!(port_free_on(port, None), "the app port {port} held on 0.0.0.0 only");
+        drop(held);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(!port_free_on(port, None), "the app port {port} held on 127.0.0.1");
+    }
+
+    /// An IP port held on the LAN IP alone is not free: only the LAN IP leg of the probe sees it.
+    /// The test holds a port of its own on this PC's non-loopback IPv4; without one it skips.
+    #[test]
+    fn the_ip_port_must_be_free_on_the_lan_ip() {
         let Some(ip) = crate::services::lan_ip() else {
             eprintln!("skipped: this PC has no non-loopback IPv4 address");
             return;
         };
-        let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        held.bind(&format!("{ip}:0").parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
-        let port = held.local_addr().unwrap().as_socket().unwrap().port();
-        let without_lan_leg = port_free_on(port, None);
-        let with_lan_leg = port_free_on(port, Some(&ip));
+        let (held, ip_port) = hold_ip_port(&ip);
+        let app_port = ip_port - catalog::LAN_PORT_OFFSET;
+        let without_lan_leg = port_free_on(app_port, None);
+        let with_lan_leg = port_free_on(app_port, Some(&ip));
         drop(held);
-        assert!(without_lan_leg, "only the LAN IP leg may see a port held on {ip}:{port}");
-        assert!(!with_lan_leg, "held on {ip}:{port}");
+        assert!(without_lan_leg, "only the LAN IP leg may see {ip}:{ip_port}");
+        assert!(!with_lan_leg, "IP port held on {ip}:{ip_port}");
     }
 
     /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
@@ -4314,12 +4329,12 @@ time="2026-11-24" level=warning msg="something""#;
     /// `${KONAK_LAN_URL}` is the app's address by the PC's LAN IP (`lan_url`), and empty without one.
     #[test]
     fn env_carries_the_lan_url() {
-        assert_eq!(lan_url("192.168.1.5", 17103), "http://192.168.1.5:17103");
+        assert_eq!(lan_url("192.168.1.5", 17103), "http://192.168.1.5:17203", "the IP port: the app port + 100");
         let mut m = catalog::get("jellyfin").unwrap().with_port(17103);
         m.definition_mut().env.insert("ALLOWED".into(), "${KONAK_URL},${KONAK_LAN_URL}".into());
         let env = env_lines(&m, "movies", true, WebPorts::STANDARD, Some("192.168.1.5"));
-        assert!(env.lines().any(|l| l == "KONAK_LAN_URL=http://192.168.1.5:17103"), "{env}");
-        assert!(env.lines().any(|l| l == "ALLOWED=http://movies.local,http://192.168.1.5:17103"), "{env}");
+        assert!(env.lines().any(|l| l == "KONAK_LAN_URL=http://192.168.1.5:17203"), "{env}");
+        assert!(env.lines().any(|l| l == "ALLOWED=http://movies.local,http://192.168.1.5:17203"), "{env}");
         let env = env_lines(&m, "movies", true, WebPorts::STANDARD, None);
         assert!(env.lines().any(|l| l == "KONAK_LAN_URL="), "{env}");
         assert!(env.lines().any(|l| l == "ALLOWED=http://movies.local,"), "{env}");
@@ -4384,7 +4399,7 @@ time="2026-11-24" level=warning msg="something""#;
         let serve = |lan_access: bool, https: bool| Serve { port: 17101, https, health_path: "/".into(), secrets: vec![], lan_access };
         let beat = |v: serde_json::Value| -> crate::diag::Heartbeat { serde_json::from_value(v).unwrap() };
         let live = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": "192.168.1.5"}));
-        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&live)).as_deref(), Some("http://192.168.1.5:17101"));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&live)).as_deref(), Some("http://192.168.1.5:17201"));
         assert_eq!(live_lan_url(&app(false, false), &serve(true, false), Some(&live)), None, "unclaimed");
         assert_eq!(live_lan_url(&app(true, true), &serve(true, false), Some(&live)), None, "stopped");
         assert_eq!(live_lan_url(&app(true, false), &serve(false, false), Some(&live)), None, "no lan_access");

@@ -661,7 +661,7 @@ mod tests {
             local_url: Some("http://127.0.0.1:17103".into()),
             https: false,
             lan_access: true,
-            lan_url: Some("http://192.168.1.5:17103".into()),
+            lan_url: Some("http://192.168.1.5:17203".into()),
             port: Some(17103),
             installed_unix: 0,
             claimed: true,
@@ -677,7 +677,7 @@ mod tests {
         assert!(v[0].get("folders").is_none(), "{v}");
         assert_eq!(v[0]["blocked"], "storage_folder_missing");
         // The IP address is not a secret and holds no folder: it stays.
-        assert_eq!(v[0]["lan_url"], "http://192.168.1.5:17103");
+        assert_eq!(v[0]["lan_url"], "http://192.168.1.5:17203");
         assert!(!v.to_string().contains("someone"), "{v}");
     }
 
@@ -878,7 +878,7 @@ mod tests {
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
         let v = status(&paths, &d);
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(v["apps"][0]["lan_url"], "http://192.168.1.5:17101");
+        assert_eq!(v["apps"][0]["lan_url"], "http://192.168.1.5:17201");
         assert_eq!(v["apps"][1]["lan_url"], Value::Null, "dropped by Caddy");
         assert_eq!(v["apps"][2]["lan_url"], Value::Null, "no lan_access");
     }
