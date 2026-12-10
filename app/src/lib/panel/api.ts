@@ -124,6 +124,20 @@ export function oneAtATime<A extends unknown[]>(f: (...args: A) => Promise<unkno
   };
 }
 
+/** `apply(await fetch())`, where a reply older than the last one applied is dropped: calls that
+ *  overlap (a poll and a refresh after an operation) may answer out of order. */
+export function newestOnly<T>(fetch: () => Promise<T>, apply: (value: T) => void): () => Promise<void> {
+  let started = 0;
+  let applied = 0;
+  return async () => {
+    const n = ++started;
+    const value = await fetch();
+    if (n < applied) return;
+    applied = n;
+    apply(value);
+  };
+}
+
 /** The operation a failure is told as: an install of an app installed when it started is a repair. */
 export const failureOp = (op: Op, wasInstalled: boolean): Failure["op"] => (op === "install" && wasInstalled ? "repair" : op);
 

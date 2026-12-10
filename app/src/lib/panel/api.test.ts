@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -161,6 +161,32 @@ describe("restoreFolderChoices (restore: what is sent)", () => {
   });
   it("leaves out an app whose only entry is unknown", () => {
     expect(restoreFolderChoices(["immich"], folders, ["immich/UPLOAD"])).toEqual({});
+  });
+});
+
+describe("newestOnly", () => {
+  it("a reply older than the last applied one is dropped", async () => {
+    const answers: ((v: string) => void)[] = [];
+    const applied: string[] = [];
+    const refresh = newestOnly(
+      () => new Promise<string>((r) => answers.push(r)),
+      (v) => applied.push(v),
+    );
+    const older = refresh();
+    const newer = refresh();
+    answers[1]("new list");
+    await newer;
+    answers[0]("old list");
+    await older;
+    expect(applied).toEqual(["new list"]);
+  });
+  it("replies in order are all applied", async () => {
+    const applied: number[] = [];
+    let n = 0;
+    const refresh = newestOnly(async () => ++n, (v) => applied.push(v));
+    await refresh();
+    await refresh();
+    expect(applied).toEqual([1, 2]);
   });
 });
 
