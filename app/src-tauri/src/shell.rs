@@ -106,7 +106,14 @@ fn script_run(distro: &str, script: &str, args: &[&str], limit: Option<std::time
         // As `decode` does with real output: no NUL survives.
         return Out { text: out.text.replace('\0', ""), ..out };
     }
-    let mut full = distro_args(distro, &["--exec", "bash", "-s", "--"]);
+    // A limited read also runs under `timeout` in the distro: killing wsl.exe ends only the Windows
+    // side, while bash and podman run on in the utility VM. It ends a little before the Windows side.
+    let secs = limit.map(|l| l.as_secs().saturating_sub(2).max(1).to_string());
+    let exec: Vec<&str> = match &secs {
+        Some(s) => vec!["--exec", "timeout", "-k", "5", s, "bash", "-s", "--"],
+        None => vec!["--exec", "bash", "-s", "--"],
+    };
+    let mut full = distro_args(distro, &exec);
     full.extend_from_slice(args);
     let child = hidden("wsl.exe")
         .args(&full)
@@ -124,10 +131,12 @@ fn script_run(distro: &str, script: &str, args: &[&str], limit: Option<std::time
     };
     // Without a job the limit can still kill wsl.exe itself, just not what it started.
     let job = Job::new().ok().filter(|j| j.assign(&child).is_ok());
-    feed(&mut child, &input);
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
+    // stdin is fed inside the waiting thread, so the limit also covers a wsl.exe that never reads
+    // it (a script larger than the pipe's buffer would block the write).
     std::thread::spawn(move || {
+        feed(&mut child, &input);
         let _ = tx.send(collect(child.wait_with_output()));
     });
     match rx.recv_timeout(limit) {
@@ -279,7 +288,8 @@ impl DistroWriter {
         }
     }
 
-    /// Kills the script and returns the end of what it printed (why a write may have failed).
+    /// Kills wsl.exe and returns the end of what the script printed (why a write may have failed).
+    /// The script in the distro is not killed with it: it sees its stdin end (see `Drop`).
     pub fn abort(mut self) -> String {
         let _ = self.child.kill();
         tail(&self.wait().1, 4)
@@ -287,8 +297,11 @@ impl DistroWriter {
 }
 
 impl Drop for DistroWriter {
-    /// Dropped without `finish` or `abort` (an early return, a panic): the script is killed, so it
-    /// never treats a cut stream as complete.
+    /// Dropped without `finish` or `abort` (an early return, a panic): wsl.exe is killed. That ends
+    /// only the Windows side; the script in the distro sees its stdin end as if the stream were
+    /// complete. So a writer script must check what it got before anything takes effect: today's
+    /// one (app-restore.sh) unpacks with tar into a staging subvolume, which refuses a truncated
+    /// archive, and activation is a separate command run only after `finish` returned Ok.
     fn drop(&mut self) {
         if !self.output.is_empty() {
             let _ = self.child.kill();
@@ -401,6 +414,24 @@ pub(crate) mod fake {
         WSL.with(|w| w.borrow().clone()).unwrap_or_else(|| "konak-unit-tests-never-start-wsl.exe".into())
     }
 
+    /// A wsl.exe stand-in that never answers in time: a batch file whose child (ping) runs for a
+    /// minute, so a kill must reach the whole process tree, not only cmd.exe. Use it with
+    /// `wsl_program`.
+    pub(crate) fn hanging_wsl(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("konak-hang-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hang.cmd");
+        std::fs::write(&path, format!("@ping -n 61 {} >nul\r\n", hang_address(tag))).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The loopback address the stand-in of `tag` pings: its own per test run and tag, so a test
+    /// counting what is left of its stand-in does not see another test's (or another run's).
+    pub(crate) fn hang_address(tag: &str) -> String {
+        let t = tag.bytes().map(u32::from).sum::<u32>() % 200 + 1;
+        format!("127.{}.{t}.1", std::process::id() % 200 + 1)
+    }
+
     /// Runs `program` instead of wsl.exe on this thread until the guard drops.
     pub(crate) fn wsl_program(program: &str) -> WslGuard {
         WSL.with(|w| *w.borrow_mut() = Some(program.to_string()));
@@ -453,15 +484,7 @@ pub fn tail(text: &str, lines: usize) -> String {
 mod tests {
     use super::*;
 
-    /// A wsl.exe stand-in that never answers in time: a batch file whose child (ping) runs for a
-    /// minute, so a kill must reach the whole process tree, not only cmd.exe.
-    fn hanging_wsl(tag: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("konak-hang-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("hang.cmd");
-        std::fs::write(&path, "@ping -n 61 127.0.0.1 >nul\r\n").unwrap();
-        path.to_string_lossy().into_owned()
-    }
+    use fake::hanging_wsl;
 
     /// A hung distro (wsl.exe never returns, as seen after a Windows boot) must not hold the
     /// panel's read-only calls forever: each would keep a wsl.exe and a blocking thread, and the
@@ -480,9 +503,51 @@ mod tests {
         assert!(out.is_finished(), "the call still runs after {:?}", started.elapsed());
         let out = out.join().unwrap();
         assert_eq!((out.ok, out.text.as_str()), (false, "distro_not_responding"));
-        // The whole tree went, not only cmd.exe: no ping of the stand-in is left.
-        let left = run("powershell.exe", &["-NoProfile", "-Command", "@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE' and CommandLine like '%-n 61 %'\").Count"]);
+        // The whole tree went, not only cmd.exe: no ping of the stand-in is left. A job's kill ends
+        // its processes a moment later, so the count is given a few seconds to reach 0.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let left = loop {
+            let left = run("powershell.exe", &["-NoProfile", "-Command", &format!("@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE' and CommandLine like '%-n 61 {}%'\").Count", fake::hang_address("read"))]);
+            if left.text.trim() == "0" || Instant::now() > deadline {
+                break left;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
         assert_eq!(left.text.trim(), "0", "{}", left.text);
+    }
+
+    /// A script larger than the pipe's buffer, fed to a wsl.exe that never reads it, still ends at
+    /// the limit: the limit counts from before stdin is written.
+    #[test]
+    fn a_large_script_to_a_hung_distro_ends_at_its_limit() {
+        let hang = hanging_wsl("large");
+        let started = Instant::now();
+        let out = std::thread::spawn(move || {
+            let _wsl = fake::wsl_program(&hang);
+            let script = format!("# {}\necho hi\n", "x".repeat(4 << 20));
+            distro_script_within("konak", &script, &[], Duration::from_secs(2))
+        });
+        while !out.is_finished() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(out.is_finished(), "the call still runs after {:?}", started.elapsed());
+        assert_eq!(out.join().unwrap().text, "distro_not_responding");
+    }
+
+    /// A status read also runs under `timeout` inside the distro, so the Linux side ends with the
+    /// Windows side (killing wsl.exe does not reach the processes it started in the utility VM).
+    /// Other scripts run as before.
+    #[test]
+    fn a_status_read_is_limited_inside_the_distro_too() {
+        let dir = std::env::temp_dir().join(format!("konak-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("args.cmd");
+        std::fs::write(&path, "@echo %*\r\n").unwrap();
+        let _wsl = fake::wsl_program(&path.to_string_lossy());
+        let limited = distro_script_within("konak", "echo hi", &["a"], Duration::from_secs(20));
+        assert!(limited.text.contains("--exec timeout -k 5 18 bash -s -- a"), "{}", limited.text);
+        let open = distro_script("konak", "echo hi", &["a"]);
+        assert!(open.text.contains("--cd / --exec bash -s -- a"), "{}", open.text);
     }
 
     /// A read that answers in time is unchanged by the limit.

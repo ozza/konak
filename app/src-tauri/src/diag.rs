@@ -419,9 +419,15 @@ pub fn network(paths: &Paths) -> Result<Network, String> {
     Ok(Network { lan_ip, facts, konak_owns_port80, web_ports, port80_owner })
 }
 
-/// Output of a read-only script run as root in the distro, or `None` when it is not running.
+/// Output of a read-only script run as root in the distro, or `None` when it is not running. The
+/// status scripts end with exit 0; a failed run is wsl's own error (`Wsl/Service/E_UNEXPECTED`, a
+/// VM that did not answer), not script output, and counts as not answering
+/// (`distro_not_responding`).
 pub fn in_distro(paths: &Paths, d: &Distro, script: &str) -> Option<String> {
-    d.running.then(|| shell::distro_script_within(&paths.distro, script, &[], shell::STATUS_LIMIT).text)
+    d.running.then(|| {
+        let out = shell::distro_script_within(&paths.distro, script, &[], shell::STATUS_LIMIT);
+        if out.ok { out.text } else { "distro_not_responding".into() }
+    })
 }
 
 pub const FORWARD_SH: &str = "command -v nft >/dev/null && { echo '## nft'; nft list ruleset 2>&1 | grep -E 'hook forward' || true; }\n\
@@ -1180,6 +1186,19 @@ mod tests {
         }
         let stopped = Facts { distro_hung: false, ..f };
         assert_eq!(forward_policy(&stopped).code, "distro_down");
+    }
+
+    /// A read that wsl itself failed (a WSL error, a non-zero exit) is not script output: the checks
+    /// would read it as a missing tool or an unmounted store. It counts as not answering.
+    #[test]
+    fn a_failed_wsl_read_counts_as_not_answering() {
+        let paths = crate::settings::tests::temp_paths("diag-wsl-failed");
+        let running = Distro { name: "konak".into(), exists: true, running: true, state: None, version: Some(2) };
+        let _fake = crate::shell::fake::distro(|_, _| crate::shell::Out { ok: false, code: Some(-1), text: "Wsl/Service/E_UNEXPECTED\r\n".into() });
+        assert_eq!(in_distro(&paths, &running, FORWARD_SH).as_deref(), Some("distro_not_responding"));
+        drop(_fake);
+        let _fake = crate::shell::fake::distro(|_, _| crate::shell::Out { ok: true, code: Some(0), text: "## nft\n".into() });
+        assert_eq!(in_distro(&paths, &running, FORWARD_SH).as_deref(), Some("## nft\n"));
     }
 
     fn facts() -> Facts {
