@@ -122,7 +122,7 @@
     "backup_unknown_app": "Bu yedek, Konak'ın tanımadığı bir uygulamayı içeriyor.",
     "backup_app_not_installed": "Bu yedek, kurulu olmayan bir uygulamayı istiyor.",
     "backup_changed": "Bu yedek, size sorulduktan sonra değişen bir şeyi istiyor. Yeniden isteyin.",
-    "backup_unknown_library": "Bu yedek, Konak'ın tanımadığı bir klasör grubunu içeriyor.",
+    "backup_unknown_library": "Bu yedek, Konak'ın tanımadığı bir ortak klasörü içeriyor.",
     "backup_content_not_installed": "Bu yedek, kurulu olmayan bir uygulamanın dosyalarını istiyor.",
     "backup_no_space": "Yedek klasöründe yeterli boş alan yok.",
     "backup_exists": "Bu adla bir yedek zaten var. Bir dakika sonra tekrar deneyin.",
@@ -618,7 +618,7 @@
         "rename": "{app} yeni adrese taşınır: {name}.local. Eski adresi kullanan yer imleri ve telefon uygulamaları çalışmaz olur.",
         "claim": "{app} evdeki ağınızdaki tüm cihazlardan erişilebilir olur. Bunu yalnızca yönetici hesabını oluşturduktan sonra yapın.",
         "update": "{app}, {from} revizyonundan {to} revizyonuna güncellenir. Konak önce uygulamanın hâlini kaydeder ve bir adım başarısız olursa onu geri koyar. Güncelleme sürerken uygulama kullanılamaz.",
-        "backup": "Konak aşağıda listelenenleri yedek klasöründeki tek bir şifreli dosyaya kopyalar. Her uygulama yalnızca anlık görüntüsü alınırken kısa süre durur."
+        "backup": "Konak aşağıda listelenenleri yedek klasöründeki tek bir şifreli dosyaya kopyalar. Her uygulama yedeklenirken kısa bir süre durur."
       },
       "update": {
         "unknown": "bilinmeyen",
@@ -633,11 +633,11 @@
       },
       "backup": {
         "files_of": "{app} dosyaları",
-        "estimate": "Seçilen dosyalar yaklaşık {size} ekler.",
+        "estimate": "Seçilen dosyalar yedeğe yaklaşık {size} ekler.",
         "estimate_unknown": "Seçilen dosyaların boyutu şimdi ölçülemedi.",
         "from_settings": "Bunlar yedekleme ayarlarındaki seçimlerdir.",
         "this_run": "Yalnızca bu yedek için seçildi; yedekleme ayarları olduğu gibi kalır.",
-        "always": "Konak'ın kendi ayarları ve varsa sertifikası, her yedeğe her zaman girer."
+        "always": "Konak'ın kendi ayarları ve (varsa) sertifikası her yedekte bulunur."
       },
       "check": "Yalnızca bunu bir yapay zekâ ajanından siz istediyseniz onaylayın.",
       "countdown": "{time} içinde otomatik olarak reddedilir.",

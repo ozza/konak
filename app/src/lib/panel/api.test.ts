@@ -249,7 +249,7 @@ describe("backupLines", () => {
     expect(backupLines({ ...settings, estimate_bytes: null }).estimate).toBe("The size of the chosen files could not be measured now.");
   });
   it("has the dialog's backup texts in English and Turkish", () => {
-    expect(t("panel.mcp.effect.backup")).toBe("Konak copies what is listed below into one encrypted file in the backup folder. Each app stops only for the moment its snapshot is taken.");
+    expect(t("panel.mcp.effect.backup")).toBe("Konak copies what is listed below into one encrypted file in the backup folder. Each app stops briefly while it is backed up.");
     expect(t("panel.mcp.backup.always")).toContain("always in a backup");
     for (const k of ["files_of", "estimate", "estimate_unknown", "from_settings", "this_run", "always"]) expect((tr as any).panel.mcp.backup[k]).toBeTruthy();
     expect((tr as any).panel.mcp.effect.backup).toBeTruthy();

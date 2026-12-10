@@ -94,7 +94,9 @@ Write tools, each confirmed in the Konak window: `install_app {app}`, `remove_ap
 (its dialog lists the apps, shared folders and app files the run holds, and whether that is the backup
 settings' choice or one made for this backup only).
 A call waits for the answer (5 minutes) and then for the operation (up to 15 minutes) and returns
-`done`, `failed`, `denied`, `busy`, `invalid` or `running`.
+`done`, `failed`, `denied`, `busy`, `invalid` or `running`. A finished `backup_now` returns its run's own
+entry instead of `done`: `{result, size_bytes, left_out}`, where `result` is `finished` or
+`finished_with_items_left_out` and `left_out` holds a reason code per item left out.
 
 How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/panel/McpConfirm.svelte`):
 - `konak.exe --mcp` sends each request over a named pipe, `\\.\pipe\konak-<user hash>-<distro>`, to the

@@ -122,7 +122,7 @@
     "backup_unknown_app": "This backup names an app that Konak does not know.",
     "backup_app_not_installed": "This backup asks for an app that is not installed.",
     "backup_changed": "This backup asks for something that changed after you were asked. Ask for it again.",
-    "backup_unknown_library": "This backup names a folder collection that Konak does not know.",
+    "backup_unknown_library": "This backup names a shared folder that Konak does not know.",
     "backup_content_not_installed": "This backup asks for the files of an app that is not installed.",
     "backup_no_space": "The backup folder does not have enough free space.",
     "backup_exists": "A backup with this name already exists. Try again in a minute.",
@@ -618,7 +618,7 @@
         "rename": "{app} moves to the new address {name}.local. Bookmarks and phone apps that use the old address stop working.",
         "claim": "{app} becomes reachable from every device on your home network. Do this only after you have created its admin account.",
         "update": "{app} is updated from revision {from} to {to}. Konak saves the app's state first and puts it back if any step fails. The app is unavailable while it updates.",
-        "backup": "Konak copies what is listed below into one encrypted file in the backup folder. Each app stops only for the moment its snapshot is taken."
+        "backup": "Konak copies what is listed below into one encrypted file in the backup folder. Each app stops briefly while it is backed up."
       },
       "update": {
         "unknown": "unknown",
