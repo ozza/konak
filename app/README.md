@@ -111,8 +111,18 @@ How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/pane
   same-user design.
 
 ## Adding an app
-An app is one folder, `src-tauri/catalog/<id>/`. Nothing outside it changes except the lock line below (and a new category's key, see `meta.json`):
-`build.rs` embeds every folder it finds, and the panel, the installer and the MCP tools read the catalog.
+An app is one folder, `src-tauri/catalog/<id>/`, plus the lock line below (and a new category's key, see
+`meta.json`): `build.rs` embeds every folder it finds, and the panel, the installer and the MCP tools read the
+catalog. Three cases also touch code outside the folder; the tests name the first and the third:
+- A database image Konak has no entry for (one `catalog::DB_IMAGES` matches, such as a new `postgres`,
+  `mariadb` or `mongo` repository): add it to `MIGRATION_LIMITS` in `src-tauri/src/restore.rs`, with how many
+  majors it can step up by itself (0 for a database that refuses data of another major). A restore of an older
+  backup is refused by that limit; without an entry it would bring old data under the new image.
+- Secrets the app puts in URLs (share links, reset codes): a pattern in `src-tauri/src/redact.rs`, so logs and
+  MCP replies mask them. The `secrets` list in `app.json` covers only `.env` values.
+- `claim_at_install: true` (the app has no first-visitor admin to protect): the security test
+  `only_apps_without_a_first_visitor_admin_skip_the_local_setup` in `src-tauri/src/catalog.rs` lists the apps
+  allowed to skip the local-only setup; add the app there only with the reason it is safe.
 - `app.json`: the definition (id, `default_name`, `revision` 1, `health_path`, `storage`, `min_ram_mb`,
   `images` and so on). It has no port (Konak assigns one from 17100-17199 at install) and no hook keys
   (`after_state_rewind`, `post_rename`, `migration_probe`; a hook key in it is refused). `format` is left out
@@ -124,7 +134,8 @@ An app is one folder, `src-tauri/catalog/<id>/`. Nothing outside it changes exce
   not exist yet needs one `panel.category.<name>` key in each of those two files, the only shared touch-point.
 - `locales/en.json` and `locales/tr.json`: the app's texts, with the same keys in both. `name` and
   `description` are required; `wizard.folder.<VAR>` and `wizard.library.<name>` only for a content folder or
-  library the definition has; `notes.<rev>` from revision 2 on.
+  library the definition has; `wizard.address` optional; `notes.<rev>` from revision 2 on, only for a revision
+  the app has. Any other key is refused (the panel would never read it).
 - `hooks/<name>.sh` (optional): only `after_state_rewind.sh`, `post_rename.sh` and `migration_probe.sh`. The
   file's bytes are the hook and are fed to bash, so by convention it has no shebang (it would only be a
   comment; the existing hooks are byte-identical to the JSON strings they replaced), and it is never empty. Any other file name in `hooks/` fails the build.

@@ -1437,7 +1437,8 @@ KONAK_PORT=
             let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             let rec = decode(value).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             crate::catalog::validate(&rec.definition).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-            let current = crate::catalog::get(&rec.definition.id).unwrap_or_else(|| panic!("{}: not in the catalog", file.display()));
+            // The fixture's own revision: a later revision of the app is a definition of its own.
+            let current = crate::catalog::definition(&rec.definition.id, rec.definition.revision).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
             assert!(crate::catalog::same_definition(current, &rec.definition), "{}", file.display());
             assert_eq!(file.file_stem().and_then(|n| n.to_str()), Some(rec.definition.id.as_str()), "file name is the app id");
             assert_eq!(rec.revision, Some(rec.definition.revision), "{}", file.display());

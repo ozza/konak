@@ -238,7 +238,8 @@ export const hostOf = (url: string) => url.replace(/^https?:\/\//, "");
 /** ":18080" while Caddy is on its fallback port, "" on port 80. */
 export const portSuffix = (ports: WebPorts | null) => (ports && ports.http !== 80 ? `:${ports.http}` : "");
 
-/** Display name from the app's catalog folder, falling back to the id for apps without strings yet. */
+/** Display name from the app's catalog folder. Every catalog app has one (the tests check it); the id
+ *  stands in only for an app this Konak's catalog does not have (a kept or removed app). */
 export function appName(id: string): string {
   const key = `apps.${id}.name`;
   const text = t(key);

@@ -287,6 +287,13 @@ pub fn parse_entry(e: &Entry) -> Result<Manifest, String> {
         if text == Some("") {
             return err(&format!("hooks/{name}.sh is empty"));
         }
+        // Fed to bash byte for byte: a CR would end each command with it, a BOM would start the script.
+        if text.is_some_and(|t| t.contains('\r')) {
+            return err(&format!("hooks/{name}.sh has a CR (Windows line ends); save it with LF only"));
+        }
+        if text.is_some_and(|t| t.starts_with('\u{feff}')) {
+            return err(&format!("hooks/{name}.sh starts with a BOM; save it as UTF-8 without one"));
+        }
     }
     m.after_state_rewind = e.hooks.after_state_rewind.map(String::from);
     m.post_rename = e.hooks.post_rename.map(String::from);
@@ -1088,7 +1095,8 @@ fn image_repository(image: &str) -> &str {
     }
 }
 
-fn is_db_image(repo: &str) -> bool {
+/// Whether image repository `repo` is a database's (`DB_IMAGES`).
+pub(crate) fn is_db_image(repo: &str) -> bool {
     DB_IMAGES.iter().any(|db| repo.contains(db))
 }
 
@@ -1421,6 +1429,21 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         }
     }
 
+    /// A hook is fed to bash byte for byte: a CR (a file saved with Windows line ends) would end each
+    /// command with it ("command not found" at run time, `bash -n` passes), and a UTF-8 BOM would be
+    /// the first bytes of the script. Both are refused when the catalog is read.
+    #[test]
+    fn a_hook_file_with_cr_or_a_bom_is_refused() {
+        for (bad, what) in [("echo a\r\necho b\r\n", "CR"), ("\u{feff}echo a\n", "BOM")] {
+            for i in 0..3 {
+                let mut hooks = Hooks::default();
+                *[&mut hooks.after_state_rewind, &mut hooks.post_rename, &mut hooks.migration_probe][i] = Some(bad);
+                let e = parse_entry(&Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks }).unwrap_err();
+                assert!(e.contains(HOOK_NAMES[i]) && e.contains(what), "{e}");
+            }
+        }
+    }
+
     #[test]
     fn the_embedded_hooks_are_the_files_next_to_app_json() {
         for m in all() {
@@ -1553,6 +1576,40 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         }
     }
 
+    /// The keys of an app's locale file the panel never reads (a typo such as `wizard.folders.X`, or
+    /// release notes of a revision the app does not have): `name`, `description`,
+    /// `wizard.folder.<content entry>`, `wizard.library.<used library>`, `wizard.address` and
+    /// `notes.<revision>` are read.
+    fn unread_app_keys(m: &Manifest, locale: &serde_json::Value) -> Vec<String> {
+        let revisions: Vec<String> = definitions(&m.id).iter().map(|d| d.revision.to_string()).collect();
+        let read = |key: &str| match key.split_once('.') {
+            None => ["name", "description"].contains(&key),
+            Some(("wizard", "address")) => true,
+            Some(("wizard", rest)) => match rest.split_once('.') {
+                Some(("folder", var)) => matches!(m.storage.get(var), Some(Storage::Content { .. })),
+                Some(("library", library)) => m.uses_library(library),
+                _ => false,
+            },
+            Some(("notes", rev)) => revisions.iter().any(|r| r == rev),
+            _ => false,
+        };
+        keys(locale, "").into_iter().filter(|k| !read(k)).collect()
+    }
+
+    #[test]
+    fn app_text_keys_the_panel_does_not_read_are_found() {
+        let m = get("nextcloud").unwrap();
+        let locale = serde_json::json!({
+            "name": "N", "description": "D",
+            "wizard": {"folder": {"NC_FILES": "x", "NOPE": "x"}, "folders": {"NC_FILES": "x"}, "library": {"photos": "x"}, "address": "x"},
+            "notes": {"1": "x", "99": "x"},
+            "extra": "x"
+        });
+        let mut unread = unread_app_keys(m, &locale);
+        unread.sort();
+        assert_eq!(unread, ["extra", "notes.99", "wizard.folder.NOPE", "wizard.folders.NC_FILES", "wizard.library.photos"]);
+    }
+
     /// An app's two locale files have the same keys, a name and a description, and their wizard texts
     /// name what the current definition has.
     #[test]
@@ -1573,6 +1630,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
                 for library in l["wizard"]["library"].as_object().into_iter().flat_map(|o| o.keys()) {
                     assert!(m.uses_library(library), "{}: wizard.library.{library} is not used", m.id);
                 }
+                assert_eq!(unread_app_keys(m, l), Vec::<String>::new(), "{}: keys the panel never reads", m.id);
             }
         }
     }

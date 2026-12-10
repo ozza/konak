@@ -2885,10 +2885,19 @@ mod tests {
     /// record as it is.
     #[test]
     fn a_format3_record_of_a_backup_keeps_its_port() {
+        // The frozen files, not the catalog: an app added later has none, and a later revision of
+        // an app is compared as the fixture's own revision.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/records/format3");
-        for m in catalog::all() {
-            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{}.json", m.id))).unwrap()).unwrap();
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let file = entry.unwrap().path();
+            if file.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            seen += 1;
+            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             let rec = records::decode(value.clone()).unwrap();
+            let m = catalog::definition(&rec.definition.id, rec.definition.revision).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
             assert!(records::has_port(rec.definition.port), "{}", m.id);
             let mut am = app(&m.id, &m.default_name, false, &[]);
             am.record = Some(value);
@@ -2898,6 +2907,7 @@ mod tests {
             assert_eq!(saved, records::from_catalog(&def), "{}", m.id);
             assert_eq!(restore_definition_with(&am, true, &defs), Ok((rec.definition.clone(), rec)), "{}", m.id);
         }
+        assert!(seen >= 5, "the fixtures are read ({seen})");
     }
 
     /// The turn gives the app its port on this PC: the backup's when no record here holds it and it
@@ -2934,6 +2944,22 @@ mod tests {
         assert!(busy != 17166 && catalog::PORT_RANGE.contains(&busy), "{busy}");
         // The installed app's own port is never probed (the app may be running on it).
         assert_eq!(run("port-replaced", &[("vaultwarden", "vault", false)], &[("vaultwarden", 17167)], &[17167]), 17167);
+    }
+
+    /// A database image refuses data of another major version: a restore of an older backup must
+    /// know its limit (`image_versions`), or it would bring the old data under the new image. So
+    /// every database image of the catalog (`catalog::is_db_image`, any revision) has its entry; a
+    /// new app with one adds it to `MIGRATION_LIMITS`.
+    #[test]
+    fn every_database_image_of_the_catalog_has_a_migration_limit() {
+        let mut seen = 0;
+        for m in catalog::all().iter().flat_map(|m| catalog::definitions(&m.id)) {
+            for repo in m.images.keys().filter(|r| catalog::is_db_image(r)) {
+                seen += 1;
+                assert!(MIGRATION_LIMITS.iter().any(|(r, _)| r == repo), "{}: {repo} has no MIGRATION_LIMITS entry", m.id);
+            }
+        }
+        assert!(seen > 0, "the catalog has database images");
     }
 
     /// A backup of an app installed before 2026-11-27 holds a port of the old 47100-47199 block: it
