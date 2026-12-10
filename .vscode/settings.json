@@ -1,0 +1,11 @@
+{
+  "json.schemas": [
+    {
+      "fileMatch": [
+        "/app/src-tauri/catalog/*/app.json",
+        "/app/src-tauri/catalog/*/old/*/app.json"
+      ],
+      "url": "./app/src-tauri/catalog/app.schema.json"
+    }
+  ]
+}

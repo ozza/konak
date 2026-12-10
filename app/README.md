@@ -152,6 +152,44 @@ Then:
 3. `npm run check` (in `app`) checks that `en.json` and `tr.json` match, centrally and in every app folder.
 CI runs both on every pull request. A published definition never changes: see the next section.
 
+### The app interface
+The engine reads an app only through one trait, `AppDefinition` in `src-tauri/src/catalog.rs`: its name, port,
+storage, env, compose file, update facts, and a `hook(Moment)` for each point of its life where it may ship a
+script. The only implementation is the parsed definition folder, so an app stays data; nothing in Konak names an
+app. The trait's doc comments are the contract.
+
+`src-tauri/catalog/app.schema.json` is the JSON Schema of an `app.json`, generated from the definition type
+(`catalog::app_json_schema`; the field descriptions are its doc comments). It leaves out what `app.json` may not
+carry (`port`, `compose`, the hook keys) and refuses unknown keys, as the parser does. A test fails when the file
+is stale; regenerate it with `cargo test --lib print_app_schema -- --ignored --nocapture` (run in `src-tauri`)
+and keep the printed JSON from the first `{` line to the last `}` line.
+
+The repository's `.vscode/settings.json` maps every `catalog/*/app.json` (and `old/*/app.json`) to the schema, so
+VS Code completes keys and flags mistakes while you write one. Another editor needs the same mapping: schema file
+`app/src-tauri/catalog/app.schema.json`, files `app/src-tauri/catalog/*/app.json` and
+`app/src-tauri/catalog/*/old/*/app.json`.
+
+### Lifecycle
+A hook is a bash script in the app's `hooks/` folder that Konak runs at one moment of the app's life. Each runs as
+root in the app's directory with its `.env` exported, and must be safe to run again. These moments exist today:
+
+| Moment | File | When | Time limit | A failure |
+|---|---|---|---|---|
+| `AfterRewind` | `after_state_rewind.sh` | The app's state went back in time but its files did not (Undo, a failed update, a restore). Only for an app with content or a writable library, and only while the app is up (a stopped app runs it at its next start). | `after_state_rewind_timeout_s` in `app.json` (default 1800 s) | In an Undo, update or restore: shown as a note. At a start: only logged, and it runs again at the next start. |
+| `AfterRename` | `post_rename.sh` | After the containers were recreated by a rename, a re-render after a claim, a postponed re-render, a restore, or an update's rewind (even with the name unchanged). Gets the `.env` with the current name. | None of its own | Fails that operation (a rename is rendered back to the old name). |
+| `BeforeUpdate` | `migration_probe.sh` | On every render that starts the app (install, rename, claim, restore, update), after the health check and before `AfterRename`, to tell a data migration is done: exit 0 means done. Retried every 5 s. | Shares one deadline of `health_timeout_s` with the health wait | If it never passes, the render fails (an update is rolled back). |
+
+`BeforeUpdate` is named for what it guards, but it runs on every render, not only in an update.
+
+Designed, not available yet: a moment is built with the first app that needs it, never ahead of that. What is
+designed (from `.audit/app-updates/design-app-interface.md`, which may still change when one is built):
+- `AfterInstall`: once, after the first successful start of a new install; a failure rolls the install back.
+- `AfterStart`: after every start and restart, once healthy; a failure is logged and the app stays up.
+- `BeforeStop`: before a stop, a remove, an update step or a backup snapshot; a failure is logged and the stop goes on.
+- `BeforeBackup`: before the app's snapshot in a backup, for example to dump a database; a failure leaves the app out of that backup, with a reason.
+- `AfterRestore`: after a restore brought the app back, before it is served; a failure fails and rolls back that app's restore.
+- `AfterUpdate`: after the last step of a successful update; a failure rolls the update back.
+
 ### When an app needs something special
 Konak's code never names an app. An app's own need (where it keeps a cache, a setting it must be given, a step
 after a restore) is written in its folder with the building blocks every app has:
@@ -163,7 +201,8 @@ after a restore) is written in its folder with the building blocks every app has
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
   filled in at render.
 - `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
-  before an update's database step).
+  before an update's database step); see "Lifecycle". Everything an app can tell Konak is one method of the
+  `AppDefinition` trait (see "The app interface").
 - The other `app.json` fields: memory, health path, HTTPS, claim at install, secrets to redact.
 
 When no block fits, the answer is a new block every app can use (a new hook moment, storage role or field),

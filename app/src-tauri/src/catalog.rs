@@ -4,6 +4,7 @@
 //! panel order) and `locales/en.json`, `locales/tr.json` (display texts, what the panel reads as
 //! `apps.<id>.*`).
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -95,7 +96,7 @@ pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
 pub const LIBRARIES: [&str; 2] = ["media", "photos"];
 
 /// What an app keeps at one declared path; see `.audit/app-updates/storage-design.md`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Storage {
     /// Settings and databases the app cannot rebuild; `path` is relative to the app's state store.
@@ -114,26 +115,28 @@ pub enum Storage {
     Library { library: String, access: Access, owner: u32, mode: String },
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
     Ro,
     Rw,
 }
 
-/// One app's definition: the parsed `app.json` with its compose file and hooks. Its fields are read
-/// only here, in `catalog`; the engine sees a `Manifest`, and reads it through `AppDefinition`.
-/// Reachable outside `catalog` only in tests, which build and edit definitions field by field.
 mod fields {
     use super::*;
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    /// One app's definition: the parsed `app.json` with its compose file and hooks. Its fields are read
+    /// only here, in `catalog`; the engine sees a `Manifest`, and reads it through `AppDefinition`.
+    /// Reachable outside `catalog` only in tests, which build and edit definitions field by field.
+    #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
     #[serde(deny_unknown_fields)]
     pub struct Definition {
+        /// The app's id: a DNS label, also its folder name in the catalog.
         pub id: String,
         /// The definition format this was written in; left out of the JSON at 1, so no hash changes.
         #[serde(default = "format_1", skip_serializing_if = "is_format_1")]
         pub format: u32,
+        /// The name the app announces on the LAN until the user renames it: a DNS label other than `konak`.
         pub default_name: String,
         /// Bumped whenever this definition changes in a way an installed app must be able to tell.
         pub revision: u32,
@@ -142,13 +145,16 @@ mod fields {
         #[serde(default, skip_serializing_if = "is_unassigned")]
         pub port: u16,
         #[serde(default)]
+        /// Whether the app must be served over HTTPS (Konak's local certificate authority).
         pub https: bool,
         /// Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):
         /// for apps whose first visitor gets no special rights and whose web app works only over HTTPS
         /// (Vaultwarden refuses to create an account over http, even on localhost).
         #[serde(default)]
         pub claim_at_install: bool,
+        /// The web path Konak polls to know the app is healthy: absolute, of A-Z a-z 0-9 / . _ - only.
         pub health_path: String,
+        /// The env variable names Konak generates random secrets for.
         #[serde(default)]
         pub secrets: Vec<String>,
         /// Env var name -> what the app keeps at that path. The compose file binds only these
@@ -168,6 +174,7 @@ mod fields {
         /// default, so the definitions without one keep their hash.
         #[serde(default = "default_rewind_timeout_s", skip_serializing_if = "is_default_rewind_timeout_s")]
         pub after_state_rewind_timeout_s: u32,
+        /// The memory the app needs, in MB: a PC with less memory than this cannot install it.
         pub min_ram_mb: u32,
         /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
         /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
@@ -186,8 +193,10 @@ mod fields {
         /// The lowest revision this definition can be reached from directly; `None` for revision 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from: Option<u32>,
+        /// Whether updating to this revision changes the app in a way the user must confirm.
         #[serde(default)]
         pub breaking: bool,
+        /// Whether this revision is a security fix, shown as such in the update notice.
         #[serde(default)]
         pub security: bool,
         /// Image reference without digest -> authored version (`docker.io/library/postgres` -> `16.4`);
@@ -197,6 +206,7 @@ mod fields {
         /// Bash run in the app directory with `.env` exported; exit 0 means the data migration is done.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub migration_probe: Option<String>,
+        /// How long, in seconds, the app may take to become healthy (1-86400).
         #[serde(default = "default_health_timeout_s")]
         pub health_timeout_s: u32,
     }
@@ -213,7 +223,6 @@ pub use fields::Definition;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(transparent)]
 pub struct Manifest(Definition);
-
 
 /// A point in an app's life where Konak runs the app's own script, if it ships one. Closed: a new
 /// moment is added with the first app that needs it. The default for every moment is nothing.
@@ -384,6 +393,22 @@ fn format_1() -> u32 {
 
 fn is_format_1(format: &u32) -> bool {
     *format == 1
+}
+
+/// The JSON Schema of an `app.json`, for editors and authors: derived from `Definition` and `Storage`
+/// (the descriptions are their doc comments), without the keys `parse_entry` refuses in an `app.json`
+/// (`port` is assigned at install, `compose` comes from `compose.yml`, hooks from `hooks/<name>.sh`).
+/// `catalog/app.schema.json` is this, pretty-printed (`print_app_schema` regenerates it).
+pub fn app_json_schema() -> serde_json::Value {
+    let mut schema = serde_json::to_value(schemars::schema_for!(Definition)).expect("a schema is JSON");
+    let root = schema.as_object_mut().expect("a schema is an object");
+    let properties = root.get_mut("properties").and_then(|p| p.as_object_mut()).expect("a definition has properties");
+    for key in ["port", "compose"].into_iter().chain(HOOK_FILES.iter().map(|f| f.trim_end_matches(".sh"))) {
+        properties.remove(key);
+    }
+    root.insert("title".into(), "Konak app.json".into());
+    root.insert("description".into(), "One app's definition: the `app.json` in `catalog/<id>/`.".into());
+    schema
 }
 
 /// `definition.format` of a raw definition value; 1 when absent. A non-numeric or negative value is
@@ -2100,6 +2125,57 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             pinned += 1;
         }
         assert!(pinned > 0);
+    }
+
+    /// `catalog/app.schema.json` is `app_json_schema()`, pretty-printed with a final newline.
+    #[test]
+    fn app_schema_on_disk_is_the_generated_one() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog/app.schema.json");
+        let disk = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let generated = serde_json::to_string_pretty(&app_json_schema()).unwrap() + "\n";
+        assert!(disk == generated, "catalog/app.schema.json is stale (cargo test --lib print_app_schema -- --ignored --nocapture)");
+    }
+
+    /// The schema lists every key the catalog's `app.json` files use, at the top level and in `storage`,
+    /// and none of the keys `parse_entry` refuses there.
+    #[test]
+    fn app_schema_matches_the_catalog_and_the_parser() {
+        let schema = app_json_schema();
+        assert_eq!(schema["additionalProperties"], false);
+        let properties = schema["properties"].as_object().unwrap();
+        for removed in ["port", "compose", "after_state_rewind", "post_rename", "migration_probe"] {
+            assert!(!properties.contains_key(removed), "{removed}");
+        }
+        let storage_keys: std::collections::BTreeSet<&str> = schema["$defs"]["Storage"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .inspect(|v| assert_eq!(v["additionalProperties"], false))
+            .flat_map(|v| v["properties"].as_object().unwrap().keys().map(String::as_str))
+            .collect();
+        for e in ENTRIES {
+            let app: serde_json::Value = serde_json::from_str(e.app).unwrap();
+            for key in app.as_object().unwrap().keys() {
+                assert!(properties.contains_key(key), "{} {:?}: `{key}` is not in the schema", e.id, e.rev);
+            }
+            for entry in app.get("storage").and_then(|s| s.as_object()).into_iter().flat_map(|s| s.values()) {
+                for key in entry.as_object().unwrap().keys() {
+                    assert!(storage_keys.contains(key.as_str()), "{} {:?}: storage key `{key}` is not in the schema", e.id, e.rev);
+                }
+            }
+        }
+        // The parser refuses what the schema leaves out.
+        let with = |extra: &str| format!(r#"{{"id":"x","default_name":"x","revision":1,"health_path":"/","min_ram_mb":1,{extra}}}"#);
+        assert!(parse("x", &with(r#""port":17100"#), "").is_err_and(|e| e.contains("port")));
+        assert!(parse("x", &with(r#""post_rename":"true""#), "").is_err());
+    }
+
+    /// Prints `catalog/app.schema.json`; the file is the printed JSON (from the first `{` line to the last
+    /// `}` line of the output): `cargo test --lib print_app_schema -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_app_schema() {
+        println!("{}", serde_json::to_string_pretty(&app_json_schema()).unwrap());
     }
 
     /// Prints the lock lines for the catalog; paste new ones into `catalog/revisions.lock`.
