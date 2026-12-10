@@ -435,6 +435,29 @@ fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), 
         return Ok(());
     }
     let ids: Vec<String> = state.apps.iter().filter(|a| a.claimed).map(|a| a.id.clone()).collect();
+    rerender_as_ops(app, &ids, |on_app| apps::rerender_for_ports(&k.paths, ports, on_app))
+}
+
+/// The supervisor's re-render for a new LAN IP, run as app operations like `rerender_for_ports`,
+/// for the claimed apps that use `${KONAK_LAN_URL}`. With none, the IP is only recorded.
+fn rerender_for_lan_ip(app: &AppHandle, ip: &str) -> Result<(), String> {
+    let k = app.try_state::<Konak>().ok_or("not ready")?;
+    let state = State::try_load(&k.paths)?;
+    if state.rendered_lan_ip.as_deref() == Some(ip) {
+        return Ok(());
+    }
+    let ids = apps::lan_url_users(&k.paths, &state);
+    // App folders must be on the btrfs store, as for every operation; recording the IP needs none.
+    if !ids.is_empty() {
+        installer::storage_ready(&app.state::<Konak>().paths)?;
+    }
+    rerender_as_ops(app, &ids, |on_app| apps::rerender_for_lan_ip(&k.paths, ip, on_app))
+}
+
+/// Runs a re-render with the apps `ids` busy, each shown restarting until its result: an operation
+/// already running on one of them postpones the whole (the supervisor retries a minute later).
+fn rerender_as_ops(app: &AppHandle, ids: &[String], run: impl FnOnce(&dyn Fn(&str, &Result<(), String>)) -> Result<(), String>) -> Result<(), String> {
+    let k = app.try_state::<Konak>().ok_or("not ready")?;
     {
         let mut busy = k.busy.lock().unwrap();
         if let Some(id) = ids.iter().find(|id| busy.contains(*id)) {
@@ -445,10 +468,10 @@ fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), 
     let progress = |id: &str, state: &'static str, error: Option<String>| {
         let _ = app.emit("app-progress", AppProgress { id: id.to_string(), op: "restart", state, error });
     };
-    for id in &ids {
+    for id in ids {
         progress(id, "running", None);
     }
-    let result = apps::rerender_for_ports(&k.paths, ports, &|id, r| {
+    let result = run(&|id, r| {
         k.busy.lock().unwrap().remove(id);
         match r {
             Ok(()) => progress(id, "done", None),
@@ -457,7 +480,7 @@ fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), 
     });
     // Apps it skipped (left the catalog) are released too.
     let mut busy = k.busy.lock().unwrap();
-    for id in &ids {
+    for id in ids {
         if busy.remove(id) {
             progress(id, "done", None);
         }
@@ -1550,6 +1573,8 @@ pub fn run() {
             });
             let handle = app.handle().clone();
             sup.set_rerender(move |_, ports| rerender_for_ports(&handle, ports));
+            let handle = app.handle().clone();
+            sup.set_lan_rerender(move |_, ip| rerender_for_lan_ip(&handle, ip));
             // The backup schedule, checked every tick; the run itself has a thread of its own.
             let handle = app.handle().clone();
             sup.set_after_tick(move || {
@@ -1766,11 +1791,12 @@ mod tests {
     }
 
     /// Every path that starts an app, backup, restore or update operation (panel commands, the MCP
-    /// pipe through `start_action`, the scheduler, the port re-render) passes the storage gate first.
+    /// pipe through `start_action`, the scheduler, the port and LAN IP re-renders) passes the storage
+    /// gate first.
     #[test]
     fn every_operation_entry_checks_the_storage() {
         let src = include_str!("lib.rs");
-        for f in ["fn spawn_op_notify(", "fn start_backup(", "fn restore_backup(", "fn spawn_update_op(", "fn rerender_for_ports("] {
+        for f in ["fn spawn_op_notify(", "fn start_backup(", "fn restore_backup(", "fn spawn_update_op(", "fn rerender_for_ports(", "fn rerender_for_lan_ip("] {
             let body = &src[src.find(f).unwrap_or_else(|| panic!("{f}"))..];
             let body = &body[..body.find("
 }

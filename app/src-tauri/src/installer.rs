@@ -117,6 +117,9 @@ pub struct State {
     /// The web ports the claimed apps' settings were last rendered for (`apps::rerender_for_ports`).
     /// State files from before the port fallback were rendered for 80/443.
     pub rendered_ports: WebPorts,
+    /// The LAN IP the claimed apps that use `${KONAK_LAN_URL}` were last rendered for
+    /// (`apps::rerender_for_lan_ip`); `None` before the first one was recorded.
+    pub rendered_lan_ip: Option<String>,
     /// When the apps' snapshots were last listed for update snapshots that aged out
     /// (`update::prune_snapshots`); listed again a day later, also while Konak runs.
     pub snapshots_listed_unix: u64,

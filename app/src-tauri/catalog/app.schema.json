@@ -147,7 +147,7 @@
         "type": "string"
       },
       "default": {},
-      "description": "Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port\nwhen it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.",
+      "description": "Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port\nwhen it is not the default), `${KONAK_URL}`, `${KONAK_LAN_URL}` (`http://<LAN IP>:<port>`, empty\nwithout a LAN IP; read only here and in `claimed_env`) and `${KONAK_PROXY_NET}` are filled in at\ninstall time.",
       "type": "object"
     },
     "format": {
@@ -192,6 +192,10 @@
       "default": {},
       "description": "Image reference without digest -> authored version (`docker.io/library/postgres` -> `16.4`);\nrequired for revision > 1.",
       "type": "object"
+    },
+    "lan_access": {
+      "description": "Whether the app can also be served by the PC's LAN IP (`http://<LAN IP>:<port>`), for devices\nthat cannot resolve `.local` names, once claimed and only over HTTP. An app that pins its\nallowed hosts or origins adds `${KONAK_LAN_URL}` to them in `env` or `claimed_env`.",
+      "type": "boolean"
     },
     "min_ram_mb": {
       "description": "The memory the app needs, in MB: a PC with less memory than this cannot install it.",

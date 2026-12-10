@@ -147,6 +147,11 @@ mod fields {
         /// Whether the app must be served over HTTPS (Konak's local certificate authority).
         #[serde(default)]
         pub https: bool,
+        /// Whether the app can also be served by the PC's LAN IP (`http://<LAN IP>:<port>`), for devices
+        /// that cannot resolve `.local` names, once claimed and only over HTTP. An app that pins its
+        /// allowed hosts or origins adds `${KONAK_LAN_URL}` to them in `env` or `claimed_env`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub lan_access: bool,
         /// Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):
         /// for apps whose first visitor gets no special rights and whose web app works only over HTTPS
         /// (for example, one that refuses to create an account over plain http, even on localhost).
@@ -175,7 +180,9 @@ mod fields {
         /// The memory the app needs, in MB: a PC with less memory than this cannot install it.
         pub min_ram_mb: u32,
         /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
-        /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
+        /// when it is not the default), `${KONAK_URL}`, `${KONAK_LAN_URL}` (`http://<LAN IP>:<port>`, empty
+        /// without a LAN IP; read only here and in `claimed_env`) and `${KONAK_PROXY_NET}` are filled in at
+        /// install time.
         #[serde(default)]
         pub env: BTreeMap<String, String>,
         /// Like `env`, but written only once the app is claimed (its admin account exists), e.g. to
@@ -260,6 +267,8 @@ pub trait AppDefinition {
     fn port(&self) -> u16;
     /// Whether the app must be served over HTTPS (Konak's local certificate authority).
     fn https(&self) -> bool;
+    /// Whether the app can also be served by the PC's LAN IP once claimed (HTTP apps only).
+    fn lan_access(&self) -> bool;
     /// Whether Konak claims the app right after install, because its web app only works over HTTPS.
     fn claim_at_install(&self) -> bool;
     /// The web path Konak polls to know the app is healthy.
@@ -326,6 +335,9 @@ impl AppDefinition for Manifest {
     }
     fn https(&self) -> bool {
         self.0.https
+    }
+    fn lan_access(&self) -> bool {
+        self.0.lan_access
     }
     fn claim_at_install(&self) -> bool {
         self.0.claim_at_install
@@ -428,6 +440,10 @@ fn default_rewind_timeout_s() -> u32 {
 
 fn is_default_rewind_timeout_s(t: &u32) -> bool {
     *t == DEFAULT_REWIND_TIMEOUT_S
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A published definition's port: none yet.
@@ -586,6 +602,10 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         if line.contains("${KONAK_PORT}") && !line.contains("127.0.0.1:${KONAK_PORT}") {
             return err("the app port must bind 127.0.0.1");
         }
+    }
+    // A LAN IP change re-renders only the apps whose env uses it (`apps::uses_lan_url`).
+    if m.0.compose.contains("KONAK_LAN_URL") || Moment::ALL.iter().any(|&h| m.hook(h).is_some_and(|t| t.contains("KONAK_LAN_URL"))) {
+        return err("KONAK_LAN_URL is read only in env and claimed_env, not in compose.yml or a hook");
     }
     check_images_and_ports(&m.0.compose)?;
     check_contract(m)
@@ -1430,6 +1450,7 @@ mod tests {
         m.0.format = 2;
         m.0.port = 17123;
         m.0.https = true;
+        m.0.lan_access = true;
         m.0.claim_at_install = true;
         m.0.health_path = "/up".into();
         m.0.health_timeout_s = 123;
@@ -1452,6 +1473,7 @@ mod tests {
         assert_eq!(d.format(), 2);
         assert_eq!(d.port(), 17123);
         assert!(d.https());
+        assert!(d.lan_access());
         assert!(d.claim_at_install());
         assert_eq!(d.health_path(), "/up");
         assert_eq!(d.health_timeout_s(), 123);
@@ -1536,6 +1558,35 @@ mod tests {
         assert!(parse("demo", &zero, COMPOSE).unwrap_err().contains("format 0"));
         let entry = Entry { id: "demo", rev: None, app: &two, compose: COMPOSE, hooks: Hooks::default() };
         assert!(parse_entry(&entry).unwrap_err().contains("newer Konak (format 2)"));
+    }
+
+    /// `lan_access` is optional: left out it is false and stays out of the JSON (no published hash
+    /// moves); set, it is read back and serialised.
+    #[test]
+    fn lan_access_defaults_to_false_and_stays_out_of_the_json() {
+        let m = parse("demo", GOOD, COMPOSE).unwrap();
+        assert!(!m.lan_access());
+        assert!(serde_json::to_value(&m).unwrap().get("lan_access").is_none());
+        let on = parse("demo", &GOOD.replace(r#""revision""#, r#""lan_access":true,"revision""#), COMPOSE).unwrap();
+        assert!(on.lan_access());
+        assert_eq!(serde_json::to_value(&on).unwrap()["lan_access"], true);
+        for m in all() {
+            assert!(serde_json::to_value(m).unwrap().get("lan_access").is_none(), "{}", m.id());
+        }
+    }
+
+    /// `${KONAK_LAN_URL}` is filled in only in `env` and `claimed_env`: a LAN IP change re-renders
+    /// only the apps whose env uses it, so a compose file or hook that reads it would go stale.
+    #[test]
+    fn the_lan_url_is_read_only_from_env() {
+        let in_env = GOOD.replace(r#""URL":"${KONAK_URL}""#, r#""URL":"${KONAK_URL}","ALLOWED":"${KONAK_LAN_URL}""#);
+        assert!(parse("demo", &in_env, COMPOSE).is_ok());
+        let compose = format!("{COMPOSE}    environment:\n      ALLOWED: ${{KONAK_LAN_URL}}\n");
+        let e = parse("demo", GOOD, &compose).unwrap_err();
+        assert!(e.contains("KONAK_LAN_URL"), "{e}");
+        let entry = Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks: Hooks { post_rename: Some("echo \"$KONAK_LAN_URL\"\n"), ..Hooks::default() } };
+        let e = parse_entry(&entry).unwrap_err();
+        assert!(e.contains("KONAK_LAN_URL"), "{e}");
     }
 
     /// A record's definition with format 0 (local or from a backup) fails `validate`.

@@ -199,6 +199,11 @@ after a restore) is written in its folder with the building blocks every app has
 - `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
   filled in at render.
+- `app.json` `lan_access`: the app can also be served by the PC's LAN IP, `http://<LAN IP>:<port>`, for devices
+  that cannot resolve `.local` names (once claimed, HTTP apps only; left out, it is false). An app that pins its
+  own address (allowed hosts, trusted origins, a public URL) adds `${KONAK_LAN_URL}` to that setting in `env` or
+  `claimed_env`: Konak fills in that address (empty while the PC has no LAN IP) and re-renders the claimed apps
+  that use it when the LAN IP changes. It is read only there; `compose.yml` and the hooks may not name it.
 - `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
   and the migration check that runs on every start, after the health check); see "Lifecycle". Everything an app can tell Konak is one method of the
   `AppDefinition` trait (see "The app interface").
@@ -217,13 +222,15 @@ answer goes into the folder (or, when no block fits, into a proposal for a new b
 3. Which settings come from the environment (`env`), and which need Konak's values (`${KONAK_HOST}`,
    `${KONAK_URL}`, `${KONAK_PROXY_NET}` for trusted proxies)?
 4. Its web port inside the container, its health path, its memory need, whether it needs HTTPS.
-5. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
+5. Can it be served by a second address, `http://<LAN IP>:<port>` (`lan_access`)? Which env lists its allowed
+   hosts or origins (add `${KONAK_LAN_URL}` there)?
+6. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
    (`claim_at_install: false`).
-6. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
+7. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
    `migration_probe` hook from revision 2 on.)
-7. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?
-8. Does it put secrets in URLs (share links, reset codes)? (A pattern in `redact.rs`.)
-9. Images pinned by digest; no host network, no privileged container, no named volumes.
+8. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?
+9. Does it put secrets in URLs (share links, reset codes)? (A pattern in `redact.rs`.)
+10. Images pinned by digest; no host network, no privileged container, no named volumes.
 Then try it on the VM: install, watch which folders grow, and run a backup, a restore, an update, an Undo and a
 rename. Rebuildable data that grows inside `state` is found here.
 

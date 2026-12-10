@@ -13,6 +13,9 @@
 //! `WebPorts::FALLBACKS` instead, and
 //! it returns to 80/443 by itself once port 80 is free again (`PortChoice`). App settings that embed
 //! the app's own address are then re-rendered for the new ports (`apps::rerender_for_ports`).
+//!
+//! LAN IP: the apps whose settings carry their address by the LAN IP (`${KONAK_LAN_URL}`) are
+//! re-rendered when it changes (`apps::rerender_for_lan_ip`), after any re-render for new ports.
 
 use crate::installer::State;
 use crate::paths::Paths;
@@ -86,6 +89,13 @@ pub fn active_ports(paths: &Paths) -> WebPorts {
 /// cannot be read is an error, so a torn or failed read never becomes 80/443 in an app's `.env`.
 pub fn render_ports(paths: &Paths) -> Result<WebPorts, String> {
     Ok(crate::diag::read_heartbeat(paths)?.map(|h| h.web_ports).unwrap_or_default())
+}
+
+/// The LAN IP to render app settings for (`${KONAK_LAN_URL}`): the supervisor's (`lan_ip`), from its
+/// heartbeat, so every process reads the same; `None` before the first heartbeat or without a LAN IP.
+/// A heartbeat that exists and cannot be read is an error, as in `render_ports`.
+pub fn render_lan_ip(paths: &Paths) -> Result<Option<String>, String> {
+    Ok(crate::diag::read_heartbeat(paths)?.and_then(|h| h.lan_ip))
 }
 
 /// Writes `text` to a temporary file next to `path` and renames it over `path`, so a reader sees the
@@ -352,6 +362,26 @@ const RERENDER_RETRY: Duration = Duration::from_secs(60);
 
 /// Re-renders the claimed apps for new web ports; returns when it is done.
 pub type Rerender = Box<dyn Fn(&Paths, WebPorts) -> Result<(), String> + Send + Sync>;
+/// Re-renders the claimed apps that use `${KONAK_LAN_URL}` for a new LAN IP; returns when it is done.
+pub type LanRerender = Box<dyn Fn(&Paths, &str) -> Result<(), String> + Send + Sync>;
+
+/// What the claimed apps' settings must be rendered for again.
+#[derive(Clone, Debug, PartialEq)]
+enum RenderFor {
+    Ports(WebPorts),
+    LanIp(String),
+}
+
+/// The re-render a tick starts, if any: new web `ports` first (that render reads the IP of now too),
+/// then a LAN `ip` the apps were not rendered for. Without a LAN IP the last one stays rendered: there
+/// is no LAN to serve meanwhile, and a short drop does not restart the apps twice.
+fn rerender_due(s: &State, ports: Option<WebPorts>, ip: Option<&str>) -> Option<RenderFor> {
+    match (ports, ip) {
+        (Some(p), _) if s.rendered_ports != p => Some(RenderFor::Ports(p)),
+        (_, Some(ip)) if s.rendered_lan_ip.as_deref() != Some(ip) => Some(RenderFor::LanIp(ip.to_string())),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 struct RerenderJob {
@@ -416,6 +446,8 @@ pub struct Supervisor {
     notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Runs the re-render for new web ports; `apps::rerender_for_ports` when none is set.
     rerender: OnceLock<Rerender>,
+    /// Runs the re-render for a new LAN IP; `apps::rerender_for_lan_ip` when none is set.
+    lan_rerender: OnceLock<LanRerender>,
     /// Called at the end of every tick, off the process lock (the backup schedule).
     after_tick: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Konak's firewall rules are missing: Caddy and mDNS stay off the LAN until a repair adds
@@ -528,6 +560,7 @@ impl Supervisor {
             job: Mutex::new(RerenderJob::default()),
             notify: OnceLock::new(),
             rerender: OnceLock::new(),
+            lan_rerender: OnceLock::new(),
             after_tick: OnceLock::new(),
             lan_blocked: AtomicBool::new(false),
             paused: Mutex::new(HashSet::new()),
@@ -557,6 +590,12 @@ impl Supervisor {
     /// Set once, before `start`: how the claimed apps are re-rendered when the web ports change.
     pub fn set_rerender(&self, f: impl Fn(&Paths, WebPorts) -> Result<(), String> + Send + Sync + 'static) {
         let _ = self.rerender.set(Box::new(f));
+    }
+
+    /// Set once, before `start`: how the claimed apps that use `${KONAK_LAN_URL}` are re-rendered
+    /// when the LAN IP changes.
+    pub fn set_lan_rerender(&self, f: impl Fn(&Paths, &str) -> Result<(), String> + Send + Sync + 'static) {
+        let _ = self.lan_rerender.set(Box::new(f));
     }
 
     /// Leaves the app's route (its Caddy site and mDNS name) out from the next tick on, until
@@ -731,9 +770,10 @@ impl Supervisor {
         });
     }
 
-    /// Re-renders the claimed apps for `ports` on its own thread, one run at a time, and again a
-    /// minute after a failure. The run itself is idempotent (`apps::rerender_for_ports`).
-    fn start_rerender(self: &Arc<Self>, ports: WebPorts) {
+    /// Re-renders the claimed apps for new web ports or a new LAN IP on its own thread, one run at
+    /// a time (of either kind), and again a minute after a failure. The runs themselves are
+    /// idempotent (`apps::rerender_for_ports`, `apps::rerender_for_lan_ip`).
+    fn start_rerender(self: &Arc<Self>, what: RenderFor) {
         {
             let mut job = self.job.lock().unwrap();
             if job.running || job.retry_at.is_some_and(|t| Instant::now() < t) {
@@ -741,20 +781,26 @@ impl Supervisor {
             }
             job.running = true;
         }
-        crate::log(&self.paths, &format!("supervisor: re-rendering the claimed apps for ports {}/{}", ports.http, ports.https));
+        let target = match &what {
+            RenderFor::Ports(p) => format!("ports {}/{}", p.http, p.https),
+            RenderFor::LanIp(ip) => format!("LAN IP {ip}"),
+        };
+        crate::log(&self.paths, &format!("supervisor: re-rendering the claimed apps for {target}"));
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            let result = match me.rerender.get() {
-                Some(f) => f(&me.paths, ports),
-                None => crate::apps::rerender_for_ports(&me.paths, ports, &|_, _| {}),
+            let result = match (&what, me.rerender.get(), me.lan_rerender.get()) {
+                (RenderFor::Ports(p), Some(f), _) => f(&me.paths, *p),
+                (RenderFor::Ports(p), None, _) => crate::apps::rerender_for_ports(&me.paths, *p, &|_, _| {}),
+                (RenderFor::LanIp(ip), _, Some(f)) => f(&me.paths, ip),
+                (RenderFor::LanIp(ip), _, None) => crate::apps::rerender_for_lan_ip(&me.paths, ip, &|_, _| {}),
             };
             let mut job = me.job.lock().unwrap();
             job.running = false;
             job.retry_at = result.is_err().then(|| Instant::now() + RERENDER_RETRY);
             drop(job);
             match result {
-                Ok(()) => crate::log(&me.paths, &format!("supervisor: apps re-rendered for ports {}/{}", ports.http, ports.https)),
-                Err(e) => crate::log(&me.paths, &format!("supervisor: re-render for ports {}/{} not finished, retry in {} s: {e}", ports.http, ports.https, RERENDER_RETRY.as_secs())),
+                Ok(()) => crate::log(&me.paths, &format!("supervisor: apps re-rendered for {target}")),
+                Err(e) => crate::log(&me.paths, &format!("supervisor: re-render for {target} not finished, retry in {} s: {e}", RERENDER_RETRY.as_secs())),
             }
         });
     }
@@ -874,11 +920,9 @@ impl Supervisor {
         if web_changed {
             self.changed();
         }
-        // Apps whose settings still carry the other ports: re-render them, off the lock.
-        if let (Some(ports), Ok(s)) = (active, &state) {
-            if s.rendered_ports != ports {
-                self.start_rerender(ports);
-            }
+        // Apps whose settings still carry the other ports or LAN IP: re-render them, off the lock.
+        if let Some(what) = state.as_ref().ok().and_then(|s| rerender_due(s, active, ip.as_deref())) {
+            self.start_rerender(what);
         }
         if let Some(f) = self.after_tick.get() {
             f();
@@ -912,6 +956,40 @@ mod tests {
 
     fn route(name: &str, port: u16, https: bool) -> Route {
         Route { id: name.into(), name: name.into(), port, https }
+    }
+
+    /// A tick re-renders for new web ports first; then, for a LAN IP the apps were not rendered for.
+    /// Without a LAN IP the last rendered one stays (nothing to serve meanwhile, no churn).
+    #[test]
+    fn a_new_lan_ip_is_due_for_a_rerender_after_the_ports() {
+        let ip = "192.168.1.5";
+        let s = State { rendered_lan_ip: Some(ip.into()), ..State::default() };
+        assert_eq!(rerender_due(&s, Some(WebPorts::STANDARD), Some(ip)), None);
+        assert_eq!(rerender_due(&s, Some(WebPorts::STANDARD), None), None);
+        assert_eq!(rerender_due(&s, None, Some(ip)), None);
+        assert_eq!(rerender_due(&s, Some(WebPorts::STANDARD), Some("10.0.0.7")), Some(RenderFor::LanIp("10.0.0.7".into())));
+        // Kept off the LAN (no active ports): the apps still follow the IP.
+        assert_eq!(rerender_due(&s, None, Some("10.0.0.7")), Some(RenderFor::LanIp("10.0.0.7".into())));
+        let fb = WebPorts::FALLBACKS[0];
+        assert_eq!(rerender_due(&s, Some(fb), Some("10.0.0.7")), Some(RenderFor::Ports(fb)));
+        // A state from before the LAN IP was recorded: the first IP is due (cheap when no app uses it).
+        assert_eq!(rerender_due(&State::default(), Some(WebPorts::STANDARD), Some(ip)), Some(RenderFor::LanIp(ip.into())));
+    }
+
+    /// The LAN IP an app's settings are rendered with is the supervisor's, from its heartbeat; none
+    /// before the first heartbeat, and an unreadable heartbeat is an error, never an empty address.
+    #[test]
+    fn the_render_lan_ip_comes_from_the_heartbeat() {
+        let paths = crate::settings::tests::temp_paths("render-lan-ip");
+        let none = render_lan_ip(&paths);
+        std::fs::write(paths.supervisor_file(), r#"{"last_tick_unix":5,"lan_ip":"192.168.1.5","names":["konak"],"pids":{},"https_available":true,"caddy_failures":0}"#).unwrap();
+        let some = render_lan_ip(&paths);
+        std::fs::write(paths.supervisor_file(), "{torn").unwrap();
+        let torn = render_lan_ip(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(none, Ok(None));
+        assert_eq!(some, Ok(Some("192.168.1.5".into())));
+        assert!(torn.is_err());
     }
 
     /// A keepalive that cannot start is logged as such, once per streak of failed ticks (not every
