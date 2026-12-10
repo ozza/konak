@@ -9,7 +9,7 @@
 //! answer, validate again, run), with what it needs from the running Konak behind `Host`, so the
 //! tests can check that nothing runs without that approval.
 
-use crate::pipe::{Action, Outcome, Reply, Request, UpdatePlan};
+use crate::pipe::{Action, Op, Outcome, Reply, Request, UpdatePlan};
 use serde::Serialize;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, PoisonError};
@@ -333,6 +333,8 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
     // The apps may have changed while the dialog was open.
     match host.validate(req) {
         Ok(current) if current == action => {}
+        // A backup's choice follows the settings and the installed apps: its own code (with texts).
+        Ok(_) if action.op == Op::Backup => return (reply(Failed, "backup_changed: the request changed while it waited (the backup settings or the installed apps); nothing was done"), Some(id)),
         Ok(_) => return (reply(Failed, "the app changed while the request waited; nothing was done"), Some(id)),
         Err(e) => return (reply(Failed, format!("{e}; nothing was done")), Some(id)),
     }
@@ -856,7 +858,9 @@ mod tests {
         // A choice that changed while the dialog was open never runs.
         let f = fake(Some(true));
         *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&["jellyfin"], &[]))), Ok(backup_action(choice(&[], &[])))];
-        assert_eq!(handle(&f, &backup_request(), None, Duration::from_secs(60)).0.outcome, Outcome::Failed);
+        let r = handle(&f, &backup_request(), None, Duration::from_secs(60)).0;
+        assert_eq!(r.outcome, Outcome::Failed);
+        assert!(r.error.as_deref().is_some_and(|e| e.starts_with("backup_changed: the request changed") && !e.contains("the app")), "{r:?}");
         assert!(f.runs.borrow().is_empty());
     }
 

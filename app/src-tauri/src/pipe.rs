@@ -112,26 +112,24 @@ pub struct Request {
     /// Update: the breaking steps' revisions the person agreed to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept_breaking: Option<Vec<u32>>,
-    /// Backup: this run's own choice of what to hold; `None` takes the backup settings' choice.
-    /// Strict: an unknown key inside it is refused (`strict_include`).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "strict_include")]
-    pub include: Option<crate::settings::Include>,
+    /// Backup: the fields of the backup settings' choice this run changes; `None` changes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<RunChoice>,
 }
 
-/// `Request::include` as sent: the three lists and nothing else. `settings::Include` itself reads
-/// settings files of earlier builds (their `photos` and `media` keys), which a request must not use.
-fn strict_include<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::settings::Include>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Strict {
-        #[serde(default)]
-        apps: Vec<String>,
-        #[serde(default)]
-        libraries: Vec<String>,
-        #[serde(default)]
-        content: Vec<String>,
-    }
-    Ok(Option::<Strict>::deserialize(d)?.map(|s| crate::settings::Include { apps: s.apps, libraries: s.libraries, content: s.content }))
+/// A backup request's own choice: only the fields the agent gave (`None`: the settings' value, as
+/// the settings mean it when the run starts). The three lists and nothing else: not the settings
+/// file's legacy `photos` and `media` keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RunChoice {
+    /// Installed app ids; empty means every installed app, as in the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libraries: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,8 +188,8 @@ pub struct Action {
     /// host: `validate` leaves it `None`). Its estimate stays `None` here, so a folder that grew
     /// while the dialog was open does not count as a changed request.
     pub backup: Option<crate::confirm::BackupChoice>,
-    /// Backup: the run's own choice as sent (`Request::include`), what the run is given.
-    pub include: Option<crate::settings::Include>,
+    /// Backup: the request's own fields as sent (`Request::include`).
+    pub include: Option<RunChoice>,
 }
 
 /// An update request as checked: from and to, every step with its breaking and security flags, the
@@ -946,7 +944,7 @@ mod tests {
     fn backup_requests() {
         let s = state();
         let v = |j: &str| validate(&s, &req(j).unwrap(), &NO_REV);
-        let own = crate::settings::Include { apps: vec!["jellyfin".into()], libraries: vec!["photos".into()], content: vec![] };
+        let own = RunChoice { apps: Some(vec!["jellyfin".into()]), libraries: Some(vec!["photos".into()]), content: Some(vec![]) };
         let r = req(r#"{"op":"backup","app":"","include":{"apps":["jellyfin"],"libraries":["photos"],"content":[]}}"#).unwrap();
         assert_eq!(r.include, Some(own.clone()));
         let backup = |include| Action { op: Op::Backup, id: String::new(), name: None, delete_data: false, update: None, backup: None, include };
@@ -963,7 +961,10 @@ mod tests {
             let e = req(&format!(r#"{{"op":"backup","app":"","include":{{"apps":[],{extra}}}}}"#)).unwrap_err();
             assert!(e.contains("unknown field"), "{extra}: {e}");
         }
-        assert_eq!(req(r#"{"op":"backup","app":"","include":{"libraries":["media"]}}"#).unwrap().include, Some(crate::settings::Include { apps: vec![], libraries: vec!["media".into()], content: vec![] }));
+        // A field not given stays unset (the settings' value), unlike one given empty.
+        assert_eq!(req(r#"{"op":"backup","app":"","include":{"libraries":["media"]}}"#).unwrap().include, Some(RunChoice { libraries: Some(vec!["media".into()]), ..RunChoice::default() }));
+        assert_eq!(req(r#"{"op":"backup","app":"","include":{"apps":[]}}"#).unwrap().include, Some(RunChoice { apps: Some(vec![]), ..RunChoice::default() }));
+        assert_eq!(serde_json::to_string(&RunChoice { libraries: Some(vec![]), ..RunChoice::default() }).unwrap(), r#"{"libraries":[]}"#);
         assert_eq!(req(r#"{"op":"backup","app":"","include":null}"#).unwrap().include, None);
         let mut early = state();
         early.done = false;

@@ -854,7 +854,8 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
         // apps have become since.
         let include = match action.backup.as_ref() {
             Some(approved) => backup::approved_include(&k.paths, approved).map(Some),
-            None => Ok(action.include.clone()),
+            // `PipeHost::validate` always resolves a backup's choice.
+            None => Err("backup_changed".to_string()),
         };
         include.and_then(|include| start_backup(app.clone(), "mcp", include, Some(tx))).map(|()| rx.recv_timeout(OP_WAIT))
     } else {

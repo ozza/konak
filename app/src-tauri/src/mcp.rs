@@ -98,16 +98,13 @@ pub struct BackupArgs {
     pub content: Option<Vec<String>>,
 }
 
-/// The pipe request for `backup_now`: each argument given replaces that field of the settings'
-/// choice (`saved`), each omitted one keeps it. With none given, the request carries no choice of
-/// its own, so the run takes the settings' choice as it is then.
-fn backup_request(saved: &settings::Include, args: BackupArgs) -> Request {
+/// The pipe request for `backup_now`: only the arguments given, each replacing that field of the
+/// settings' choice. Konak fills the others from the settings as a run from the settings reads them
+/// (`backup::choice`), and checks only the given ones. With none given, the request carries no choice
+/// of its own. Nothing is filtered here: an empty `apps` means every installed app.
+fn backup_request(args: BackupArgs) -> Request {
     let own = args.apps.is_some() || args.libraries.is_some() || args.content.is_some();
-    let include = own.then(|| settings::Include {
-        apps: args.apps.unwrap_or_else(|| saved.apps.clone()),
-        libraries: args.libraries.unwrap_or_else(|| saved.libraries.clone()),
-        content: args.content.unwrap_or_else(|| saved.content.clone()),
-    });
+    let include = own.then_some(pipe::RunChoice { apps: args.apps, libraries: args.libraries, content: args.content });
     Request { op: Op::Backup, app: String::new(), name: None, delete_data: None, to: None, accept_breaking: None, include }
 }
 
@@ -545,7 +542,7 @@ impl Server {
         let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || {
             let d = diag::distro(&paths);
-            let req = backup_request(&settings::load(&paths).backup.include, args);
+            let req = backup_request(args);
             let result = pipe::call(&paths.distro, &req).and_then(backup_result);
             write_reply(&paths, &d, result, shell::STATUS_LIMIT)
         })
@@ -895,15 +892,17 @@ mod tests {
     /// Each argument of backup_now that is given replaces the settings' field; the others keep it.
     /// With none given, the request carries no choice of its own (the settings' choice).
     #[test]
-    fn backup_now_merges_its_arguments_over_the_settings() {
-        let saved = include(&["jellyfin"], &["photos"], &["nextcloud"]);
+    fn backup_now_sends_only_the_arguments_given() {
         let args = |v: Value| serde_json::from_value::<BackupArgs>(v).unwrap();
-        let sent = |v: Value| backup_request(&saved, args(v));
+        let sent = |v: Value| backup_request(args(v));
+        let list = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let own = |apps, libraries, content| Some(pipe::RunChoice { apps, libraries, content });
         assert_eq!(sent(json!({})), Request { op: Op::Backup, app: String::new(), name: None, delete_data: None, to: None, accept_breaking: None, include: None });
-        assert_eq!(sent(json!({"apps": []})).include, Some(include(&[], &["photos"], &["nextcloud"])), "every installed app, the settings' files");
-        assert_eq!(sent(json!({"apps": ["forgejo"]})).include, Some(include(&["forgejo"], &["photos"], &["nextcloud"])));
-        assert_eq!(sent(json!({"libraries": []})).include, Some(include(&["jellyfin"], &[], &["nextcloud"])));
-        assert_eq!(sent(json!({"content": [], "libraries": ["media"]})).include, Some(include(&["jellyfin"], &["media"], &[])));
+        // Given empty is sent empty (every installed app, for `apps`); omitted is not sent.
+        assert_eq!(sent(json!({"apps": []})).include, own(list(&[]), None, None));
+        assert_eq!(sent(json!({"apps": ["forgejo"]})).include, own(list(&["forgejo"]), None, None));
+        assert_eq!(sent(json!({"libraries": []})).include, own(None, list(&[]), None));
+        assert_eq!(sent(json!({"content": [], "libraries": ["media"]})).include, own(None, list(&["media"]), list(&[])));
         assert_eq!(sent(json!({"apps": null})).include, None, "null is omitted");
         assert!(serde_json::from_value::<BackupArgs>(json!({"apps": [], "password": "x"})).err().unwrap().to_string().contains("unknown field"));
         assert!(serde_json::from_value::<BackupArgs>(json!({"apps": "all"})).is_err());

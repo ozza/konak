@@ -1379,7 +1379,8 @@ fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>
 
 /// Refuses a per-run choice that names something that is not there: an app that is neither in the
 /// catalog nor installed (`backup_unknown_app`), a catalog app that is not installed
-/// (`backup_app_not_installed`), a library Konak does not have
+/// (`backup_app_not_installed`), an installed app a run leaves out because its install record is of
+/// the old kind (`record_legacy`, see `known_app`), a library Konak does not have
 /// (`backup_unknown_library`), a content folder of an app that is not installed
 /// (`backup_content_not_installed`).
 pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), String> {
@@ -1392,6 +1393,10 @@ pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), S
     if include.apps.iter().any(|id| !installed(id)) {
         return Err("backup_app_not_installed".into());
     }
+    // Named, but a run would leave it out: refused rather than shown as a backup without it.
+    if include.apps.iter().any(|id| !known_app(paths, id)) {
+        return Err("record_legacy".into());
+    }
     if include.libraries.iter().any(|l| !crate::catalog::LIBRARIES.contains(&l.as_str())) {
         return Err("backup_unknown_library".into());
     }
@@ -1402,12 +1407,13 @@ pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), S
 }
 
 /// What a backup an MCP agent asks for would hold, refused before any dialog when no location or
-/// password is set (`precheck`'s codes) or when its own choice names something that is not there
-/// (`check_include`). `include` is the run's own choice; `None` takes the settings' choice, which is
-/// not checked (a run with it skips what is gone, as the panel's does). The apps are resolved as the
-/// run resolves them (`included`); an app's files are listed only with the app, and only for an app
-/// that has any. The estimate is left to the caller (`estimate_bytes`).
-pub fn choice(paths: &Paths, include: Option<&settings::Include>) -> Result<crate::confirm::BackupChoice, String> {
+/// password is set (`precheck`'s codes) or when a field the agent gave names something that is not
+/// there (`check_include`, on the agent's fields only). `own` holds the fields the agent gave; every
+/// other field is the settings' list, which is not checked and means what it means for a run from
+/// the settings (an app removed since is skipped, as in the panel's run). The apps are resolved as
+/// the run resolves them (`included`); an app's files are listed only with the app, and only for an
+/// app that has any. The estimate is left to the caller (`estimate_bytes`).
+pub fn choice(paths: &Paths, own: Option<&crate::pipe::RunChoice>) -> Result<crate::confirm::BackupChoice, String> {
     let s = settings::load(paths);
     if s.backup.location.is_none() {
         return Err("backup_no_location".into());
@@ -1415,11 +1421,16 @@ pub fn choice(paths: &Paths, include: Option<&settings::Include>) -> Result<crat
     if !s.backup.password_set {
         return Err("backup_no_password".into());
     }
-    if let Some(i) = include {
-        check_include(paths, i)?;
+    let given = |f: Option<&Vec<String>>| f.cloned().unwrap_or_default();
+    let field = |f: Option<&Vec<String>>, saved: &Vec<String>| f.unwrap_or(saved).clone();
+    if let Some(o) = own {
+        check_include(paths, &settings::Include { apps: given(o.apps.as_ref()), libraries: given(o.libraries.as_ref()), content: given(o.content.as_ref()) })?;
     }
+    let o = own.cloned().unwrap_or_default();
+    let saved = &s.backup.include;
+    let chosen = settings::Include { apps: field(o.apps.as_ref(), &saved.apps), libraries: field(o.libraries.as_ref(), &saved.libraries), content: field(o.content.as_ref(), &saved.content) };
     let state = State::try_load(paths)?;
-    Ok(resolve(paths, &state, include.unwrap_or(&s.backup.include), include.is_none()))
+    Ok(resolve(paths, &state, &chosen, own.is_none()))
 }
 
 /// The per-run `Include` that makes a run hold exactly what an approved dialog showed (`choice`'s
@@ -3729,11 +3740,8 @@ pub(crate) mod tests {
         rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
         rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
         crate::records::save(&paths, &rec).unwrap();
-        let inc = |apps: &[&str], libs: &[&str], content: &[&str]| settings::Include {
-            apps: apps.iter().map(|s| s.to_string()).collect(),
-            libraries: libs.iter().map(|s| s.to_string()).collect(),
-            content: content.iter().map(|s| s.to_string()).collect(),
-        };
+        let list = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect());
+        let inc = |apps: &[&str], libs: &[&str], content: &[&str]| crate::pipe::RunChoice { apps: list(apps), libraries: list(libs), content: list(content) };
         // The settings' choice: every installed app, Photos.
         let from_settings = choice(&paths, None);
         // Its own: one app, its files, no library; the content of an app it leaves out is not held.
@@ -3769,6 +3777,54 @@ pub(crate) mod tests {
         assert_eq!((sizes, photos), (5, 4), "the chosen user files only");
         assert_eq!(no_location, Err("backup_no_location".into()));
         assert_eq!(no_password, Err("backup_no_password".into()));
+    }
+
+    /// A request that changes some fields takes the others from the settings as the settings mean
+    /// them: a settings list naming an app removed with its data kept does not refuse a request
+    /// that only changes the libraries. Only the agent's own fields are checked.
+    #[test]
+    fn a_partial_choice_takes_the_other_fields_from_the_settings() {
+        let (paths, out) = konak_with_apps("mcp-partial", &["nextcloud", "jellyfin"]);
+        let mut s = settings::load(&paths);
+        // `forgejo` was removed with its data kept: still in the settings, no longer installed.
+        s.backup.include = settings::Include { apps: vec!["nextcloud".into(), "forgejo".into()], libraries: vec!["photos".into()], content: vec!["forgejo".into()] };
+        settings::save(&paths, &s).unwrap();
+        let libraries_only = crate::pipe::RunChoice { libraries: Some(vec!["media".into()]), ..Default::default() };
+        let changed = choice(&paths, Some(&libraries_only));
+        let unchanged = choice(&paths, None);
+        // The agent's own field is still checked.
+        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["forgejo".into()]), ..Default::default() }));
+        let content = choice(&paths, Some(&crate::pipe::RunChoice { content: Some(vec!["forgejo".into()]), ..Default::default() }));
+        cleanup(&paths, &out);
+        let want = |libraries: &[&str], from_settings| crate::confirm::BackupChoice {
+            apps: vec!["nextcloud".into()],
+            libraries: libraries.iter().map(|s| s.to_string()).collect(),
+            content: vec![],
+            estimate_bytes: None,
+            from_settings,
+        };
+        assert_eq!(changed, Ok(want(&["media"], false)), "the dialog lists what is backed up");
+        assert_eq!(unchanged, Ok(want(&["photos"], true)));
+        assert_eq!(named, Err("backup_app_not_installed".into()));
+        assert_eq!(content, Err("backup_content_not_installed".into()));
+    }
+
+    /// An installed app whose install record is of the old kind is left out of every run: naming it
+    /// is refused before any dialog, not shown as a backup without it.
+    #[test]
+    fn naming_an_app_with_an_old_record_is_refused() {
+        let (paths, out) = konak_with_apps("mcp-legacy", &["nextcloud", "jellyfin"]);
+        let old = r#"{"format":2,"revision":1,"definition":{"id":"jellyfin","port":17101,"health_path":"/health","secrets":["A"],"mounts":{"MEDIA_DIR":"media"}}}"#;
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(crate::records::path(&paths, "jellyfin").unwrap(), old).unwrap();
+        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["jellyfin".into()]), ..Default::default() }));
+        let checked = check_include(&paths, &settings::Include { apps: vec!["jellyfin".into()], ..Default::default() });
+        // Not named: the settings' "every app" skips it, as the panel's run does.
+        let all = choice(&paths, None);
+        cleanup(&paths, &out);
+        assert_eq!(named, Err("record_legacy".into()));
+        assert_eq!(checked, Err("record_legacy".into()));
+        assert_eq!(all.unwrap().apps, ["nextcloud"]);
     }
 
     /// An approved settings-based choice is what the run holds, even when the settings or the
