@@ -372,14 +372,18 @@ struct Procs {
     ca_retry_at: Option<Instant>,
     caddy_failures: u32,
     caddy_retry_at: Option<Instant>,
-    /// A check saw the Caddy of now alive since its start.
-    caddy_seen: bool,
+    /// When the Caddy of now was started; `None` when none was.
+    caddy_started: Option<Instant>,
     /// The running config leaves out the IP sites: Caddy exited at once with them.
     ip_sites_off: bool,
     choice: PortChoice,
     last_port_test: Option<Instant>,
 }
 
+/// A Caddy that exits within this long of its start did not get its listeners up. Two ticks apart,
+/// so the regular check (one tick after the start, plus the tick's own work) falls inside it, while
+/// ticks run back to back by app operations do not count as a run.
+const CADDY_EARLY: Duration = Duration::from_secs(2 * TICK.as_secs());
 const CA_RETRY: Duration = Duration::from_secs(60);
 /// Wait before re-rendering the apps again after a re-render failed or found an app busy.
 const RERENDER_RETRY: Duration = Duration::from_secs(60);
@@ -716,13 +720,13 @@ impl Supervisor {
         p.config = Some(config);
     }
 
-    /// A Caddy that exited before any check saw it alive, with IP sites in its config, most likely
+    /// A Caddy that exited within `CADDY_EARLY` of its start, with IP sites in its config, most likely
     /// could not bind one of their addresses (Caddy exits at once when a listener fails), which
     /// would also keep every `.local` name and the home page down. Its config is written again
     /// without the IP sites for an immediate start, until the next `take_config`. Returns the
     /// dropped sites (`id (url)`), or `None` when this exit is an ordinary failure.
     fn drop_ip_sites(&self, p: &mut Procs) -> Option<String> {
-        let (ip, routes, https, ports) = p.config.clone().filter(|_| !p.caddy_seen && !p.ip_sites_off)?;
+        let (ip, routes, https, ports) = p.config.clone().filter(|_| p.caddy_started.is_some_and(|t| t.elapsed() < CADDY_EARLY) && !p.ip_sites_off)?;
         let dropped: Vec<String> = routes.iter().filter(|r| r.lan).map(|r| format!("{} ({})", r.id, crate::apps::lan_url(&ip, r.port))).collect();
         if dropped.is_empty() {
             return None;
@@ -868,13 +872,12 @@ impl Supervisor {
         if alive(&mut p.caddy) {
             p.caddy_failures = 0;
             p.caddy_retry_at = None;
-            p.caddy_seen = true;
             return;
         }
         if let Some(mut old) = p.caddy.take() {
             let code = old.try_wait().ok().flatten().and_then(|s| s.code());
             if let Some(dropped) = self.drop_ip_sites(p) {
-                crate::log(&self.paths, &format!("supervisor: caddy exited ({code:?}) before its first check with IP sites in its config, so one of their addresses is probably held by another program (see caddy.log); started again without the IP sites for {dropped}; they are tried again when the apps, the web ports or the LAN IP change"));
+                crate::log(&self.paths, &format!("supervisor: caddy exited ({code:?}) right after its start with IP sites in its config, so one of their addresses is probably held by another program (see caddy.log); started again without the IP sites for {dropped}; they are tried again when the apps, the web ports or the LAN IP change"));
             } else {
                 p.caddy_failures += 1;
                 let wait = caddy_backoff(p.caddy_failures);
@@ -890,7 +893,7 @@ impl Supervisor {
         match shell::spawn_hidden(&self.paths.caddy().to_string_lossy(), &["run", "--config", &cf.to_string_lossy(), "--adapter", "caddyfile"], Some(&log)) {
             Ok(c) => {
                 p.caddy = Some(c);
-                p.caddy_seen = false;
+                p.caddy_started = Some(Instant::now());
                 crate::log(&self.paths, "supervisor: caddy started");
             }
             Err(e) => {
@@ -1386,7 +1389,7 @@ mod tests {
         ("127.0.0.1".into(), vec![lan_route("movies", 17101), route("cloud", 17102, false)], false, WebPorts::STANDARD)
     }
 
-    /// A Caddy that exits before its first check with IP sites in its config is started again at
+    /// A Caddy that exits right after its start with IP sites in its config is started again at
     /// once without them, so one busy IP address never takes down the `.local` names and the home
     /// page; the drop is logged with the sites, and a new config tries them again.
     #[test]
@@ -1397,6 +1400,7 @@ mod tests {
         sup.take_config(&mut p, lan_config());
         let first = std::fs::read_to_string(paths.caddyfile()).unwrap();
         p.caddy = exited_caddy();
+        p.caddy_started = Some(Instant::now());
         sup.keep_caddy(&mut p);
         let dropped = std::fs::read_to_string(paths.caddyfile()).unwrap();
         let page = std::fs::read_to_string(paths.site_dir().join("index.html")).unwrap();
@@ -1423,7 +1427,33 @@ mod tests {
         assert!(!p.ip_sites_off && again.contains("http://127.0.0.1:17101 {"), "{again}");
     }
 
-    /// A Caddy that ran (a check saw it alive) and then exited is an ordinary failure: its IP sites
+    /// Two ticks back to back (an app operation ticks right after another tick) check a Caddy that
+    /// is still starting: when it then exits for a busy IP address, it still counts as an early exit
+    /// and starts again without the IP sites at once, with no back-off first.
+    #[test]
+    fn a_check_right_after_the_start_does_not_count_as_a_run() {
+        let paths = crate::settings::tests::temp_paths("caddy-back-to-back");
+        let sup = Supervisor::new(paths.clone());
+        let mut p = Procs::default();
+        sup.take_config(&mut p, lan_config());
+        p.caddy = Some(std::process::Command::new("cmd").args(["/c", "ping", "-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap());
+        p.caddy_started = Some(Instant::now());
+        sup.keep_caddy(&mut p);
+        if let Some(c) = p.caddy.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        sup.keep_caddy(&mut p);
+        let (off, failures) = (p.ip_sites_off, p.caddy_failures);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(off, "{log}");
+        assert!(log.contains("without the IP sites"), "{log}");
+        // Only the start that followed (no caddy.exe in a test home) counted as a failure.
+        assert_eq!(failures, 1, "{log}");
+    }
+
+    /// A Caddy that ran (exited after `CADDY_EARLY`) is an ordinary failure: its IP sites
     /// stay, and it backs off as before. So does one without IP sites.
     #[test]
     fn a_caddy_that_ran_or_had_no_ip_sites_keeps_its_config() {
@@ -1431,7 +1461,8 @@ mod tests {
         let sup = Supervisor::new(paths.clone());
         let mut p = Procs::default();
         sup.take_config(&mut p, lan_config());
-        p.caddy_seen = true;
+        // Started long enough ago that a regular check would have seen it run.
+        p.caddy_started = Instant::now().checked_sub(CADDY_EARLY * 2);
         p.caddy = exited_caddy();
         sup.keep_caddy(&mut p);
         let ran = (p.ip_sites_off, std::fs::read_to_string(paths.caddyfile()).unwrap());

@@ -528,9 +528,12 @@ pub(crate) fn port_free(port: u16) -> bool {
 /// Windows listener, so only a bind on each address shows it. Off loopback the probe binds and never
 /// listens (`services::can_bind`), so the firewall never asks.
 pub(crate) fn port_free_on(port: u16, lan_ip: Option<&str>) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-        && crate::services::can_bind("0.0.0.0", port)
-        && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, port))
+    // Held, by name, for the whole probe: Windows lets the wildcard and the LAN IP be bound next to
+    // Konak's own 127.0.0.1 socket, and keeping it makes the probe's order explicit.
+    let loopback = std::net::TcpListener::bind(("127.0.0.1", port));
+    let free = loopback.is_ok() && crate::services::can_bind("0.0.0.0", port) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, port));
+    drop(loopback);
+    free
 }
 
 /// The port a definition is rendered on: `install_no_port` for a published definition (port 0), so
@@ -3747,6 +3750,26 @@ pub(crate) mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         assert!(!port_free_on(port, Some("127.0.0.1")));
+    }
+
+    /// A port held on the LAN IP alone (where Caddy serves an app by IP) is not free: only the LAN IP
+    /// leg of the probe sees it. The test holds a port of its own on this PC's non-loopback IPv4,
+    /// bound but not listening (no firewall prompt); without such an address it skips.
+    #[test]
+    fn a_port_held_on_the_lan_ip_is_not_free() {
+        use socket2::{Domain, Socket, Type};
+        let Some(ip) = crate::services::lan_ip() else {
+            eprintln!("skipped: this PC has no non-loopback IPv4 address");
+            return;
+        };
+        let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        held.bind(&format!("{ip}:0").parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+        let port = held.local_addr().unwrap().as_socket().unwrap().port();
+        let without_lan_leg = port_free_on(port, None);
+        let with_lan_leg = port_free_on(port, Some(&ip));
+        drop(held);
+        assert!(without_lan_leg, "only the LAN IP leg may see a port held on {ip}:{port}");
+        assert!(!with_lan_leg, "held on {ip}:{port}");
     }
 
     /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
