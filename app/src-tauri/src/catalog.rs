@@ -195,6 +195,162 @@ pub struct Manifest {
     pub health_timeout_s: u32,
 }
 
+/// A point in an app's life where Konak runs the app's own script, if it ships one. Closed: a new
+/// moment is added with the first app that needs it. The default for every moment is nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    AfterRewind,
+    AfterRename,
+    BeforeUpdate,
+}
+
+impl Moment {
+    /// Every moment, in the order of `HOOK_FILES`.
+    pub const ALL: [Moment; 3] = [Moment::AfterRewind, Moment::AfterRename, Moment::BeforeUpdate];
+
+    /// The file in the app's `hooks/` folder that fills this moment; fixed, because the definition's hash covers it.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Moment::AfterRewind => "after_state_rewind.sh",
+            Moment::AfterRename => "post_rename.sh",
+            Moment::BeforeUpdate => "migration_probe.sh",
+        }
+    }
+}
+
+/// Everything an app can tell Konak. The engine reads an app only through this trait; the one
+/// implementation is the parsed definition folder (`Manifest`), so an app stays data.
+pub trait AppDefinition {
+    /// The app's id: a DNS label, also its folder name in the catalog.
+    fn id(&self) -> &str;
+    /// The name the app announces on the LAN until the user renames it.
+    fn default_name(&self) -> &str;
+    /// A number the app raises whenever an installed copy must be able to tell this definition changed.
+    fn revision(&self) -> u32;
+    /// The definition format the app is written in; a newer one than Konak knows means "update Konak first".
+    fn format(&self) -> u32;
+    /// The app's host port on 127.0.0.1: 0 in a published definition, assigned by Konak at install.
+    fn port(&self) -> u16;
+    /// Whether the app must be served over HTTPS (Konak's local certificate authority).
+    fn https(&self) -> bool;
+    /// Whether Konak claims the app right after install, because its web app only works over HTTPS.
+    fn claim_at_install(&self) -> bool;
+    /// The web path Konak polls to know the app is healthy.
+    fn health_path(&self) -> &str;
+    /// How long, in seconds, the app may take to become healthy.
+    fn health_timeout_s(&self) -> u32;
+    /// The env variable names Konak generates random secrets for.
+    fn secrets(&self) -> &[String];
+    /// Env variable name to what the app keeps at that path (state, cache, content or a library).
+    fn storage(&self) -> &BTreeMap<String, Storage>;
+    /// The uid and gid the app's processes run as, when it keeps content or writes a library.
+    fn runs_as(&self) -> Option<(u32, u32)>;
+    /// The memory the app needs, in MB, before Konak lets it install.
+    fn min_ram_mb(&self) -> u32;
+    /// Env variables written to the app's `.env` at install, with Konak's placeholders filled in.
+    fn env(&self) -> &BTreeMap<String, String>;
+    /// Env variables written only once the app is claimed (its admin account exists).
+    fn claimed_env(&self) -> &BTreeMap<String, String>;
+    /// The compose file text that runs the app.
+    fn compose(&self) -> &str;
+    /// The lowest revision this one can be updated from directly; `None` at revision 1.
+    fn from(&self) -> Option<u32>;
+    /// Whether updating to this revision changes the app in a way the user must confirm.
+    fn breaking(&self) -> bool;
+    /// Whether this revision is a security fix, shown as such in the update notice.
+    fn security(&self) -> bool;
+    /// Image reference without digest to its authored version, so Konak can show what an update changes.
+    fn images(&self) -> &BTreeMap<String, String>;
+    /// How long, in seconds, the app's `AfterRewind` script may run.
+    fn after_state_rewind_timeout_s(&self) -> u32;
+    /// The app's bash script for a moment, or `None` when it ships none (then Konak does nothing). Each runs
+    /// as root in the app's directory with its `.env` exported:
+    /// - `AfterRewind` (`after_state_rewind.sh`): when its state went back in time but its content did not
+    ///   (Undo, a failed update, a restore of state only); gets the `.env`; limited by
+    ///   `after_state_rewind_timeout_s` (default 30 min); a failure is shown and the script runs again at
+    ///   the app's next start.
+    /// - `AfterRename` (`post_rename.sh`): after a rename (or a claim or restore render) recreated the
+    ///   containers; gets the `.env` with the new name; no time limit of its own; a failure fails that
+    ///   operation, and a rename is rendered back to the old name.
+    /// - `BeforeUpdate` (`migration_probe.sh`): when an update's new revision starts, to tell the data
+    ///   migration is done; gets the `.env`; retried every 5 s until it exits 0, within
+    ///   `health_timeout_s`; if it never passes, the update fails and is rolled back.
+    fn hook(&self, moment: Moment) -> Option<&str>;
+}
+
+impl AppDefinition for Manifest {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn default_name(&self) -> &str {
+        &self.default_name
+    }
+    fn revision(&self) -> u32 {
+        self.revision
+    }
+    fn format(&self) -> u32 {
+        self.format
+    }
+    fn port(&self) -> u16 {
+        self.port
+    }
+    fn https(&self) -> bool {
+        self.https
+    }
+    fn claim_at_install(&self) -> bool {
+        self.claim_at_install
+    }
+    fn health_path(&self) -> &str {
+        &self.health_path
+    }
+    fn health_timeout_s(&self) -> u32 {
+        self.health_timeout_s
+    }
+    fn secrets(&self) -> &[String] {
+        &self.secrets
+    }
+    fn storage(&self) -> &BTreeMap<String, Storage> {
+        &self.storage
+    }
+    fn runs_as(&self) -> Option<(u32, u32)> {
+        self.runs_as
+    }
+    fn min_ram_mb(&self) -> u32 {
+        self.min_ram_mb
+    }
+    fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+    fn claimed_env(&self) -> &BTreeMap<String, String> {
+        &self.claimed_env
+    }
+    fn compose(&self) -> &str {
+        &self.compose
+    }
+    fn from(&self) -> Option<u32> {
+        self.from
+    }
+    fn breaking(&self) -> bool {
+        self.breaking
+    }
+    fn security(&self) -> bool {
+        self.security
+    }
+    fn images(&self) -> &BTreeMap<String, String> {
+        &self.images
+    }
+    fn after_state_rewind_timeout_s(&self) -> u32 {
+        self.after_state_rewind_timeout_s
+    }
+    fn hook(&self, moment: Moment) -> Option<&str> {
+        match moment {
+            Moment::AfterRewind => self.after_state_rewind.as_deref(),
+            Moment::AfterRename => self.post_rename.as_deref(),
+            Moment::BeforeUpdate => self.migration_probe.as_deref(),
+        }
+    }
+}
+
 /// The definition format this Konak understands. Raised when a definition may carry something an
 /// older Konak would misread or could not judge (a new field, storage role, library or compose key).
 pub const FORMAT: u32 = 1;
@@ -1182,6 +1338,53 @@ mod tests {
     const GOOD: &str = r#"{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":256,
         "secrets":["DB_PASSWORD"],"storage":{"DATA":{"role":"state","path":"data"},"MEDIA_DIR":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}},"env":{"URL":"${KONAK_URL}"}}"#;
     const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
+
+    #[test]
+    fn the_trait_returns_every_field_of_a_definition() {
+        let m = get("nextcloud").expect("nextcloud is in the catalog");
+        let d: &dyn AppDefinition = m;
+        assert_eq!(d.id(), m.id);
+        assert_eq!(d.default_name(), m.default_name);
+        assert_eq!(d.revision(), m.revision);
+        assert_eq!(d.format(), m.format);
+        assert_eq!(d.port(), m.port);
+        assert_eq!(d.https(), m.https);
+        assert_eq!(d.claim_at_install(), m.claim_at_install);
+        assert_eq!(d.health_path(), m.health_path);
+        assert_eq!(d.health_timeout_s(), m.health_timeout_s);
+        assert_eq!(d.secrets(), m.secrets.as_slice());
+        assert_eq!(d.storage(), &m.storage);
+        assert_eq!(d.runs_as(), m.runs_as);
+        assert_eq!(d.min_ram_mb(), m.min_ram_mb);
+        assert_eq!(d.env(), &m.env);
+        assert_eq!(d.claimed_env(), &m.claimed_env);
+        assert_eq!(d.compose(), m.compose);
+        assert_eq!(AppDefinition::from(d), m.from);
+        assert_eq!(d.breaking(), m.breaking);
+        assert_eq!(d.security(), m.security);
+        assert_eq!(d.images(), &m.images);
+        assert_eq!(d.after_state_rewind_timeout_s(), m.after_state_rewind_timeout_s);
+        assert!(!d.id().is_empty() && !d.storage().is_empty() && !d.env().is_empty() && !d.compose().is_empty());
+    }
+
+    #[test]
+    fn a_hook_is_read_through_its_moment() {
+        let with = get("nextcloud").unwrap();
+        let rename = AppDefinition::hook(with, Moment::AfterRename).expect("nextcloud has post_rename.sh");
+        assert_eq!(Some(rename), with.post_rename.as_deref());
+        assert!(rename.len() > 10, "the hook is the file's text");
+        assert_eq!(AppDefinition::hook(with, Moment::AfterRewind), with.after_state_rewind.as_deref());
+        assert_eq!(AppDefinition::hook(with, Moment::BeforeUpdate), with.migration_probe.as_deref());
+        let without = get("vaultwarden").unwrap();
+        assert!(without.post_rename.is_none());
+        assert_eq!(AppDefinition::hook(without, Moment::AfterRename), None);
+    }
+
+    #[test]
+    fn the_moments_name_exactly_the_hook_files_the_build_allows() {
+        let names: Vec<&str> = Moment::ALL.iter().map(|m| m.file_name()).collect();
+        assert_eq!(names, HOOK_FILES);
+    }
 
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
