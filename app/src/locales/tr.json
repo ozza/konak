@@ -180,7 +180,10 @@
     "install_no_port": "Konak bu uygulamanın hangi portu kullandığını bilmiyor, bu yüzden onu başlatamıyor. Uygulamayı bir yedekten geri yükleyin ya da kaldırıp yeniden kurun.",
     "forget_installed": "Bu uygulama kurulu. Sıfırdan başlatma yalnızca verileri saklanarak kaldırılmış bir uygulama için kullanılabilir.",
     "forget_pending": "Bu uygulamanın bir güncellemesi ya da geri yüklemesi henüz bitmedi. Konak'ın bunu tamamlayabilmesi için sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın, sonra yeniden deneyin.",
-    "forget_settings_failed": "Konak ayar dosyasını okuyamadı ya da kaydedemedi, bu yüzden işi bitirmeden durdu. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."
+    "forget_settings_failed": "Konak ayar dosyasını okuyamadı ya da kaydedemedi, bu yüzden işi bitirmeden durdu. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz.",
+    "first_login_claimed": "Bu uygulama artık ağınızda erişime açık, bu yüzden Konak ilk parolasını artık göstermiyor. Uygulamada belirlediğiniz parolayı kullanın.",
+    "first_login_none": "Bu uygulamanın Konak'tan gelen bir ilk parolası yok.",
+    "first_login_unreadable": "Konak parolayı şu anda okuyamadı. Biraz sonra yeniden deneyin."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -274,6 +277,16 @@
       "done": "Tamam, ağda erişime aç",
       "future_name": "Kurulumdan sonra ağdaki adı: {name}",
       "title": "Önce kurulumu bu bilgisayarda bitirin"
+    },
+    "first_login": {
+      "notice": "Konak ilk hesabı hazırladı. Bu kullanıcı adı ve parolayla giriş yapın, parolayı uygulamanın içinden değiştirin, sonra \"Tamam, ağda erişime aç\" düğmesine tıklayın.",
+      "user": "Kullanıcı adı",
+      "password": "Parola",
+      "hidden": "Parola gizli",
+      "show": "Göster",
+      "hide": "Gizle",
+      "copy": "Kopyala",
+      "copied": "Parola kopyalandı"
     },
     "rename": {
       "label": "Ağdaki adı",

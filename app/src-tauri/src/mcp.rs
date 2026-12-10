@@ -671,6 +671,7 @@ mod tests {
             folders: vec![apps::AppFolder { var: "NC_FILES".into(), role: "content", library: None, access: None, path: r"C:\Users\someone\Konak\Data\cloud".into() }],
             blocked: Some(r"storage_folder_missing: C:\Users\someone\Konak\Data\cloud".into()),
             rewind_pending: false,
+            first_login_user: None,
         };
         let v = apps_json(vec![app]);
         assert_eq!(v[0]["id"], "nextcloud");
@@ -881,6 +882,47 @@ mod tests {
         assert_eq!(v["apps"][0]["lan_url"], "http://192.168.1.5:17201");
         assert_eq!(v["apps"][1]["lan_url"], Value::Null, "dropped by Caddy");
         assert_eq!(v["apps"][2]["lan_url"], Value::Null, "no lan_access");
+    }
+
+    /// The password an unclaimed app's first account got (`first_login`, a `secrets` value in its
+    /// `.env`) never reaches an MCP client: `konak_status` does not carry it, and the app's logs are
+    /// redacted even when the app prints it. No tool reads it (`first_login_password` is the panel's).
+    #[test]
+    fn the_first_login_password_never_reaches_mcp() {
+        const VALUE: &str = "5e3c1a9f7b2d4e6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f";
+        let paths = crate::settings::tests::temp_paths("mcp-first-login");
+        let mut s = State::default();
+        s.apps.push(InstalledApp { id: "memos".into(), name: "notes".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let mut m = crate::catalog::get("memos").unwrap().with_port(17105);
+        m.definition_mut().secrets.push("FIRST_PASSWORD".into());
+        m.definition_mut().first_login = Some(crate::catalog::FirstLogin { user: "admin".into(), password: "FIRST_PASSWORD".into() });
+        crate::records::save(&paths, &crate::records::from_catalog(&m)).unwrap();
+        let _fake = shell::fake::distro(|script, _| {
+            let text = if script.contains("/.env") {
+                format!("KONAK_PORT=17105\nFIRST_PASSWORD={VALUE}\n")
+            } else if script.contains("podman ps -a") {
+                r#"[{"Names":["memos-1"],"State":"running","Status":"Up 2 minutes","Labels":{"com.docker.compose.project":"memos"}}]
+## skipped
+"#
+                .to_string()
+            } else if script.contains("logs --no-color") {
+                format!("memos-1  | 2026-12-10T10:00:00Z created the first account admin with {VALUE}\n")
+            } else {
+                String::new()
+            };
+            shell::Out { ok: true, code: Some(0), text }
+        });
+        let d = Distro { name: paths.distro.clone(), exists: true, running: true, ..Default::default() };
+        let raw = status(&paths, &d);
+        let reply = redacted_reply(&paths, &d, Ok(raw.clone()), shell::STATUS_LIMIT).unwrap();
+        let log = redacted_reply(&paths, &d, logs(&paths, &d, LogsArgs { app: "memos".into(), lines: None }), shell::STATUS_LIMIT).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(raw["apps"][0]["id"], "memos", "{raw}");
+        assert!(!raw.to_string().contains(VALUE), "{raw}");
+        assert!(!reply.contains(VALUE), "{reply}");
+        assert!(!log.contains(VALUE) && log.contains(crate::redact::MASK), "{log}");
+        assert!(!include_str!("mcp.rs").contains(&["first_login", "_password("].concat()), "an MCP tool reads the password");
     }
 
     /// An installed app whose record is missing (no known port) is still in the status, without an

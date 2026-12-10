@@ -90,6 +90,9 @@ pub struct AppInfo {
     /// Its `after_state_rewind` (the app's own check after its state was put back) has not passed
     /// yet: it failed, or the app was stopped. It runs again when the app is started (`start`).
     pub rewind_pending: bool,
+    /// The user of the app's first account (`first_login` in its install record) while the app is
+    /// not claimed; the panel fetches the password only on request (`first_login_password`).
+    pub first_login_user: Option<String>,
 }
 
 /// The fields of `podman ps -a --format json` that Konak reads.
@@ -365,9 +368,64 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 folders: windows_folders(paths, &a.id),
                 blocked: blocked(a, status, &skipped),
                 rewind_pending: state.rewind.contains(&a.id),
+                first_login_user: if a.claimed { None } else { first_login(paths, &a.id).map(|f| f.user) },
             })
         })
         .collect()
+}
+
+/// The first account of installed app `id` (`AppDefinition::first_login`), from its install record;
+/// `None` without one or without a record Konak can read.
+fn first_login(paths: &Paths, id: &str) -> Option<catalog::FirstLogin> {
+    match records::load(paths, id) {
+        Ok(Loaded::Known(r)) => r.definition.first_login().cloned(),
+        _ => None,
+    }
+}
+
+/// The line `FIRST_LOGIN_SH` prints the value on, so stray output (wsl.exe or shell warnings)
+/// cannot be taken for it.
+const FIRST_LOGIN_LINE: &str = "KONAK-FIRST-LOGIN=";
+
+/// Prints `FIRST_LOGIN_LINE` and the value of one variable of an app's `.env` (args: the app id and
+/// the variable's name, both checked again here), and nothing else of the file. A refused argument,
+/// a `.env` that is not a plain file and a missing variable fail without output.
+const FIRST_LOGIN_SH: &str = r#"set -eu
+id="$1" var="$2"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && "$var" =~ ^[A-Z][A-Z0-9_]*$ ]] || exit 2
+f=/var/lib/konak/apps/$id/.env
+[ -f "$f" ] && [ ! -L "$f" ] || exit 3
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in "$var="*) printf 'KONAK-FIRST-LOGIN=%s\n' "${line#*=}"; exit 0 ;; esac
+done < "$f"
+exit 4
+"#;
+
+/// The generated password of app `id`'s first account (`first_login`), read from its `.env` in the
+/// distro now, within the status limit. Only for an installed app that is not claimed, whose install
+/// record has `first_login`; otherwise a code (`not_installed`, `first_login_claimed`,
+/// `first_login_none`) and the distro is not asked. A failed read is a code too
+/// (`first_login_unreadable`, `distro_not_responding`), never the distro's text. The value is not
+/// logged or written anywhere: it goes to the caller only.
+pub fn first_login_password(paths: &Paths, id: &str) -> Result<String, String> {
+    let app = installed(paths, id)?;
+    if app.claimed {
+        return Err("first_login_claimed".into());
+    }
+    let f = first_login(paths, id).ok_or("first_login_none")?;
+    // `validate` tied it to `secrets` already; the name goes to the distro only as an argument.
+    if !catalog::valid_env_name(&f.password) {
+        return Err("first_login_none".into());
+    }
+    let out = shell::distro_script_within(&paths.distro, FIRST_LOGIN_SH, &[&app.id, &f.password], shell::STATUS_LIMIT);
+    if !out.ok {
+        return Err(if out.text == "distro_not_responding" { "distro_not_responding" } else { "first_login_unreadable" }.into());
+    }
+    let mut values = out.text.lines().filter_map(|l| l.strip_prefix(FIRST_LOGIN_LINE));
+    match (values.next(), values.next()) {
+        (Some(v), None) if !v.is_empty() && !v.chars().any(char::is_control) => Ok(v.to_string()),
+        _ => Err("first_login_unreadable".into()),
+    }
 }
 
 /// konak-boot's reason for not starting app `a`, while it does not run and the user did not stop it.
@@ -5619,6 +5677,121 @@ time="2026-11-24" level=warning msg="something""#;
     }
 
     /// `.env` carries the port of the record the app is rendered from.
+    /// An unclaimed app whose definition has `first_login` (its password one of its `secrets`),
+    /// installed with a record on port 17105; `claimed` as given.
+    fn first_login_app(tag: &str, claimed: bool, first_login: bool) -> Paths {
+        let paths = crate::settings::tests::temp_paths(tag);
+        let mut s = State::default();
+        s.apps.push(InstalledApp { id: "memos".into(), name: "notes".into(), installed_unix: 1, claimed, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let mut m = catalog::get("memos").unwrap().with_port(17105);
+        m.definition_mut().secrets.push("FIRST_PASSWORD".into());
+        if first_login {
+            m.definition_mut().first_login = Some(catalog::FirstLogin { user: "admin".into(), password: "FIRST_PASSWORD".into() });
+        }
+        records::save(&paths, &records::from_catalog(&m)).unwrap();
+        paths
+    }
+
+    const FIRST_VALUE: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+    /// The password is read from the app's `.env` in the distro, by `FIRST_LOGIN_SH` with the app id
+    /// and the variable as arguments (never inside the script), and only that one value comes back.
+    #[test]
+    fn the_first_login_password_is_read_on_request_for_an_unclaimed_app() {
+        let paths = first_login_app("first-login-ok", false, true);
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let c = calls.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            c.borrow_mut().push((script.to_string(), args.iter().map(|a| a.to_string()).collect()));
+            shell::Out { ok: true, code: Some(0), text: format!("wsl: a warning on stderr\n{FIRST_LOGIN_LINE}{FIRST_VALUE}\n") }
+        });
+        let got = first_login_password(&paths, "memos");
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got.as_deref(), Ok(FIRST_VALUE));
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, FIRST_LOGIN_SH);
+        assert_eq!(calls[0].1, ["memos", "FIRST_PASSWORD"]);
+        assert!(!FIRST_LOGIN_SH.contains("FIRST_PASSWORD"));
+    }
+
+    /// Every other case is refused with a code, without asking the distro: not installed, claimed,
+    /// no `first_login`, no readable record.
+    #[test]
+    fn the_first_login_password_is_refused_without_reading_it() {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let a = asked.clone();
+        let _fake = shell::fake::distro(move |_, _| {
+            a.set(a.get() + 1);
+            shell::Out { ok: true, code: Some(0), text: format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\n") }
+        });
+        let claimed = first_login_app("first-login-claimed", true, true);
+        let none = first_login_app("first-login-none", false, false);
+        let no_record = first_login_app("first-login-no-record", false, true);
+        std::fs::remove_file(records::path(&no_record, "memos").unwrap()).unwrap();
+        let got = [
+            first_login_password(&claimed, "jellyfin"),
+            first_login_password(&claimed, "memos"),
+            first_login_password(&none, "memos"),
+            first_login_password(&no_record, "memos"),
+        ];
+        for p in [&claimed, &none, &no_record] {
+            let _ = std::fs::remove_dir_all(&p.home);
+        }
+        assert_eq!(got, [Err("not_installed".to_string()), Err("first_login_claimed".into()), Err("first_login_none".into()), Err("first_login_none".into())]);
+        assert_eq!(asked.get(), 0, "the distro was asked");
+    }
+
+    /// A failed or odd read is an error code only: nothing the distro said, so never the value.
+    #[test]
+    fn a_failed_first_login_read_carries_no_value() {
+        let paths = first_login_app("first-login-fail", false, true);
+        let read = |ok: bool, code: i32, text: String| {
+            let _fake = shell::fake::distro(move |_, _| shell::Out { ok, code: Some(code), text: text.clone() });
+            first_login_password(&paths, "memos")
+        };
+        let got = [
+            read(false, 3, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\nthen it failed")),
+            read(false, 124, "distro_not_responding".into()),
+            read(true, 0, format!("{FIRST_VALUE}\n")),
+            read(true, 0, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\n{FIRST_LOGIN_LINE}{FIRST_VALUE}\n")),
+            read(true, 0, format!("{FIRST_LOGIN_LINE}\n")),
+            read(true, 0, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\u{1b}[0m\n")),
+        ];
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let want = ["first_login_unreadable", "distro_not_responding", "first_login_unreadable", "first_login_unreadable", "first_login_unreadable", "first_login_unreadable"];
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.as_ref().unwrap_err(), w);
+        }
+    }
+
+    /// `FIRST_LOGIN_SH` in Git's bash, over a folder laid out like the distro's: the one variable's
+    /// value on its marked line and nothing else of `.env`; a refused id or name, a missing `.env` or
+    /// variable, and a `.env` that is not a plain file each fail without output.
+    #[test]
+    fn the_first_login_script_prints_one_value_and_nothing_else() {
+        use crate::restore::script_tests::{git_bash, run, slash};
+        let Some(bash) = git_bash() else { return };
+        let paths = crate::settings::tests::temp_paths("first-login-script");
+        let app = paths.home.join("apps").join("demo");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(".env"), format!("DB_PASSWORD=other-secret-value\nFIRST_PASSWORD_OLD=not-this-one\nFIRST_PASSWORD={FIRST_VALUE}\nKONAK_URL=http://x.local\n")).unwrap();
+        let script = FIRST_LOGIN_SH.replace("/var/lib/konak/apps", &slash(&paths.home.join("apps")));
+        let go = |args: &[&str]| run(&bash, &paths.home, &script, args, &[], b"");
+        let (code, text) = go(&["demo", "FIRST_PASSWORD"]);
+        let refused = [go(&["../demo", "FIRST_PASSWORD"]), go(&["demo", "FIRST_PASSWORD=x"]), go(&["demo", "first"]), go(&["demo", "MISSING"]), go(&["other", "FIRST_PASSWORD"])];
+        std::fs::remove_file(app.join(".env")).unwrap();
+        std::fs::create_dir(app.join(".env")).unwrap();
+        let not_a_file = go(&["demo", "FIRST_PASSWORD"]);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((code, text.as_str()), (0, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\n").as_str()));
+        for (code, text) in refused.iter().chain([&not_a_file]) {
+            assert!(*code != 0 && text.is_empty(), "{code} {text}");
+        }
+    }
+
     #[test]
     fn env_carries_the_record_port() {
         let env = env_lines(&catalog::get("nextcloud").unwrap().with_port(17142), "git", false, WebPorts::STANDARD, None);

@@ -7,6 +7,25 @@
       ],
       "type": "string"
     },
+    "FirstLogin": {
+      "additionalProperties": false,
+      "description": "The first account of an app that has no first-visitor admin page: the app creates it at its first\nstart from env values (the app's `env` passes both to its own variables), and the panel shows the\nuser and the generated password until the app is claimed.",
+      "properties": {
+        "password": {
+          "description": "The name of the entry of `secrets` that holds the password (Konak generates it at install).",
+          "type": "string"
+        },
+        "user": {
+          "description": "The user name, shown as plain text: 1-64 characters of A-Z a-z 0-9 . _ @ + -.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "user",
+        "password"
+      ],
+      "type": "object"
+    },
     "Storage": {
       "description": "What an app keeps at one declared path.",
       "oneOf": [
@@ -149,6 +168,17 @@
       "default": {},
       "description": "Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port\nwhen it is not the default), `${KONAK_URL}`, `${KONAK_LAN_URL}` (`http://<LAN IP>:<port>`, empty\nwithout a LAN IP; read only here and in `claimed_env`) and `${KONAK_PROXY_NET}` are filled in at\ninstall time.",
       "type": "object"
+    },
+    "first_login": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FirstLogin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "For an app whose first account comes from env values (no first-visitor admin page): its user,\nand the entry of `secrets` that holds its password. The panel shows both until the app is\nclaimed, so the app needs `claim_at_install` false. Leave it out otherwise."
     },
     "format": {
       "description": "The definition format this app is written in. Leave it out for the current format (1).",

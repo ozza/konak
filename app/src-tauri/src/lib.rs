@@ -607,6 +607,17 @@ fn claim_app(app: AppHandle, id: String) -> Result<(), String> {
     spawn_op(app, id, "claim", move |p| apps::claim(p, &id2))
 }
 
+/// The generated password of an unclaimed app's first account (`apps::first_login_password`), read
+/// from the distro when the panel's Show or Copy asks for it. Refused (`busy`) while an operation
+/// runs on the app, such as its claim. The value is returned only to the panel: never logged.
+#[tauri::command]
+async fn first_login_password(app: AppHandle, id: String) -> Result<String, String> {
+    if app.state::<Konak>().busy.lock().unwrap().contains(&id) {
+        return Err("busy".into());
+    }
+    blocking(app, move |p| apps::first_login_password(p, &id)).await?
+}
+
 #[tauri::command]
 fn restart_app(app: AppHandle, id: String) -> Result<(), String> {
     let id2 = id.clone();
@@ -1714,6 +1725,7 @@ pub fn run() {
             kept_apps,
             rename_app,
             claim_app,
+            first_login_password,
             restart_app,
             stop_app,
             start_app,

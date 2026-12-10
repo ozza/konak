@@ -124,6 +124,18 @@ pub enum Storage {
     Library { library: String, access: Access, owner: u32, mode: String },
 }
 
+/// The first account of an app that has no first-visitor admin page: the app creates it at its first
+/// start from env values (the app's `env` passes both to its own variables), and the panel shows the
+/// user and the generated password until the app is claimed.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FirstLogin {
+    /// The user name, shown as plain text: 1-64 characters of A-Z a-z 0-9 . _ @ + -.
+    pub user: String,
+    /// The name of the entry of `secrets` that holds the password (Konak generates it at install).
+    pub password: String,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
@@ -172,6 +184,11 @@ mod fields {
         /// The env variable names Konak generates random secrets for.
         #[serde(default)]
         pub secrets: Vec<String>,
+        /// For an app whose first account comes from env values (no first-visitor admin page): its user,
+        /// and the entry of `secrets` that holds its password. The panel shows both until the app is
+        /// claimed, so the app needs `claim_at_install` false. Leave it out otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub first_login: Option<FirstLogin>,
         /// Env var name -> what the app keeps at that path. The compose file may bind only these.
         #[serde(default)]
         pub storage: BTreeMap<String, Storage>,
@@ -287,6 +304,11 @@ pub trait AppDefinition {
     fn health_timeout_s(&self) -> u32;
     /// The env variable names Konak generates random secrets for.
     fn secrets(&self) -> &[String];
+    /// The app's first account, when it comes from env values rather than a first-visitor admin page:
+    /// its user, and the entry of `secrets` holding its generated password. While the app is not
+    /// claimed, the panel shows the user and, on request, the password (read from the app's `.env` in
+    /// the distro, never kept on Windows, never sent to MCP); after the claim the app owns it.
+    fn first_login(&self) -> Option<&FirstLogin>;
     /// Env variable name to what the app keeps at that path (state, cache, content or a library).
     fn storage(&self) -> &BTreeMap<String, Storage>;
     /// The uid and gid the app's processes run as, when it keeps content or writes a library.
@@ -360,6 +382,9 @@ impl AppDefinition for Manifest {
     }
     fn secrets(&self) -> &[String] {
         &self.0.secrets
+    }
+    fn first_login(&self) -> Option<&FirstLogin> {
+        self.0.first_login.as_ref()
     }
     fn storage(&self) -> &BTreeMap<String, Storage> {
         &self.0.storage
@@ -626,8 +651,25 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if m.0.compose.contains("KONAK_LAN_URL") || Moment::ALL.iter().any(|&h| m.hook(h).is_some_and(|t| t.contains("KONAK_LAN_URL"))) {
         return err("KONAK_LAN_URL is read only in env and claimed_env, not in compose.yml or a hook");
     }
+    if let Some(f) = &m.0.first_login {
+        if !m.0.secrets.contains(&f.password) {
+            return err(&format!("first_login.password {:?} must name an entry of secrets", f.password));
+        }
+        // The password is shown until the claim: the app must not be on the LAN before it is changed.
+        if m.0.claim_at_install {
+            return err("first_login needs claim_at_install false (the app stays on this PC until its password is changed)");
+        }
+        if !valid_first_login_user(&f.user) {
+            return err("first_login.user must be 1-64 characters of A-Z a-z 0-9 . _ @ + - (it is shown as plain text)");
+        }
+    }
     check_images_and_ports(&m.0.compose)?;
     check_contract(m)
+}
+
+/// A `first_login` user the panel can show as it is: no space, markup, placeholder or control character.
+fn valid_first_login_user(user: &str) -> bool {
+    (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b))
 }
 
 /// The shape of each storage entry: relative paths without `.`/`..` steps, a known library, a mode
@@ -1474,6 +1516,7 @@ mod tests {
         m.0.health_path = "/up".into();
         m.0.health_timeout_s = 123;
         m.0.secrets = vec!["S1".into(), "S2".into()];
+        m.0.first_login = Some(FirstLogin { user: "admin".into(), password: "S2".into() });
         m.0.storage = BTreeMap::from([("DATA".to_string(), Storage::State { path: "d".into() })]);
         m.0.runs_as = Some((33, 44));
         m.0.min_ram_mb = 777;
@@ -1497,6 +1540,7 @@ mod tests {
         assert_eq!(d.health_path(), "/up");
         assert_eq!(d.health_timeout_s(), 123);
         assert_eq!(d.secrets(), ["S1".to_string(), "S2".to_string()]);
+        assert_eq!(d.first_login(), Some(&FirstLogin { user: "admin".into(), password: "S2".into() }));
         assert_eq!(d.storage().get("DATA"), Some(&Storage::State { path: "d".into() }));
         assert_eq!(d.runs_as(), Some((33, 44)));
         assert_eq!(d.min_ram_mb(), 777);
@@ -1621,6 +1665,35 @@ mod tests {
         let https = GOOD.replace(r#""revision""#, r#""lan_access":true,"https":true,"revision""#);
         assert_eq!(parse("demo", &https, COMPOSE).unwrap_err(), "demo: lan_access is for HTTP apps only (https is true)");
         assert!(parse("demo", &GOOD.replace(r#""revision""#, r#""lan_access":true,"revision""#), COMPOSE).is_ok());
+    }
+
+    /// `first_login` shows a generated password in the panel: it must name one of the app's
+    /// `secrets`, the app must stay on this PC until claimed, and the user is shown as plain text.
+    #[test]
+    fn first_login_names_a_secret_of_an_app_claimed_later() {
+        let with = |first_login: &str, extra: &str| GOOD.replace(r#""revision""#, &format!(r#""first_login":{first_login},{extra}"revision""#));
+        let ok = parse("demo", &with(r#"{"user":"admin","password":"DB_PASSWORD"}"#, ""), COMPOSE).unwrap();
+        let f = ok.first_login().expect("first_login is read");
+        assert_eq!((f.user.as_str(), f.password.as_str()), ("admin", "DB_PASSWORD"));
+        assert!(parse("demo", &with(r#"{"user":"me@home.lan","password":"DB_PASSWORD"}"#, ""), COMPOSE).is_ok());
+        assert_eq!(
+            parse("demo", &with(r#"{"user":"admin","password":"ADMIN_PASSWORD"}"#, ""), COMPOSE).unwrap_err(),
+            "demo: first_login.password \"ADMIN_PASSWORD\" must name an entry of secrets"
+        );
+        assert_eq!(
+            parse("demo", &with(r#"{"user":"admin","password":"DB_PASSWORD"}"#, r#""claim_at_install":true,"#), COMPOSE).unwrap_err(),
+            "demo: first_login needs claim_at_install false (the app stays on this PC until its password is changed)"
+        );
+        let user_err = "demo: first_login.user must be 1-64 characters of A-Z a-z 0-9 . _ @ + - (it is shown as plain text)";
+        for user in ["", "ad min", "<b>admin</b>", "admin\\n", "${KONAK_HOST}", "ädmin", &"a".repeat(65)] {
+            let json = with(&format!(r#"{{"user":{},"password":"DB_PASSWORD"}}"#, serde_json::Value::from(user)), "");
+            assert_eq!(parse("demo", &json, COMPOSE).unwrap_err(), user_err, "{user:?}");
+        }
+        assert!(parse("demo", &with(r#"{"user":"admin","password":"DB_PASSWORD","extra":1}"#, ""), COMPOSE).is_err(), "unknown keys are refused");
+        // Absent by default, and then not serialized: the hashes in revisions.lock and the pins stay.
+        let plain = parse("demo", GOOD, COMPOSE).unwrap();
+        assert!(plain.first_login().is_none());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("first_login"));
     }
 
     /// A record's definition with format 0 (local or from a backup) fails `validate`.

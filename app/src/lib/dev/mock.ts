@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error.
+// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail) until it is claimed. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error.
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped, and it stays stopped) can undo theirs, Vaultwarden has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
@@ -32,6 +32,7 @@ const catalog: Manifest[] = [
   { id: "jellyfin", default_name: "jellyfin", https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
   { id: "immich", default_name: "photos", https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
   { id: "vaultwarden", default_name: "vault", https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
+  { id: "memos", default_name: "memos", https: false, min_ram_mb: 256, claim_at_install: false, storage: [] },
   { id: "nextcloud", default_name: "cloud", https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
 ];
 catalog.sort((a, b) => appMeta[a.id].order - appMeta[b.id].order || a.id.localeCompare(b.id));
@@ -52,7 +53,10 @@ const containers: Record<string, AppInfo["containers"]> = {
     { name: "cron-1", state: "running", health: null },
   ],
   vaultwarden: [{ name: "vaultwarden-1", state: "running", health: "healthy" }],
+  memos: [{ name: "memos-1", state: "running", health: null }],
 };
+/** The apps with a first account set up at install (`first_login`): their user. */
+const firstLogin: Record<string, string> = { memos: "admin" };
 
 const GB = 1024 ** 3;
 /** The content root: an app's suggested content folder is `<DATA><default name>`. */
@@ -100,12 +104,12 @@ function info(id: string, name: string, status: AppInfo["status"], claimed = tru
   // Stands in for the backend's `apps::live_lan_url`: one HTTP app is served by the LAN IP while it runs.
   const lan_access = id === "jellyfin";
   const lan_url = lan_access && known && claimed && status !== "stopped" ? `http://192.168.1.5:${(appPort ?? 0) + 100}` : null;
-  return { id, name, url: known ? url : null, local_url, https: m.https, lan_access, lan_url, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
+  return { id, name, url: known ? url : null, local_url, https: m.https, lan_access, lan_url, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud", first_login_user: claimed ? null : (firstLogin[id] ?? null) };
 }
 
 let apps: AppInfo[] = q.has("empty")
   ? []
-  : [info("jellyfin", "movies", "running"), info("nextcloud", "cloud", "starting"), info("vaultwarden", "vault", "running", false), info("immich", "photos", "stopped")];
+  : [info("jellyfin", "movies", "running"), info("nextcloud", "cloud", "starting"), info("vaultwarden", "vault", "running", false), info("immich", "photos", "stopped"), info("memos", "notes", "running", false)];
 
 const logs = [
   "jellyfin  | [10:41:02] [INF] Jellyfin version: 10.11.2",
@@ -434,7 +438,16 @@ export function installMock() {
         case "restart_app":
           return op(a.id, "restart", () => null);
         case "claim_app":
-          return op(a.id, "claim", () => ((apps = apps.map((x) => (x.id === a.id ? { ...x, claimed: true } : x))), null));
+          return op(a.id, "claim", () => ((apps = apps.map((x) => (x.id === a.id ? { ...x, claimed: true, first_login_user: null } : x))), null));
+        case "first_login_password": {
+          await wait(400);
+          const app = apps.find((x) => x.id === a.id);
+          if (!app) throw "not_installed";
+          if (app.claimed) throw "first_login_claimed";
+          if (!firstLogin[a.id]) throw "first_login_none";
+          if (q.has("firstloginfail")) throw "first_login_unreadable";
+          return "4f9c2a7e1b3d5f6a8c0e2b4d6f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d2f4a";
+        }
         case "kept_apps":
           if (q.has("keptlistfail")) throw "kept_apps failed";
           return [

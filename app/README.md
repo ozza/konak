@@ -154,8 +154,8 @@ CI runs both on every pull request. A published definition never changes: see th
 
 ### The app interface
 The engine reads an app only through one trait, `AppDefinition` in `src-tauri/src/catalog.rs`: its name, port,
-storage, env, compose file, update facts, and a `hook(Moment)` for each point of its life where it may ship a
-script. The only implementation is the parsed definition folder, so an app stays data; Konak's logic names no app
+storage, env, compose file, update facts, its first account when Konak sets it up (`first_login`), and a
+`hook(Moment)` for each point of its life where it may ship a script. The only implementation is the parsed definition folder, so an app stays data; Konak's logic names no app
 (the few exceptions are listed under "Adding an app": the migration limits per database image, redaction
 patterns for secrets in URLs, and the claim-at-install test). The trait's doc comments are the contract.
 
@@ -208,6 +208,13 @@ after a restore) is written in its folder with the building blocks every app has
 - `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
   and the migration check that runs on every start, after the health check); see "Lifecycle". Everything an app can tell Konak is one method of the
   `AppDefinition` trait (see "The app interface").
+- `app.json` `first_login`: `{ "user": "admin", "password": "<VAR>" }` for an app whose first account comes
+  from env values instead of a first-visitor admin page. `password` names an entry of `secrets` (generated at
+  install, kept only in the app's `.env` in the distro); the app's `env` passes both to its own variables
+  (`"<APP>_ADMIN_PASSWORD": "${<VAR>}"`). While the app is not claimed, the app page shows the user and, on
+  Show or Copy, the password, read from the `.env` at that moment; it is never written to a Windows file or a
+  log, and MCP never returns it. It needs `claim_at_install: false`, and `user` is 1-64 characters of
+  A-Z a-z 0-9 . _ @ + -. After the claim the block is gone; the app owns its password.
 - The other `app.json` fields: memory, health path, HTTPS, claim at install, secrets to redact.
 
 When no block fits, the answer is a new block every app can use (a new hook moment, storage role or field),
@@ -227,6 +234,8 @@ answer goes into the folder (or, when no block fits, into a proposal for a new b
    hosts or origins (add `${KONAK_LAN_URL}` there)?
 6. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
    (`claim_at_install: false`).
+   Does its first account come only from env values (no admin page for the first visitor)? Generate the
+   password as a `secrets` entry and name it in `first_login`; never a fixed default password.
 7. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
    `migration_probe` hook from revision 2 on.)
 8. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?

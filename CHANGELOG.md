@@ -15,6 +15,9 @@ Konak has no published release yet. Until the first one, every change goes under
   and whether its files go into backups. A summary page lists every choice before anything is installed.
 - **Apps by IP address.** Apps that allow it can now be opened by the PC's IP address and port, from
   devices that cannot open `.local` names. The app page and AI agents show the address while it works.
+- **First sign-in shown in the panel.** Apps whose first account is set up at install show its user and
+  password on the app page (Show and Copy) until the app is made available on the network; the password
+  is generated for each install, never a known default.
 - **Files and backups on the app page.** Each app's page shows its folders (with "Show in File
   Explorer"), whether its files are backed up, and where each choice can be changed.
 - **Backups for AI agents.** AI agents can show what a backup would hold and, after you approve it in the

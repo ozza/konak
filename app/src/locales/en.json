@@ -180,7 +180,10 @@
     "install_no_port": "Konak does not know which port this app uses, so it cannot start it. Restore the app from a backup, or remove it and install it again.",
     "forget_installed": "This app is installed. Start afresh is only for an app that was removed with its data kept.",
     "forget_pending": "An update or a restore of this app has not finished yet. Quit Konak from the tray icon and open it again so Konak can finish it, then try again.",
-    "forget_settings_failed": "Konak could not read or save its settings file, so it stopped before finishing. Nothing in your Windows folders was touched. You can try again."
+    "forget_settings_failed": "Konak could not read or save its settings file, so it stopped before finishing. Nothing in your Windows folders was touched. You can try again.",
+    "first_login_claimed": "This app is already available on your network, so Konak no longer shows its first password. Use the password you set in the app.",
+    "first_login_none": "This app has no first password from Konak.",
+    "first_login_unreadable": "Konak could not read the password just now. Try again in a moment."
   },
   "tray": {
     "open": "Open Konak",
@@ -274,6 +277,16 @@
       "done": "Done, make it available",
       "future_name": "Name on your network after setup: {name}",
       "title": "Finish setup on this PC first"
+    },
+    "first_login": {
+      "notice": "Konak set up the first account. Sign in with this user and password, change the password in the app, then click \"Done, make it available\".",
+      "user": "User",
+      "password": "Password",
+      "hidden": "Password hidden",
+      "show": "Show",
+      "hide": "Hide",
+      "copy": "Copy",
+      "copied": "Password copied"
     },
     "rename": {
       "label": "Name on your network",

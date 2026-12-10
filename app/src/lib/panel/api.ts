@@ -31,6 +31,9 @@ export type AppInfo = {
   blocked: string | null;
   /** The app's own check after Konak put its saved state back has not passed yet (it failed, or the app was stopped); it runs again when the app is started (Stop, then Start). */
   rewind_pending: boolean;
+  /** The user of the app's first account while the app is not claimed (its definition's `first_login`);
+   *  the password is fetched only on request (`first_login_password`). */
+  first_login_user: string | null;
 };
 /** A content or library entry of a catalog app (`catalog::PanelStorage`): a Windows folder it uses. */
 export type Storage = { var: string; role: "content" | "library"; library?: string; access?: "ro" | "rw" };
@@ -262,6 +265,20 @@ export function ipAccess(app: AppInfo): IpAccess {
   if (app.https) return { reason: "https" };
   if (!app.lan_access) return { reason: "name_only" };
   return null;
+}
+/** The first account's user to show on the app page: only while the app is not claimed. */
+export const firstLoginUser = (app: AppInfo): string | null => (app.claimed ? null : (app.first_login_user ?? null));
+
+/** A value fetched only when first asked for, then kept by its holder (a component instance) until
+ *  `forget`; a failed fetch keeps nothing. */
+export function onRequest(fetch: () => Promise<string>): { get: () => Promise<string>; forget: () => void } {
+  let value: string | null = null;
+  return {
+    get: async () => (value ??= await fetch()),
+    forget: () => {
+      value = null;
+    },
+  };
 }
 export const hostOf = (url: string) => url.replace(/^https?:\/\//, "");
 /** ":18080" while Caddy is on its fallback port, "" on port 80. */

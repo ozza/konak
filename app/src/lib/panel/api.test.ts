@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, type AppInfo, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, type AppInfo, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -283,5 +283,48 @@ describe("ipAccess", () => {
     expect(t("panel.detail.ip_https")).toBe("This app needs a secure connection, which works only with its name.");
     expect(t("panel.detail.ip_name_only")).toBe("This app works only with its name.");
     for (const k of ["ip_hint", "ip_https", "ip_name_only"]) expect((tr as any).panel.detail[k]).toBeTruthy();
+  });
+});
+
+describe("first login", () => {
+  const app = (over: Partial<AppInfo>) =>
+    ({ id: "x", name: "x", url: "http://x.local", local_url: "http://127.0.0.1:17101", https: false, lan_access: false, lan_url: null, port: 17101, installed_unix: 0, claimed: false, stopped: false, status: "running", containers: [], folders: [], blocked: null, rewind_pending: false, first_login_user: null, ...over }) as AppInfo;
+  it("an unclaimed app with a first login shows its user", () => {
+    expect(firstLoginUser(app({ first_login_user: "admin" }))).toBe("admin");
+  });
+  it("a claimed app shows no first login, whatever the list says", () => {
+    expect(firstLoginUser(app({ claimed: true, first_login_user: "admin" }))).toBeNull();
+    expect(firstLoginUser(app({ claimed: true }))).toBeNull();
+  });
+  it("an app without a first login shows none", () => {
+    expect(firstLoginUser(app({}))).toBeNull();
+    expect(firstLoginUser(app({ first_login_user: undefined }))).toBeNull();
+  });
+  it("the password is fetched only when asked for, once, and forgotten on request", async () => {
+    let calls = 0;
+    const secret = onRequest(async () => `value-${++calls}`);
+    expect(calls).toBe(0);
+    expect(await secret.get()).toBe("value-1");
+    expect(await secret.get()).toBe("value-1");
+    expect(calls).toBe(1);
+    secret.forget();
+    expect(await secret.get()).toBe("value-2");
+  });
+  it("a failed fetch keeps nothing, so the next press asks again", async () => {
+    let fail = true;
+    const secret = onRequest(async () => {
+      if (fail) throw "first_login_unreadable";
+      return "v";
+    });
+    await expect(secret.get()).rejects.toBe("first_login_unreadable");
+    fail = false;
+    expect(await secret.get()).toBe("v");
+  });
+  it("the texts exist in both languages and say to change the password before making it available", () => {
+    expect(t("panel.first_login.notice")).toContain(t("panel.claim.done"));
+    setLanguage("tr");
+    expect(t("panel.first_login.notice")).toContain(tr.panel.claim.done);
+    for (const k of ["notice", "user", "password", "show", "hide", "copy", "copied", "hidden"]) expect((tr as any).panel.first_login[k]).toBeTruthy();
+    for (const k of ["first_login_claimed", "first_login_none", "first_login_unreadable"]) expect((tr as any).errors[k]).toBeTruthy();
   });
 });
