@@ -747,6 +747,11 @@ impl confirm::Host for PipeHost<'_> {
         let _ = self.app.emit("mcp-confirm-closed", serde_json::json!({ "id": id }));
     }
 
+    fn paused(&self, until_unix: u64) {
+        log(&self.k.paths, &format!("mcp requests: {} denials in {} minutes; every request is denied without a dialog until {until_unix}", confirm::PAUSE_AFTER_DENIALS, confirm::PAUSE_S / 60));
+        let _ = self.app.emit("mcp-paused", serde_json::json!({ "until_unix": until_unix }));
+    }
+
     fn approved(&self, payload: &confirm::Payload) {
         // Logged now: the operation may run for minutes before the audit line is written.
         log(&self.k.paths, &format!("mcp request {}: approved", payload.id));

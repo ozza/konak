@@ -629,6 +629,7 @@
       "approve": "Onayla",
       "deny": "Reddet",
       "too_late": "Onayınız geç kaldı: istek zaten süresi dolmuş ya da geri çekilmişti, bu yüzden hiçbir şey yapılmadı.",
+      "paused": "10 dakika içinde yapay zekâ ajanlarından gelen 3 isteği reddettiniz ya da yanıtsız bıraktınız. Konak, saat {time} olana kadar bu istekleri size sormadan reddedecek.",
       "notify": "Bir yapay zekâ ajanı Konak penceresinde onayınızı bekliyor."
     },
     "settings": {

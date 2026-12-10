@@ -629,7 +629,8 @@
       "approve": "Approve",
       "deny": "Deny",
       "too_late": "Your approval arrived too late: the request had already expired or been withdrawn, so nothing was done.",
-      "notify": "An AI agent is waiting for your approval in the Konak window."
+      "notify": "An AI agent is waiting for your approval in the Konak window.",
+      "paused": "You declined or left unanswered 3 requests from AI agents within 10 minutes. Until {time}, Konak declines their requests without asking you."
     },
     "settings": {
       "title": "Settings",
