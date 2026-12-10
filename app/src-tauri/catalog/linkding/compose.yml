@@ -1,0 +1,24 @@
+# Linkding 1.47.0: upstream's docker-compose (port 9090, one folder at /etc/linkding/data), with the plain
+# image (not the -plus one, which adds a headless browser for page snapshots) pinned by digest (the
+# multi-platform index of 1.47.0) and the port bound to 127.0.0.1:${KONAK_PORT} so the LAN reaches Linkding
+# only through Caddy. /etc/linkding/data (the SQLite database, the secret key, favicons and previews) is
+# state, in Konak's storage instead of a named volume; favicons and previews are small and not re-fetched,
+# so they stay with it. The entrypoint starts as root, chowns the folder and drops to www-data. Linkding has
+# no sign-up page and no first-visitor admin: its first account comes from LD_SUPERUSER_NAME and
+# LD_SUPERUSER_PASSWORD, which Konak generates and shows on the app page until the claim (`first_login`).
+# Linkding creates that user only when no user of that name exists, so the variables do not reset a
+# password the person changes later. ALLOWED_HOSTS is "*" unless HOST_NAME is set, and Django accepts a
+# POST whose Origin equals the Host Caddy passes on, so the .local name and the LAN IP both work with
+# no host or origin setting.
+services:
+  linkding:
+    image: docker.io/sissbruecker/linkding:1.47.0@sha256:e35cb50e0581178f245125ffaa909c565416c94c9f22ace305a7d234a4345522
+    container_name: linkding
+    restart: unless-stopped
+    environment:
+      LD_SUPERUSER_NAME: admin
+      LD_SUPERUSER_PASSWORD: ${LINKDING_ADMIN_PASSWORD}
+    volumes:
+      - ${LINKDING_DATA}:/etc/linkding/data
+    ports:
+      - 127.0.0.1:${KONAK_PORT}:9090

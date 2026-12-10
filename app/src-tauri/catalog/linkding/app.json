@@ -1,0 +1,18 @@
+{
+  "id": "linkding",
+  "default_name": "linkding",
+  "revision": 1,
+  "lan_access": true,
+  "https": false,
+  "claim_at_install": false,
+  "health_path": "/health",
+  "first_login": { "user": "admin", "password": "LINKDING_ADMIN_PASSWORD" },
+  "secrets": ["LINKDING_ADMIN_PASSWORD"],
+  "storage": {
+    "LINKDING_DATA": { "role": "state", "path": "data" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 256,
+  "env": {},
+  "images": { "docker.io/sissbruecker/linkding": "1.47.0" }
+}
