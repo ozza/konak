@@ -422,13 +422,28 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-caddy-acl-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
         prepare_caddy_storage(&paths).unwrap();
-        let acl = shell::run("icacls.exe", &[&paths.caddy_storage().to_string_lossy()]).text;
+        // `icacls /save` writes SDDL, so entries are read by SID (or SDDL alias), not by localized name.
+        let saved = std::env::temp_dir().join(format!("konak-caddy-acl-{}.sddl", std::process::id()));
+        let out = shell::run("icacls.exe", &[&paths.caddy_storage().to_string_lossy(), "/save", &saved.to_string_lossy()]);
+        let bytes = std::fs::read(&saved).unwrap_or_default();
+        let _ = std::fs::remove_file(&saved);
         let sid = user_sid().unwrap();
         let _ = std::fs::remove_dir_all(&home);
-        // One explicit entry (the current user, shown by name), nothing inherited.
-        assert!(!acl.contains("(I)"), "{acl}");
-        let entries = acl.lines().filter(|l| l.contains(":(")).count();
-        assert_eq!(entries, 1, "{sid}: {acl}");
+        // The file is UTF-16LE with a BOM.
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let saved = String::from_utf16_lossy(&units);
+        let dacl = saved.lines().find(|l| l.starts_with("D:")).map(|l| l.trim().to_string()).unwrap_or_else(|| panic!("no DACL: {} / {saved}", out.text));
+        let aces: Vec<Vec<&str>> = dacl.split('(').skip(1).map(|a| a.trim_end_matches(')').split(';').collect()).collect();
+        assert!(!aces.is_empty(), "{dacl}");
+        // Nothing inherited (flag ID).
+        assert!(aces.iter().all(|a| !a[1].contains("ID")), "{dacl}");
+        // The built-in Administrator account (RID 500) is written as the alias LA.
+        let is_user = |t: &str| t == sid || (t == "LA" && sid.ends_with("-500"));
+        // SYSTEM and the Administrators group always read everything anyway; an elevated process
+        // whose temp parent has no inheritable entries gets both from its token's default DACL.
+        let is_admin = |t: &str| matches!(t, "SY" | "BA" | "S-1-5-18" | "S-1-5-32-544");
+        assert!(aces.iter().any(|a| is_user(a[5])), "the current user has no entry: {dacl}");
+        assert!(aces.iter().all(|a| is_user(a[5]) || is_admin(a[5])), "{sid}: {dacl}");
     }
 
     /// Manual check against the real Caddy (README "Checking the local CA"): writes a root (with the

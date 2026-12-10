@@ -99,7 +99,13 @@ pub(crate) fn temp(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("konak-script-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    base
+    // The long form: a runner's TEMP is an 8.3 short path (RUNNER~1), but the scripts compare it
+    // with what `readlink /proc/<pid>/fd/N` reports, which is always the long form.
+    let long = std::fs::canonicalize(&base).unwrap();
+    match long.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => long,
+    }
 }
 
 /// The environment for app-restore.sh in `base`: its root and run folders, and a `flock` that
