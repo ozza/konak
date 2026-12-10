@@ -199,9 +199,11 @@ after a restore) is written in its folder with the building blocks every app has
   (`${NAME}` in `compose.yml`).
 - `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
-  filled in at render. They are the only variables an `env` or `claimed_env` value may name (refused
-  otherwise): `.env` resolves a name only against the lines above it, and `env` comes before the secrets
-  and storage paths, so any other name would reach the app empty. Name a secret in `compose.yml` instead.
+  filled in at render. An `env` or `claimed_env` value may name only the variables Konak writes above it
+  (`apps::ENV_PLACEHOLDERS`: `KONAK_HOST`, `KONAK_HOSTPORT`, `KONAK_URL`, `KONAK_PORT`, `KONAK_PROXY_NET`,
+  `KONAK_LAN_URL`; anything else is refused): `.env` resolves a name only against the lines above it, and
+  `KONAK_TZ`, the secrets and the storage paths come after `env`, so they would reach the app empty. Name
+  those in `compose.yml` instead.
 - `app.json` `lan_access`: the app can also be served by the PC's LAN IP, `http://<LAN IP>:<IP port>` (the IP port is the
   app port + 100, 17200-17299), for devices that cannot resolve `.local` names (once claimed, HTTP apps only; left out, it is false). An app that pins its
   own address (allowed hosts, trusted origins, a public URL) adds `${KONAK_LAN_URL}` to that setting in `env` or

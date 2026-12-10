@@ -21,15 +21,21 @@ const OPEN_WAIT: Duration = Duration::from_millis(50);
 
 /// Copies `text` with `PRIVACY_FORMATS` and clears it after `CLEAR_AFTER` if the clipboard is
 /// unchanged by then. `clipboard_busy` when another program kept the clipboard open, `clipboard_failed`
-/// when Windows refused the data; neither carries the text.
+/// when Windows refused the data, and then the clipboard is emptied: the text never stays on it without
+/// the privacy formats. Neither error carries the text.
 pub fn copy_secret(text: &str) -> Result<(), String> {
     if !with_retries(OPEN_TRIES, OPEN_WAIT, || unsafe { OpenClipboard(std::ptr::null_mut()) } != 0) {
         return Err("clipboard_busy".into());
     }
     let written = unsafe { fill(text) };
-    let sequence = unsafe { GetClipboardSequenceNumber() };
+    if written.is_err() {
+        unsafe { EmptyClipboard() };
+    }
     unsafe { CloseClipboard() };
     written?;
+    // Read once the clipboard is closed: Windows may still change it at the close (formats it
+    // synthesizes), and only the number after that names the content as other programs see it.
+    let sequence = unsafe { GetClipboardSequenceNumber() };
     std::thread::spawn(move || {
         std::thread::sleep(CLEAR_AFTER);
         // Only while the clipboard still holds what Konak wrote: a later copy of the person's stays.

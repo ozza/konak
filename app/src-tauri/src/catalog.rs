@@ -616,10 +616,12 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         return err("env values must be single-line");
     }
     // docker-compose resolves a `.env` line's `$NAME` against the lines above it only, and Konak
-    // writes `env` and `claimed_env` before `secrets` and storage: another name would reach the app as "".
+    // writes `env` and `claimed_env` right after its placeholders (`apps::ENV_PLACEHOLDERS`), before
+    // `KONAK_TZ`, the secrets and storage: any other name would reach the app as "".
     for (key, vars) in [("env", &m.0.env), ("claimed_env", &m.0.claimed_env)] {
-        if let Some(name) = vars.iter().find(|(_, v)| names_a_non_konak_variable(v)).map(|(n, _)| n) {
-            return err(&format!("{key} {name}: only ${{KONAK_...}} placeholders resolve in env values; reference other variables (such as a secret) in compose.yml"));
+        if let Some(name) = vars.iter().find(|(_, v)| names_an_unwritten_variable(v)).map(|(n, _)| n) {
+            let names = crate::apps::ENV_PLACEHOLDERS.join(", ");
+            return err(&format!("{key} {name}: env values may name only the variables Konak writes before them ({names}); reference other variables (such as a secret or KONAK_TZ) in compose.yml"));
         }
     }
     match (m.0.revision, m.0.from) {
@@ -674,17 +676,28 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     check_contract(m)
 }
 
-/// Whether an env value holds a `$NAME` or `${NAME...}` other than a `KONAK_` one (`$$` is a literal `$`).
-fn names_a_non_konak_variable(value: &str) -> bool {
+/// Whether an env value holds a `$NAME` or `${NAME...}` whose NAME is not one of
+/// `apps::ENV_PLACEHOLDERS` (`$$` is a literal `$`).
+fn names_an_unwritten_variable(value: &str) -> bool {
     let b = value.as_bytes();
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'$' {
-            match b.get(i + 1) {
-                Some(b'$') => i += 1,
-                Some(b'{') if !value[i + 2..].starts_with("KONAK_") => return true,
-                Some(c) if (c.is_ascii_alphabetic() || *c == b'_') && !value[i + 1..].starts_with("KONAK_") => return true,
-                _ => {}
+            let start = match b.get(i + 1) {
+                Some(b'$') => {
+                    i += 2;
+                    continue;
+                }
+                Some(b'{') => i + 2,
+                Some(c) if c.is_ascii_alphabetic() || *c == b'_' => i + 1,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let len = b[start..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+            if !crate::apps::ENV_PLACEHOLDERS.contains(&&value[start..start + len]) {
+                return true;
             }
         }
         i += 1;
@@ -1722,15 +1735,17 @@ mod tests {
     }
 
     /// `.env` resolves a `${NAME}` only against the lines above it, and Konak writes `env` (and
-    /// `claimed_env`) before `secrets`: any placeholder but Konak's own would reach the app as "".
+    /// `claimed_env`) after its own placeholder lines and before everything else (`KONAK_TZ`, secrets,
+    /// storage): any other name, a misspelt `KONAK_` one included, would reach the app as "".
     #[test]
     fn env_values_use_only_konaks_placeholders() {
         let with = |key: &str, value: &str| GOOD.replace(r#""env":{"URL":"${KONAK_URL}"}"#, &format!(r#""{key}":{{"URL":"${{KONAK_URL}}","ADMIN":{}}}"#, serde_json::Value::from(value)));
-        for (key, value) in [("env", "${DB_PASSWORD}"), ("env", "pre-$DB_PASSWORD"), ("env", "${KONAK_URL}/${HOME_DIR:-x}"), ("claimed_env", "${DB_PASSWORD}")] {
+        let names = crate::apps::ENV_PLACEHOLDERS.join(", ");
+        for (key, value) in [("env", "${DB_PASSWORD}"), ("env", "pre-$DB_PASSWORD"), ("env", "${KONAK_URL}/${HOME_DIR:-x}"), ("claimed_env", "${DB_PASSWORD}"), ("env", "${KONAK_TZZ}"), ("env", "${KONAK_TZ}"), ("env", "$KONAK_URLL/x"), ("env", "${KONAK_URL:-${KONAK_X}}")] {
             let e = parse("demo", &with(key, value), COMPOSE).unwrap_err();
-            assert_eq!(e, format!("demo: {key} ADMIN: only ${{KONAK_...}} placeholders resolve in env values; reference other variables (such as a secret) in compose.yml"), "{value}");
+            assert_eq!(e, format!("demo: {key} ADMIN: env values may name only the variables Konak writes before them ({names}); reference other variables (such as a secret or KONAK_TZ) in compose.yml"), "{value}");
         }
-        for value in ["${KONAK_URL}/admin", "$KONAK_HOST", "price $$5", "100$", "a $ b"] {
+        for value in ["${KONAK_URL}/admin", "$KONAK_HOST", "${KONAK_PORT}", "${KONAK_HOSTPORT}:${KONAK_PROXY_NET}", "price $$5", "100$", "a $ b"] {
             assert!(parse("demo", &with("env", value), COMPOSE).is_ok(), "{value}");
         }
     }

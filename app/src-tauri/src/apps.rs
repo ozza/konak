@@ -634,18 +634,18 @@ pub const PROXY_NET: &str = "10.234.0.0/16";
 /// `KONAK_URL` and `KONAK_HOSTPORT` carry the port on the fallback and drop it on 80/443, while
 /// `KONAK_HOST` is always the bare name (trusted domains, an app's own domain setting). `lan_ip` is
 /// the PC's LAN IP (`services::render_lan_ip`): `KONAK_LAN_URL` is `lan_url` of it, empty without one.
+/// The variables `env_lines` writes to an app's `.env` before its `env` and `claimed_env` lines, in
+/// that order: the only names those values may use (`catalog::validate`), because `.env` resolves a
+/// name only against the lines above it. `KONAK_TZ`, the secrets and the storage paths come later.
+pub const ENV_PLACEHOLDERS: [&str; 6] = ["KONAK_HOST", "KONAK_HOSTPORT", "KONAK_URL", "KONAK_PORT", "KONAK_PROXY_NET", "KONAK_LAN_URL"];
+
 pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts, lan_ip: Option<&str>) -> String {
     let (host, url) = (format!("{name}.local"), url(m, name, ports));
     let hostport = format!("{host}{}", ports.suffix(m.https()));
     let lan = lan_ip.map(|ip| lan_url(ip, m.port())).unwrap_or_default();
-    let mut lines = vec![
-        format!("KONAK_HOST={host}"),
-        format!("KONAK_HOSTPORT={hostport}"),
-        format!("KONAK_URL={url}"),
-        format!("KONAK_PORT={}", m.port()),
-        format!("KONAK_PROXY_NET={PROXY_NET}"),
-        format!("KONAK_LAN_URL={lan}"),
-    ];
+    // In the order of `ENV_PLACEHOLDERS`.
+    let values = [host.clone(), hostport.clone(), url.clone(), m.port().to_string(), PROXY_NET.to_string(), lan.clone()];
+    let mut lines: Vec<String> = ENV_PLACEHOLDERS.iter().zip(&values).map(|(n, v)| format!("{n}={v}")).collect();
     let claimed_env = m.claimed_env().iter().filter(|_| claimed);
     for (k, v) in m.env().iter().chain(claimed_env) {
         let v = v.replace("${KONAK_HOSTPORT}", &hostport).replace("${KONAK_HOST}", &host).replace("${KONAK_URL}", &url).replace("${KONAK_LAN_URL}", &lan).replace("${KONAK_PROXY_NET}", PROXY_NET);
@@ -5840,6 +5840,17 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(shown.len(), 64, "{shown}");
         assert_eq!(compose_value(&dotenv, &compose, "APP_ADMIN_PASSWORD"), Some(shown));
         assert_eq!(compose_value(&dotenv, "APP_ADMIN_PASSWORD_VIA_ENV: ${APP_ADMIN_PASSWORD_VIA_ENV}", "APP_ADMIN_PASSWORD_VIA_ENV").as_deref(), Some(""));
+    }
+
+    /// The names `catalog::validate` lets an `env` value use are exactly the lines `env_lines` writes
+    /// before the `env` lines, in that order.
+    #[test]
+    fn the_env_placeholders_are_the_lines_written_before_env() {
+        let mut m = catalog::get("nextcloud").unwrap().with_port(17142);
+        m.definition_mut().env = BTreeMap::from([("ZZ_FIRST_OF_ENV".to_string(), "x".to_string())]);
+        let env = env_lines(&m, "cloud", false, WebPorts::STANDARD, None);
+        let before: Vec<&str> = env.lines().take_while(|l| !l.starts_with("ZZ_FIRST_OF_ENV=")).filter_map(|l| l.split_once('=')).map(|(k, _)| k).collect();
+        assert_eq!(before, ENV_PLACEHOLDERS);
     }
 
     #[test]
