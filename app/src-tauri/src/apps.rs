@@ -1866,7 +1866,16 @@ fn claim_with(paths: &Paths, id: &str, render: &dyn Fn(WebPorts, bool) -> Result
     }
     match render(now, true) {
         Ok(()) => Ok(()),
-        Err(e) => claim_follow_up_failed(paths, id, ports, &e),
+        Err(e) => {
+            // A run that left this app out may have recorded the new IP meanwhile: clear it again, so
+            // the supervisor renders the app at its next tick.
+            if lan_now != lan_ip {
+                if let Err(e) = update_state(paths, |s| s.rendered_lan_ip = None) {
+                    crate::log(paths, &format!("claim of {id}: the LAN IP record was not cleared: {e}"));
+                }
+            }
+            claim_follow_up_failed(paths, id, ports, &e)
+        }
     }
 }
 
@@ -3551,6 +3560,32 @@ pub(crate) mod tests {
         let last = renders.borrow().last().cloned();
         assert_eq!(last, Some((Some("10.0.0.7".to_string()), true)), "{:?}", renders.borrow());
         assert_eq!(after.rendered_lan_ip.as_deref(), Some("10.0.0.7"));
+    }
+
+    /// The claim's second render for a new LAN IP fails while an IP run records the new IP: the claim
+    /// clears the record again, so the supervisor renders the app at its next tick.
+    #[test]
+    fn a_failed_claim_render_for_a_new_lan_ip_leaves_the_record_stale() {
+        let paths = crate::settings::tests::temp_paths("claim-lan-ip-fail");
+        let mut s = State { rendered_lan_ip: Some("192.168.1.5".into()), ..State::default() };
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let failing = |_: WebPorts, again: bool| {
+            if !again {
+                heartbeat_ip(&paths, Some("10.0.0.7"));
+                return Ok(());
+            }
+            // The supervisor's run, without this app, ends meanwhile and records the new IP.
+            update_state(&paths, |s| s.rendered_lan_ip = Some("10.0.0.7".into())).unwrap();
+            Err("busy".to_string())
+        };
+        let r = claim_with(&paths, "nextcloud", &failing);
+        let after = State::load(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r, Ok(()), "the claim stands");
+        assert!(after.apps[0].claimed);
+        assert_eq!(after.rendered_lan_ip, None);
     }
 
     #[test]
