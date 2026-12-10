@@ -517,9 +517,20 @@ pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: 
     Ok(PortLease { port })
 }
 
-/// Whether nothing listens on 127.0.0.1:`port` on Windows (where Caddy reaches the apps).
+/// Whether `port` is free for an app on this PC (`port_free_on` with the LAN IP of now).
 pub(crate) fn port_free(port: u16) -> bool {
+    port_free_on(port, crate::services::lan_ip().as_deref())
+}
+
+/// Whether nothing holds `port` on Windows: on 127.0.0.1 (where Caddy reaches the apps), on the
+/// wildcard address and on the LAN IP (where Caddy serves an app by IP). Windows lets 127.0.0.1 be
+/// bound over a wildcard holder, and under mirrored WSL a Linux service holds the port without a
+/// Windows listener, so only a bind on each address shows it. Off loopback the probe binds and never
+/// listens (`services::can_bind`), so the firewall never asks.
+pub(crate) fn port_free_on(port: u16, lan_ip: Option<&str>) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        && crate::services::can_bind("0.0.0.0", port)
+        && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, port))
 }
 
 /// The port a definition is rendered on: `install_no_port` for a published definition (port 0), so
@@ -3718,6 +3729,24 @@ pub(crate) mod tests {
             ran_ok()
         });
         (calls, guard)
+    }
+
+    /// A port held on the wildcard address (by another program, or under mirrored WSL by a Linux
+    /// service) is not free for an app: Caddy binds the app's port on the LAN IP, and that bind would
+    /// fail. The test holds the port itself, bound but not listening (no firewall prompt).
+    #[test]
+    fn a_port_held_on_the_wildcard_address_is_not_free() {
+        use socket2::{Domain, Socket, Type};
+        let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        held.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+        let port = held.local_addr().unwrap().as_socket().unwrap().port();
+        assert!(!port_free_on(port, None), "held on 0.0.0.0:{port}");
+        drop(held);
+        assert!(port_free_on(port, None));
+        // Held on the address Caddy would bind (loopback stands in for the LAN IP here).
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(!port_free_on(port, Some("127.0.0.1")));
     }
 
     /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
