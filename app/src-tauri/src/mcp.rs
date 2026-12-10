@@ -181,6 +181,25 @@ fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limi
     }
 }
 
+/// `redacted_reply` for a write request, whose operation may have run: when the secret values cannot
+/// be read, the agent still gets its outcome, without any text from the distro.
+fn write_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: std::time::Duration) -> Result<String, String> {
+    if !d.running {
+        return tool_reply(&Redactor::new(vec![]), result);
+    }
+    match (Redactor::load_within(paths, limit), result) {
+        (Ok(r), result) => tool_reply(&r, result),
+        // `reply_result`'s value names only the outcome and the request.
+        (Err(_), Ok(v)) => tool_reply(&Redactor::new(vec![]), Ok(v)),
+        // `<outcome>: <error>`: the outcome and the error's code stay, its details go.
+        (Err(_), Err(e)) => {
+            let (outcome, error) = e.split_once(": ").unwrap_or((e.as_str(), ""));
+            let (code, _) = crate::redact::code_and_detail(error, "operation_failed");
+            Err(format!("{outcome}: {code} (details withheld: Konak's Linux environment did not answer in time, so they could not be checked for secrets)"))
+        }
+    }
+}
+
 /// Masks every string in `v`, keys included.
 pub fn redact_value(r: &Redactor, v: Value) -> Value {
     match v {
@@ -398,7 +417,14 @@ impl Server {
     }
 
     async fn send(&self, req: Request) -> Result<String, String> {
-        self.run(move |p, _| forward(p, req)).await
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let d = diag::distro(&paths);
+            let result = forward(&paths, req);
+            write_reply(&paths, &d, result, shell::STATUS_LIMIT)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     #[tool(description = "Installs an app from Konak's catalog (ids: the `catalog` list of konak_status). A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the install (up to 15 minutes). New apps stay reachable only from this PC until their admin account exists (see claim_app). Fails if Konak is not running.")]
@@ -652,6 +678,34 @@ mod tests {
         assert!(reply.is_finished(), "the tool still runs after {:?}", started.elapsed());
         let err = reply.join().unwrap().unwrap_err();
         assert!(err.starts_with("distro_hung") && !err.contains("secret-from-the-distro"), "{err}");
+    }
+
+    /// An approved write ran, but the secret values cannot be read afterwards: the agent gets the
+    /// outcome (so it does not ask again for an operation that ran) and, for a failure, only its
+    /// code; nothing the distro said.
+    #[test]
+    fn a_write_reply_without_the_secret_values_keeps_only_the_outcome() {
+        let paths = crate::settings::tests::temp_paths("mcp-write-hung");
+        let hang = shell::fake::hanging_wsl("mcp-write");
+        let d = Distro { name: paths.distro.clone(), exists: true, running: true, ..Default::default() };
+        let started = std::time::Instant::now();
+        let replies = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            let limit = std::time::Duration::from_secs(1);
+            let done = write_reply(&paths, &d, Ok(json!({"outcome": "done", "request": {"op": "start", "app": "immich"}})), limit);
+            let coded = write_reply(&paths, &d, Err("failed: install_no_port: secret-from-the-distro".into()), limit);
+            let plain = write_reply(&paths, &d, Err("failed: start of immich failed: secret-from-the-distro".into()), limit);
+            (done, coded, plain)
+        });
+        while !replies.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(replies.is_finished(), "still runs after {:?}", started.elapsed());
+        let (done, coded, plain) = replies.join().unwrap();
+        assert!(done.as_deref().is_ok_and(|v| v.contains("\"done\"")), "{done:?}");
+        let (coded, plain) = (coded.unwrap_err(), plain.unwrap_err());
+        assert!(coded.starts_with("failed: install_no_port") && !coded.contains("secret-from"), "{coded}");
+        assert!(plain.starts_with("failed: operation_failed") && !plain.contains("secret-from"), "{plain}");
     }
 
     #[test]

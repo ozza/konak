@@ -1123,13 +1123,15 @@ pub fn diagnose(f: &Facts) -> Vec<Check> {
 pub fn redacted_checks(paths: &Paths, mut facts: Facts, limit: std::time::Duration) -> Vec<Check> {
     use crate::redact::Redactor;
     let patterns_only = || Redactor::new(vec![]);
-    let r = if !facts.distro.running || facts.distro_hung {
-        patterns_only()
-    } else if let Ok(r) = Redactor::load_within(paths, limit) {
-        r
-    } else {
-        facts = Facts { distro_hung: true, forward: None, netavark: None, wsl_net: None, store: None, probes: vec![], ..facts };
-        patterns_only()
+    // A distro that hung during `gather` may have answered the reads before it: with no secret
+    // values to redact them, those answers go too.
+    let r = match (facts.distro.running && !facts.distro_hung).then(|| Redactor::load_within(paths, limit)) {
+        None if !facts.distro_hung => patterns_only(),
+        Some(Ok(r)) => r,
+        _ => {
+            facts = Facts { distro_hung: true, forward: None, netavark: None, wsl_net: None, store: None, probes: vec![], ..facts };
+            patterns_only()
+        }
     };
     diagnose(&facts)
         .into_iter()
@@ -1229,6 +1231,22 @@ mod tests {
         }
         assert!(checks.is_finished(), "diagnose still runs after {:?}", started.elapsed());
         let checks = checks.join().unwrap();
+        for name in ["forward_policy", "stale_netavark", "wsl_networking", "store"] {
+            let c = checks.iter().find(|c| c.check == name).unwrap();
+            assert_eq!((c.status, c.code), ("fail", "distro_hung"), "{name}");
+        }
+        assert!(!format!("{checks:?}").contains("secret-from-the-distro") && !format!("{checks:?}").contains("jellyfin"), "{checks:?}");
+    }
+
+    /// A distro that hung after some reads answered (gather stops at the first read that did not):
+    /// those answers are not shown either; the secret values were never read to redact them.
+    #[test]
+    fn diagnose_of_a_distro_that_hung_midway_shows_none_of_its_answers() {
+        let paths = crate::settings::tests::temp_paths("diag-hung-midway");
+        let f = Facts { forward: Some("## nft
+hook forward policy accept; secret-from-the-distro
+".into()), netavark: None, wsl_net: None, store: None, distro_hung: true, ..facts() };
+        let checks = redacted_checks(&paths, f, std::time::Duration::from_secs(2));
         for name in ["forward_policy", "stale_netavark", "wsl_networking", "store"] {
             let c = checks.iter().find(|c| c.check == name).unwrap();
             assert_eq!((c.status, c.code), ("fail", "distro_hung"), "{name}");
