@@ -113,8 +113,25 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept_breaking: Option<Vec<u32>>,
     /// Backup: this run's own choice of what to hold; `None` takes the backup settings' choice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Strict: an unknown key inside it is refused (`strict_include`).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "strict_include")]
     pub include: Option<crate::settings::Include>,
+}
+
+/// `Request::include` as sent: the three lists and nothing else. `settings::Include` itself reads
+/// settings files of earlier builds (their `photos` and `media` keys), which a request must not use.
+fn strict_include<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::settings::Include>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Strict {
+        #[serde(default)]
+        apps: Vec<String>,
+        #[serde(default)]
+        libraries: Vec<String>,
+        #[serde(default)]
+        content: Vec<String>,
+    }
+    Ok(Option::<Strict>::deserialize(d)?.map(|s| crate::settings::Include { apps: s.apps, libraries: s.libraries, content: s.content }))
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,11 +165,14 @@ pub struct Reply {
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A backup that ran: its own history entry (no path), found by the file it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<crate::backup::RunSummary>,
 }
 
 impl Reply {
     pub fn new(outcome: Outcome, error: Option<String>) -> Self {
-        Reply { outcome, error }
+        Reply { outcome, error, backup: None }
     }
 }
 
@@ -938,6 +958,13 @@ mod tests {
         assert_eq!(v(r#"{"op":"backup","app":"","to":3}"#).unwrap_err(), "to and accept_breaking are only for update");
         assert_eq!(v(r#"{"op":"start","app":"git","include":{"apps":[]}}"#).unwrap_err(), "include is only for backup");
         assert!(req(r#"{"op":"backup","app":"","include":{"apps":"all"}}"#).is_err());
+        // Nothing but the three lists inside include: not the settings file's legacy keys, not anything else.
+        for extra in [r#""photos":true"#, r#""media":true"#, r#""password":"x""#] {
+            let e = req(&format!(r#"{{"op":"backup","app":"","include":{{"apps":[],{extra}}}}}"#)).unwrap_err();
+            assert!(e.contains("unknown field"), "{extra}: {e}");
+        }
+        assert_eq!(req(r#"{"op":"backup","app":"","include":{"libraries":["media"]}}"#).unwrap().include, Some(crate::settings::Include { apps: vec![], libraries: vec!["media".into()], content: vec![] }));
+        assert_eq!(req(r#"{"op":"backup","app":"","include":null}"#).unwrap().include, None);
         let mut early = state();
         early.done = false;
         assert!(validate(&early, &req(r#"{"op":"backup","app":""}"#).unwrap(), &NO_REV).unwrap_err().starts_with("setup_not_done"));

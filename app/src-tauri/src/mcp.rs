@@ -114,13 +114,20 @@ fn backup_request(saved: &settings::Include, args: BackupArgs) -> Request {
 /// What a backup would hold and whether one can run, for `backup_info`. No path: not the location,
 /// not a folder, not a backup file. Never starts the distro.
 fn backup_info(paths: &Paths) -> Value {
+    backup_info_with(paths, &diag::is_network_drive)
+}
+
+/// `backup_info`, with `network` telling a mapped network drive (`diag::on_network`): a location on
+/// the network is not asked for its free room (`free_bytes` null), so an offline server cannot hold
+/// the tool up.
+fn backup_info_with(paths: &Paths, network: &dyn Fn(&str) -> bool) -> Value {
     let b = settings::load(paths).backup;
     let chosen = backup::resolve(paths, &State::load(paths), &b.include, true);
     // A run of the Konak window holds the run marker; an install's marker is not a run.
     let running = std::env::current_exe().ok().and_then(|exe| backup::running_elsewhere(paths, &exe)).is_some_and(|(_, op)| op != "install");
     json!({
         "location_set": b.location.is_some(),
-        "free_bytes": b.location.as_deref().and_then(|l| backup::free_space(std::path::Path::new(l)).ok()),
+        "free_bytes": b.location.as_deref().filter(|l| !diag::on_network(l, network)).and_then(|l| backup::free_space(std::path::Path::new(l)).ok()),
         "password_set": b.password_set,
         "settings": {
             "apps": if b.include.apps.is_empty() { json!("all") } else { json!(b.include.apps) },
@@ -135,12 +142,12 @@ fn backup_info(paths: &Paths) -> Value {
 }
 
 /// Konak's reply to a `backup_now` request as a tool result. A run that ended (`done`, which a run
-/// with items left out is too) answers from its history entry, the newest one written since
-/// `started`; anything else as the other write tools.
-fn backup_result(paths: &Paths, started: u64, reply: pipe::Reply) -> Result<Value, String> {
+/// with items left out is too) answers from its own history entry, which Konak found by the file
+/// the run wrote and sent with the reply; anything else as the other write tools.
+fn backup_result(reply: pipe::Reply) -> Result<Value, String> {
     let what = json!({"op": Op::Backup.as_str()});
     match reply.outcome {
-        Outcome::Done => match backup::recent_runs(paths, 1).into_iter().find(|r| r.created_unix >= started) {
+        Outcome::Done => match reply.backup {
             Some(r) => Ok(json!({"result": r.result, "size_bytes": r.size_bytes, "left_out": r.left_out})),
             None => reply_result(what, reply),
         },
@@ -539,8 +546,7 @@ impl Server {
         tokio::task::spawn_blocking(move || {
             let d = diag::distro(&paths);
             let req = backup_request(&settings::load(&paths).backup.include, args);
-            let started = now();
-            let result = pipe::call(&paths.distro, &req).and_then(|reply| backup_result(&paths, started, reply));
+            let result = pipe::call(&paths.distro, &req).and_then(backup_result);
             write_reply(&paths, &d, result, shell::STATUS_LIMIT)
         })
         .await
@@ -936,6 +942,14 @@ mod tests {
         all.backup.location = Some(location.to_string_lossy().into_owned());
         settings::save(&paths, &all).unwrap();
         let every = backup_info(&paths);
+        // On the network (a mapped drive, a share): never asked for its free room.
+        let mapped = backup_info_with(&paths, &|_| true);
+        let mut share = settings::Settings::default();
+        share.backup.location = Some(r"\\konak-offline-test.invalid\Backups".into());
+        std::fs::write(paths.home.join("settings.json"), serde_json::to_vec(&share).unwrap()).unwrap();
+        let started = std::time::Instant::now();
+        let unc = backup_info_with(&paths, &|_| panic!("a share has no drive letter"));
+        let unc_took = started.elapsed();
         let _ = std::fs::remove_dir_all(&location);
         let _ = std::fs::remove_dir_all(&paths.home);
         let text = v.to_string();
@@ -958,33 +972,38 @@ mod tests {
         );
         assert_eq!((every["location_set"].clone(), every["settings"]["apps"].clone(), every["estimate_bytes"].clone()), (json!(true), json!("all"), json!(0)));
         assert!(every["free_bytes"].as_u64().is_some_and(|b| b > 0), "{every}");
+        assert_eq!((mapped["location_set"].clone(), mapped["free_bytes"].clone()), (json!(true), Value::Null));
+        assert_eq!((unc["location_set"].clone(), unc["free_bytes"].clone()), (json!(true), Value::Null));
+        assert!(unc_took < std::time::Duration::from_secs(2), "{unc_took:?}");
+        assert!(!unc.to_string().contains("\\\\") && !unc.to_string().contains("offline-test"), "{unc}");
         assert!(!every.to_string().contains(":\\") && !every.to_string().contains("\\\\"), "{every}");
     }
 
-    /// backup_now's reply is the run's own history entry: finished, or finished with items left
-    /// out and their reason codes, never success for the latter; a refusal or denial is an error.
+    /// backup_now's reply is the run's own history entry, which Konak sends with the reply (found by
+    /// the file the run wrote): finished, or finished with items left out and their reason codes,
+    /// never success for the latter. The MCP side never picks an entry from the history itself, so a
+    /// scheduled run that ended meanwhile is never reported (`backup::run_summary` finds the entry). A refusal or denial is an error.
     #[test]
-    fn backup_now_replies_from_the_runs_history_entry() {
-        let paths = crate::settings::tests::temp_paths("mcp-backup-reply");
-        let done = || pipe::Reply::new(Outcome::Done, None);
-        let write = |entries: Value| std::fs::write(paths.home.join("backup-history.json"), entries.to_string()).unwrap();
-        let entry = |created_unix: u64, status: &str, notes: Value| json!({"file": r"D:\B\x.konakbackup", "created_unix": created_unix, "size_bytes": 4096, "apps": [], "status": status, "error": null, "step": null, "skipped": notes.as_array().unwrap().len(), "notes": notes});
-        write(json!([entry(100, "ok", json!([]))]));
-        let finished = backup_result(&paths, 100, done());
-        write(json!([entry(101, "partial", json!(["apps/jellyfin (left out: busy)", "media/a.mkv (changed while it was read)"])), entry(100, "ok", json!([]))]));
-        let partial = backup_result(&paths, 100, done());
-        // An older entry is not this run's.
-        let unknown = backup_result(&paths, 200, done());
-        let _ = std::fs::remove_dir_all(&paths.home);
+    fn backup_now_replies_with_the_runs_own_entry() {
+        let done = |run: Option<backup::RunSummary>| {
+            let reply = pipe::Reply { backup: run, ..pipe::Reply::new(Outcome::Done, None) };
+            // Through the pipe's JSON, as the MCP process gets it.
+            let line = serde_json::to_vec(&reply).unwrap();
+            backup_result(serde_json::from_slice(&line).unwrap())
+        };
+        let run = |result: &str, left_out: &[&str]| backup::RunSummary { created_unix: 100, size_bytes: 4096, result: result.into(), left_out: left_out.iter().map(|c| c.to_string()).collect() };
+        let finished = done(Some(run("finished", &[])));
+        let partial = done(Some(run("finished_with_items_left_out", &["app_busy", "file_changed_while_read"])));
+        let unknown = done(None);
         assert_eq!(finished, Ok(json!({"result": "finished", "size_bytes": 4096, "left_out": []})));
         assert_eq!(partial, Ok(json!({"result": "finished_with_items_left_out", "size_bytes": 4096, "left_out": ["app_busy", "file_changed_while_read"]})));
         assert_eq!(unknown.unwrap()["outcome"], "done");
-        let err = |o, e: &str| backup_result(&paths, 0, pipe::Reply::new(o, Some(e.into()))).unwrap_err();
+        let err = |o, e: &str| backup_result(pipe::Reply::new(o, Some(e.into()))).unwrap_err();
         assert_eq!(err(Outcome::Failed, "backup_no_space"), "failed: backup_no_space");
         assert!(err(Outcome::Busy, "backup_running: a backup, restore or update is running").starts_with("busy: backup_running"));
         assert!(err(Outcome::Invalid, "backup_no_password").starts_with("invalid: backup_no_password"));
         assert!(err(Outcome::Denied, "the person did not approve this").starts_with("denied: "));
-        let running = backup_result(&paths, 0, pipe::Reply::new(Outcome::Running, None)).unwrap();
+        let running = backup_result(pipe::Reply::new(Outcome::Running, None)).unwrap();
         assert!(running["note"].as_str().unwrap().contains("backup_info"), "{running}");
     }
 

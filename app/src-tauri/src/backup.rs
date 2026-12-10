@@ -1468,34 +1468,39 @@ pub fn left_out_code(note: &str) -> &'static str {
     }
 }
 
-/// One recent run for MCP (`recent_runs`): no file, no path.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+/// One run for MCP (`recent_runs`, `run_summary`): no file, no path.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RunSummary {
     pub created_unix: u64,
     pub size_bytes: u64,
     /// finished | finished_with_items_left_out | failed | cancelled
-    pub result: &'static str,
+    pub result: String,
     /// The reason codes (`left_out_code`) of the notes the history kept.
-    pub left_out: Vec<&'static str>,
+    pub left_out: Vec<String>,
+}
+
+fn summary(h: &HistoryEntry) -> RunSummary {
+    let result = match h.status.as_str() {
+        "ok" => "finished",
+        "partial" => "finished_with_items_left_out",
+        "cancelled" => "cancelled",
+        _ => "failed",
+    };
+    RunSummary { created_unix: h.created_unix, size_bytes: h.size_bytes, result: result.into(), left_out: h.notes.iter().map(|n| left_out_code(n).to_string()).collect() }
 }
 
 /// The newest `n` runs of the backup history, newest first.
 pub fn recent_runs(paths: &Paths, n: usize) -> Vec<RunSummary> {
-    load_history(paths)
-        .into_iter()
-        .take(n)
-        .map(|h| RunSummary {
-            created_unix: h.created_unix,
-            size_bytes: h.size_bytes,
-            result: match h.status.as_str() {
-                "ok" => "finished",
-                "partial" => "finished_with_items_left_out",
-                "cancelled" => "cancelled",
-                _ => "failed",
-            },
-            left_out: h.notes.iter().map(|n| left_out_code(n)).collect(),
-        })
-        .collect()
+    load_history(paths).iter().take(n).map(summary).collect()
+}
+
+/// The history entry of the run that wrote `file` (`run`'s result): one run's own entry, whatever
+/// ran before or after it. File names carry the second they were made and a run never overwrites
+/// one (`backup_exists`).
+pub fn run_summary(paths: &Paths, file: &Path) -> Option<RunSummary> {
+    let file = file.to_string_lossy();
+    load_history(paths).iter().find(|h| has_file(&h.status) && same_file(&h.file, &file)).map(summary)
 }
 
 /// The result a backup run reports from its final progress `state` and `error` code: `done` is `Ok`,
@@ -3804,7 +3809,7 @@ pub(crate) mod tests {
         let runs = recent_runs(&paths, 5);
         let none = recent_runs(&crate::settings::tests::temp_paths("recent-runs-none"), 5);
         let _ = std::fs::remove_dir_all(&paths.home);
-        let r = |created_unix, size_bytes, result, left_out: &[&'static str]| RunSummary { created_unix, size_bytes, result, left_out: left_out.to_vec() };
+        let r = |created_unix, size_bytes, result: &str, left_out: &[&str]| RunSummary { created_unix, size_bytes, result: result.into(), left_out: left_out.iter().map(|c| c.to_string()).collect() };
         assert_eq!(
             runs,
             [r(6, 60, "finished", &[]), r(5, 50, "finished", &[]), r(4, 0, "cancelled", &[]), r(3, 30, "finished_with_items_left_out", &["app_busy", "missing_folder"]), r(2, 0, "failed", &[])]
@@ -3812,5 +3817,35 @@ pub(crate) mod tests {
         assert!(none.is_empty());
         let text = serde_json::to_string(&runs).unwrap();
         assert!(!text.contains(":\\") && !text.contains("\\\\") && !text.contains("Jane"), "{text}");
+    }
+
+    /// A run's own entry is found by the file it wrote, also when a scheduled run finished after it
+    /// (its entry is then the newest).
+    #[test]
+    fn a_runs_summary_is_its_own_entry() {
+        let paths = crate::settings::tests::temp_paths("run-summary");
+        let entry = |file: &str, created_unix: u64, status: &str, scheduled: bool, notes: &[&str]| HistoryEntry {
+            file: file.into(),
+            created_unix,
+            size_bytes: created_unix * 10,
+            apps: vec![],
+            status: status.into(),
+            error: None,
+            detail: None,
+            step: None,
+            skipped: notes.len() as u64,
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+            scheduled,
+        };
+        record(&paths, entry(r"D:\B\konak-20261210-100000.konakbackup", 100, "partial", false, &["apps/nextcloud (left out: busy)"]));
+        record(&paths, entry("", 101, "failed", true, &[]));
+        record(&paths, entry(r"D:\B\konak-20261210-100005.konakbackup", 105, "ok", true, &[]));
+        let mine = run_summary(&paths, Path::new("d:/B/konak-20261210-100000.konakbackup"));
+        let scheduled = run_summary(&paths, Path::new(r"D:\B\konak-20261210-100005.konakbackup"));
+        let none = run_summary(&paths, Path::new(r"D:\B\konak-20261210-110000.konakbackup"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(mine, Some(RunSummary { created_unix: 100, size_bytes: 1000, result: "finished_with_items_left_out".into(), left_out: vec!["app_busy".into()] }));
+        assert_eq!(scheduled.map(|s| s.created_unix), Some(105));
+        assert_eq!(none, None);
     }
 }

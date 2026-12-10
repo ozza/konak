@@ -730,11 +730,7 @@ impl confirm::Host for PipeHost<'_> {
     }
 
     fn busy(&self, a: &pipe::Action) -> Option<String> {
-        // A backup needs the run lock: refused at once while it is held, never queued.
-        if a.op == pipe::Op::Backup {
-            return backup::running().then(|| format!("{}: a backup, restore or update is running; try again when it is done", held_reason(backup::running_op().as_deref())));
-        }
-        self.k.busy.lock().unwrap().contains(&a.id).then(|| format!("{} has an operation in progress", a.id))
+        busy_reason(a, &self.k.busy)
     }
 
     fn slot(&self) -> &Mutex<confirm::Slot> {
@@ -777,6 +773,16 @@ impl confirm::Host for PipeHost<'_> {
     fn run(&self, action: &pipe::Action) -> pipe::Reply {
         execute(self.app, action)
     }
+}
+
+/// Why a pipe request's action cannot start now, before any dialog: a backup while the run guard is
+/// held (a backup, restore or update runs; refused at once, never queued), any other op while its
+/// app is in `busy`.
+fn busy_reason(a: &pipe::Action, busy: &Mutex<HashSet<String>>) -> Option<String> {
+    if a.op == pipe::Op::Backup {
+        return backup::running().then(|| format!("{}: a backup, restore or update is running; try again when it is done", held_reason(backup::running_op().as_deref())));
+    }
+    busy.lock().unwrap().contains(&a.id).then(|| format!("{} has an operation in progress", a.id))
 }
 
 /// Makes a request that waits for an answer hard to miss. Showing and focusing the window is not
@@ -841,16 +847,26 @@ fn requester_image(pid: u32) -> Option<String> {
 fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
     use pipe::Outcome::{Busy, Done, Failed, Running};
     let k = app.state::<Konak>();
-    let (tx, rx) = mpsc::channel();
-    if let Err(e) = start_action(app.clone(), action, tx) {
-        return match e.as_str() {
-            "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
-            "backup_running" | "update_running" | "backup_housekeeping" | "forget_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
-            _ => reply(Failed, e),
-        };
-    }
-    match rx.recv_timeout(OP_WAIT) {
-        Ok(Ok(())) => pipe::Reply::new(Done, None),
+    // A backup's result names its own history entry; an app operation's names nothing.
+    let waited = if action.op == pipe::Op::Backup {
+        let (tx, rx) = mpsc::channel();
+        start_backup(app.clone(), "mcp", action.include.clone(), Some(tx)).map(|()| rx.recv_timeout(OP_WAIT))
+    } else {
+        let (tx, rx) = mpsc::channel();
+        start_action(app.clone(), action, tx).map(|()| rx.recv_timeout(OP_WAIT).map(|r| r.map(|()| None)))
+    };
+    let waited = match waited {
+        Ok(w) => w,
+        Err(e) => {
+            return match e.as_str() {
+                "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
+                "backup_running" | "update_running" | "backup_housekeeping" | "forget_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
+                _ => reply(Failed, e),
+            }
+        }
+    };
+    match waited {
+        Ok(Ok(backup)) => pipe::Reply { backup, ..pipe::Reply::new(Done, None) },
         Ok(Err(e)) => reply(Failed, failure_redactor(&k.paths).apply(&e)),
         Err(mpsc::RecvTimeoutError::Timeout) => pipe::Reply::new(Running, None),
         Err(mpsc::RecvTimeoutError::Disconnected) => reply(Failed, "the operation ended without a result"),
@@ -892,8 +908,8 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
             let req = plan.request(&id2);
             spawn_update_op(app, id, "update", done, move |p, h, t, g| update::run(p, h, t, g, &req).map(|_| ()))
         }
-        // The run's own choice as approved (`None`: the settings'); `start_backup` checks it again.
-        pipe::Op::Backup => start_backup(app, "mcp", a.include.clone(), done),
+        // `execute` starts a backup itself (`start_backup`), whose result carries its history entry.
+        pipe::Op::Backup => Err("a backup does not start here".into()),
     }
 }
 
@@ -1008,9 +1024,10 @@ impl backup::Host for BackupHost {
 /// Starts a backup on its own thread; `why` is for the log (`manual`, `scheduled`). A scheduled
 /// run marks its slot as done only here, once it has passed the checks and holds the run guard.
 /// `include` is this run's own choice of what to hold (`None`: the settings' choice; `backup::check_include`
-/// refuses a bad one before anything starts). `done`, when given, gets the run's final state: `Ok(())`
-/// for `done` or `partial`, `Err(code)` for a failed or cancelled run (or `backup_failed` if it panics).
-fn start_backup(app: AppHandle, why: &'static str, include: Option<settings::Include>, done: Option<std::sync::mpsc::Sender<Result<(), String>>>) -> Result<(), String> {
+/// refuses a bad one before anything starts). `done`, when given, gets the run's final state: `Ok`
+/// for `done` or `partial`, with the history entry of the file this run wrote (`backup::run_summary`),
+/// `Err(code)` for a failed or cancelled run (or `backup_failed` if it panics).
+fn start_backup(app: AppHandle, why: &'static str, include: Option<settings::Include>, done: Option<std::sync::mpsc::Sender<Result<Option<backup::RunSummary>, String>>>) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
@@ -1042,7 +1059,11 @@ fn start_backup(app: AppHandle, why: &'static str, include: Option<settings::Inc
         }
         drop(guard);
         if let Some(done) = done {
-            let _ = done.send(outcome);
+            let file = match &r {
+                Ok(Ok(file)) => Some(file.clone()),
+                _ => None,
+            };
+            let _ = done.send(outcome.map(|()| file.and_then(|f| backup::run_summary(&k.paths, &f))));
         }
     });
     Ok(())

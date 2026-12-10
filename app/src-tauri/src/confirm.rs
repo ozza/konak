@@ -121,20 +121,28 @@ impl Slot {
     /// `COOLDOWN_S` ago; `busy` while another one awaits an answer. An entry left past its expiry
     /// (its handler is gone) is dropped, which reads as a denial on its receiver.
     pub fn open(&mut self, payload: Payload, now: u64) -> Result<Receiver<bool>, String> {
+        self.check(&payload, now)?;
+        let (answer, rx) = channel();
+        self.pending = Some(Pending { payload, answer });
+        Ok(rx)
+    }
+
+    /// What `open` would refuse `payload` with now (the pause, the cooldown, another pending
+    /// request), without opening it: `handle` asks before it measures a dialog's sizes, so a refused
+    /// request costs no folder walk.
+    pub fn check(&mut self, payload: &Payload, now: u64) -> Result<(), String> {
         self.declined.retain(|(_, at)| now.saturating_sub(*at) < COOLDOWN_S);
-        let key = Key::of(&payload);
         if self.paused_until.is_some_and(|until| now < until) {
             return Err(PAUSED.into());
         }
+        let key = Key::of(payload);
         if self.declined.iter().any(|(k, _)| *k == key) {
             return Err(DECLINED_RECENTLY.into());
         }
         if self.pending.as_ref().is_some_and(|p| now <= p.payload.expires_unix) {
             return Err("busy".into());
         }
-        let (answer, rx) = channel();
-        self.pending = Some(Pending { payload, answer });
-        Ok(rx)
+        Ok(())
     }
 
     /// The request awaiting an answer, if it has not expired.
@@ -271,11 +279,7 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         Ok(id) => id,
         Err(e) => return (reply(Failed, e), None),
     };
-    // Measured before the clock starts: it may take a few seconds.
-    let disk_bytes = action.update.as_ref().and_then(|_| host.disk_bytes(&action.id));
-    let backup = action.backup.as_ref().map(|b| BackupChoice { estimate_bytes: host.backup_estimate(b), ..b.clone() });
-    let now = host.now();
-    let payload = Payload {
+    let mut payload = Payload {
         id: id.clone(),
         requester: requester.and_then(|p| std::path::Path::new(p).file_name()).map(|f| f.to_string_lossy().into_owned()),
         op: action.op.as_str(),
@@ -283,11 +287,22 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         name: action.name.clone(),
         delete_data: action.delete_data,
         update: action.update.clone(),
-        disk_bytes,
-        backup,
-        expires_unix: now + ANSWER_TIMEOUT_S,
+        disk_bytes: None,
+        backup: action.backup.clone(),
+        expires_unix: 0,
     };
-    let answer = match host.slot().lock().unwrap().open(payload.clone(), now) {
+    // Sizes are measured only for a request the slot would open (a backup's walks its folders),
+    // and before the clock starts: it may take a while.
+    // The slot's lock is let go before measuring: the walk may take a while.
+    let checked = host.slot().lock().unwrap().check(&payload, host.now());
+    let opened = checked.and_then(|()| {
+        payload.disk_bytes = action.update.as_ref().and_then(|_| host.disk_bytes(&action.id));
+        payload.backup = action.backup.as_ref().map(|b| BackupChoice { estimate_bytes: host.backup_estimate(b), ..b.clone() });
+        let now = host.now();
+        payload.expires_unix = now + ANSWER_TIMEOUT_S;
+        host.slot().lock().unwrap().open(payload.clone(), now)
+    });
+    let answer = match opened {
         Ok(rx) => rx,
         Err(e) if e == PAUSED => {
             let msg = format!(
@@ -508,6 +523,8 @@ mod tests {
         /// What `validate` returns, call by call; the last one repeats.
         validations: RefCell<Vec<Result<Action, String>>>,
         busy: bool,
+        /// `busy` answers as the running Konak does (`crate::busy_reason`), from the real run guard.
+        real_busy: bool,
         connected: Cell<bool>,
         /// The user's answer the moment the dialog is shown; `None`: no answer.
         answer: Option<bool>,
@@ -540,6 +557,7 @@ mod tests {
             slot: Mutex::default(),
             validations: RefCell::new(vec![Ok(action())]),
             busy: false,
+            real_busy: false,
             connected: Cell::new(true),
             answer,
             answer_on_hangup: None,
@@ -560,6 +578,9 @@ mod tests {
             if v.len() > 1 { v.remove(0) } else { v[0].clone() }
         }
         fn busy(&self, a: &Action) -> Option<String> {
+            if self.real_busy {
+                return crate::busy_reason(a, &Mutex::default());
+            }
             match (self.busy, a.op) {
                 (false, _) => None,
                 (true, Op::Backup) => Some("backup_running: a backup, restore or update is running".into()),
@@ -850,5 +871,47 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some("backup_running: a backup, restore or update is running"));
         assert!(f.shown.borrow().is_empty() && f.runs.borrow().is_empty() && f.estimated.borrow().is_empty());
         assert!(f.slot.lock().unwrap().current(NOW).is_none());
+    }
+
+    /// The running Konak's own busy check: while the run guard is held (a backup, restore or update
+    /// runs), a backup request is refused with the busy code, before any dialog or size walk.
+    #[test]
+    fn a_backup_while_the_run_guard_is_held_gets_no_dialog() {
+        let f = Fake { real_busy: true, ..fake(Some(true)) };
+        *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&[], &["photos"])))];
+        let guard = crate::backup::tests::test_guard();
+        let (r, id) = handle(&f, &backup_request(), None, Duration::from_secs(60));
+        drop(guard);
+        assert_eq!((r.outcome, id), (Outcome::Busy, None));
+        assert!(r.error.as_deref().is_some_and(|e| e.starts_with("backup_running: ")), "{r:?}");
+        assert!(f.shown.borrow().is_empty() && f.runs.borrow().is_empty() && f.estimated.borrow().is_empty());
+        assert!(f.slot.lock().unwrap().current(NOW).is_none());
+    }
+
+    /// A request the slot refuses (the pause, the cooldown, another pending one) is never measured:
+    /// a backup's folder walk runs only right before its dialog.
+    #[test]
+    fn a_refused_backup_is_not_measured() {
+        // The cooldown.
+        let f = fake(Some(false));
+        *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&["jellyfin"], &["photos"])))];
+        handle(&f, &backup_request(), None, Duration::from_secs(60));
+        assert_eq!(f.estimated.borrow().len(), 1, "the first request's dialog");
+        let (r, _) = handle(&f, &backup_request(), None, Duration::from_secs(60));
+        assert_eq!(r.outcome, Outcome::Denied);
+        assert_eq!(f.estimated.borrow().len(), 1, "not measured again");
+        // The pause, after three denials.
+        let f = fake(Some(false));
+        let varied = |apps: &[&str]| Ok(backup_action(choice(apps, &["photos"])));
+        *f.validations.borrow_mut() = vec![varied(&["a"]), varied(&["b"]), varied(&["c"]), varied(&["d"])];
+        let replies: Vec<Reply> = (0..4).map(|_| handle(&f, &backup_request(), None, Duration::from_secs(60)).0).collect();
+        assert!(replies[3].error.as_deref().is_some_and(|e| e.contains("without asking")), "{:?}", replies[3]);
+        assert_eq!(f.estimated.borrow().len(), 3, "the paused fourth is not measured");
+        // Another request waits for an answer.
+        let f = fake(Some(true));
+        *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&[], &["photos"])))];
+        let _rx = f.slot.lock().unwrap().open(Payload { op: "stop", ..payload("x1", NOW + 100) }, NOW).unwrap();
+        assert_eq!(handle(&f, &backup_request(), None, Duration::from_secs(60)).0.outcome, Outcome::Busy);
+        assert!(f.estimated.borrow().is_empty());
     }
 }
