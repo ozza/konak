@@ -59,13 +59,22 @@ Konak has no published release yet. Until the first one, every change goes under
 - When Konak's Linux environment hangs (seen right after a Windows start), Konak no longer piles up
   waiting WSL processes: the panel's status reads give up after 30 seconds and end what they started,
   a poll is not repeated while the last one waits, apps show "Status unknown" instead of loading
-  forever, and the diagnostics say the environment does not answer and how to restart it.
+  forever, and the diagnostics say the environment does not answer and how to restart it. The
+  diagnostics, the log preview and the AI agent tools now also end then: none of them waits for good,
+  and nothing they would show unredacted is returned. The advice first says to wait a minute and
+  check again.
+- Apps installed before the app port range moved keep their port: repairs, renames, updates,
+  rollbacks and restores no longer refuse them.
+- The background helpers that keep Konak's Linux environment and the `.local` names running are
+  restarted with growing pauses when they keep stopping, instead of every 10 seconds.
 - The message after an install or a Start afresh that was refused before it began no longer says that
   something was stopped, taken back or left half-deleted.
 - Many smaller fixes from the audits of the storage work, around crash recovery, retention of backups,
   free-space checks and texts in both languages.
 
 ### Security
+- After 3 AI agent requests are declined (or left unanswered) within 10 minutes, Konak declines further
+  requests without a dialog for 10 minutes and says so once in its window.
 - A chosen folder that leads into a WSL distribution, a drive root, or another app's or Konak's own folder
   is refused.
 - A folder that holds Windows or app settings and secrets (the Windows and program folders, app data,
