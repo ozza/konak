@@ -177,9 +177,7 @@ root in the app's directory with its `.env` exported, and must be safe to run ag
 |---|---|---|---|---|
 | `AfterRewind` | `after_state_rewind.sh` | The app's state went back in time but its files did not (Undo, a failed update, a restore). Only for an app with content or a writable library, and only while the app is up (a stopped app runs it at its next start). | `after_state_rewind_timeout_s` in `app.json` (default 1800 s) | In an Undo, update or restore: shown as a note. At a start: only logged, and it runs again at the next start. |
 | `AfterRename` | `post_rename.sh` | After the containers were recreated by a rename, a re-render after a claim, a postponed re-render, a restore, or an update's rewind (even with the name unchanged). Gets the `.env` with the current name. | None of its own | Fails that operation (a rename is rendered back to the old name). |
-| `BeforeUpdate` | `migration_probe.sh` | On every render that starts the app (install, rename, claim, restore, update), after the health check and before `AfterRename`, to tell a data migration is done: exit 0 means done. Retried every 5 s. | Shares one deadline of `health_timeout_s` with the health wait | If it never passes, the render fails (an update is rolled back). |
-
-`BeforeUpdate` is named for what it guards, but it runs on every render, not only in an update.
+| `MigrationCheck` | `migration_probe.sh` | On every render that starts the app (install, rename, claim, restore, update), after the health check and before `AfterRename`, to tell a data migration is done: exit 0 means done. Retried every 5 s. | Shares one deadline of `health_timeout_s` with the health wait | If it never passes, the render fails (an update is rolled back). |
 
 Designed, not available yet: a moment is built with the first app that needs it, never ahead of that. What is
 designed (from `.audit/app-updates/design-app-interface.md`, which may still change when one is built):
@@ -201,7 +199,7 @@ after a restore) is written in its folder with the building blocks every app has
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
   filled in at render.
 - `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
-  before an update's database step); see "Lifecycle". Everything an app can tell Konak is one method of the
+  before the migration check on every start); see "Lifecycle". Everything an app can tell Konak is one method of the
   `AppDefinition` trait (see "The app interface").
 - The other `app.json` fields: memory, health path, HTTPS, claim at install, secrets to redact.
 

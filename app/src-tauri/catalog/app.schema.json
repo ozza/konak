@@ -8,7 +8,7 @@
       "type": "string"
     },
     "Storage": {
-      "description": "What an app keeps at one declared path; see `.audit/app-updates/storage-design.md`.",
+      "description": "What an app keeps at one declared path.",
       "oneOf": [
         {
           "additionalProperties": false,

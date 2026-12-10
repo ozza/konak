@@ -95,7 +95,7 @@ pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
 /// Collections the user owns and several apps may use: what a `library` storage entry names.
 pub const LIBRARIES: [&str; 2] = ["media", "photos"];
 
-/// What an app keeps at one declared path; see `.audit/app-updates/storage-design.md`.
+/// What an app keeps at one declared path.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Storage {
@@ -230,19 +230,19 @@ pub struct Manifest(Definition);
 pub enum Moment {
     AfterRewind,
     AfterRename,
-    BeforeUpdate,
+    MigrationCheck,
 }
 
 impl Moment {
     /// Every moment, in the order of `HOOK_FILES`.
-    pub const ALL: [Moment; 3] = [Moment::AfterRewind, Moment::AfterRename, Moment::BeforeUpdate];
+    pub const ALL: [Moment; 3] = [Moment::AfterRewind, Moment::AfterRename, Moment::MigrationCheck];
 
     /// The file in the app's `hooks/` folder that fills this moment; fixed, because the definition's hash covers it.
     pub fn file_name(self) -> &'static str {
         match self {
             Moment::AfterRewind => "after_state_rewind.sh",
             Moment::AfterRename => "post_rename.sh",
-            Moment::BeforeUpdate => "migration_probe.sh",
+            Moment::MigrationCheck => "migration_probe.sh",
         }
     }
 }
@@ -303,7 +303,7 @@ pub trait AppDefinition {
     ///   a claim, a postponed re-render, a restore, or an update's rewind (even with the name unchanged); gets
     ///   the `.env` with the current name; no time limit of its own; a failure fails that operation (a rename
     ///   is rendered back to the old name); it must be safe to run again.
-    /// - `BeforeUpdate` (`migration_probe.sh`): on every render that starts the app (install, rename, claim,
+    /// - `MigrationCheck` (`migration_probe.sh`): on every render that starts the app (install, rename, claim,
     ///   restore, update), after the health check and before `AfterRename`, to tell a data migration is done;
     ///   retried every 5 s until it exits 0, sharing one deadline of `health_timeout_s` with the health wait;
     ///   if it never passes, the render fails (an update is rolled back).
@@ -378,7 +378,7 @@ impl AppDefinition for Manifest {
         match moment {
             Moment::AfterRewind => self.0.after_state_rewind.as_deref(),
             Moment::AfterRename => self.0.post_rename.as_deref(),
-            Moment::BeforeUpdate => self.0.migration_probe.as_deref(),
+            Moment::MigrationCheck => self.0.migration_probe.as_deref(),
         }
     }
 }
@@ -1462,7 +1462,7 @@ mod tests {
         assert_eq!(Some(rename), with.0.post_rename.as_deref());
         assert!(rename.len() > 10, "the hook is the file's text");
         assert_eq!(AppDefinition::hook(with, Moment::AfterRewind), with.0.after_state_rewind.as_deref());
-        assert_eq!(AppDefinition::hook(with, Moment::BeforeUpdate), with.0.migration_probe.as_deref());
+        assert_eq!(AppDefinition::hook(with, Moment::MigrationCheck), with.0.migration_probe.as_deref());
         let without = get("vaultwarden").unwrap();
         assert!(without.0.post_rename.is_none());
         assert_eq!(AppDefinition::hook(without, Moment::AfterRename), None);

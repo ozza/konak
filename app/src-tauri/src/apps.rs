@@ -966,7 +966,7 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
     // The definition's own health timeout and migration probe, for every render (an update's
     // steps need them; an install, rename or claim of a definition without a probe gets 300 s).
     let timeout = m.health_timeout_s().to_string();
-    let probe = m.hook(Moment::BeforeUpdate).unwrap_or("");
+    let probe = m.hook(Moment::MigrationCheck).unwrap_or("");
     let port_arg = port.to_string();
     let args = [m.id(), port_arg.as_str(), m.health_path(), &b64(m.compose()), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
