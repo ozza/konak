@@ -1426,6 +1426,23 @@ KONAK_PORT=
         assert_eq!(sensitive_folder(&var("USERPROFILE").join("Documents").join("Cloud").to_string_lossy()), Some(false));
     }
 
+    /// A format-3 record, read and written again, gives the JSON it gave when its pin was written
+    /// (`testdata/manifest-json/records/<id>.json`, never regenerated).
+    #[test]
+    fn format3_records_serialize_as_their_pins() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata");
+        let mut pinned = 0;
+        for entry in std::fs::read_dir(root.join("manifest-json/records")).unwrap() {
+            let pin = entry.unwrap().path();
+            let fixture = root.join("records/format3").join(pin.file_name().unwrap());
+            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+            let rec = decode(value).unwrap_or_else(|e| panic!("{}: {e}", fixture.display()));
+            assert_eq!(serde_json::to_string(&rec).unwrap(), std::fs::read_to_string(&pin).unwrap(), "{}", pin.display());
+            pinned += 1;
+        }
+        assert!(pinned > 0);
+    }
+
     /// Records written before the catalog folder existed still read and still match the catalog.
     #[test]
     fn format3_records_from_before_the_catalog_folder_still_match() {

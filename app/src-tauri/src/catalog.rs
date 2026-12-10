@@ -2047,6 +2047,23 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         all().iter().flat_map(|m| definitions(&m.id)).collect()
     }
 
+    /// The JSON of a definition, as records, backups and update copies hold it, is the JSON it had when
+    /// its pin was written (`testdata/manifest-json/catalog/<id>-<rev>.json`, never regenerated).
+    #[test]
+    fn definitions_serialize_as_their_pins() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/manifest-json/catalog");
+        let mut pinned = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let file = entry.unwrap().path();
+            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap().to_string();
+            let (id, rev) = stem.rsplit_once('-').unwrap_or_else(|| panic!("{stem}: not <id>-<rev>"));
+            let m = definition(id, rev.parse().unwrap()).unwrap_or_else(|| panic!("{stem}: no such definition"));
+            assert_eq!(serde_json::to_string(m).unwrap(), std::fs::read_to_string(&file).unwrap(), "{stem}");
+            pinned += 1;
+        }
+        assert!(pinned > 0);
+    }
+
     /// Prints the lock lines for the catalog; paste new ones into `catalog/revisions.lock`.
     #[test]
     #[ignore]
