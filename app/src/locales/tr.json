@@ -122,6 +122,7 @@
     "backup_unknown_app": "Bu yedek, Konak'ın tanımadığı bir uygulamayı içeriyor.",
     "backup_app_not_installed": "Bu yedek, kurulu olmayan bir uygulamayı istiyor.",
     "backup_changed": "Bu yedek, size sorulduktan sonra değişen bir şeyi istiyor. Yeniden isteyin.",
+    "backup_settings_apps_gone": "Yedek ayarlarında seçili uygulamalar artık kurulu değil. Uygulamaları Ayarlar > Yedekler'de yeniden seçin ya da bu yedek için uygulamaları belirtin.",
     "backup_unknown_library": "Bu yedek, Konak'ın tanımadığı bir ortak klasörü içeriyor.",
     "backup_content_not_installed": "Bu yedek, kurulu olmayan bir uygulamanın dosyalarını istiyor.",
     "backup_no_space": "Yedek klasöründe yeterli boş alan yok.",

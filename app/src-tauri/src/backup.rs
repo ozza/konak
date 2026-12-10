@@ -1430,7 +1430,15 @@ pub fn choice(paths: &Paths, own: Option<&crate::pipe::RunChoice>) -> Result<cra
     let saved = &s.backup.include;
     let chosen = settings::Include { apps: field(o.apps.as_ref(), &saved.apps), libraries: field(o.libraries.as_ref(), &saved.libraries), content: field(o.content.as_ref(), &saved.content) };
     let state = State::try_load(paths)?;
-    Ok(resolve(paths, &state, &chosen, own.is_none()))
+    let resolved = resolve(paths, &state, &chosen, own.is_none());
+    // The settings name apps, none of which a run can back up any more (removed with their data
+    // kept, or an old install record), while other apps are installed: refused here, since an
+    // approved choice of no app could not be told from "every app" (`approved_include`).
+    let from_saved = o.apps.is_none() && !saved.apps.is_empty();
+    if from_saved && resolved.apps.is_empty() && !included(paths, &state, &[]).is_empty() {
+        return Err("backup_settings_apps_gone".into());
+    }
+    Ok(resolved)
 }
 
 /// The per-run `Include` that makes a run hold exactly what an approved dialog showed (`choice`'s
@@ -3807,6 +3815,35 @@ pub(crate) mod tests {
         assert_eq!(unchanged, Ok(want(&["photos"], true)));
         assert_eq!(named, Err("backup_app_not_installed".into()));
         assert_eq!(content, Err("backup_content_not_installed".into()));
+    }
+
+    /// The settings name apps that are all gone while other apps are installed: a request that takes
+    /// its apps from the settings is refused before any dialog; one that names its apps is not.
+    #[test]
+    fn settings_apps_that_are_all_gone_are_refused() {
+        let (paths, out) = konak_with_apps("mcp-settings-gone", &["nextcloud", "jellyfin"]);
+        let old = r#"{"format":2,"revision":1,"definition":{"id":"jellyfin","port":17101,"health_path":"/health","secrets":["A"],"mounts":{"MEDIA_DIR":"media"}}}"#;
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(crate::records::path(&paths, "jellyfin").unwrap(), old).unwrap();
+        let mut s = settings::load(&paths);
+        // `forgejo` was removed with its data kept; `jellyfin` has an old record.
+        s.backup.include.apps = vec!["forgejo".into(), "jellyfin".into()];
+        settings::save(&paths, &s).unwrap();
+        let none = choice(&paths, None);
+        let libraries_only = choice(&paths, Some(&crate::pipe::RunChoice { libraries: Some(vec![]), ..Default::default() }));
+        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["nextcloud".into()]), ..Default::default() }));
+        let every = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec![]), ..Default::default() }));
+        // With no app a run can back up installed at all, the settings' choice holds the files only.
+        let mut state = State::try_load(&paths).unwrap();
+        state.apps.retain(|a| a.id == "jellyfin");
+        state.save(&paths);
+        let only_old = choice(&paths, None);
+        cleanup(&paths, &out);
+        assert_eq!(none, Err("backup_settings_apps_gone".into()));
+        assert_eq!(libraries_only, Err("backup_settings_apps_gone".into()));
+        assert_eq!(named.unwrap().apps, ["nextcloud"]);
+        assert_eq!(every.unwrap().apps, ["nextcloud"]);
+        assert!(only_old.unwrap().apps.is_empty());
     }
 
     /// An installed app whose install record is of the old kind is left out of every run: naming it

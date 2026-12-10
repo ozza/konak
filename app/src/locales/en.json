@@ -122,6 +122,7 @@
     "backup_unknown_app": "This backup names an app that Konak does not know.",
     "backup_app_not_installed": "This backup asks for an app that is not installed.",
     "backup_changed": "This backup asks for something that changed after you were asked. Ask for it again.",
+    "backup_settings_apps_gone": "The apps the backup settings name are no longer installed. Choose the apps again in Settings > Backups, or name the apps for this backup.",
     "backup_unknown_library": "This backup names a shared folder that Konak does not know.",
     "backup_content_not_installed": "This backup asks for the files of an app that is not installed.",
     "backup_no_space": "The backup folder does not have enough free space.",
