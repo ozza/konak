@@ -493,7 +493,8 @@
       "files": "Dosyalar",
       "passwords": "Parolalar",
       "notes": "Notlar",
-      "developer": "Geliştirici"
+      "developer": "Geliştirici",
+      "monitoring": "İzleme"
     },
     "port80": {
       "title": "80 numaralı port başka bir programda",

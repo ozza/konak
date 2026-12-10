@@ -493,7 +493,8 @@
       "files": "Files",
       "passwords": "Passwords",
       "notes": "Notes",
-      "developer": "Developer"
+      "developer": "Developer",
+      "monitoring": "Monitoring"
     },
     "port80": {
       "title": "Port 80 is used by another program",
