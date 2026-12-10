@@ -161,11 +161,13 @@ pub fn is_plain_folder(p: &std::path::Path) -> bool {
 /// itself may be a junction, link or mounted volume the user made for a content folder, library or
 /// restore root (it is followed); every folder below it, made here or met, must be a plain folder,
 /// checked before anything is made, so nothing is ever made through a link raced in below the top.
-/// A `top` made here is made private (`create_private_dir`); where that fails for any reason but
-/// "already exists" (a FAT or exFAT disk), it is made plainly and the reason waits in
-/// `take_private_failure`. Folders that already exist keep their permissions.
+/// The top and every folder made above it are made private (`create_private_dir`): Konak made
+/// them, so no other account may open, rename or replace them. Folders made below the top inherit
+/// that; folders that already exist keep their permissions. On a network folder or a disk without
+/// permissions (`volume_of`), or where the private create fails for any reason but "already
+/// exists", the folder is made plainly; the first such reason on this thread waits in
+/// `take_private_failure` for the caller to log.
 pub fn create_dirs_case_sensitive(dir: &std::path::Path, top: &std::path::Path) -> std::io::Result<()> {
-    PRIVATE_FAILURE.with(|f| f.borrow_mut().take());
     let below_top = |p: &std::path::Path| p != top && p.starts_with(top);
     let not_plain = || dir.ancestors().find(|a| below_top(a) && a.exists() && !is_plain_folder(a)).map(|a| std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is a link or junction, not a plain folder", a.display())));
     if let Some(e) = not_plain() {
@@ -175,17 +177,7 @@ pub fn create_dirs_case_sensitive(dir: &std::path::Path, top: &std::path::Path) 
     // One level at a time, each marked while still empty: Windows refuses the flag on a folder
     // that holds anything (ERROR_DIR_NOT_EMPTY).
     for made in missing.into_iter().rev() {
-        let created = if made == top {
-            create_private_dir(made).or_else(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    return Err(e);
-                }
-                PRIVATE_FAILURE.with(|f| *f.borrow_mut() = Some(format!("{}: made without the private permissions: {e}", made.display())));
-                std::fs::create_dir(made)
-            })
-        } else {
-            std::fs::create_dir(made)
-        };
+        let created = if below_top(made) { std::fs::create_dir(made) } else { create_private_or_plain(made) };
         match created {
             Ok(()) if made.starts_with(top) => {
                 if let Err(e) = set_case_sensitive(made) {
@@ -216,7 +208,10 @@ fn create_dir_with(p: &std::path::Path, sd: &crate::pipe::Descriptor) -> std::io
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
-    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    if p.as_os_str().encode_wide().any(|c| c == 0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a path with a NUL in it"));
+    }
+    let wide: Vec<u16> = long_path(p)?.as_os_str().encode_wide().chain(Some(0)).collect();
     let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.as_ptr(), bInheritHandle: 0 };
     // SAFETY: `wide` is a NUL-terminated path; `sa` and the descriptor it points to live for the call.
     if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } == 0 {
@@ -225,34 +220,201 @@ fn create_dir_with(p: &std::path::Path, sd: &crate::pipe::Descriptor) -> std::io
     Ok(())
 }
 
+/// `p` as CreateDirectoryW takes it: a path of 248 characters or more (its plain limit) as a full
+/// `\\?\` path, as std::fs passes it; a shorter one as it is.
+fn long_path(p: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    if p.as_os_str().len() < 248 {
+        return Ok(p.to_path_buf());
+    }
+    let full = std::path::absolute(p)?;
+    let s = full.to_string_lossy();
+    Ok(if s.starts_with(r"\\?\") {
+        full
+    } else if let Some(share) = s.strip_prefix(r"\\") {
+        std::path::PathBuf::from(format!(r"\\?\UNC\{share}"))
+    } else {
+        std::path::PathBuf::from(format!(r"\\?\{s}"))
+    })
+}
+
 /// Makes folder `p` private: full control for the current user, SYSTEM and Administrators,
 /// passed down to everything made in it, nothing inherited from its parent. Set at creation, so no
 /// moment exists in which another account can open it.
 fn create_private_dir(p: &std::path::Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if INJECT_PRIVATE_FAILURE.with(|f| f.get()) {
-        return Err(std::io::Error::other("injected failure"));
+    if let Some(hook) = PRIVATE_CREATE_HOOK.with(|f| f.get()) {
+        return hook(p);
     }
-    let sid = crate::pipe::current_user_sid().map_err(std::io::Error::other)?;
-    let sd = crate::pipe::Descriptor::from_sddl(&format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")).map_err(std::io::Error::other)?;
-    create_dir_with(p, &sd)
+    create_dir_with(p, &private_descriptor().map_err(std::io::Error::other)?)
 }
 
-/// The reason the top made by the last `create_dirs_case_sensitive` call on this thread did not
-/// get the private permissions (it was made plainly); cleared by the call.
+/// The private permissions: full control for the current user, SYSTEM and Administrators, passed
+/// down (OI CI), protected from the parent's.
+fn private_descriptor() -> Result<crate::pipe::Descriptor, String> {
+    let sid = crate::pipe::current_user_sid()?;
+    crate::pipe::Descriptor::from_sddl(&format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))
+}
+
+/// `create_private_dir`, or the plain create where the volume cannot take the private permissions
+/// or the private create fails (but for "already exists", which is returned: someone else made it).
+/// A reason is recorded only when the plain create made the folder.
+fn create_private_or_plain(p: &std::path::Path) -> std::io::Result<()> {
+    let why = match volume_of(p) {
+        Volume::Remote => "a network folder keeps the server's permissions".to_string(),
+        Volume::NoAcls => "the disk keeps no permissions (FAT or exFAT)".to_string(),
+        Volume::Local => match create_private_dir(p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) => e.to_string(),
+        },
+    };
+    std::fs::create_dir(p)?;
+    let reason = format!("{}: made without the private permissions: {why}", p.display());
+    PRIVATE_FAILURE.with(|f| f.borrow_mut().get_or_insert(reason).clone());
+    Ok(())
+}
+
+/// The first reason a folder made by `create_dirs_case_sensitive` on this thread did not get the
+/// private permissions (it was made plainly) since the last call; cleared by the call.
 pub fn take_private_failure() -> Option<String> {
     PRIVATE_FAILURE.with(|f| f.borrow_mut().take())
 }
 
-#[cfg(test)]
-thread_local! {
-    static INJECT_PRIVATE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// What a volume allows for the private permissions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Volume {
+    /// A local disk that keeps permissions (NTFS, ReFS).
+    Local,
+    /// A network share (a UNC path or a mapped drive): the server keeps its own accounts.
+    Remote,
+    /// A disk without permissions (FAT, exFAT).
+    NoAcls,
 }
 
-/// Test seam: makes `create_private_dir` fail on this thread, as on a disk without permissions.
+/// What the volume holding `p` (`p` itself may not exist yet) allows. A UNC path is a network
+/// folder from its form alone; otherwise Windows answers for the volume of the nearest folder that
+/// exists. Where it cannot answer, the private create is tried (and falls back if it fails).
+fn volume_of(p: &std::path::Path) -> Volume {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW};
+    /// DRIVE_REMOTE
+    const REMOTE: u32 = 4;
+    /// FILE_PERSISTENT_ACLS
+    const PERSISTENT_ACLS: u32 = 8;
+    #[cfg(test)]
+    if let Some(v) = VOLUME_HOOK.with(|f| f.get()) {
+        return v;
+    }
+    if let Some(Component::Prefix(pre)) = p.components().next() {
+        if matches!(pre.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)) {
+            return Volume::Remote;
+        }
+    }
+    let Some(existing) = p.ancestors().find(|a| !a.as_os_str().is_empty() && a.exists()) else {
+        return Volume::Local;
+    };
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated; `root` is written up to its length, which is passed.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return Volume::Local;
+    }
+    // SAFETY: `root` holds a NUL-terminated volume path.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } == REMOTE {
+        return Volume::Remote;
+    }
+    let mut flags = 0u32;
+    // SAFETY: `root` is NUL-terminated; only the flags are asked for, every other out pointer is null.
+    let ok = unsafe { GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) };
+    if ok != 0 && flags & PERSISTENT_ACLS == 0 {
+        return Volume::NoAcls;
+    }
+    Volume::Local
+}
+
+/// Gives the empty folder `dir`, one the user chose for an app's files, the private permissions
+/// of `create_private_dir` in place of its own. A folder holding anything, a link or junction, a
+/// network folder or a disk without permissions is left as it is (an error says why).
+pub fn make_private(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
+    let left = |why: &str| Err(format!("{}: left with its own permissions: {why}", dir.display()));
+    if !is_plain_folder(dir) {
+        return left("not a plain folder");
+    }
+    if std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some()) {
+        return left("it is not empty");
+    }
+    match volume_of(dir) {
+        Volume::Remote => return left("a network folder keeps the server's permissions"),
+        Volume::NoAcls => return left("the disk keeps no permissions (FAT or exFAT)"),
+        Volume::Local => {}
+    }
+    let sd = private_descriptor()?;
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: `sd` is a valid descriptor; `dacl` points into it and is used while `sd` lives.
+    if unsafe { GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 {
+        return left(&std::io::Error::last_os_error().to_string());
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; `dacl` is valid while `sd` lives; owner, group and SACL stay.
+    let e = unsafe { SetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null()) };
+    if e != 0 {
+        return left(&std::io::Error::from_raw_os_error(e as i32).to_string());
+    }
+    Ok(())
+}
+
+/// Test seam type: what `create_private_dir` runs instead.
 #[cfg(test)]
-fn inject_private_failure(on: bool) {
-    INJECT_PRIVATE_FAILURE.with(|f| f.set(on));
+type CreateHook = fn(&std::path::Path) -> std::io::Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static PRIVATE_CREATE_HOOK: std::cell::Cell<Option<CreateHook>> = const { std::cell::Cell::new(None) };
+    static VOLUME_HOOK: std::cell::Cell<Option<Volume>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test seam: `create_private_dir` on this thread runs `hook` instead (a failure, a race).
+#[cfg(test)]
+fn set_private_create_hook(hook: Option<CreateHook>) {
+    PRIVATE_CREATE_HOOK.with(|f| f.set(hook));
+}
+
+/// Test seam: `volume_of` on this thread answers `v` (a network drive, a FAT disk).
+#[cfg(test)]
+pub(crate) fn set_volume_hook(v: Option<Volume>) {
+    VOLUME_HOOK.with(|f| f.set(v));
+}
+
+/// The DACL of `p` as SDDL, as Windows writes it (well-known SIDs as aliases).
+#[cfg(test)]
+pub fn dacl(p: &std::path::Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut s: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated; the system allocates `sd` and `s`, both freed here.
+    unsafe {
+        let e = GetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sd);
+        assert_eq!(e, 0, "GetNamedSecurityInfoW {}", p.display());
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut s, std::ptr::null_mut());
+        LocalFree(sd);
+        assert_ne!(ok, 0, "ConvertSecurityDescriptorToStringSecurityDescriptorW");
+        let mut n = 0;
+        while *s.add(n) != 0 {
+            n += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s.cast());
+        text
+    }
 }
 
 #[cfg(test)]
@@ -327,7 +489,7 @@ mod tests {
     }
 
     /// Only the content folder or library (`top`) and what is made below it get the flag; a missing
-    /// folder above it is made plainly.
+    /// folder above it is made without it.
     #[test]
     fn folders_above_the_top_are_made_plainly() {
         let base = std::env::temp_dir().join(format!("konak-case-top-{}", std::process::id()));
@@ -373,32 +535,6 @@ mod tests {
         assert!(flag.unwrap_err().contains("link or junction"));
         assert!(existing.is_ok(), "an existing junction is the user's folder: {existing:?}");
         assert!(below.is_ok() && sub_made, "{below:?}");
-    }
-
-    /// The DACL of `p` as SDDL, as Windows writes it (well-known SIDs as aliases).
-    fn dacl(p: &std::path::Path) -> String {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
-        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
-        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        let mut s: *mut u16 = std::ptr::null_mut();
-        // SAFETY: `wide` is NUL-terminated; the system allocates `sd` and `s`, both freed here.
-        unsafe {
-            let e = GetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sd);
-            assert_eq!(e, 0, "GetNamedSecurityInfoW {}", p.display());
-            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut s, std::ptr::null_mut());
-            LocalFree(sd);
-            assert_ne!(ok, 0, "ConvertSecurityDescriptorToStringSecurityDescriptorW");
-            let mut n = 0;
-            while *s.add(n) != 0 {
-                n += 1;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
-            LocalFree(s.cast());
-            text
-        }
     }
 
     /// The ACEs of a DACL in SDDL, each split into its six fields.
@@ -451,43 +587,180 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    /// A3: a folder made above the top is the user's, made plainly: it inherits from its parent.
-    /// The parent gets an inheritable entry of its own, so this holds whatever the temp folder passes.
+    /// Makes `top` (its parent `base` exists) and returns (result, top's DACL or "", the reason).
+    fn make_top(base: &std::path::Path) -> (std::io::Result<()>, String, Option<String>) {
+        let top = base.join("Films");
+        let _ = take_private_failure();
+        let made = create_dirs_case_sensitive(&top, &top);
+        let failure = take_private_failure();
+        (made, if top.is_dir() { dacl(&top) } else { String::new() }, failure)
+    }
+
+    fn private(u: &str) -> String {
+        format!("D:P(A;OICI;FA;;;{u})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    }
+
+    /// R2(b): folders Konak makes above the top are private too; a folder that already existed
+    /// (here `base`, given an inheritable entry of its own) keeps its permissions.
     #[test]
-    fn a_folder_made_above_the_top_inherits() {
+    fn folders_made_above_the_top_are_private_and_existing_ones_untouched() {
         let base = std::env::temp_dir().join(format!("konak-acl-above-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let u = crate::pipe::current_user_sid().unwrap();
         let sd = crate::pipe::Descriptor::from_sddl(&format!("D:(A;OICI;FA;;;{u})(A;OICI;FR;;;WD)")).unwrap();
         create_dir_with(&base, &sd).unwrap();
+        let before = dacl(&base);
         let (above, top) = (base.join("New"), base.join("New").join("Films"));
+        let _ = take_private_failure();
         create_dirs_case_sensitive(&top, &top).unwrap();
-        let above_acl = dacl(&above);
+        let failure = take_private_failure();
+        let (above_acl, top_acl, after) = (dacl(&above), dacl(&top), dacl(&base));
         let _ = std::fs::remove_dir_all(&base);
-        assert!(!above_acl.starts_with("D:P"), "{above_acl}");
-        assert!(aces(&above_acl).iter().any(|a| a[1].contains("ID") && a[2] == "FR" && a[5] == "WD"), "{above_acl}");
+        assert_eq!(failure, None);
+        assert_eq!(above_acl, private(&user()));
+        assert_eq!(top_acl, private(&user()));
+        assert_eq!(before, after, "an existing folder keeps its permissions");
     }
 
-    /// A6: when the private create fails (a disk without permissions), the folder is still made the
-    /// plain way and the reason waits for the caller's log.
+    /// A6, I2: when the private create fails, the folder is still made the plain way and the reason
+    /// waits for the caller's log, until taken.
     #[test]
     fn a_failed_private_create_still_makes_the_folder() {
         let base = std::env::temp_dir().join(format!("konak-acl-fallback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let top = base.join("Films");
-        inject_private_failure(true);
-        let made = create_dirs_case_sensitive(&top, &top);
-        inject_private_failure(false);
-        let failure = take_private_failure();
-        let (is_dir, top_acl) = (top.is_dir(), if top.is_dir() { dacl(&top) } else { String::new() });
+        set_private_create_hook(Some(|_| Err(std::io::Error::other("injected failure"))));
+        let (made, top_acl, failure) = make_top(&base);
+        set_private_create_hook(None);
         let again = take_private_failure();
         let _ = std::fs::remove_dir_all(&base);
-        assert!(made.is_ok() && is_dir, "{made:?}");
-        assert!(!top_acl.starts_with("D:P"), "made plainly: {top_acl}");
+        assert!(made.is_ok(), "{made:?}");
+        assert!(!top_acl.is_empty() && !top_acl.starts_with("D:P"), "made plainly: {top_acl}");
         let failure = failure.expect("the reason is recorded");
-        assert!(failure.contains("made without the private permissions") && failure.contains("Films"), "{failure}");
+        assert!(failure.contains("made without the private permissions") && failure.contains("Films") && failure.contains("injected"), "{failure}");
         assert_eq!(again, None);
+    }
+
+    /// I2: when the plain fallback does not make the folder either, no reason is recorded (nothing
+    /// was "made without the private permissions").
+    #[test]
+    fn no_reason_when_the_fallback_makes_nothing() {
+        let base = std::env::temp_dir().join(format!("konak-acl-nothing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // A file appears at the path while the private create fails: the plain create meets it.
+        set_private_create_hook(Some(|p| {
+            std::fs::write(p, "a file")?;
+            Err(std::io::Error::other("injected failure"))
+        }));
+        let (made, _, failure) = make_top(&base);
+        set_private_create_hook(None);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.is_err());
+        assert_eq!(failure, None);
+    }
+
+    /// G1: a folder someone else made meanwhile ("already exists") is theirs: accepted, its
+    /// permissions unchanged, no reason recorded.
+    #[test]
+    fn a_folder_made_meanwhile_is_left_as_it_is() {
+        let base = std::env::temp_dir().join(format!("konak-acl-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        set_private_create_hook(Some(|p| {
+            std::fs::create_dir(p)?;
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+        }));
+        let (made, top_acl, failure) = make_top(&base);
+        set_private_create_hook(None);
+        std::fs::create_dir(base.join("plain")).unwrap();
+        let plain_acl = dacl(&base.join("plain"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.is_ok(), "{made:?}");
+        assert_eq!(top_acl, plain_acl, "as made by the other party");
+        assert_eq!(failure, None);
+    }
+
+    /// R1, I1: on a network drive or a disk without permissions the folder is made plainly, and the
+    /// reason says why.
+    #[test]
+    fn network_and_fat_folders_are_made_plainly_and_say_why() {
+        let mut results = vec![];
+        for (v, why) in [(Volume::Remote, "network"), (Volume::NoAcls, "keeps no permissions")] {
+            let base = std::env::temp_dir().join(format!("konak-acl-vol-{v:?}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            set_volume_hook(Some(v));
+            let (made, top_acl, failure) = make_top(&base);
+            set_volume_hook(None);
+            let _ = std::fs::remove_dir_all(&base);
+            results.push((v, why, made.is_ok(), top_acl, failure));
+        }
+        for (v, why, ok, top_acl, failure) in results {
+            assert!(ok, "{v:?}");
+            assert!(!top_acl.is_empty() && !top_acl.starts_with("D:P"), "{v:?}: {top_acl}");
+            let failure = failure.unwrap_or_default();
+            assert!(failure.contains("made without the private permissions") && failure.contains(why), "{v:?}: {failure}");
+        }
+    }
+
+    /// R1: a UNC path is a network folder, told from the path alone.
+    #[test]
+    fn a_unc_path_is_remote() {
+        assert_eq!(volume_of(std::path::Path::new(r"\\server\share\Films")), Volume::Remote);
+        assert_eq!(volume_of(std::path::Path::new(r"\\?\UNC\server\share\Films")), Volume::Remote);
+        assert_eq!(volume_of(&std::env::temp_dir()), Volume::Local, "the temp folder is on NTFS");
+    }
+
+    /// I4: a top longer than CreateDirectoryW's plain limit (248) is still made private.
+    #[test]
+    fn a_long_top_is_private() {
+        let base = std::env::temp_dir().join(format!("konak-acl-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let parent = base.join("a".repeat(100)).join("b".repeat(100));
+        std::fs::create_dir_all(&parent).unwrap();
+        let top = parent.join("c".repeat(60));
+        assert!(top.as_os_str().len() > 260);
+        let _ = take_private_failure();
+        let made = create_dirs_case_sensitive(&top, &top);
+        let failure = take_private_failure();
+        let is_dir = top.is_dir();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.is_ok() && is_dir, "{made:?}");
+        assert_eq!(failure, None);
+    }
+
+    /// I5: a NUL inside the path is refused, as std::fs refuses it, never cut short.
+    #[test]
+    fn a_nul_in_the_path_is_refused() {
+        let base = std::env::temp_dir().join(format!("konak-acl-nul-{}", std::process::id()));
+        let sd = crate::pipe::Descriptor::from_sddl("D:P(A;OICI;FA;;;SY)").unwrap();
+        let r = create_dir_with(std::path::Path::new(&format!("{}\0x", base.display())), &sd);
+        let cut = base.exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::InvalidInput));
+        assert!(!cut, "nothing made at the shorter path");
+    }
+
+    /// G2: an empty folder the user chose gets the private permissions in place of its own; one
+    /// holding anything keeps them.
+    #[test]
+    fn make_private_replaces_the_acl_of_an_empty_folder_only() {
+        let base = std::env::temp_dir().join(format!("konak-acl-chosen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (empty, used) = (base.join("New folder"), base.join("Used"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&used).unwrap();
+        std::fs::write(used.join("a.txt"), "user file").unwrap();
+        let used_before = dacl(&used);
+        let (e, u) = (make_private(&empty), make_private(&used));
+        let (empty_acl, used_after) = (dacl(&empty), dacl(&used));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(e, Ok(()));
+        // SetNamedSecurityInfoW also marks the DACL auto-inherited (AI); the entries are the same.
+        assert_eq!(empty_acl, private(&user()).replacen("D:P", "D:PAI", 1));
+        assert!(u.is_err(), "{u:?}");
+        assert_eq!(used_before, used_after);
     }
 
     #[test]

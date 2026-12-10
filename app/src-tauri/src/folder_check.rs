@@ -213,6 +213,8 @@ fn probe_random(paths: &Paths, dir: &Path, make: &dyn Fn(&Path) -> std::io::Resu
     if let Some(why) = crate::paths::take_case_flag_failure() {
         crate::log(paths, &format!("folder check: {} cannot be made case-sensitive: {why}", dir.display()));
     }
+    // The probe folder is removed below: whether it got the private permissions does not matter.
+    let _ = crate::paths::take_private_failure();
     let case_sensitive = !test.join(name.to_uppercase()).exists();
     let _ = std::fs::remove_file(test.join(&name));
     let _ = std::fs::remove_dir(&test);
