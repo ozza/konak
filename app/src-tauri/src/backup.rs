@@ -1378,7 +1378,8 @@ fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>
 }
 
 /// Refuses a per-run choice that names something that is not there: an app that is neither in the
-/// catalog nor installed (`backup_unknown_app`), a library Konak does not have
+/// catalog nor installed (`backup_unknown_app`), a catalog app that is not installed
+/// (`backup_app_not_installed`), a library Konak does not have
 /// (`backup_unknown_library`), a content folder of an app that is not installed
 /// (`backup_content_not_installed`).
 pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), String> {
@@ -1387,6 +1388,10 @@ pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), S
     if include.apps.iter().any(|id| !installed(id) && crate::catalog::get(id).is_none()) {
         return Err("backup_unknown_app".into());
     }
+    // Asking for an app that is not here must never become a run without it.
+    if include.apps.iter().any(|id| !installed(id)) {
+        return Err("backup_app_not_installed".into());
+    }
     if include.libraries.iter().any(|l| !crate::catalog::LIBRARIES.contains(&l.as_str())) {
         return Err("backup_unknown_library".into());
     }
@@ -1394,6 +1399,16 @@ pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), S
         return Err("backup_content_not_installed".into());
     }
     Ok(())
+}
+
+/// The result a backup run reports from its final progress `state` and `error` code: `done` is `Ok`,
+/// `failed` and `cancelled` carry their code, and no final state at all is `backup_failed`.
+pub fn outcome(state: Option<&str>, error: Option<&str>) -> Result<(), String> {
+    match state {
+        Some("done" | "partial") => Ok(()),
+        Some("failed" | "cancelled") => Err(error.unwrap_or("backup_failed").to_string()),
+        _ => Err("backup_failed".into()),
+    }
 }
 
 /// The quick checks `backup_now` answers at once.
@@ -3538,6 +3553,7 @@ pub(crate) mod tests {
             check_include(&paths, &inc(&["nextcloud"], &["photos", "media"], &["nextcloud"])),
             check_include(&paths, &inc(&[], &[], &[])),
             check_include(&paths, &inc(&["no-such-app"], &[], &[])),
+            check_include(&paths, &inc(&["forgejo"], &[], &[])),
             check_include(&paths, &inc(&[], &["music"], &[])),
             check_include(&paths, &inc(&[], &[], &["forgejo"])),
         );
@@ -3545,7 +3561,43 @@ pub(crate) mod tests {
         assert_eq!(r.0, Ok(()));
         assert_eq!(r.1, Ok(()));
         assert_eq!(r.2, Err("backup_unknown_app".into()));
-        assert_eq!(r.3, Err("backup_unknown_library".into()));
-        assert_eq!(r.4, Err("backup_content_not_installed".into()));
+        assert_eq!(r.3, Err("backup_app_not_installed".into()));
+        assert_eq!(r.4, Err("backup_unknown_library".into()));
+        assert_eq!(r.5, Err("backup_content_not_installed".into()));
+    }
+
+    /// A per-run choice that names an app's content puts that app's files in the archive.
+    #[test]
+    fn a_run_with_its_own_include_can_hold_content() {
+        let (paths, out) = konak_with_apps("run-own-content", &["nextcloud"]);
+        let dir = paths.home.join("nextcloud-files");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("doc.txt"), b"document").unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.storage_paths.insert("FILES".into(), dir.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let own = settings::Include { apps: vec![], libraries: vec![], content: vec!["nextcloud".into()] };
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false, Some(&own)).unwrap();
+        drop(guard);
+        let (m, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        cleanup(&paths, &out);
+        assert!(sums.entries.iter().any(|e| e.path == "content/nextcloud/FILES/sub/doc.txt"));
+        assert_eq!(m.content, BTreeMap::from([("nextcloud".to_string(), 8)]));
+        assert!(m.libraries.is_empty(), "the settings' Photos choice does not apply: {:?}", m.libraries);
+    }
+
+    #[test]
+    fn the_outcome_follows_the_final_progress() {
+        assert_eq!(outcome(Some("done"), None), Ok(()));
+        assert_eq!(outcome(Some("failed"), Some("backup_app_failed")), Err("backup_app_failed".into()));
+        assert_eq!(outcome(Some("cancelled"), Some("backup_cancelled")), Err("backup_cancelled".into()));
+        assert_eq!(outcome(Some("failed"), None), Err("backup_failed".into()));
+        assert_eq!(outcome(None, None), Err("backup_failed".into()));
+        assert_eq!(outcome(Some("running"), None), Err("backup_failed".into()));
     }
 }

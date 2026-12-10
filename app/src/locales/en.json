@@ -120,6 +120,7 @@
     "backup_no_location": "Choose a backup folder first.",
     "backup_no_password": "Set a backup password first.",
     "backup_unknown_app": "This backup names an app that Konak does not know.",
+    "backup_app_not_installed": "This backup asks for an app that is not installed.",
     "backup_unknown_library": "This backup names a folder collection that Konak does not know.",
     "backup_content_not_installed": "This backup asks for the files of an app that is not installed.",
     "backup_no_space": "The backup folder does not have enough free space.",

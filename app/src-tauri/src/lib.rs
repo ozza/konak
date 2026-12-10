@@ -964,10 +964,8 @@ struct BackupHost(AppHandle, std::sync::Mutex<Option<Result<(), String>>>);
 
 impl backup::Host for BackupHost {
     fn progress(&self, p: &backup::Progress) {
-        match p.state {
-            "done" | "partial" => *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Ok(())),
-            "failed" | "cancelled" => *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(p.error.clone().unwrap_or_else(|| "backup_failed".into()))),
-            _ => {}
+        if matches!(p.state, "done" | "partial" | "failed" | "cancelled") {
+            *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(backup::outcome(Some(p.state), p.error.as_deref()));
         }
         let _ = self.0.emit("backup-progress", p);
     }
@@ -1015,7 +1013,7 @@ fn start_backup(app: AppHandle, why: &'static str, include: Option<settings::Inc
         let host = BackupHost(app.clone(), std::sync::Mutex::new(None));
         let apps = backup::DistroApps(&k.paths);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::run(&k.paths, &host, &apps, &guard, backup_format::SCRYPT_LOG_N, scheduled, include.as_ref())));
-        let mut outcome = host.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_else(|| Err("backup_failed".into()));
+        let mut outcome = host.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_else(|| backup::outcome(None, None));
         if r.is_err() {
             outcome = Err("backup_failed".into());
             // The app being archived, if any, is started again and released, as at the next start.
