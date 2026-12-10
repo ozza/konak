@@ -1,0 +1,9 @@
+{
+  "name": "Nextcloud",
+  "description": "Your own cloud for files, calendars and contacts, synced across your devices.",
+  "wizard": {
+    "folder": {
+      "NC_FILES": "Nextcloud keeps the files you upload or sync from your phones and computers in this folder: the documents, photos and anything else you put in your cloud. Each Nextcloud account gets its own sub-folder in it. Add files through Nextcloud: files you copy into this folder in File Explorer do not show up in Nextcloud on their own."
+    }
+  }
+}

@@ -1339,10 +1339,22 @@ fn write_error(e: std::io::Error) -> String {
     }
 }
 
-/// The apps a run includes: installed, known to Konak (a record or a catalog entry), and selected
-/// (none selected = all).
+/// The apps a run includes: installed, known to Konak (a record of this format or a newer one, or a
+/// catalog entry; not a legacy record), and selected (none selected = all). An app whose record is
+/// missing or unreadable is still backed up: its data matters more than its port.
 fn included<'a>(paths: &Paths, state: &'a State, selected: &[String]) -> Vec<&'a InstalledApp> {
-    state.apps.iter().filter(|a| crate::apps::serve(paths, &a.id).is_some() && (selected.is_empty() || selected.contains(&a.id))).collect()
+    state.apps.iter().filter(|a| known_app(paths, &a.id) && (selected.is_empty() || selected.contains(&a.id))).collect()
+}
+
+/// Whether a run backs up installed app `id` (`included`): a record of this format or a newer one,
+/// or a catalog entry; not a legacy record. The settings' backup choice uses the same rule.
+pub(crate) fn known_app(paths: &Paths, id: &str) -> bool {
+    use crate::records::Loaded;
+    match crate::records::load(paths, id) {
+        Ok(Loaded::Known(_) | Loaded::Newer { .. }) => true,
+        Ok(Loaded::Legacy { .. }) => false,
+        Ok(Loaded::Missing) | Err(_) => crate::catalog::get(id).is_some(),
+    }
 }
 
 fn catalog_images(id: &str) -> Vec<String> {
@@ -2215,8 +2227,7 @@ pub(crate) mod tests {
         let paths = crate::settings::tests::temp_paths("retention-partial");
         let dir = temp_dir("retention-partial");
         let (pw_now, t, day) = ("the backup password", now(), 86_400);
-        let mut st = State::default();
-        st.apps = ["nextcloud", "vaultwarden"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect();
+        let st = State { apps: ["nextcloud", "vaultwarden"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect(), ..State::default() };
         st.save(&paths);
         settings::update(&paths, |s| s.backup.include.content = vec!["nextcloud".into()]).unwrap();
         let app = |id: &str| AppManifest { id: id.into(), ..manifest(0).apps[0].clone() };
@@ -2256,8 +2267,7 @@ pub(crate) mod tests {
         let paths = crate::settings::tests::temp_paths("retention-taken-out");
         let dir = temp_dir("retention-taken-out");
         let (pw_now, t, day) = ("the backup password", now(), 86_400);
-        let mut st = State::default();
-        st.apps = ["nextcloud", "vaultwarden"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect();
+        let st = State { apps: ["nextcloud", "vaultwarden"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect(), ..State::default() };
         st.save(&paths);
         settings::update(&paths, |s| s.backup.include.apps = vec!["nextcloud".into()]).unwrap();
         let app = |id: &str| AppManifest { id: id.into(), ..manifest(0).apps[0].clone() };
@@ -2343,8 +2353,7 @@ pub(crate) mod tests {
     #[test]
     fn a_run_without_a_location_fails_cleanly_and_is_recorded() {
         let paths = crate::settings::tests::temp_paths("run-noloc");
-        let mut st = State::default();
-        st.done = true;
+        let st = State { done: true, ..State::default() };
         st.save(&paths);
         let host = FakeHost { events: RefCell::new(vec![]), busy: RefCell::new(vec![]), released: RefCell::new(vec![]) };
         let guard = test_guard();
@@ -2468,8 +2477,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(paths.photos.join("2026")).unwrap();
         std::fs::write(paths.photos.join("2026").join("a.jpg"), b"jpeg data").unwrap();
         std::fs::write(paths.photos.join("b.png"), b"png").unwrap();
-        let mut st = State::default();
-        st.done = true;
+        let st = State { done: true, ..State::default() };
         st.save(&paths);
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
@@ -2541,9 +2549,7 @@ pub(crate) mod tests {
         let out = temp_dir(&format!("{tag}-out"));
         std::fs::create_dir_all(&paths.photos).unwrap();
         std::fs::write(paths.photos.join("p.jpg"), b"jpeg").unwrap();
-        let mut st = State::default();
-        st.done = true;
-        st.apps = ids.iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
+        let st = State { done: true, apps: ids.iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect(), ..State::default() };
         st.save(&paths);
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
@@ -3195,8 +3201,7 @@ pub(crate) mod tests {
     #[test]
     fn recover_starts_only_an_app_the_user_had_running() {
         let paths = crate::settings::tests::temp_paths("recover");
-        let mut st = State::default();
-        st.done = true;
+        let mut st = State { done: true, ..State::default() };
         st.apps = vec![
             InstalledApp { id: "jellyfin".into(), name: "jellyfin".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None },
             InstalledApp { id: "immich".into(), name: "immich".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None },
@@ -3391,8 +3396,7 @@ pub(crate) mod tests {
         let mut rec = crate::records::from_catalog(crate::catalog::get("jellyfin").unwrap());
         rec.definition.id = "ghost".into();
         crate::records::save(&paths, &rec).unwrap();
-        let mut st = State::default();
-        st.apps = ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
+        let st = State { apps: ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect(), ..State::default() };
         let ids: Vec<&str> = included(&paths, &st, &[]).iter().map(|a| a.id.as_str()).collect();
         let only: Vec<&str> = included(&paths, &st, &["ghost".to_string()]).iter().map(|a| a.id.as_str()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -3413,8 +3417,7 @@ pub(crate) mod tests {
     }
 
     fn state_of(ids: &[&str]) -> State {
-        let mut st = State::default();
-        st.apps = ids.iter().map(|id| app(id)).collect();
+        let st = State { apps: ids.iter().map(|id| app(id)).collect(), ..State::default() };
         st
     }
 

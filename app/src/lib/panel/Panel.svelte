@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, failureOp, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -99,11 +99,14 @@
   );
   let current = $derived(apps?.find((a) => a.id === shown) ?? null);
 
-  async function refresh() {
-    const [list, s] = await Promise.all([invoke<AppInfo[]>("list_apps"), invoke<AppStats[]>("app_stats").catch(() => [] as AppStats[])]);
-    apps = list;
-    stats = Object.fromEntries(s.map((x) => [x.id, x]));
-  }
+  // Polls and the refresh after an operation overlap; a slower, older reply never replaces a newer list.
+  const refresh = newestOnly(
+    () => Promise.all([invoke<AppInfo[]>("list_apps"), invoke<AppStats[]>("app_stats").catch(() => [] as AppStats[])]),
+    ([list, s]) => {
+      apps = list;
+      stats = Object.fromEntries(s.map((x) => [x.id, x]));
+    },
+  );
 
   /** `host_info` failed before it ever answered: the wizard then stops saying it is checking memory. */
   let hostFailed = $state(false);

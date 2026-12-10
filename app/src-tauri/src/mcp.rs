@@ -24,7 +24,7 @@ pub const DEFAULT_LOG_LINES: u32 = 200;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct LogsArgs {
-    /// Installed app: its catalog id (e.g. `jellyfin`) or its `.local` name without the suffix.
+    /// Installed app: its catalog id (as listed by konak_status) or its `.local` name without the suffix.
     pub app: String,
     /// Lines from the end of the log. Default 200, at most 1000.
     pub lines: Option<u32>,
@@ -39,14 +39,14 @@ pub struct NameArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppArgs {
-    /// Installed app: its catalog id (e.g. `jellyfin`) or its `.local` name without the suffix.
+    /// Installed app: its catalog id (as listed by konak_status) or its `.local` name without the suffix.
     pub app: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallArgs {
-    /// Catalog id of an app that is not installed yet: jellyfin, immich, nextcloud, vaultwarden or forgejo.
+    /// Catalog id of an app that is not installed yet, as listed by konak_status.
     pub app: String,
 }
 
@@ -166,6 +166,40 @@ fn tool_reply(r: &Redactor, result: Result<Value, String>) -> Result<String, Str
     }
 }
 
+/// What a tool replies when the secret values could not be read in time: its own reply is not sent.
+const DISTRO_HUNG: &str = "distro_hung: Konak's Linux environment runs but did not answer in time, so this reply (which could hold a secret) is not shown. Wait a minute and call the tool again; the diagnose tool tells more.";
+
+/// `tool_reply` with the secret values of a running distro, read within `limit`. When they cannot
+/// be read, the reply fails closed (`DISTRO_HUNG`): nothing the distro said is sent unredacted.
+fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: std::time::Duration) -> Result<String, String> {
+    if !d.running {
+        return tool_reply(&Redactor::new(vec![]), result);
+    }
+    match Redactor::load_within(paths, limit) {
+        Ok(r) => tool_reply(&r, result),
+        Err(_) => Err(DISTRO_HUNG.to_string()),
+    }
+}
+
+/// `redacted_reply` for a write request, whose operation may have run: when the secret values cannot
+/// be read, the agent still gets its outcome, without any text from the distro.
+fn write_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: std::time::Duration) -> Result<String, String> {
+    if !d.running {
+        return tool_reply(&Redactor::new(vec![]), result);
+    }
+    match (Redactor::load_within(paths, limit), result) {
+        (Ok(r), result) => tool_reply(&r, result),
+        // `reply_result`'s value names only the outcome and the request.
+        (Err(_), Ok(v)) => tool_reply(&Redactor::new(vec![]), Ok(v)),
+        // `<outcome>: <error>`: the outcome and the error's code stay, its details go.
+        (Err(_), Err(e)) => {
+            let (outcome, error) = e.split_once(": ").unwrap_or((e.as_str(), ""));
+            let (code, _) = crate::redact::code_and_detail(error, "operation_failed");
+            Err(format!("{outcome}: {code} (details withheld: Konak's Linux environment did not answer in time, so they could not be checked for secrets)"))
+        }
+    }
+}
+
 /// Masks every string in `v`, keys included.
 pub fn redact_value(r: &Redactor, v: Value) -> Value {
     match v {
@@ -217,10 +251,14 @@ fn status(paths: &Paths, d: &Distro) -> Value {
     } else {
         s.apps
             .iter()
-            .filter_map(|a| apps::serve(paths, &a.id).map(|m| json!({"id": a.id, "name": a.name, "url": ports.url(m.https, &a.name), "claimed": a.claimed, "status": "distro_not_running"})))
+            // An app without a known port (no readable record) is listed without an address, as in
+            // `apps::list`; a legacy record's app is not.
+            .filter(|a| apps::serve(paths, &a.id).is_some() || !matches!(crate::records::load(paths, &a.id), Ok(crate::records::Loaded::Legacy { .. })))
+            .map(|a| json!({"id": a.id, "name": a.name, "url": apps::serve(paths, &a.id).map(|m| ports.url(m.https, &a.name)), "claimed": a.claimed, "status": "distro_not_running"}))
             .collect()
     };
-    json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "heartbeat": heartbeat_json(paths)})
+    let catalog: Vec<Value> = crate::catalog::all().iter().map(|m| json!({"id": m.id, "installed": s.apps.iter().any(|a| a.id == m.id)})).collect();
+    json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "catalog": catalog, "heartbeat": heartbeat_json(paths)})
 }
 
 fn logs(paths: &Paths, d: &Distro, args: LogsArgs) -> Result<Value, String> {
@@ -324,8 +362,7 @@ impl Server {
         tokio::task::spawn_blocking(move || {
             let d = diag::distro(&paths);
             let result = f(&paths, &d);
-            let r = if d.running { Redactor::load(&paths) } else { Redactor::new(vec![]) };
-            tool_reply(&r, result)
+            redacted_reply(&paths, &d, result, shell::STATUS_LIMIT)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -358,7 +395,15 @@ impl Server {
 
     #[tool(description = "Runs the known failure checks and reports ok/warn/fail with evidence and a one-line suggested fix each: shared-namespace FORWARD policy, stale netavark rules, distro keepalive, port 80 owner, LAN adapter choice, WSL networking mode (nat or mirrored) and its reserved port range, and the app store (mounted, btrfs, writable). Never fixes anything.")]
     async fn diagnose(&self) -> Result<String, String> {
-        self.run(|p, _| Ok(json!({"checks": diag::diagnose(&diag::gather(p))}))).await
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            // Redacted with the secret values by `redacted_checks`, which tells a hung distro
+            // instead of failing (`run` would fail closed).
+            let checks = diag::redacted_checks(&paths, diag::gather(&paths), shell::STATUS_LIMIT);
+            tool_reply(&Redactor::new(vec![]), Ok(json!({"checks": checks})))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     #[tool(description = "Pending app updates: for each installed app, its update state (up to date, the steps to the newest revision with their breaking and security flags, or why there is no update), its last update (Undo is in the Konak window only, within 7 days), a revision the person skipped, and an estimate (downtime upper bound in seconds, free room kept for downloading the new images, in bytes). Read-only; never starts the distro.")]
@@ -372,10 +417,17 @@ impl Server {
     }
 
     async fn send(&self, req: Request) -> Result<String, String> {
-        self.run(move |p, _| forward(p, req)).await
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let d = diag::distro(&paths);
+            let result = forward(&paths, req);
+            write_reply(&paths, &d, result, shell::STATUS_LIMIT)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
-    #[tool(description = "Installs an app from Konak's catalog (jellyfin, immich, nextcloud, vaultwarden, forgejo). A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the install (up to 15 minutes). New apps stay reachable only from this PC until their admin account exists (see claim_app). Fails if Konak is not running.")]
+    #[tool(description = "Installs an app from Konak's catalog (ids: the `catalog` list of konak_status). A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the install (up to 15 minutes). New apps stay reachable only from this PC until their admin account exists (see claim_app). Fails if Konak is not running.")]
     async fn install_app(&self, Parameters(args): Parameters<InstallArgs>) -> Result<String, String> {
         self.write(Op::Install, args.app, None, None).await
     }
@@ -511,10 +563,10 @@ mod tests {
         let app = apps::AppInfo {
             id: "nextcloud".into(),
             name: "cloud".into(),
-            url: "http://cloud.local".into(),
-            local_url: "http://127.0.0.1:17103".into(),
+            url: Some("http://cloud.local".into()),
+            local_url: Some("http://127.0.0.1:17103".into()),
             https: false,
-            port: 17103,
+            port: Some(17103),
             installed_unix: 0,
             claimed: true,
             stopped: false,
@@ -608,6 +660,54 @@ mod tests {
         assert_eq!(err, pipe::NOT_RUNNING);
     }
 
+    /// A tool's reply holds text from the distro (logs, container names): when the secret values
+    /// cannot be read in time, the reply is not sent unredacted; the tool says the distro is hung.
+    #[test]
+    fn a_reply_without_the_secret_values_is_not_sent() {
+        let paths = crate::settings::tests::temp_paths("mcp-redact-hung");
+        let hang = shell::fake::hanging_wsl("mcp");
+        let d = Distro { name: paths.distro.clone(), exists: true, running: true, ..Default::default() };
+        let started = std::time::Instant::now();
+        let reply = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            redacted_reply(&paths, &d, Ok(json!({"log": "db up with secret-from-the-distro"})), std::time::Duration::from_secs(2))
+        });
+        while !reply.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(reply.is_finished(), "the tool still runs after {:?}", started.elapsed());
+        let err = reply.join().unwrap().unwrap_err();
+        assert!(err.starts_with("distro_hung") && !err.contains("secret-from-the-distro"), "{err}");
+    }
+
+    /// An approved write ran, but the secret values cannot be read afterwards: the agent gets the
+    /// outcome (so it does not ask again for an operation that ran) and, for a failure, only its
+    /// code; nothing the distro said.
+    #[test]
+    fn a_write_reply_without_the_secret_values_keeps_only_the_outcome() {
+        let paths = crate::settings::tests::temp_paths("mcp-write-hung");
+        let hang = shell::fake::hanging_wsl("mcp-write");
+        let d = Distro { name: paths.distro.clone(), exists: true, running: true, ..Default::default() };
+        let started = std::time::Instant::now();
+        let replies = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            let limit = std::time::Duration::from_secs(1);
+            let done = write_reply(&paths, &d, Ok(json!({"outcome": "done", "request": {"op": "start", "app": "immich"}})), limit);
+            let coded = write_reply(&paths, &d, Err("failed: install_no_port: secret-from-the-distro".into()), limit);
+            let plain = write_reply(&paths, &d, Err("failed: start of immich failed: secret-from-the-distro".into()), limit);
+            (done, coded, plain)
+        });
+        while !replies.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(replies.is_finished(), "still runs after {:?}", started.elapsed());
+        let (done, coded, plain) = replies.join().unwrap();
+        assert!(done.as_deref().is_ok_and(|v| v.contains("\"done\"")), "{done:?}");
+        let (coded, plain) = (coded.unwrap_err(), plain.unwrap_err());
+        assert!(coded.starts_with("failed: install_no_port") && !coded.contains("secret-from"), "{coded}");
+        assert!(plain.starts_with("failed: operation_failed") && !plain.contains("secret-from"), "{plain}");
+    }
+
     #[test]
     fn replies_are_redacted() {
         let r = Redactor::new(vec!["0123456789abcdef".into()]);
@@ -621,12 +721,13 @@ mod tests {
     fn status_without_distro_does_not_list_containers() {
         let home = std::env::temp_dir().join(format!("konak-mcp-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let mut s = State::default();
-        s.done = true;
-        s.completed = vec!["preflight".into(), "network".into()];
+        let mut s = State { done: true, completed: vec!["preflight".into(), "network".into()], ..State::default() };
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 2, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
+        for (id, port) in [("jellyfin", 17101), ("forgejo", 17102)] {
+            crate::records::save(&paths, &crate::records::from_catalog(&crate::catalog::get(id).unwrap().with_port(port))).unwrap();
+        }
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
         let v = status(&paths, &d);
         let logs_err = logs(&paths, &d, LogsArgs { app: "jellyfin".into(), lines: None }).unwrap_err();
@@ -638,6 +739,9 @@ mod tests {
         assert_eq!(v["apps"][0], json!({"id": "jellyfin", "name": "movies", "url": "http://movies.local", "claimed": true, "status": "distro_not_running"}));
         assert_eq!(v["apps"][1]["claimed"], false);
         assert!(v["heartbeat"].is_null());
+        let listed: Vec<(String, bool)> = v["catalog"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_string(), c["installed"].as_bool().unwrap())).collect();
+        let want: Vec<(String, bool)> = crate::catalog::all().iter().map(|m| (m.id.clone(), ["jellyfin", "forgejo"].contains(&m.id.as_str()))).collect();
+        assert_eq!(listed, want);
     }
 
     #[test]
@@ -647,12 +751,28 @@ mod tests {
         let mut s = State::default();
         s.apps.push(InstalledApp { id: "vaultwarden".into(), name: "vault".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
+        crate::records::save(&paths, &crate::records::from_catalog(&crate::catalog::get("vaultwarden").unwrap().with_port(17104))).unwrap();
         std::fs::write(paths.supervisor_file(), r#"{"last_tick_unix":1,"lan_ip":"10.0.0.2","web_ports":{"http":18080,"https":18443},"port80_owner":"httpd.exe (pid 7)"}"#).unwrap();
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
         let v = status(&paths, &d);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(v["apps"][0]["url"], "https://vault.local:18443");
         assert_eq!(v["heartbeat"]["web_ports"], json!({"http": 18080, "https": 18443}));
+    }
+
+    /// An installed app whose record is missing (no known port) is still in the status, without an
+    /// address, so an agent sees it and can remove it.
+    #[test]
+    fn status_lists_an_app_without_a_known_port() {
+        let home = std::env::temp_dir().join(format!("konak-mcp-no-port-test-{}", std::process::id()));
+        let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
+        let mut s = State::default();
+        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let d = Distro { name: paths.distro.clone(), ..Default::default() };
+        let v = status(&paths, &d);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(v["apps"][0], json!({"id": "forgejo", "name": "git", "url": null, "claimed": true, "status": "distro_not_running"}));
     }
 
     #[test]
@@ -681,8 +801,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("konak-mcp-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let mut s = State::default();
-        s.done = true;
+        let mut s = State { done: true, ..State::default() };
         s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: Some(7) });
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);

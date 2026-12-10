@@ -59,13 +59,15 @@ pub struct AppInfo {
     pub id: String,
     pub name: String,
     /// The `.local` URL on the web ports Caddy serves on (with the port on a fallback pair); served
-    /// on the LAN only once the app is claimed.
-    pub url: String,
+    /// on the LAN only once the app is claimed. `None` (with `local_url` and `port`) for an app whose
+    /// port Konak does not know (its record is missing or unreadable): it is not routed, but listed so
+    /// it can be removed.
+    pub url: Option<String>,
     /// `http://127.0.0.1:<port>`, reachable from this PC only. Used to finish an unclaimed app's
     /// first-run setup (a browser secure context, so Vaultwarden's web vault works there too).
-    pub local_url: String,
+    pub local_url: Option<String>,
     pub https: bool,
-    pub port: u16,
+    pub port: Option<u16>,
     pub installed_unix: u64,
     pub claimed: bool,
     /// Stopped by the user; it stays stopped across distro restarts and reboots until started.
@@ -240,6 +242,22 @@ for f in /var/lib/konak/boot-skipped/*; do if [ -f "$f" ]; then printf "%s\t%s\n
 /// Containers by app, and why konak-boot skipped an app (`parse_skipped`).
 type Ps = (HashMap<String, Vec<Container>>, HashMap<String, String>);
 
+/// Konak homes whose last `apps::list` listing failed (`ps_streak`).
+static PS_FAILING: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Records whether the listing of `paths` failed now; true when that changed (a streak of failures
+/// starts or ends).
+fn ps_streak(paths: &Paths, failed: bool) -> bool {
+    let mut failing = PS_FAILING.lock().unwrap_or_else(|e| e.into_inner());
+    let was = failing.contains(&paths.home);
+    if failed && !was {
+        failing.push(paths.home.clone());
+    } else if !failed && was {
+        failing.retain(|h| h != &paths.home);
+    }
+    failed != was
+}
+
 fn podman_ps(paths: &Paths) -> Result<Ps, String> {
     podman_ps_with(paths, std::time::Duration::from_secs(2))
 }
@@ -250,7 +268,10 @@ fn podman_ps(paths: &Paths) -> Result<Ps, String> {
 fn podman_ps_with(paths: &Paths, wait: std::time::Duration) -> Result<Ps, String> {
     let mut out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
     if !out.ok && out.text != "distro_not_responding" {
-        crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
+        // Within a streak of failures (`ps_streak`), not logged at every poll.
+        if !PS_FAILING.lock().unwrap_or_else(|e| e.into_inner()).contains(&paths.home) {
+            crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
+        }
         std::thread::sleep(wait);
         out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
     }
@@ -288,7 +309,14 @@ pub fn note_skips(paths: &Paths) {
 pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let state = State::load(paths);
     let ports = active_ports(paths);
-    let ps = podman_ps(paths).map_err(|e| crate::log(paths, &e)).ok();
+    let ps = podman_ps(paths);
+    // The panel polls every few seconds: a failing listing is logged once per streak.
+    match (&ps, ps_streak(paths, ps.is_err())) {
+        (Err(e), true) => crate::log(paths, &format!("{e} (logged again only after a listing works)")),
+        (Ok(_), true) => crate::log(paths, "podman ps works again"),
+        _ => {}
+    }
+    let ps = ps.ok();
     let skipped = ps.as_ref().map(|p| p.1.clone()).unwrap_or_default();
     // Only from a listing that worked: a failed one says nothing about the skips.
     if ps.is_some() {
@@ -299,7 +327,12 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
         .apps
         .iter()
         .filter_map(|a| {
-            let m = serve(paths, &a.id)?;
+            // Without a known port the app is listed without an address (`serve` leaves it out of
+            // routing); a legacy record's app stays out, its layout is refused.
+            let m = serve(paths, &a.id);
+            if m.is_none() && matches!(records::load(paths, &a.id), Ok(Loaded::Legacy { .. })) {
+                return None;
+            }
             let containers = ps.as_ref().map(|p| p.get(&a.id).cloned().unwrap_or_default());
             // A user-stopped app has no containers (`stop`), which would otherwise read as missing.
             let status = match containers.as_deref() {
@@ -310,10 +343,10 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
             Some(AppInfo {
                 id: a.id.clone(),
                 name: a.name.clone(),
-                url: ports.url(m.https, &a.name),
-                local_url: format!("http://127.0.0.1:{}", m.port),
-                https: m.https,
-                port: m.port,
+                url: m.as_ref().map(|m| ports.url(m.https, &a.name)),
+                local_url: m.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port)),
+                https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https)).unwrap_or(false),
+                port: m.as_ref().map(|m| m.port),
                 installed_unix: a.installed_unix,
                 claimed: a.claimed,
                 stopped: a.stopped,
@@ -425,6 +458,75 @@ fn pick_name(paths: &Paths, state: &State, id: &str, base: &str) -> Result<(Stri
         }
     }
     Err(format!("names {base} to {base}-5 are all taken on this network"))
+}
+
+/// Ports handed out by `port_for` and not yet in a saved record, so two installs or restores that
+/// run at once never get the same one.
+pub(crate) static PORT_RESERVED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// A port handed out and not yet in a saved record; dropping it frees the reservation.
+#[derive(Debug)]
+pub(crate) struct PortLease {
+    pub port: u16,
+}
+
+impl PortLease {
+    /// Keeps the port reserved for the life of the process: an app runs on it, but no record holds
+    /// it (a restore whose record save failed). The next start backfills the record from the app's
+    /// `.env`, and the reservation list starts empty.
+    pub(crate) fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for PortLease {
+    fn drop(&mut self) {
+        let mut reserved = PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = reserved.iter().position(|p| *p == self.port) {
+            reserved.remove(i);
+        }
+    }
+}
+
+/// The host port for app `id` on this PC, held until the lease is dropped (once its record is saved).
+/// `wanted`: the port a backup's record names. `install_no_free_port` when none is left.
+pub(crate) fn port_for(paths: &Paths, id: &str, wanted: Option<u16>) -> Result<PortLease, String> {
+    port_for_with(paths, id, wanted, &port_free)
+}
+
+/// `port_for` with the probe passed in. In this order: the port of the app's own record on this PC
+/// (installed or kept, a newer record's too; also one outside the block, `records::own_port`) when
+/// no other record holds it, never probed (the app may run on it); `wanted` when it is in the block, no other record or lease holds it and `free`
+/// says so; the lowest port of the block no record or lease holds that `free` says is free. Records
+/// and leases are read under the lease lock, and the chosen port is leased under it.
+pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: &dyn Fn(u16) -> bool) -> Result<PortLease, String> {
+    let mut reserved = PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let held = records::ports_in_use(paths);
+    let other_holds = |p: u16| held.iter().any(|(i, q)| *q == p && i != id);
+    let own = match records::load(paths, id) {
+        Ok(Loaded::Known(r)) => Some(r.definition.port),
+        Ok(Loaded::Newer { serve, .. }) => Some(serve.port),
+        _ => None,
+    };
+    let port = own
+        .filter(|p| records::own_port(*p) && !other_holds(*p))
+        .or_else(|| wanted.filter(|p| records::has_port(*p) && !other_holds(*p) && !reserved.contains(p) && free(*p)))
+        .or_else(|| catalog::PORT_RANGE.into_iter().find(|p| !held.iter().any(|(_, q)| q == p) && !reserved.contains(p) && free(*p)))
+        .ok_or("install_no_free_port")?;
+    reserved.push(port);
+    Ok(PortLease { port })
+}
+
+/// Whether nothing listens on 127.0.0.1:`port` on Windows (where Caddy reaches the apps).
+pub(crate) fn port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// The port a definition is rendered on: `install_no_port` for a published definition (port 0), so
+/// it never reaches a script or a `.env`. Any other port is the app's own (`records::own_port`),
+/// also one outside the block that an install made before 2026-11-27 holds.
+pub(crate) fn port_of(m: &Manifest) -> Result<u16, String> {
+    Some(m.port).filter(|p| records::own_port(*p)).ok_or_else(|| "install_no_port".into())
 }
 
 pub(crate) fn b64(s: &str) -> String {
@@ -836,6 +938,7 @@ fn redacted(paths: &Paths, text: &str) -> String {
 /// `hook`, runs it after the app is healthy. Without `up` only the files are written (a stopped app
 /// stays stopped) and `hook` is not run.
 pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
+    port_of(m)?;
     // Mount units first: they are started before the containers, and a missing folder stops here.
     write_mounts(paths, m, up, &BTreeMap::new())?;
     render_app(paths, m, name, claimed, hook, ports, up)
@@ -843,8 +946,8 @@ pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool
 
 /// `run_install` once the mount units are written.
 fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
+    let port = port_of(m)?;
     let storage = storage_lines(m);
-    let port = m.port.to_string();
     let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
     let mode = if up { "up" } else { "render" };
@@ -852,15 +955,16 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
     // steps need them; an install, rename or claim of a definition without a probe gets 300 s).
     let timeout = m.health_timeout_s.to_string();
     let probe = m.migration_probe.as_deref().unwrap_or("");
-    let args = [&m.id, port.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
+    let port_arg = port.to_string();
+    let args = [&m.id, port_arg.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
     crate::log(paths, &format!("install {} as {name}: {}", m.id, redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
         return Err(redacted(paths, &format!("install of {} failed: {}", m.id, tail(&out.text, 6))));
     }
     if up {
-        windows_side_check(&m.id, m.port, PORT_WINDOW)?;
-        crate::log(paths, &format!("install {}: 127.0.0.1:{} answers from Windows", m.id, m.port));
+        windows_side_check(&m.id, port, PORT_WINDOW)?;
+        crate::log(paths, &format!("install {}: 127.0.0.1:{port} answers from Windows", m.id));
     }
     Ok(())
 }
@@ -993,7 +1097,7 @@ pub fn definition(paths: &Paths, id: &str) -> Result<Manifest, String> {
 }
 
 /// `definition` with the reader of the installed compose file passed in, so it is tested without a distro.
-fn definition_with(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<String, String>) -> Result<Manifest, String> {
+fn definition_with(paths: &Paths, id: &str, read_compose: &records::ReadCompose) -> Result<Manifest, String> {
     match records::load(paths, id)? {
         Loaded::Known(r) => Ok(r.definition),
         Loaded::Newer { .. } => Err("record_newer".into()),
@@ -1005,31 +1109,40 @@ fn definition_with(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Resul
     }
 }
 
-/// The record of an installed app without one, made now from its compose file (`records::backfill`).
-/// `None` when the app is not installed, the read fails or the catalog lacks the app.
-fn backfill_now(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<String, String>) -> Result<Option<Manifest>, String> {
+/// The record of an installed app without one, made now from its compose file and the port its
+/// `.env` holds (`records::backfill`). `None` when the app is not installed, the read fails, the
+/// `.env` holds no port or the catalog lacks the app.
+fn backfill_now(paths: &Paths, id: &str, read_compose: &records::ReadCompose) -> Result<Option<Manifest>, String> {
     if !State::try_load(paths).is_ok_and(|s| s.apps.iter().any(|a| a.id == id)) {
         return Ok(None);
     }
-    let compose = match read_compose(id) {
-        Ok(c) if !c.trim().is_empty() => c,
-        Ok(_) => {
+    let (compose, port) = match read_compose(id) {
+        Ok((c, _)) if c.trim().is_empty() => {
             crate::log(paths, &format!("record backfill {id}: read failed: empty compose; using the catalog's entry"));
             return Ok(None);
         }
+        Ok((_, port)) if !port.is_some_and(records::own_port) => {
+            crate::log(paths, &format!("record backfill {id}: read failed: no port; using the catalog's entry"));
+            return Ok(None);
+        }
+        Ok(read) => read,
         Err(e) => {
             crate::log(paths, &format!("record backfill {id}: read failed: {e}; using the catalog's entry"));
             return Ok(None);
         }
     };
-    let Some(rec) = records::backfill(catalog::get(id), &compose) else { return Ok(None) };
-    match records::save_new(paths, &rec) {
-        Ok(true) => {
+    let Some(rec) = records::backfill(catalog::get(id), &compose, port) else { return Ok(None) };
+    match records::save_backfilled(paths, &rec) {
+        Ok(records::Backfilled::PortHeld(why)) => {
+            crate::log(paths, &format!("record backfill {id}: read failed: {why}; using the catalog's entry"));
+            Ok(None)
+        }
+        Ok(records::Backfilled::Written) => {
             crate::log(paths, &format!("record backfill {id}: record written {}", rec.revision.map_or("unknown".to_string(), |n| format!("revision {n}"))));
             Ok(Some(rec.definition))
         }
         // Written meanwhile (the start's backfill): that one counts.
-        Ok(false) => match records::load(paths, id)? {
+        Ok(records::Backfilled::Existed) => match records::load(paths, id)? {
             Loaded::Known(r) => Ok(Some(r.definition)),
             Loaded::Newer { .. } => Err("record_newer".into()),
             Loaded::Legacy { .. } => Err("record_legacy".into()),
@@ -1043,15 +1156,15 @@ fn backfill_now(paths: &Paths, id: &str, read_compose: &dyn Fn(&str) -> Result<S
 }
 
 /// What routing and health checks need of an installed app. A newer record still serves; a legacy
-/// one does not (its layout is refused); a missing or unreadable one falls back to the catalog's
-/// entry (`None` when the catalog lacks it too).
+/// one does not (its layout is refused). Only a record knows the app's port: a missing or unreadable
+/// one, or one without a port, serves nothing (port 0 never reaches Caddy or the panel).
 pub fn serve(paths: &Paths, id: &str) -> Option<Serve> {
     match records::load(paths, id) {
         Ok(Loaded::Known(r)) => Some(Serve::from(&r.definition)),
         Ok(Loaded::Newer { serve, .. }) => Some(serve),
-        Ok(Loaded::Legacy { .. }) => None,
-        Ok(Loaded::Missing) | Err(_) => catalog::get(id).map(Serve::from),
+        Ok(Loaded::Legacy { .. } | Loaded::Missing) | Err(_) => None,
     }
+    .filter(|s| s.port != 0)
 }
 
 fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
@@ -1063,12 +1176,13 @@ fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
 /// still has its record: the reinstall renders from it (the kept data belongs to that definition)
 /// and keeps it, with its content folders; a `chosen` folder that differs from them is refused
 /// (`install_kept_folder`), so the folder a user approved is never silently replaced. Otherwise a new install
-/// renders from the catalog, with the `chosen` content folders (`new_record`). A record a newer
-/// Konak wrote (`record_newer`) or that cannot be read (`record_unreadable`) refuses the install
-/// before anything runs.
-fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<String, String>) -> Result<(Manifest, Option<records::InstallRecord>), String> {
+/// renders from the catalog, with the `chosen` content folders (`new_record`) and a port Konak
+/// assigns now (`port_for`; its lease is returned, to hold until the record is saved). A record a
+/// newer Konak wrote (`record_newer`) or that cannot be read (`record_unreadable`) refuses the
+/// install before anything runs.
+fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<String, String>) -> Result<(Manifest, Option<records::InstallRecord>, Option<PortLease>), String> {
     if state.apps.iter().any(|a| a.id == id) {
-        return Ok((definition(paths, id)?, None));
+        return Ok((definition(paths, id)?, None, None));
     }
     match records::load(paths, id)? {
         Loaded::Known(rec) => {
@@ -1079,14 +1193,15 @@ fn install_definition(paths: &Paths, state: &State, id: &str, chosen: &BTreeMap<
             // A kept folder that holds Windows or app secrets now (allowed before that rule) is never
             // mounted again: the way out is Start afresh.
             kept_folders_allowed(&kept)?;
-            Ok((rec.definition, None))
+            Ok((rec.definition, None, None))
         }
         Loaded::Newer { .. } => Err("record_newer".into()),
         Loaded::Legacy { .. } => Err("record_legacy".into()),
         Loaded::Missing => {
-            let m = manifest(id)?.clone();
-            let rec = new_record(paths, &m, chosen)?;
-            Ok((m, Some(rec)))
+            let mut rec = new_record(paths, manifest(id)?, chosen)?;
+            let lease = port_for(paths, id, None)?;
+            rec.definition.port = lease.port;
+            Ok((rec.definition.clone(), Some(rec), Some(lease)))
         }
     }
 }
@@ -1130,8 +1245,10 @@ pub fn install(paths: &Paths, id: &str, choices: &InstallChoices) -> Result<Inst
         id,
         choices,
         &|state, name, exact| if exact { take_name(paths, id, name) } else { pick_name(paths, state, id, name) },
-        // The mounts are started, then written in as the app's user, before the containers start.
+        // The mounts are started, then written in as the app's user, before the containers start. A
+        // definition without a port is refused first, as `run_install` does, before any unit changes.
         &|m, name, claimed, ports, folders| {
+            port_of(m)?;
             write_mounts(paths, m, true, folders)?;
             probe_mounts(paths, m, folders, &|script, args| shell::distro_script(&paths.distro, script, args))?;
             render_app(paths, m, name, claimed, None, ports, true)
@@ -1293,9 +1410,9 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
     }
     refuse_unfinished(paths, id)?;
     let state = State::try_load(paths)?;
-    let (m, new_record) = install_definition(paths, &state, id, &choices.content)?;
+    let (m, new_record, _port) = install_definition(paths, &state, id, &choices.content)?;
     let m = &m;
-    // Held until this function returns: past the record's save, or the failure's cleanup.
+    // Held until this function returns: past the record's save, or the failure's cleanup (the port too).
     let _claim = new_record.as_ref().map(|rec| claim_folders(paths, m, &choices.content, rec)).transpose()?;
     let (name, claimed, reservation) = match state.apps.iter().find(|a| a.id == id) {
         Some(a) => (a.name.clone(), a.claimed, None),
@@ -1733,7 +1850,7 @@ fn rerender_for_ports_with(
     paths: &Paths,
     ports: WebPorts,
     on_app: &dyn Fn(&str, &Result<(), String>),
-    read_compose: &dyn Fn(&str) -> Result<String, String>,
+    read_compose: &records::ReadCompose,
     render: &dyn Fn(&Manifest, &InstalledApp, WebPorts) -> Result<(), String>,
 ) -> Result<(), String> {
     let state = State::try_load(paths)?;
@@ -1979,11 +2096,21 @@ fn restart_with(paths: &Paths, id: &str, restart: &dyn Fn() -> Result<(), String
 
 /// Last `lines` log lines of all the app's containers together (at most `MAX_LOG_LINES`), redacted.
 pub fn logs(paths: &Paths, id: &str, lines: u32) -> Result<String, String> {
+    logs_within(paths, id, lines, shell::STATUS_LIMIT)
+}
+
+/// `logs` with the read and the secret values it is redacted with each limited to `limit`, as a
+/// status read: a hung distro fails the call (`distro_not_responding`), and nothing is returned
+/// unredacted.
+fn logs_within(paths: &Paths, id: &str, lines: u32, limit: std::time::Duration) -> Result<String, String> {
     installed(paths, id)?;
     let n = lines.clamp(1, MAX_LOG_LINES);
     // `--tail` counts per container, so the merged output is cut to `n` here.
-    let out = compose(paths, id, &format!("logs --no-color --timestamps --tail {n}"));
-    let text = redacted(paths, &out.text);
+    let out = shell::distro_script_within(&paths.distro, &compose_script(&format!("logs --no-color --timestamps --tail {n}")), &[id], limit);
+    if !out.ok && out.text == "distro_not_responding" {
+        return Err("distro_not_responding".into());
+    }
+    let text = Redactor::load_within(paths, limit)?.apply(&out.text);
     if !out.ok {
         return Err(format!("logs of {id} failed: {}", tail(&text, 6)));
     }
@@ -2025,8 +2152,7 @@ pub(crate) mod tests {
     use super::*;
 
     fn state_with(apps: &[(&str, &str)]) -> State {
-        let mut s = State::default();
-        s.apps = apps.iter().map(|(id, name)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect();
+        let s = State { apps: apps.iter().map(|(id, name)| InstalledApp { id: id.to_string(), name: name.to_string(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect(), ..State::default() };
         s
     }
 
@@ -2358,11 +2484,14 @@ pub(crate) mod tests {
         write_record(&paths, "vaultwarden", "{oops");
         let (newer, unreadable) = (install_definition(&paths, &state, "immich", &BTreeMap::new()), install_definition(&paths, &state, "vaultwarden", &BTreeMap::new()));
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(reinstall, Ok((kept.definition.clone(), None)), "rendered from the kept record, which is kept as it is");
-        let cat = catalog::get("forgejo").unwrap();
-        assert_eq!(fresh, Ok((cat.clone(), Some(crate::records::from_catalog(cat)))));
-        assert_eq!(newer, Err("record_newer".to_string()));
-        assert_eq!(unreadable, Err("record_unreadable".to_string()));
+        let (reinstall, fresh) = (reinstall.map(|(m, r, l)| (m, r, l.is_some())), fresh.map(|(m, r, l)| (m, r, l.map(|l| l.port))));
+        assert_eq!(reinstall, Ok((kept.definition.clone(), None, false)), "rendered from the kept record, which is kept as it is");
+        let Ok((_, _, Some(port))) = fresh else { panic!("no port: {fresh:?}") };
+        // A new install renders and saves the catalog's definition with the port it was given.
+        let cat = catalog::get("forgejo").unwrap().with_port(port);
+        assert_eq!(fresh, Ok((cat.clone(), Some(crate::records::from_catalog(&cat)), Some(port))));
+        assert_eq!(newer.map(|_| ()), Err("record_newer".to_string()));
+        assert_eq!(unreadable.map(|_| ()), Err("record_unreadable".to_string()));
     }
 
     #[test]
@@ -3091,12 +3220,50 @@ pub(crate) mod tests {
         let paths = crate::settings::tests::temp_paths("def-backfill");
         state_with(&[("jellyfin", "media")]).save(&paths);
         let installed = "services: {installed: {}}\n".to_string();
-        let def = definition_with(&paths, "jellyfin", &|_| Ok(installed.clone()));
+        let def = definition_with(&paths, "jellyfin", &|_| Ok((installed.clone(), Some(17150))));
         let rec = crate::records::load(&paths, "jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(def.map(|m| m.compose), Ok(installed.clone()));
+        assert_eq!(def.map(|m| (m.compose, m.port)), Ok((installed.clone(), 17150)));
         let Ok(Loaded::Known(rec)) = rec else { panic!("no record: {rec:?}") };
-        assert_eq!((rec.revision, rec.definition.compose), (None, installed));
+        assert_eq!((rec.revision, rec.definition.compose, rec.definition.port), (None, installed, 17150));
+    }
+
+    /// The `.env`'s port is another record's (here a kept app's) or a running install's lease: no
+    /// record, so no two record files hold one port; the catalog's entry, never rendered.
+    #[test]
+    fn definition_of_an_installed_app_makes_no_record_on_a_held_port() {
+        let _t = port_test();
+        let paths = crate::settings::tests::temp_paths("def-backfill-held");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        save_with_port(&paths, "forgejo", 17181);
+        let read = |port: u16| move |_: &str| -> Result<(String, Option<u16>), String> { Ok(("services: {installed: {}}
+".to_string(), Some(port))) };
+        let by_record = definition_with(&paths, "jellyfin", &read(17181));
+        let by_lease = {
+            let _lease = port_for_with(&paths, "immich", Some(17182), &high).unwrap();
+            definition_with(&paths, "jellyfin", &read(17182))
+        };
+        let rec = crate::records::load(&paths, "jellyfin");
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(by_record.map(|m| m.port), Ok(0));
+        assert_eq!(by_lease.map(|m| m.port), Ok(0));
+        assert_eq!(rec, Ok(Loaded::Missing));
+        assert!(log.contains("read failed: port 17181 held by forgejo") && log.contains("port 17182 held by an install or restore that runs"), "{log}");
+    }
+
+    /// Without the port its `.env` holds there is no record: the catalog's entry, which has no port,
+    /// so it is never rendered (`port_of`).
+    #[test]
+    fn definition_of_an_installed_app_without_a_port_makes_no_record() {
+        let paths = crate::settings::tests::temp_paths("def-backfill-no-port");
+        state_with(&[("jellyfin", "media")]).save(&paths);
+        let def = definition_with(&paths, "jellyfin", &|_| Ok(("services: {installed: {}}\n".to_string(), None)));
+        let rec = crate::records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(def.as_ref().map(|m| m.port), Ok(0));
+        assert_eq!(def.and_then(|m| port_of(&m)), Err("install_no_port".to_string()));
+        assert_eq!(rec, Ok(Loaded::Missing));
     }
 
     #[test]
@@ -3125,8 +3292,21 @@ pub(crate) mod tests {
         write_newer_record(&paths, "jellyfin");
         write_record(&paths, "forgejo", "{oops");
         assert_eq!(serve(&paths, "jellyfin").unwrap().port, 17150);
-        assert_eq!(serve(&paths, "forgejo").unwrap().port, catalog::get("forgejo").unwrap().port);
+        // Its port cannot be read: nothing to route to (the catalog's entry has no port).
+        assert_eq!(serve(&paths, "forgejo"), None);
         assert_eq!(serve(&paths, "no-such-app"), None);
+    }
+
+    /// Port 0 never reaches Caddy or the panel: a record without a port, or no record (the catalog's
+    /// entry has none), serves nothing.
+    #[test]
+    fn serve_needs_a_port() {
+        let paths = crate::settings::tests::temp_paths("serve-port");
+        crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("forgejo").unwrap().with_port(17123))).unwrap();
+        let got = (serve(&paths, "jellyfin"), serve(&paths, "immich"), serve(&paths, "forgejo").map(|s| s.port));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, (None, None, Some(17123)));
     }
 
     #[test]
@@ -3204,8 +3384,7 @@ pub(crate) mod tests {
         // the still unclaimed app.
         let home = std::env::temp_dir().join(format!("konak-claim-switch-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let mut s = State::default();
-        s.rendered_ports = WebPorts::FALLBACKS[0];
+        let mut s = State { rendered_ports: WebPorts::FALLBACKS[0], ..State::default() };
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         heartbeat_on(&paths, WebPorts::FALLBACKS[0]);
@@ -3345,8 +3524,8 @@ pub(crate) mod tests {
         for dir in [&paths.media, &paths.photos, &paths.data] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        // The render's check from Windows reaches this port.
-        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The render's check from Windows reaches this port, one of the block (`port_of`).
+        let answering = catalog::PORT_RANGE.rev().find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok()).unwrap();
         let mut old = crate::records::from_catalog(catalog::get("jellyfin").unwrap());
         old.definition.port = answering.local_addr().unwrap().port();
         old.definition.after_state_rewind = Some("true".into());
@@ -3530,20 +3709,22 @@ backup-2
         assert!(!after.apps[0].stopped && after.apps[1].stopped);
     }
 
+    /// The reservations are process-wide: the test's own ids and names, which no other test uses,
+    /// keep a concurrent install or restore (of a catalog app) from releasing or taking them.
     #[test]
     fn a_reserved_name_cannot_be_taken_by_another_app() {
         let home = std::env::temp_dir().join(format!("konak-reserve-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "reserve-test-c".into(), name: "reserve-test-saved".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
-        let r = reserve(&paths, "forgejo", "code").unwrap();
-        let clash = reserve(&paths, "immich", "code").err();
-        let saved_clash = reserve(&paths, "immich", "movies").err();
+        let r = reserve(&paths, "reserve-test-a", "reserve-test-name").unwrap();
+        let clash = reserve(&paths, "reserve-test-b", "reserve-test-name").err();
+        let saved_clash = reserve(&paths, "reserve-test-b", "reserve-test-saved").err();
         // The same app may reserve again (a retry); once released, the name is free for others.
-        let again = reserve(&paths, "forgejo", "code").map(std::mem::forget).is_ok();
+        let again = reserve(&paths, "reserve-test-a", "reserve-test-name").map(std::mem::forget).is_ok();
         drop(r);
-        let after = reserve(&paths, "immich", "code").is_ok();
+        let after = reserve(&paths, "reserve-test-b", "reserve-test-name").map(drop).is_ok();
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(clash.as_deref(), Some("name_in_use"));
         assert_eq!(saved_clash.as_deref(), Some("name_in_use"));
@@ -3576,6 +3757,27 @@ backup-2
         let _ = s.read_to_string(&mut reply);
         println!("{}", reply.lines().next().unwrap_or(""));
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+
+    /// The log preview and MCP `app_logs` end on a hung distro: the read and the secret values it is
+    /// redacted with are both limited, and nothing unredacted is returned.
+    #[test]
+    fn logs_of_a_hung_distro_end_at_their_limit() {
+        let paths = crate::settings::tests::temp_paths("logs-hung");
+        let mut s = State::default();
+        s.apps.push(InstalledApp { id: "immich".into(), name: "photos".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let hang = shell::fake::hanging_wsl("logs");
+        let started = std::time::Instant::now();
+        let out = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            logs_within(&paths, "immich", 8, std::time::Duration::from_secs(2))
+        });
+        while !out.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(out.is_finished(), "the log read still runs after {:?}", started.elapsed());
+        assert_eq!(out.join().unwrap().unwrap_err(), "distro_not_responding");
     }
 
     #[test]
@@ -3791,7 +3993,7 @@ time="2026-11-24" level=warning msg="something""#;
 
     #[test]
     fn env_is_templated() {
-        let mut m = catalog::get("jellyfin").unwrap().clone();
+        let mut m = catalog::get("jellyfin").unwrap().with_port(17101);
         m.env.insert("PUBLIC_URL".into(), "${KONAK_URL}/x".into());
         m.env.insert("HOST".into(), "${KONAK_HOST}".into());
         let env = env_lines(&m, "movies", true, WebPorts::STANDARD);
@@ -3834,7 +4036,7 @@ time="2026-11-24" level=warning msg="something""#;
     fn rerender_for_ports_is_a_no_op_when_already_rendered_and_records_only_on_success() {
         let home = std::env::temp_dir().join(format!("konak-rerender-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let read = |_: &str| -> Result<String, String> { Err("no distro in a unit test".into()) };
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
         let render = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Err("render failed".into()) };
         let rerender_for_ports = |paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)| rerender_for_ports_with(paths, ports, on_app, &read, &render);
         let mut s = State::default();
@@ -4033,7 +4235,7 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn rerender_for_ports_counts_an_unreadable_record_as_a_failure_and_skips_a_newer_one() {
         let ok = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Ok(()) };
-        let read = |_: &str| -> Result<String, String> { Err("no distro in a unit test".into()) };
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
         let none = |_: &str, _: &Result<(), String>| {};
         let setup = |name: &str, record: Option<&str>| {
             let paths = crate::settings::tests::temp_paths(name);
@@ -4085,9 +4287,9 @@ time="2026-11-24" level=warning msg="something""#;
         other.definition.compose = "services: {written-meanwhile: {}}".into();
         // The reader plays the other thread: its record lands before this one's save_new.
         let known = {
-            let read = |_: &str| -> Result<String, String> {
+            let read = |_: &str| -> Result<(String, Option<u16>), String> {
                 crate::records::save(&paths, &other).unwrap();
-                Ok("services: {mine: {}}\n".to_string())
+                Ok(("services: {mine: {}}\n".to_string(), Some(17150)))
             };
             backfill_now(&paths, "jellyfin", &read)
         };
@@ -4095,9 +4297,9 @@ time="2026-11-24" level=warning msg="something""#;
 
         let paths = crate::settings::tests::temp_paths("backfill-race-newer");
         state_with(&[("jellyfin", "media")]).save(&paths);
-        let read = |_: &str| -> Result<String, String> {
+        let read = |_: &str| -> Result<(String, Option<u16>), String> {
             write_newer_record(&paths, "jellyfin");
-            Ok("services: {mine: {}}\n".to_string())
+            Ok(("services: {mine: {}}\n".to_string(), Some(17150)))
         };
         assert_eq!(backfill_now(&paths, "jellyfin", &read).map(|m| m.map(|m| m.id)), Err("record_newer".to_string()));
     }
@@ -4247,7 +4449,7 @@ time="2026-11-24" level=warning msg="something""#;
     fn a_stopped_restore_of_a_new_app_starts_later() {
         use base64::Engine;
         let paths = crate::settings::tests::temp_paths("restore-stopped-start");
-        let m = with_all_roles();
+        let m = with_all_roles().with_port(17110);
         let folders = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let (seen, log) = (folders.clone(), calls.clone());
@@ -4294,7 +4496,7 @@ time="2026-11-24" level=warning msg="something""#;
         use base64::Engine;
         let paths = crate::settings::tests::temp_paths("restore-chosen-mount");
         let chosen = outside("restore-chosen-mount").join("Cloud");
-        let m = with_all_roles();
+        let m = with_all_roles().with_port(17110);
         let specs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let seen = specs.clone();
         let fake = shell::fake::distro(move |script, args| {
@@ -4330,11 +4532,85 @@ time="2026-11-24" level=warning msg="something""#;
         let mut s = state_with(&[("jellyfin", "films"), ("forgejo", "git")]);
         s.rewind = vec!["jellyfin".into()];
         s.save(&paths);
+        // Listed from their records, which know their ports.
+        for (id, port) in [("jellyfin", 17101), ("forgejo", 17102)] {
+            records::save(&paths, &records::from_catalog(&catalog::get(id).unwrap().with_port(port))).unwrap();
+        }
         let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]\n## skipped\n".into() });
         let listed: Vec<(String, bool)> = list(&paths).into_iter().map(|a| (a.id, a.rewind_pending)).collect();
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(listed, [("jellyfin".to_string(), true), ("forgejo".to_string(), false)]);
+    }
+
+    /// Repeated polls of a distro that does not answer write one line to install.log, not one per
+    /// poll; a listing that works ends the streak.
+    #[test]
+    fn a_failing_podman_ps_is_logged_once_per_streak() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("list-ps-streak");
+        state_with(&[("jellyfin", "films")]).save(&paths);
+        let log = || std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let fails = shell::fake::distro(|_, _| shell::Out { ok: false, code: None, text: "distro_not_responding".into() });
+        for _ in 0..3 {
+            list(&paths);
+        }
+        drop(fails);
+        let streak = log();
+        let works = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]
+## skipped
+".into() });
+        list(&paths);
+        drop(works);
+        let fails = shell::fake::distro(|_, _| shell::Out { ok: false, code: None, text: "distro_not_responding".into() });
+        list(&paths);
+        drop(fails);
+        let after = log();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(streak.matches("podman ps failed").count(), 1, "{streak}");
+        assert_eq!(after.matches("podman ps failed").count(), 2, "a new streak is logged again: {after}");
+        assert_eq!(after.matches("podman ps works again").count(), 1, "{after}");
+    }
+
+    /// An installed app whose record is missing or unreadable has no known port: it is listed (so the
+    /// user sees it and can remove it) without an address; only routing leaves it out. A legacy
+    /// record's app stays unlisted, as before.
+    #[test]
+    fn the_list_shows_an_app_without_a_known_port_without_an_address() {
+        let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = crate::settings::tests::temp_paths("list-no-port");
+        state_with(&[("jellyfin", "films"), ("forgejo", "git"), ("immich", "pics")]).save(&paths);
+        records::save(&paths, &records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17101))).unwrap();
+        write_record(&paths, "forgejo", "{oops");
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]
+## skipped
+".into() });
+        let listed: Vec<_> = list(&paths).into_iter().map(|a| (a.id, a.url, a.local_url, a.port)).collect();
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(
+            listed,
+            [
+                ("jellyfin".to_string(), Some("http://films.local".to_string()), Some("http://127.0.0.1:17101".to_string()), Some(17101)),
+                ("forgejo".to_string(), None, None, None),
+                ("immich".to_string(), None, None, None),
+            ]
+        );
+    }
+
+    /// Such an app can be removed (with or without its data), like any other.
+    #[test]
+    fn an_app_without_a_known_port_can_be_removed() {
+        for delete_data in [false, true] {
+            let paths = crate::settings::tests::temp_paths(&format!("remove-no-port-{delete_data}"));
+            state_with(&[("forgejo", "git"), ("immich", "pics")]).save(&paths);
+            write_record(&paths, "forgejo", "{oops");
+            let removed = [remove_with(&paths, "forgejo", delete_data, &|_, _| ran_ok()), remove_with(&paths, "immich", delete_data, &|_, _| ran_ok())];
+            let left = State::load(&paths).apps.len();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(removed, [Ok(()), Ok(())], "delete data {delete_data}");
+            assert_eq!(left, 0);
+        }
     }
 
     /// Held by the tests that change the process-wide boot-skip list.
@@ -4517,7 +4793,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(include.content, ["jellyfin"]);
         assert_eq!(include.apps, ["jellyfin"]);
         assert_eq!(files_left.as_deref(), Some(&b"mine"[..]), "the Windows folder and its files stay");
-        let (_, rec) = fresh.unwrap();
+        let (_, rec, _) = fresh.unwrap();
         assert_eq!(rec.map(|r| records::content_folders(&paths, &r.definition, &r.storage_paths)), Some(defaults), "a new record with the default folders");
     }
 
@@ -4583,5 +4859,269 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(r, Ok(()));
         assert_eq!(include.apps, ["forgejo"]);
         assert!(include.content.is_empty());
+    }
+
+    /// Tests that expect a given port hold this, so they never take each other's.
+    static PORT_TEST: Mutex<()> = Mutex::new(());
+
+    fn port_test() -> std::sync::MutexGuard<'static, ()> {
+        PORT_TEST.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The probe of the port tests: only the top of the block is free, so the other tests' installs
+    /// (which probe for real and take ports from the bottom) never meet these.
+    fn high(port: u16) -> bool {
+        port >= 17180
+    }
+
+    fn save_with_port(paths: &Paths, id: &str, port: u16) {
+        let mut m = catalog::get("jellyfin").unwrap().with_port(port);
+        m.id = id.to_string();
+        records::save(paths, &records::from_catalog(&m)).unwrap();
+    }
+
+    /// Rule 1: the app's own record keeps its port, without a probe (the app may be running on it);
+    /// a newer record's port counts too. A port another record also holds is not trusted.
+    #[test]
+    fn port_for_keeps_the_apps_own_port_without_a_probe() {
+        let _t = port_test();
+        let paths = set_up("port-own");
+        save_with_port(&paths, "jellyfin", 17101);
+        let own = port_for_with(&paths, "jellyfin", Some(17190), &|_| false).map(|l| l.port);
+        write_record(&paths, "forgejo", &format!(r#"{{"format":{},"definition":{{"port":17102,"health_path":"/h"}}}}"#, records::FORMAT + 1));
+        let newer = port_for_with(&paths, "forgejo", None, &|_| false).map(|l| l.port);
+        save_with_port(&paths, "immich", 17101);
+        let shared = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(own, Ok(17101));
+        assert_eq!(newer, Ok(17102));
+        assert_eq!(shared, Ok(17180));
+    }
+
+    /// Rule 2: the wanted port, when it is in the block, no other record or lease holds it and it is
+    /// free; else the lowest free one.
+    #[test]
+    fn port_for_gives_the_wanted_port_when_it_is_free() {
+        let _t = port_test();
+        let paths = set_up("port-wanted");
+        save_with_port(&paths, "forgejo", 17185);
+        let got = |wanted: u16| port_for_with(&paths, "jellyfin", Some(wanted), &high).map(|l| l.port);
+        let (free, held, busy, outside) = (got(17190), got(17185), got(17150), got(8080));
+        let held_by_a_lease = {
+            let _lease = port_for_with(&paths, "immich", Some(17191), &high).unwrap();
+            got(17191)
+        };
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(free, Ok(17190));
+        for (what, r) in [("another record's", held), ("not free", busy), ("outside the block", outside), ("leased", held_by_a_lease)] {
+            assert_eq!(r, Ok(17180), "{what}");
+        }
+    }
+
+    /// Rule 3: the lowest port of the block no record (installed or kept) holds, no lease holds and
+    /// that is free.
+    #[test]
+    fn port_for_gives_the_lowest_free_port_of_the_block() {
+        let _t = port_test();
+        let paths = set_up("port-lowest");
+        // Removed with its data kept: not installed, its port still taken.
+        save_with_port(&paths, "forgejo", 17180);
+        let got = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
+        let kept_wanted = port_for_with(&paths, "jellyfin", Some(17180), &high).map(|l| l.port);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, Ok(17181));
+        assert_eq!(kept_wanted, Ok(17181), "a kept app's port is never given out");
+    }
+
+    /// Rule 4: no port left, `install_no_free_port`: every port taken by records, or none free.
+    #[test]
+    fn port_for_refuses_when_no_port_is_left() {
+        let _t = port_test();
+        let paths = set_up("port-none");
+        let none_free = port_for_with(&paths, "jellyfin", Some(17190), &|_| false).map(|l| l.port);
+        for (i, port) in catalog::PORT_RANGE.enumerate() {
+            save_with_port(&paths, &format!("app{i}"), port);
+        }
+        let all_held = port_for_with(&paths, "jellyfin", None, &|_| true).map(|l| l.port);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(none_free, Err("install_no_free_port".to_string()));
+        assert_eq!(all_held, Err("install_no_free_port".to_string()));
+    }
+
+    /// Two leases held at once never share a port; a dropped one is given out again.
+    #[test]
+    fn leases_held_at_once_differ_and_a_dropped_one_is_free_again() {
+        let _t = port_test();
+        let paths = set_up("port-leases");
+        let a = port_for_with(&paths, "jellyfin", None, &high).unwrap();
+        let b = port_for_with(&paths, "forgejo", None, &high).unwrap();
+        let (pa, pb) = (a.port, b.port);
+        drop(a);
+        let c = port_for_with(&paths, "immich", None, &high).map(|l| l.port);
+        drop(b);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_ne!(pa, pb);
+        assert_eq!(c, Ok(pa));
+    }
+
+    /// A new install renders on the port it was given and saves it in its record; another app gets
+    /// another one; a removal that keeps the data keeps its port, which the reinstall gets back. At no
+    /// point do two records hold one port.
+    #[test]
+    fn installs_save_the_port_they_rendered_with() {
+        let paths = set_up("port-installs");
+        let seen = std::cell::RefCell::new(vec![]);
+        let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
+            seen.borrow_mut().push((m.id.clone(), m.port));
+            Ok(())
+        };
+        let install = |id: &'static str| install_with(&paths, id, &InstallChoices::default(), &take(&paths, id), &render, &created, &no_hook).map(|_| ());
+        let port = |id: &str| match records::load(&paths, id) {
+            Ok(Loaded::Known(r)) => r.definition.port,
+            other => panic!("{id}: {other:?}"),
+        };
+        let mut in_use = vec![];
+        let mut steps = vec![install("jellyfin"), install("forgejo")];
+        in_use.push(records::ports_in_use(&paths));
+        let (jellyfin, forgejo) = (port("jellyfin"), port("forgejo"));
+        steps.push(remove_with(&paths, "forgejo", false, &|_, _| ran_ok()));
+        steps.push(install("immich"));
+        in_use.push(records::ports_in_use(&paths));
+        steps.push(install("forgejo"));
+        in_use.push(records::ports_in_use(&paths));
+        let (immich, forgejo_again) = (port("immich"), port("forgejo"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(steps.iter().all(Result::is_ok), "{steps:?}");
+        assert_eq!(*seen.borrow(), [("jellyfin".to_string(), jellyfin), ("forgejo".to_string(), forgejo), ("immich".to_string(), immich), ("forgejo".to_string(), forgejo)]);
+        for p in [jellyfin, forgejo, immich] {
+            assert!(catalog::PORT_RANGE.contains(&p), "{p}");
+        }
+        assert!(jellyfin != forgejo && immich != jellyfin && immich != forgejo);
+        assert_eq!(forgejo_again, forgejo, "the reinstall over kept data keeps its port");
+        for ports in in_use {
+            let mut only: Vec<u16> = ports.iter().map(|(_, p)| *p).collect();
+            only.sort();
+            only.dedup();
+            assert_eq!(only.len(), ports.len(), "{ports:?}");
+        }
+    }
+
+    /// A reinstall over a kept record renders and keeps the record's port.
+    #[test]
+    fn a_reinstall_over_a_kept_record_keeps_its_port() {
+        let paths = set_up("port-reinstall");
+        records::save(&paths, &records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17177))).unwrap();
+        let seen = std::cell::Cell::new(0);
+        let r = install_with(&paths, "jellyfin", &InstallChoices::default(), &take(&paths, "jellyfin"), &|m, _, _, _, _| {
+            seen.set(m.port);
+            Ok(())
+        }, &created, &no_hook);
+        let rec = records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(seen.get(), 17177);
+        assert!(matches!(rec, Ok(Loaded::Known(r)) if r.definition.port == 17177));
+    }
+
+    /// A failed new install saves no record and holds no port afterwards.
+    /// The port leases are process-wide, and other tests' installs and restores lease from the bottom
+    /// of the block: this test's home holds 17100-17189 in records and it holds the port tests' lock
+    /// (`port_test`, whose tests use 17180 and up), so the port it frees is one no other test takes.
+    #[test]
+    fn a_failed_install_leaves_no_reservation() {
+        let _t = port_test();
+        let paths = set_up("port-failed");
+        for (i, port) in (17100..=17189).enumerate() {
+            let mut m = catalog::get("forgejo").unwrap().with_port(port);
+            m.id = format!("other{i}");
+            records::save(&paths, &records::from_catalog(&m)).unwrap();
+        }
+        let seen = std::cell::Cell::new(0);
+        let r = install_with(&paths, "jellyfin", &InstallChoices::default(), &take(&paths, "jellyfin"), &|m, _, _, _, _| {
+            seen.set(m.port);
+            assert!(PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains(&m.port), "held while the install runs");
+            Err("jellyfin did not answer on /health within 300 seconds".into())
+        }, &created, &no_hook);
+        let reserved = PORT_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains(&seen.get());
+        let rec = records::load(&paths, "jellyfin");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(r.is_err());
+        assert!(catalog::PORT_RANGE.contains(&seen.get()) && seen.get() >= 17190, "{}", seen.get());
+        assert!(!reserved, "the port is free again");
+        assert_eq!(rec, Ok(Loaded::Missing));
+    }
+
+    /// Port 0 (a published definition) never reaches a script. A record's own port does, also one
+    /// outside the block: installs made before 2026-11-27 hold a port of the old 47100-47199 block,
+    /// and the block applies only when Konak assigns a port.
+    #[test]
+    fn port_of_refuses_a_definition_without_a_port() {
+        let m = catalog::get("jellyfin").unwrap();
+        assert_eq!(port_of(m), Err("install_no_port".to_string()));
+        assert_eq!(port_of(&m.with_port(47101)), Ok(47101));
+        assert_eq!(port_of(&m.with_port(17123)), Ok(17123));
+    }
+
+    /// A repair whose definition has no port (no record, and the `.env` gave none) is refused before
+    /// it writes or starts any mount unit: those would point at default folders, not the user's.
+    #[test]
+    fn a_repair_without_a_port_touches_no_mount() {
+        let paths = set_up("repair-no-port");
+        let mut s = State::load(&paths);
+        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = seen.clone();
+        let _fake = shell::fake::distro(move |_, args| {
+            log.borrow_mut().push(args.first().map(|a| a.to_string()).unwrap_or_default());
+            shell::Out { ok: true, code: Some(0), text: String::new() }
+        });
+        let r = install(&paths, "jellyfin", &InstallChoices::default());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.map(|_| ()), Err("install_no_port".to_string()));
+        assert!(!seen.borrow().iter().any(|a| a.starts_with("mounts")), "{:?}", seen.borrow());
+    }
+
+    /// An app installed before 2026-11-27 (record port 47101) is rendered on it, by a repair,
+    /// rename or update step (`run_install`) and by a rollback (`render_restored`).
+    #[test]
+    fn a_record_on_an_old_block_port_is_rendered_on_it() {
+        let paths = set_up("port-old-block");
+        let m = catalog::get("jellyfin").unwrap().with_port(47101);
+        records::save(&paths, &records::from_catalog(&m)).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = seen.clone();
+        let _fake = shell::fake::distro(move |script, args| {
+            if script == INSTALL_SH {
+                log.borrow_mut().push(args[1].to_string());
+            }
+            shell::Out { ok: true, code: Some(0), text: String::new() }
+        });
+        let render = run_install(&paths, &m, "movies", true, None, WebPorts::STANDARD, false);
+        let rollback = render_restored(&paths, &m, "movies", true, false, &BTreeMap::new());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((render, rollback), (Ok(()), Ok(())));
+        assert_eq!(*seen.borrow(), ["47101", "47101"]);
+    }
+
+    /// The app's own record port outside the block is kept by `port_for` (an update with an
+    /// unreadable saved record, a restore onto this PC); a port Konak assigns comes from the block.
+    #[test]
+    fn port_for_keeps_an_old_block_port_of_the_apps_own_record() {
+        let _t = port_test();
+        let paths = set_up("port-own-old-block");
+        save_with_port(&paths, "jellyfin", 47101);
+        let own = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
+        let wanted = port_for_with(&paths, "forgejo", Some(47102), &high).map(|l| l.port);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(own, Ok(47101));
+        assert_eq!(wanted, Ok(17180));
+    }
+
+    /// `.env` carries the port of the record the app is rendered from.
+    #[test]
+    fn env_carries_the_record_port() {
+        let env = env_lines(&catalog::get("forgejo").unwrap().with_port(17142), "git", false, WebPorts::STANDARD);
+        assert!(env.lines().any(|l| l == "KONAK_PORT=17142"), "{env}");
     }
 }

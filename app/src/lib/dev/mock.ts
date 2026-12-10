@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=update shows the step list). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
+// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=update shows the step list), ?noport (Forgejo's port unknown). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped, and it stays stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
@@ -20,19 +20,22 @@
 // ?keptlistfail: the list of kept apps cannot be read). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
+import { appMeta } from "$lib/catalog";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
 
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// In panel order, as `list_catalog` gives it: (`order` in the app's meta.json, id).
 const catalog: Manifest[] = [
-  { id: "jellyfin", default_name: "jellyfin", port: 17101, https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
-  { id: "immich", default_name: "photos", port: 17102, https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
-  { id: "vaultwarden", default_name: "vault", port: 17103, https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
-  { id: "nextcloud", default_name: "cloud", port: 17104, https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
-  { id: "forgejo", default_name: "git", port: 17105, https: false, min_ram_mb: 1024, claim_at_install: false, storage: [] },
+  { id: "jellyfin", default_name: "jellyfin", https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
+  { id: "immich", default_name: "photos", https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
+  { id: "vaultwarden", default_name: "vault", https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
+  { id: "nextcloud", default_name: "cloud", https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
+  { id: "forgejo", default_name: "git", https: false, min_ram_mb: 1024, claim_at_install: false, storage: [] },
 ];
+catalog.sort((a, b) => appMeta[a.id].order - appMeta[b.id].order || a.id.localeCompare(b.id));
 
 // Container names as compose shows them; health only where the image defines a check.
 const containers: Record<string, AppInfo["containers"]> = {
@@ -90,8 +93,12 @@ function folderPaths(m: Manifest, name: string): AppFolder[] {
 function info(id: string, name: string, status: AppInfo["status"], claimed = true): AppInfo {
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
-  const local_url = `http://127.0.0.1:${m.port}`;
-  return { id, name, url, local_url, https: m.https, port: m.port, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
+  // The port Konak gave the app at install (the catalog has none).
+  // ?noport: Forgejo's install record is unreadable, so Konak does not know its port.
+  const known = !(q.has("noport") && id === "forgejo");
+  const appPort = known ? 17101 + catalog.indexOf(m) : null;
+  const local_url = known ? `http://127.0.0.1:${appPort}` : null;
+  return { id, name, url: known ? url : null, local_url, https: m.https, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
 }
 
 let apps: AppInfo[] = q.has("empty")

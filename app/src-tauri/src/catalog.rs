@@ -1,19 +1,84 @@
 //! The app catalog, embedded in the binary: `catalog/<id>/app.json` (the manifest) and
-//! `catalog/<id>/compose.yml` (the upstream compose file, images pinned by digest). Display text
-//! lives in the locale files under `apps.<id>.*`, not here.
+//! `catalog/<id>/compose.yml` (the upstream compose file, images pinned by digest) make an app's
+//! definition. Beside them, outside the definition and its hash: `meta.json` (category, tile colour,
+//! panel order) and `locales/en.json`, `locales/tr.json` (display texts, what the panel reads as
+//! `apps.<id>.*`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// Every definition under `catalog/` as an `Entry`, written by `build.rs`. Adding an app: create
-/// `catalog/<id>/` (and add it to `build.rs`'s `ORDER`). Changing one: move its files to
+/// `catalog/<id>/` with its `meta.json` and `locales/`. Changing one: move its files to
 /// `catalog/<id>/old/<rev>/` first.
 const ENTRIES: &[Entry] = include!(concat!(env!("OUT_DIR"), "/catalog_entries.rs"));
 
+/// One app's folder-level files, written by build.rs (ids sorted by name).
+pub struct AppFiles<'a> {
+    pub id: &'a str,
+    pub meta: &'a str,
+    pub en: &'a str,
+    pub tr: &'a str,
+}
+
+const APPS: &[AppFiles] = include!(concat!(env!("OUT_DIR"), "/catalog_apps.rs"));
+
+/// An app's `meta.json`: how the panel presents it. Not part of the definition or its hash.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Meta {
+    /// The key under `panel.category` in the central locale files.
+    pub category: String,
+    /// Tile colour behind the app's initial, `#rrggbb`; white text on it passes 4.5:1.
+    pub color: String,
+    /// Panel order, ascending; ties by id.
+    pub order: u32,
+}
+
+/// The `meta.json` of an app; `None` for an id without a catalog folder.
+pub fn meta(id: &str) -> Option<&'static Meta> {
+    static METAS: OnceLock<Vec<(&str, Meta)>> = OnceLock::new();
+    // Embedded files are validated by the unit tests, so a failure here is a build mistake.
+    let metas = METAS.get_or_init(|| APPS.iter().map(|a| (a.id, serde_json::from_str(a.meta).expect("invalid meta.json"))).collect());
+    metas.iter().find(|(i, _)| *i == id).map(|(_, m)| m)
+}
+
+/// An app's display text from its locale files. `key` is the part after `apps.<id>.`, e.g. `name`;
+/// Turkish first when asked, then English. `None` for an unknown app or key.
+pub fn text(id: &str, turkish: bool, key: &str) -> Option<String> {
+    APPS.iter().find(|a| a.id == id).and_then(|a| text_of(a, turkish, key))
+}
+
+fn text_of(app: &AppFiles, turkish: bool, key: &str) -> Option<String> {
+    let lookup = |file: &str| {
+        let v: serde_json::Value = serde_json::from_str(file).unwrap_or_default();
+        key.split('.').try_fold(&v, |v, part| v.get(part)).and_then(|v| v.as_str()).map(String::from)
+    };
+    turkish.then(|| lookup(app.tr)).flatten().or_else(|| lookup(app.en))
+}
+
+/// The shell hooks of a definition, the contents of `hooks/<name>.sh` beside its `app.json`
+/// (`None`: no such file). They fill the `Manifest` fields of the same name.
+#[derive(Clone, Copy, Default)]
+pub struct Hooks<'a> {
+    pub after_state_rewind: Option<&'a str>,
+    pub post_rename: Option<&'a str>,
+    pub migration_probe: Option<&'a str>,
+}
+
+/// The file names allowed in a definition's `hooks/` folder.
+pub const HOOK_FILES: [&str; 3] = ["after_state_rewind.sh", "post_rename.sh", "migration_probe.sh"];
+
 /// One embedded definition: app id, `None` for the current one or `Some(rev)` for `old/<rev>/`,
-/// app.json, compose.yml.
-pub type Entry<'a> = (&'a str, Option<u32>, &'a str, &'a str);
+/// the contents of app.json and compose.yml, and its hook files.
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    pub id: &'a str,
+    pub rev: Option<u32>,
+    pub app: &'a str,
+    pub compose: &'a str,
+    pub hooks: Hooks<'a>,
+}
 
 /// Host ports for apps come from this block, chosen like the fallback web ports
 /// (`WebPorts::FALLBACKS`): below 32768, where Linux's default ephemeral range starts, so outside it
@@ -22,6 +87,9 @@ pub type Entry<'a> = (&'a str, Option<u32>, &'a str, &'a str);
 /// `excludedportrange` entries (5357, 13508, blocks from 50000 up); away from the fallback web ports
 /// and from ports other software commonly holds (3000, 8080, 8096, ...).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
+/// The app port block before 2026-11-27. Records made then hold one of its ports, and keep it: only a
+/// port Konak assigns comes from `PORT_RANGE`.
+pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
 
 /// Collections the user owns and several apps may use: what a `library` storage entry names.
 pub const LIBRARIES: [&str; 2] = ["media", "photos"];
@@ -57,9 +125,15 @@ pub enum Access {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
+    /// The definition format this was written in; left out of the JSON at 1, so no hash changes.
+    #[serde(default = "format_1", skip_serializing_if = "is_format_1")]
+    pub format: u32,
     pub default_name: String,
     /// Bumped whenever this definition changes in a way an installed app must be able to tell.
     pub revision: u32,
+    /// The host port on 127.0.0.1. 0 (left out of the JSON) in a published definition: Konak assigns it
+    /// at install (`apps::port_for`) and the install record keeps it.
+    #[serde(default, skip_serializing_if = "is_unassigned")]
     pub port: u16,
     #[serde(default)]
     pub https: bool,
@@ -121,6 +195,24 @@ pub struct Manifest {
     pub health_timeout_s: u32,
 }
 
+/// The definition format this Konak understands. Raised when a definition may carry something an
+/// older Konak would misread or could not judge (a new field, storage role, library or compose key).
+pub const FORMAT: u32 = 1;
+
+fn format_1() -> u32 {
+    1
+}
+
+fn is_format_1(format: &u32) -> bool {
+    *format == 1
+}
+
+/// `definition.format` of a raw definition value; 1 when absent. A non-numeric or negative value is
+/// also read as 1; the typed parse then refuses it.
+pub fn definition_format(definition: &serde_json::Value) -> u64 {
+    definition.get("format").and_then(|f| f.as_u64()).unwrap_or(1)
+}
+
 fn default_health_timeout_s() -> u32 {
     300
 }
@@ -134,6 +226,11 @@ fn default_rewind_timeout_s() -> u32 {
 
 fn is_default_rewind_timeout_s(t: &u32) -> bool {
     *t == DEFAULT_REWIND_TIMEOUT_S
+}
+
+/// A published definition's port: none yet.
+fn is_unassigned(port: &u16) -> bool {
+    *port == 0
 }
 
 /// Images whose data an update may have to migrate: a definition above revision 1 that runs one
@@ -163,13 +260,51 @@ fn reserved_env_name(s: &str) -> bool {
     NAMES.contains(&s) || PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
+/// A definition without hook files: `parse_entry` of just app.json and compose.yml.
 pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
-    let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
+    parse_entry(&Entry { id, rev: None, app: json, compose, hooks: Hooks::default() })
+}
+
+/// Parses and validates one definition; its hooks come from the files in `e.hooks`, never from
+/// app.json.
+pub fn parse_entry(e: &Entry) -> Result<Manifest, String> {
+    let (id, json) = (e.id, e.app);
     let err = |msg: &str| Err(format!("{id}: {msg}"));
+    let raw: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
+    // Before the fields are read: a newer format may carry fields this Konak does not know.
+    let format = definition_format(&raw);
+    if format > u64::from(FORMAT) {
+        return err(&format!("this definition needs a newer Konak (format {format})"));
+    }
+    if format == 0 {
+        return err("format 0 is not a definition format");
+    }
+    let mut m: Manifest = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
+    if HOOK_FILES.iter().any(|f| raw.get(f.trim_end_matches(".sh")).is_some()) {
+        return err("hooks come from hooks/<name>.sh, not app.json");
+    }
+    for (name, text) in [("after_state_rewind", e.hooks.after_state_rewind), ("post_rename", e.hooks.post_rename), ("migration_probe", e.hooks.migration_probe)] {
+        if text == Some("") {
+            return err(&format!("hooks/{name}.sh is empty"));
+        }
+        // Fed to bash byte for byte: a CR would end each command with it, a BOM would start the script.
+        if text.is_some_and(|t| t.contains('\r')) {
+            return err(&format!("hooks/{name}.sh has a CR (Windows line ends); save it with LF only"));
+        }
+        if text.is_some_and(|t| t.starts_with('\u{feff}')) {
+            return err(&format!("hooks/{name}.sh starts with a BOM; save it as UTF-8 without one"));
+        }
+    }
+    m.after_state_rewind = e.hooks.after_state_rewind.map(String::from);
+    m.post_rename = e.hooks.post_rename.map(String::from);
+    m.migration_probe = e.hooks.migration_probe.map(String::from);
     if !m.compose.is_empty() {
         return err("compose comes from compose.yml, not app.json");
     }
-    m.compose = compose.to_string();
+    if m.port != 0 {
+        return err("port is assigned at install, not in app.json");
+    }
+    m.compose = e.compose.to_string();
     if m.id != id {
         return err("id must match its folder");
     }
@@ -182,14 +317,19 @@ pub fn parse(id: &str, json: &str, compose: &str) -> Result<Manifest, String> {
 /// (`validate_storage`, `check_contract`), images pinned by digest, the app port on 127.0.0.1.
 pub fn validate(m: &Manifest) -> Result<(), String> {
     let err = |msg: &str| Err(msg.to_string());
+    if m.format == 0 {
+        return err("format 0 is not a definition format");
+    }
     if !valid_label(&m.id) {
         return err("id must be a DNS label");
     }
     if !valid_label(&m.default_name) || m.default_name == "konak" {
         return err("default_name must be a DNS label other than konak");
     }
-    if !PORT_RANGE.contains(&m.port) {
-        return err("port must be inside 17100-17199");
+    // 0: a published definition, whose port is assigned at install. A record made before 2026-11-27
+    // holds a port of the old block (`OLD_PORT_RANGE`), which the app keeps.
+    if m.port != 0 && !PORT_RANGE.contains(&m.port) && !OLD_PORT_RANGE.contains(&m.port) {
+        return err("port must be inside 17100-17199 (or 47100-47199, before 2026-11-27)");
     }
     // It ends up in a curl URL inside the distro: no query strings, quotes or shell characters.
     let path_char = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
@@ -693,8 +833,9 @@ pub fn check_contract(m: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-/// Every definition of every app: the current ones in panel order, and the older ones kept so an
-/// installed app can be told which revision it runs and how to get from there to the newest.
+/// Every definition of every app: the current ones (in panel order in the embedded catalog, `all`),
+/// and the older ones kept so an installed app can be told which revision it runs and how to get
+/// from there to the newest.
 #[derive(Debug)]
 pub struct Catalog {
     current: Vec<Manifest>,
@@ -727,8 +868,9 @@ impl Catalog {
 /// its app's current one, and only once.
 pub fn parse_entries(entries: &[Entry]) -> Result<Catalog, String> {
     let mut cat = Catalog { current: vec![], old: vec![] };
-    for (id, rev, json, compose) in entries {
-        let m = parse(id, json, compose)?;
+    for e in entries {
+        let (id, rev) = (e.id, &e.rev);
+        let m = parse_entry(e)?;
         match rev {
             None => cat.current.push(m),
             Some(r) if *r != m.revision => return Err(format!("{id}: old/{r} holds revision {}", m.revision)),
@@ -755,26 +897,56 @@ pub fn parse_dir(root: &std::path::Path) -> Result<Catalog, String> {
     let subdirs = |p: std::path::PathBuf| -> Vec<std::path::PathBuf> {
         std::fs::read_dir(p).map(|r| r.map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
     };
-    let mut owned: Vec<(String, Option<u32>, String, String)> = vec![];
+    // A hook file: `None` when absent; a file in `hooks/` with any other name is an error.
+    let hooks = |dir: std::path::PathBuf| -> Result<[Option<String>; 3], String> {
+        let folder = dir.join("hooks");
+        if let Ok(read_dir) = std::fs::read_dir(&folder) {
+            for f in read_dir.map(|e| e.unwrap().file_name().to_string_lossy().to_string()) {
+                if !HOOK_FILES.contains(&f.as_str()) {
+                    return Err(format!("{}: {f} is not a hook file", folder.display()));
+                }
+            }
+        }
+        let one = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+        Ok([one(HOOK_FILES[0]), one(HOOK_FILES[1]), one(HOOK_FILES[2])])
+    };
+    type Owned = (String, Option<u32>, String, String, [Option<String>; 3]);
+    let mut owned: Vec<Owned> = vec![];
     for dir in subdirs(root.to_path_buf()) {
         let id = dir.file_name().unwrap().to_string_lossy().to_string();
-        owned.push((id.clone(), None, read(dir.join("app.json"))?, read(dir.join("compose.yml"))?));
+        owned.push((id.clone(), None, read(dir.join("app.json"))?, read(dir.join("compose.yml"))?, hooks(dir.clone())?));
         for old in subdirs(dir.join("old")) {
             let rev = old.file_name().unwrap().to_string_lossy().parse().map_err(|_| format!("{}: not a revision", old.display()))?;
-            owned.push((id.clone(), Some(rev), read(old.join("app.json"))?, read(old.join("compose.yml"))?));
+            owned.push((id.clone(), Some(rev), read(old.join("app.json"))?, read(old.join("compose.yml"))?, hooks(old)?));
         }
     }
-    let entries: Vec<Entry> = owned.iter().map(|(id, rev, json, compose)| (id.as_str(), *rev, json.as_str(), compose.as_str())).collect();
+    let entries: Vec<Entry> = owned
+        .iter()
+        .map(|(id, rev, app, compose, h)| Entry {
+            id,
+            rev: *rev,
+            app,
+            compose,
+            hooks: Hooks { after_state_rewind: h[0].as_deref(), post_rename: h[1].as_deref(), migration_probe: h[2].as_deref() },
+        })
+        .collect();
     parse_entries(&entries)
 }
 
 fn embedded() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     // Embedded files are validated by the unit tests, so a failure here is a build mistake.
-    CATALOG.get_or_init(|| parse_entries(ENTRIES).expect("invalid catalog entry"))
+    CATALOG.get_or_init(|| {
+        let mut cat = parse_entries(ENTRIES).expect("invalid catalog entry");
+        cat.current.sort_by(|a, b| {
+            let order = |m: &Manifest| meta(&m.id).map(|x| x.order);
+            order(a).cmp(&order(b)).then_with(|| a.id.cmp(&b.id))
+        });
+        cat
+    })
 }
 
-/// The newest definition of every app, in panel order.
+/// The newest definition of every app, in panel order: (`meta.json`'s `order`, id).
 pub fn all() -> &'static [Manifest] {
     embedded().all()
 }
@@ -784,7 +956,6 @@ pub fn all() -> &'static [Manifest] {
 pub struct PanelApp {
     pub id: String,
     pub default_name: String,
-    pub port: u16,
     pub https: bool,
     pub min_ram_mb: u32,
     /// The install makes the app reachable on the LAN at once (`Manifest::claim_at_install`).
@@ -816,7 +987,7 @@ impl From<&Manifest> for PanelApp {
                 Storage::State { .. } | Storage::Cache { .. } => None,
             })
             .collect();
-        PanelApp { id: m.id.clone(), default_name: m.default_name.clone(), port: m.port, https: m.https, min_ram_mb: m.min_ram_mb, claim_at_install: m.claim_at_install, storage }
+        PanelApp { id: m.id.clone(), default_name: m.default_name.clone(), https: m.https, min_ram_mb: m.min_ram_mb, claim_at_install: m.claim_at_install, storage }
     }
 }
 
@@ -835,6 +1006,11 @@ pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
 }
 
 impl Manifest {
+    /// This definition with host port `port`: what an install record keeps of a published one.
+    pub fn with_port(&self, port: u16) -> Manifest {
+        Manifest { port, ..self.clone() }
+    }
+
     /// Whether a storage entry mounts the `library` folder.
     pub fn uses_library(&self, library: &str) -> bool {
         self.storage.values().any(|s| matches!(s, Storage::Library { library: l, .. } if l == library))
@@ -878,11 +1054,12 @@ impl Manifest {
     }
 }
 
-/// Whether two definitions are the same apart from `images`: records of format 1 carry none, and
-/// revision-1 definitions authored them later, so a record installed from a definition is still
-/// that definition. The images themselves are pinned in the compose, which is compared.
+/// Whether two definitions are the same apart from `images` and `port`: records of format 1 carry no
+/// images, and revision-1 definitions authored them later, so a record installed from a definition is
+/// still that definition. The images themselves are pinned in the compose, which is compared. The
+/// port is the one Konak assigned at install, which a published definition does not have.
 pub fn same_definition(a: &Manifest, b: &Manifest) -> bool {
-    let bare = |m: &Manifest| Manifest { images: BTreeMap::new(), ..m.clone() };
+    let bare = |m: &Manifest| Manifest { images: BTreeMap::new(), port: 0, ..m.clone() };
     bare(a) == bare(b)
 }
 
@@ -918,7 +1095,8 @@ fn image_repository(image: &str) -> &str {
     }
 }
 
-fn is_db_image(repo: &str) -> bool {
+/// Whether image repository `repo` is a database's (`DB_IMAGES`).
+pub(crate) fn is_db_image(repo: &str) -> bool {
     DB_IMAGES.iter().any(|db| repo.contains(db))
 }
 
@@ -1001,7 +1179,7 @@ pub fn diff_requires_breaking(from: &Manifest, to: &Manifest) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const GOOD: &str = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,
+    const GOOD: &str = r#"{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":256,
         "secrets":["DB_PASSWORD"],"storage":{"DATA":{"role":"state","path":"data"},"MEDIA_DIR":{"role":"library","library":"media","access":"ro","owner":0,"mode":"0755"}},"env":{"URL":"${KONAK_URL}"}}"#;
     const COMPOSE: &str = "services:\n  a:\n    image: x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n";
 
@@ -1021,7 +1199,7 @@ mod tests {
         let json = serde_json::to_value(PanelApp::from(&m)).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "port": m.port, "https": false, "min_ram_mb": m.min_ram_mb, "claim_at_install": false, "storage": [
+            serde_json::json!({"id": "nextcloud", "default_name": "nextcloud", "https": false, "min_ram_mb": m.min_ram_mb, "claim_at_install": false, "storage": [
                 {"var": "MEDIA_DIR", "role": "library", "library": "media", "access": "ro"},
                 {"var": "NC_FILES", "role": "content"},
             ]})
@@ -1029,6 +1207,84 @@ mod tests {
         // An app claimed at install is on the LAN at once; the wizard says so.
         let vault = serde_json::to_value(PanelApp::from(get("vaultwarden").unwrap())).unwrap();
         assert_eq!(vault["claim_at_install"], true);
+        // The panel never sees a port: an installed app's port is in its record (`AppInfo.port`).
+        assert!(serde_json::to_value(PanelApp::from(&m.with_port(17123))).unwrap().get("port").is_none());
+    }
+
+    /// A definition without `format` is format 1 and serialises without it (its hash stays).
+    #[test]
+    fn a_definition_without_format_is_format_1_and_stays_out_of_the_json() {
+        let m = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!(m.format, 1);
+        assert!(serde_json::to_value(&m).unwrap().get("format").is_none());
+        assert_eq!(definition_format(&serde_json::to_value(&m).unwrap()), 1);
+        assert_eq!(definition_format(&serde_json::json!({"format": 2})), 2);
+    }
+
+    /// A format above this Konak's (with a field it does not know) and format 0 are refused by the
+    /// format check, not by the unknown field.
+    #[test]
+    fn parse_refuses_a_format_it_does_not_know() {
+        let two = GOOD.replace(r#""revision""#, r#""format":2,"future":1,"revision""#);
+        assert_eq!(parse("demo", &two, COMPOSE).unwrap_err(), "demo: this definition needs a newer Konak (format 2)");
+        let zero = GOOD.replace(r#""revision""#, r#""format":0,"revision""#);
+        assert!(parse("demo", &zero, COMPOSE).unwrap_err().contains("format 0"));
+        let entry = Entry { id: "demo", rev: None, app: &two, compose: COMPOSE, hooks: Hooks::default() };
+        assert!(parse_entry(&entry).unwrap_err().contains("newer Konak (format 2)"));
+    }
+
+    /// A record's definition with format 0 (local or from a backup) fails `validate`.
+    #[test]
+    fn validate_refuses_format_0() {
+        let mut m = parse("demo", GOOD, COMPOSE).unwrap();
+        m.format = 0;
+        assert_eq!(validate(&m).unwrap_err(), "format 0 is not a definition format");
+    }
+
+    /// The port is Konak's to assign at install: an `app.json` that names one is refused.
+    #[test]
+    fn app_json_may_not_carry_a_port() {
+        let json = GOOD.replace(r#""revision""#, r#""port":17150,"revision""#);
+        let e = parse("demo", &json, COMPOSE).unwrap_err();
+        assert!(e.contains("port is assigned at install, not in app.json"), "{e}");
+    }
+
+    /// A published definition has port 0 and serialises without one, so its hash never depends on
+    /// a port; a definition with a port (an install record's) carries it.
+    #[test]
+    fn a_published_definition_serialises_without_a_port() {
+        for m in all() {
+            assert_eq!(m.port, 0, "{}", m.id);
+            assert!(serde_json::to_value(m).unwrap().get("port").is_none(), "{}", m.id);
+            let installed = serde_json::to_value(m.with_port(17123)).unwrap();
+            assert_eq!(installed["port"], 17123, "{}", m.id);
+        }
+    }
+
+    /// `validate` takes a published definition (port 0) and an installed one: a port of the block, or
+    /// of the old 47100-47199 block that records made before 2026-11-27 hold.
+    #[test]
+    fn validate_accepts_no_port_and_an_installed_apps_port() {
+        let m = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!(m.port, 0);
+        assert_eq!(validate(&m), Ok(()));
+        for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end(), *OLD_PORT_RANGE.start(), 47150, *OLD_PORT_RANGE.end()] {
+            assert_eq!(validate(&m.with_port(port)), Ok(()), "{port}");
+        }
+        for port in [80, 8096, 17099, 17200, 47099, 47200] {
+            assert!(validate(&m.with_port(port)).unwrap_err().contains("17100-17199"), "{port}");
+        }
+    }
+
+    /// A record is the same definition as the catalog's whatever port it was given.
+    #[test]
+    fn the_port_is_not_part_of_the_definition() {
+        for m in all() {
+            let installed = m.with_port(17123);
+            assert_ne!(&installed, m);
+            assert!(same_definition(m, &installed), "{}", m.id);
+            assert!(same_definition(&installed, &m.with_port(17124)), "{}", m.id);
+        }
     }
 
     #[test]
@@ -1077,7 +1333,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn parses_a_valid_manifest() {
         let m = parse("demo", GOOD, COMPOSE).unwrap();
-        assert_eq!(m.port, 17150);
+        assert_eq!(m.port, 0);
         assert!(!m.https);
         assert_eq!(m.storage["MEDIA_DIR"], Storage::Library { library: "media".into(), access: Access::Ro, owner: 0, mode: "0755".into() });
         assert!(m.claimed_env.is_empty());
@@ -1093,17 +1349,12 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for ports in crate::services::WebPorts::FALLBACKS {
             assert!(!PORT_RANGE.contains(&ports.http) && !PORT_RANGE.contains(&ports.https), "{ports:?}");
         }
-        for m in all() {
-            assert!(PORT_RANGE.contains(&m.port), "{}", m.id);
-        }
     }
 
     #[test]
     fn rejects_bad_manifests() {
         let bad = |from: &str, to: &str| parse("demo", &GOOD.replace(from, to), COMPOSE).is_err();
         assert!(parse("other", GOOD, COMPOSE).is_err(), "id must match folder");
-        assert!(bad("17150", "8096"), "port outside block");
-        assert!(bad("17150", "47150"), "the old block, inside mirrored WSL's reserved range");
         assert!(bad(r#""default_name":"demo""#, r#""default_name":"konak""#));
         assert!(bad(r#""health_path":"/""#, r#""health_path":"health""#));
         for path in ["/a b", "/x?y=1", "/x&y", "/$(id)", "/a;b", "/a'b", "/a\\\"b", "/ü"] {
@@ -1127,13 +1378,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn catalog_is_valid() {
         let all = all();
         assert!(!all.is_empty());
-        let mut ports: Vec<u16> = all.iter().map(|m| m.port).collect();
-        ports.sort();
-        ports.dedup();
-        assert_eq!(ports.len(), all.len(), "ports must be unique");
         for m in all {
             assert!(m.compose.contains("@sha256:"), "{} has no pinned image", m.id);
-            assert!(PORT_RANGE.contains(&m.port));
         }
     }
 
@@ -1141,25 +1387,275 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         parse_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/catalog")).unwrap()
     }
 
+    const HOOK_NAMES: [&str; 3] = ["after_state_rewind", "post_rename", "migration_probe"];
+
+    fn manifest_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn an_app_json_with_a_hook_key_is_refused() {
+        for key in HOOK_NAMES {
+            let json = GOOD.replacen('{', &format!(r#"{{"{key}":"true","#), 1);
+            let e = parse("demo", &json, COMPOSE).unwrap_err();
+            assert!(e.contains("hooks come from hooks/<name>.sh, not app.json"), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_hook_file_lands_in_its_field_byte_for_byte() {
+        let hooks = Hooks { after_state_rewind: Some("first
+
+  second"), post_rename: Some("true
+"), migration_probe: Some("x") };
+        let m = parse_entry(&Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks }).unwrap();
+        assert_eq!(m.after_state_rewind.as_deref(), Some("first
+
+  second"));
+        assert_eq!(m.post_rename.as_deref(), Some("true
+"));
+        assert_eq!(m.migration_probe.as_deref(), Some("x"));
+        let none = parse("demo", GOOD, COMPOSE).unwrap();
+        assert_eq!((none.after_state_rewind, none.post_rename, none.migration_probe), (None, None, None));
+    }
+
+    #[test]
+    fn an_empty_hook_file_is_refused() {
+        for i in 0..3 {
+            let mut hooks = Hooks::default();
+            *[&mut hooks.after_state_rewind, &mut hooks.post_rename, &mut hooks.migration_probe][i] = Some("");
+            let e = parse_entry(&Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks }).unwrap_err();
+            assert!(e.contains(HOOK_NAMES[i]) && e.contains("empty"), "{e}");
+        }
+    }
+
+    /// A hook is fed to bash byte for byte: a CR (a file saved with Windows line ends) would end each
+    /// command with it ("command not found" at run time, `bash -n` passes), and a UTF-8 BOM would be
+    /// the first bytes of the script. Both are refused when the catalog is read.
+    #[test]
+    fn a_hook_file_with_cr_or_a_bom_is_refused() {
+        for (bad, what) in [("echo a\r\necho b\r\n", "CR"), ("\u{feff}echo a\n", "BOM")] {
+            for i in 0..3 {
+                let mut hooks = Hooks::default();
+                *[&mut hooks.after_state_rewind, &mut hooks.post_rename, &mut hooks.migration_probe][i] = Some(bad);
+                let e = parse_entry(&Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks }).unwrap_err();
+                assert!(e.contains(HOOK_NAMES[i]) && e.contains(what), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_embedded_hooks_are_the_files_next_to_app_json() {
+        for m in all() {
+            for (name, got) in [("after_state_rewind", &m.after_state_rewind), ("post_rename", &m.post_rename), ("migration_probe", &m.migration_probe)] {
+                let file = manifest_dir().join("catalog").join(&m.id).join("hooks").join(format!("{name}.sh"));
+                assert_eq!(got.clone(), std::fs::read_to_string(&file).ok(), "{} {name}", m.id);
+            }
+        }
+        assert!(get("nextcloud").unwrap().post_rename.is_some() && get("nextcloud").unwrap().after_state_rewind.is_some());
+        assert_eq!(testdata_catalog().get("demo").unwrap().migration_probe.as_deref(), Some("test -f ./migrated"));
+    }
+
+    #[test]
+    fn parse_dir_refuses_a_file_in_hooks_that_is_not_a_hook() {
+        use crate::restore::script_tests::temp;
+        let base = temp("hookname");
+        let copy = |from: &std::path::Path, to: &std::path::Path| {
+            std::fs::create_dir_all(to.join("hooks")).unwrap();
+            for f in ["app.json", "compose.yml", "hooks/migration_probe.sh"] {
+                std::fs::copy(from.join(f), to.join(f)).unwrap();
+            }
+        };
+        copy(&manifest_dir().join("src/testdata/catalog/demo"), &base.join("demo"));
+        assert!(parse_dir(&base).is_ok());
+        std::fs::create_dir_all(base.join("demo/hooks")).unwrap();
+        std::fs::write(base.join("demo/hooks/notes.sh"), "true
+").unwrap();
+        let e = parse_dir(&base).unwrap_err();
+        assert!(e.contains("notes.sh"), "{e}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Every `hooks/*.sh` under `catalog/` and the test catalog, old revisions included.
+    fn hook_files() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().map(|e| e.unwrap().path()) {
+                if e.is_dir() {
+                    walk(&e, out);
+                } else if e.parent().is_some_and(|p| p.ends_with("hooks")) {
+                    out.push(e);
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&manifest_dir().join("catalog"), &mut out);
+        walk(&manifest_dir().join("src/testdata/catalog"), &mut out);
+        out
+    }
+
+    #[test]
+    fn every_hook_file_passes_bash_n() {
+        let files = hook_files();
+        assert!(files.len() >= 4, "{files:?}");
+        let Some(bash) = crate::restore::script_tests::git_bash() else { return };
+        for f in files {
+            let out = std::process::Command::new(&bash).arg("-n").arg(&f).output().unwrap();
+            assert!(out.status.success(), "{}: {}", f.display(), String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// A central locale file (`src/locales/<lang>.json`).
     fn locale(lang: &str) -> serde_json::Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../src/locales/{lang}.json"));
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// The release notes keys (`apps.<id>.notes.<rev>`) a locale lacks for definitions above
-    /// revision 1. `validate` cannot read the locale files, so the tests enforce these keys.
-    fn missing_notes_keys(defs: &[&Manifest], locale: &serde_json::Value) -> Vec<String> {
+    /// An app's own locale file (`catalog/<id>/locales/<lang>.json`); null for an app without a folder.
+    fn app_locale(id: &str, lang: &str) -> serde_json::Value {
+        APPS.iter()
+            .find(|a| a.id == id)
+            .map(|a| serde_json::from_str(if lang == "tr" { a.tr } else { a.en }).unwrap())
+            .unwrap_or_default()
+    }
+
+    /// The release notes keys (`apps.<id>.notes.<rev>`) an app's locale file lacks for definitions
+    /// above revision 1. `validate` cannot read the locale files, so the tests enforce these keys.
+    fn missing_notes_keys(defs: &[&Manifest], locale: &dyn Fn(&str) -> serde_json::Value) -> Vec<String> {
         defs.iter()
             .filter(|m| m.revision > 1)
-            .filter(|m| !locale["apps"][&m.id]["notes"][m.revision.to_string()].as_str().is_some_and(|s| !s.trim().is_empty()))
+            .filter(|m| !locale(&m.id)["notes"][m.revision.to_string()].as_str().is_some_and(|s| !s.trim().is_empty()))
             .map(|m| format!("apps.{}.notes.{}", m.id, m.revision))
             .collect()
+    }
+
+    /// White text's contrast ratio on `#rrggbb` (WCAG relative luminance).
+    fn white_contrast(color: &str) -> f64 {
+        let channel = |i: usize| {
+            let c = u8::from_str_radix(&color[i..i + 2], 16).unwrap() as f64 / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let l = 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+        1.05 / (l + 0.05)
+    }
+
+    /// Every app folder has a meta.json that parses, with a colour white text reads on and a category
+    /// the central locale files name; the folders are exactly the catalog's apps.
+    #[test]
+    fn every_app_has_its_meta() {
+        let mut folders: Vec<&str> = APPS.iter().map(|a| a.id).collect();
+        let mut ids: Vec<&str> = all().iter().map(|m| m.id.as_str()).collect();
+        folders.sort();
+        ids.sort();
+        assert_eq!(folders, ids);
+        let color = regex::Regex::new("^#[0-9a-f]{6}$").unwrap();
+        let central = [locale("en"), locale("tr")];
+        for m in all() {
+            let meta = meta(&m.id).unwrap_or_else(|| panic!("{}: no meta", m.id));
+            assert!(color.is_match(&meta.color), "{}: {}", m.id, meta.color);
+            assert!(white_contrast(&meta.color) >= 4.5, "{}: {} is too light for white text", m.id, meta.color);
+            for l in &central {
+                assert!(l["panel"]["category"][&meta.category].is_string(), "{}: no panel.category.{}", m.id, meta.category);
+            }
+        }
+        assert_eq!(meta("nope"), None);
+        assert!(white_contrast("#ffffff") < 1.01 && white_contrast("#000000") > 20.0);
+    }
+
+    /// The texts live in the app folders, never in the central locale files.
+    #[test]
+    fn the_central_locale_files_carry_no_app_texts() {
+        for lang in ["en", "tr"] {
+            assert!(locale(lang).get("apps").is_none(), "{lang}.json still has apps");
+        }
+    }
+
+    fn keys(v: &serde_json::Value, prefix: &str) -> Vec<String> {
+        match v.as_object() {
+            Some(o) => o.iter().flat_map(|(k, v)| keys(v, &format!("{prefix}{k}."))).collect(),
+            None => vec![prefix.trim_end_matches('.').to_string()],
+        }
+    }
+
+    /// The keys of an app's locale file the panel never reads (a typo such as `wizard.folders.X`, or
+    /// release notes of a revision the app does not have): `name`, `description`,
+    /// `wizard.folder.<content entry>`, `wizard.library.<used library>`, `wizard.address` and
+    /// `notes.<revision>` are read.
+    fn unread_app_keys(m: &Manifest, locale: &serde_json::Value) -> Vec<String> {
+        let revisions: Vec<String> = definitions(&m.id).iter().map(|d| d.revision.to_string()).collect();
+        let read = |key: &str| match key.split_once('.') {
+            None => ["name", "description"].contains(&key),
+            Some(("wizard", "address")) => true,
+            Some(("wizard", rest)) => match rest.split_once('.') {
+                Some(("folder", var)) => matches!(m.storage.get(var), Some(Storage::Content { .. })),
+                Some(("library", library)) => m.uses_library(library),
+                _ => false,
+            },
+            Some(("notes", rev)) => revisions.iter().any(|r| r == rev),
+            _ => false,
+        };
+        keys(locale, "").into_iter().filter(|k| !read(k)).collect()
+    }
+
+    #[test]
+    fn app_text_keys_the_panel_does_not_read_are_found() {
+        let m = get("nextcloud").unwrap();
+        let locale = serde_json::json!({
+            "name": "N", "description": "D",
+            "wizard": {"folder": {"NC_FILES": "x", "NOPE": "x"}, "folders": {"NC_FILES": "x"}, "library": {"photos": "x"}, "address": "x"},
+            "notes": {"1": "x", "99": "x"},
+            "extra": "x"
+        });
+        let mut unread = unread_app_keys(m, &locale);
+        unread.sort();
+        assert_eq!(unread, ["extra", "notes.99", "wizard.folder.NOPE", "wizard.folders.NC_FILES", "wizard.library.photos"]);
+    }
+
+    /// An app's two locale files have the same keys, a name and a description, and their wizard texts
+    /// name what the current definition has.
+    #[test]
+    fn every_app_has_matching_texts() {
+        for m in all() {
+            let (en, tr) = (app_locale(&m.id, "en"), app_locale(&m.id, "tr"));
+            let (mut en_keys, mut tr_keys) = (keys(&en, ""), keys(&tr, ""));
+            en_keys.sort();
+            tr_keys.sort();
+            assert_eq!(en_keys, tr_keys, "{}: en and tr keys differ", m.id);
+            for l in [&en, &tr] {
+                for k in ["name", "description"] {
+                    assert!(l[k].as_str().is_some_and(|s| !s.trim().is_empty()), "{}: no {k}", m.id);
+                }
+                for var in l["wizard"]["folder"].as_object().into_iter().flat_map(|o| o.keys()) {
+                    assert!(matches!(m.storage.get(var), Some(Storage::Content { .. })), "{}: wizard.folder.{var} is no content entry", m.id);
+                }
+                for library in l["wizard"]["library"].as_object().into_iter().flat_map(|o| o.keys()) {
+                    assert!(m.uses_library(library), "{}: wizard.library.{library} is not used", m.id);
+                }
+                assert_eq!(unread_app_keys(m, l), Vec::<String>::new(), "{}: keys the panel never reads", m.id);
+            }
+        }
+    }
+
+    /// `text` answers from the app's folder; Turkish falls back to English for a key it lacks.
+    #[test]
+    fn text_reads_the_app_folder() {
+        for m in all() {
+            assert_eq!(text(&m.id, false, "name"), app_locale(&m.id, "en")["name"].as_str().map(String::from));
+            assert_eq!(text(&m.id, true, "name"), app_locale(&m.id, "tr")["name"].as_str().map(String::from));
+        }
+        assert_eq!(text("nope", false, "name"), None);
+        let demo = AppFiles { id: "demo", meta: "{}", en: r#"{"name":"Demo","wizard":{"folder":{"X":"English only"}}}"#, tr: r#"{"name":"Demo TR"}"# };
+        assert_eq!(text_of(&demo, true, "name").as_deref(), Some("Demo TR"));
+        assert_eq!(text_of(&demo, true, "wizard.folder.X").as_deref(), Some("English only"));
+        assert_eq!(text_of(&demo, false, "wizard"), None, "only strings are texts");
+        assert_eq!(text_of(&demo, true, "missing"), None);
     }
 
     #[test]
     fn definitions_are_ascending_and_newest_is_get() {
         let ids: Vec<&str> = all().iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["jellyfin", "immich", "nextcloud", "vaultwarden", "forgejo"], "the order the panel shows");
+        let mut ordered = ids.clone();
+        ordered.sort_by_key(|id| (meta(id).unwrap().order, *id));
+        assert_eq!(ids, ordered, "the panel shows the catalog by (order, id)");
         for m in all() {
             let defs = definitions(&m.id);
             assert!(defs.windows(2).all(|w| w[0].revision < w[1].revision), "{}", m.id);
@@ -1197,19 +1693,25 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let json = |m: &Manifest| {
             let mut v = serde_json::to_value(m).unwrap();
             v.as_object_mut().unwrap().remove("compose");
+            for k in HOOK_NAMES {
+                v.as_object_mut().unwrap().remove(k);
+            }
             v.to_string()
         };
         let (old_json, new_json) = (json(old), json(new));
-        let ok = [("demo", None, new_json.as_str(), new.compose.as_str()), ("demo", Some(1), old_json.as_str(), old.compose.as_str())];
+        fn entry<'a>(rev: Option<u32>, app: &'a str, m: &'a Manifest) -> Entry<'a> {
+            Entry { id: "demo", rev, app, compose: &m.compose, hooks: Hooks { migration_probe: m.migration_probe.as_deref(), ..Hooks::default() } }
+        }
+        let ok = [entry(None, new_json.as_str(), new), entry(Some(1), old_json.as_str(), old)];
         assert!(parse_entries(&ok).is_ok());
-        let e = parse_entries(&[ok[0], ("demo", Some(3), old_json.as_str(), old.compose.as_str())]).unwrap_err();
+        let e = parse_entries(&[ok[0], entry(Some(3), old_json.as_str(), old)]).unwrap_err();
         assert!(e.contains("revision"), "{e}");
         let e = parse_entries(&[ok[0], ok[1], ok[1]]).unwrap_err();
         assert!(e.contains("twice"), "{e}");
         let e = parse_entries(&[ok[1]]).unwrap_err();
         assert!(e.contains("no current definition"), "{e}");
         let newer_old = new_json.replace("\"revision\":2", "\"revision\":3");
-        let e = parse_entries(&[ok[0], ("demo", Some(3), &newer_old, new.compose.as_str())]).unwrap_err();
+        let e = parse_entries(&[ok[0], entry(Some(3), &newer_old, new)]).unwrap_err();
         assert!(e.contains("below"), "{e}");
     }
 
@@ -1235,12 +1737,12 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(validate(&m).unwrap_err().contains("from"));
 
         // Release notes keys live in the locale files, which validate cannot read.
-        assert_eq!(missing_notes_keys(&[&demo], &locale("en")), ["apps.demo.notes.2"]);
-        let with = serde_json::json!({"apps": {"demo": {"notes": {"2": "Notes."}}}});
-        assert!(missing_notes_keys(&[&demo], &with).is_empty());
+        assert_eq!(missing_notes_keys(&[&demo], &|id| app_locale(id, "en")), ["apps.demo.notes.2"]);
+        let with = serde_json::json!({"notes": {"2": "Notes."}});
+        assert!(missing_notes_keys(&[&demo], &|_| with.clone()).is_empty());
         let every: Vec<&Manifest> = all().iter().flat_map(|m| definitions(&m.id)).collect();
         for lang in ["en", "tr"] {
-            assert_eq!(missing_notes_keys(&every, &locale(lang)), Vec::<String>::new(), "{lang}");
+            assert_eq!(missing_notes_keys(&every, &|id| app_locale(id, lang)), Vec::<String>::new(), "{lang}");
         }
     }
 
@@ -1365,7 +1867,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
   worker:
     image: x/z:1@sha256:2222222222222222222222222222222222222222222222222222222222222222
 ";
-        let json = r#"{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,
+        let json = r#"{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,
             "storage":{"STATE_DIR":{"role":"state","path":"state"},"CACHE_DIR":{"role":"cache","path":"cache"}}}"#;
         let m = parse("demo", json, compose).unwrap();
         let got = service_storage_targets(&m).unwrap();
@@ -1539,7 +2041,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// A manifest with `storage` (JSON object text) and the given compose, plus extra top-level
     /// fields (`"runs_as":[1,1],` ...), built without `parse` so contract checks see it unvalidated.
     fn with_storage(storage: &str, extra: &str, compose: &str) -> Manifest {
-        let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":256,{extra}"storage":{storage}}}"#);
+        let json = format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":256,{extra}"storage":{storage}}}"#);
         let mut m: Manifest = serde_json::from_str(&json).unwrap();
         m.compose = compose.to_string();
         m
@@ -1576,10 +2078,10 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     fn reserved_env_names_refused() {
         for name in ["PATH", "HOME", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "LD_PRELOAD", "DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES", "TMPDIR", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "MALLOC_ARENA_MAX", "PODMAN_IGNORE_CGROUPSV1_WARNING", "CONTAINERS_CONF"] {
             let storage = format!(r#"{{"{name}":{{"role":"state","path":"data"}}}}"#);
-            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+            let json = format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
             let e = parse("demo", &json, MIN).unwrap_err();
             assert!(e.contains(&format!("bad env var name {name}")), "{name}: {e}");
-            let json = format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"env":{{"{name}":"x"}}}}"#);
+            let json = format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,"env":{{"{name}":"x"}}}}"#);
             assert!(parse("demo", &json, MIN).unwrap_err().contains("bad env var name"), "{name} in env");
         }
         for ok in ["PATHS", "HOME_DIR", "DATA_PATH", "MY_LD_X", "TMPDIR_X", "APP_TMPDIR"] {
@@ -1590,7 +2092,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     /// A state path is one folder at the top of the app folder; a cache path may be nested.
     #[test]
     fn state_paths_are_one_folder() {
-        let json = |storage: &str| format!(r#"{{"id":"demo","default_name":"demo","port":17150,"revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
+        let json = |storage: &str| format!(r#"{{"id":"demo","default_name":"demo","revision":1,"health_path":"/","min_ram_mb":64,"storage":{storage}}}"#);
         let nested = parse("demo", &json(r#"{"DATA":{"role":"state","path":"a/b"}}"#), MIN).unwrap_err();
         assert!(nested.contains("a state path is one folder name"), "{nested}");
         assert!(parse("demo", &json(r#"{"DATA":{"role":"state","path":"data"},"THUMBS":{"role":"cache","path":"thumbs/x"}}"#), MIN).is_ok());
@@ -1949,6 +2451,48 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         }
         for bad in ["", "-a", "a-", "A", "a_b", "a.b", &"a".repeat(64), "ü"] {
             assert!(!valid_label(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn default_names_are_unique_and_not_library_names() {
+        let mut seen = std::collections::HashSet::new();
+        for m in all() {
+            assert!(seen.insert(m.default_name.as_str()), "{}: default_name {} is used twice", m.id, m.default_name);
+            assert!(!LIBRARIES.contains(&m.default_name.as_str()), "{}: default_name {} is a library name", m.id, m.default_name);
+        }
+    }
+
+    /// True when `id` appears in `text` as a whole word (not inside a longer word or identifier).
+    fn names_word(text: &str, id: &str) -> bool {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        text.match_indices(id).any(|(i, _)| {
+            !text[..i].chars().next_back().is_some_and(word) && !text[i + id.len()..].chars().next().is_some_and(word)
+        })
+    }
+
+    #[test]
+    fn whole_word_match_ignores_ids_inside_other_words() {
+        assert!(names_word("e.g. `demo` here", "demo"));
+        assert!(names_word("demo", "demo"));
+        assert!(!names_word("demonstrate", "demo"));
+        assert!(!names_word("a_demo_b and my-demo", "demo"));
+    }
+
+    #[test]
+    fn generic_sources_name_no_catalog_id() {
+        fn non_test(src: &str) -> &str {
+            src.split("#[cfg(test)]").next().unwrap()
+        }
+        let sources = [
+            ("mcp.rs", non_test(include_str!("mcp.rs"))),
+            ("build.rs", non_test(include_str!("../build.rs"))),
+            ("api.ts", include_str!("../../src/lib/panel/api.ts")),
+        ];
+        for m in all() {
+            for (name, text) in sources {
+                assert!(!names_word(text, &m.id), "{name} names the catalog id {}", m.id);
+            }
         }
     }
 }

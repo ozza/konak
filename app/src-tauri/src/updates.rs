@@ -198,8 +198,7 @@ mod tests {
     #[test]
     fn pending_apps_measures_the_state_only_in_a_running_distro() {
         let paths = crate::settings::tests::temp_paths("pending-measure");
-        let mut s = crate::installer::State::default();
-        s.done = true;
+        let mut s = crate::installer::State { done: true, ..crate::installer::State::default() };
         s.apps.push(crate::installer::InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let newest = catalog::get("forgejo").unwrap();

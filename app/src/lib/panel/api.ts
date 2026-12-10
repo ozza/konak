@@ -1,5 +1,6 @@
 // Shapes of the Tauri commands the panel uses (see src-tauri/src/lib.rs and apps.rs).
 import { t, has } from "$lib/i18n";
+import { appMeta } from "$lib/catalog";
 
 export type AppStatus = "running" | "starting" | "unhealthy" | "stopped" | "missing" | "unknown";
 /** One Windows folder of an installed app (`apps::AppFolder`); a folder two entries share is listed once. */
@@ -7,12 +8,13 @@ export type AppFolder = { var: string; role: "content" | "library"; library: str
 export type AppInfo = {
   id: string;
   name: string;
-  /** The `.local` URL, served on the network only once the app is claimed. */
-  url: string;
+  /** The `.local` URL, served on the network only once the app is claimed. Null (with `local_url`
+   *  and `port`) when Konak does not know the app's port: it is not served, but can be removed. */
+  url: string | null;
   /** http://127.0.0.1:<port>, reachable from this PC only; used to finish setup before claiming. */
-  local_url: string;
+  local_url: string | null;
   https: boolean;
-  port: number;
+  port: number | null;
   installed_unix: number;
   claimed: boolean;
   /** Stopped by the user; stays stopped across restarts until started again. */
@@ -29,7 +31,7 @@ export type AppInfo = {
 /** A content or library entry of a catalog app (`catalog::PanelStorage`): a Windows folder it uses. */
 export type Storage = { var: string; role: "content" | "library"; library?: string; access?: "ro" | "rw" };
 /** A catalog app as `list_catalog` gives it (`catalog::PanelApp`). */
-export type Manifest = { id: string; default_name: string; port: number; https: boolean; min_ram_mb: number; claim_at_install: boolean; storage: Storage[] };
+export type Manifest = { id: string; default_name: string; https: boolean; min_ram_mb: number; claim_at_install: boolean; storage: Storage[] };
 
 /** What the install wizard sends with `install_app` (`apps::InstallChoices`): content variable -> Windows
  *  folder (an entry left out keeps its default), the `.local` name, and whether the content goes in backups. */
@@ -109,16 +111,30 @@ export type Failure = ErrorText & { op: Op | "repair" };
 
 /** A poll that is skipped while its previous call has not answered: a hung distro would otherwise
  *  gain a stuck call (a wsl.exe and a thread in Konak) at every tick. */
-export function oneAtATime(f: () => Promise<unknown>): () => Promise<void> {
+export function oneAtATime<A extends unknown[]>(f: (...args: A) => Promise<unknown>): (...args: A) => Promise<void> {
   let running = false;
-  return async () => {
+  return async (...args: A) => {
     if (running) return;
     running = true;
     try {
-      await f();
+      await f(...args);
     } finally {
       running = false;
     }
+  };
+}
+
+/** `apply(await fetch())`, where a reply older than the last one applied is dropped: calls that
+ *  overlap (a poll and a refresh after an operation) may answer out of order. */
+export function newestOnly<T>(fetch: () => Promise<T>, apply: (value: T) => void): () => Promise<void> {
+  let started = 0;
+  let applied = 0;
+  return async () => {
+    const n = ++started;
+    const value = await fetch();
+    if (n < applied) return;
+    applied = n;
+    apply(value);
   };
 }
 
@@ -236,7 +252,8 @@ export const hostOf = (url: string) => url.replace(/^https?:\/\//, "");
 /** ":18080" while Caddy is on its fallback port, "" on port 80. */
 export const portSuffix = (ports: WebPorts | null) => (ports && ports.http !== 80 ? `:${ports.http}` : "");
 
-/** Display name from the locale files, falling back to the id for apps without strings yet. */
+/** Display name from the app's catalog folder. Every catalog app has one (the tests check it); the id
+ *  stands in only for an app this Konak's catalog does not have (a kept or removed app). */
 export function appName(id: string): string {
   const key = `apps.${id}.name`;
   const text = t(key);
@@ -249,24 +266,8 @@ export function appDescription(id: string): string | null {
   return text === key ? null : text;
 }
 
-/** Catalog category, the key under `panel.category`. */
-export const CATEGORY: Record<string, string> = {
-  immich: "photos",
-  jellyfin: "media",
-  nextcloud: "files",
-  vaultwarden: "passwords",
-  forgejo: "developer",
-};
-
-/** Tile color behind an app's initial; white text passes 4.5:1 on each. */
-const TILE: Record<string, string> = {
-  immich: "#7c3aed",
-  jellyfin: "#0e7490",
-  nextcloud: "#1d4ed8",
-  vaultwarden: "#475569",
-  forgejo: "#c2410c",
-};
-export const tileColor = (id: string) => TILE[id] ?? "#475569";
+/** Tile color behind an app's initial, from its meta.json; white text passes 4.5:1 on each. */
+export const tileColor = (id: string) => appMeta[id]?.color ?? "#475569";
 
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */
 export function formatBytes(bytes: number): string {

@@ -1,0 +1,9 @@
+{
+  "name": "Immich",
+  "description": "Back up the photos and videos from your phone and browse them in one place.",
+  "wizard": {
+    "library": {
+      "photos": "Immich saves the photos and videos you back up from your phone, or upload on its web page, into Konak's {folder} folder, in sub-folders it makes. It can also change and delete them there, for example when you delete a photo in Immich."
+    }
+  }
+}

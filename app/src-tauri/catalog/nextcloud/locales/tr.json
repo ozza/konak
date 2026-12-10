@@ -1,0 +1,9 @@
+{
+  "name": "Nextcloud",
+  "description": "Dosyalarınız, takviminiz ve kişileriniz için cihazlarınız arasında eşitlenen kendi bulutunuz.",
+  "wizard": {
+    "folder": {
+      "NC_FILES": "Nextcloud, telefonlarınızdan ve bilgisayarlarınızdan yüklediğiniz ya da eşitlediğiniz dosyaları bu klasörde tutar: bulutunuza koyduğunuz belgeler, fotoğraflar ve diğer her şey. Her Nextcloud hesabı burada kendi alt klasörünü alır. Dosyaları Nextcloud üzerinden ekleyin: Dosya Gezgini ile bu klasöre kopyaladığınız dosyalar Nextcloud'da kendiliğinden görünmez."
+    }
+  }
+}

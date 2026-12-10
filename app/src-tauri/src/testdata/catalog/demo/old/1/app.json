@@ -2,7 +2,6 @@
   "id": "demo",
   "default_name": "demo",
   "revision": 1,
-  "port": 17150,
   "health_path": "/",
   "secrets": ["DB_PASSWORD"],
   "storage": { "STATE_DIR": { "role": "state", "path": "state" } },

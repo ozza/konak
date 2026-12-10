@@ -95,16 +95,32 @@ impl Redactor {
     /// Like `load`, with more secret names: those of a definition that is not on disk yet (a
     /// restore's, before its record is written).
     pub fn load_with(paths: &Paths, extra: &[String]) -> Self {
+        Self::read(paths, extra, &|script| shell::distro_script(&paths.distro, script, &[])).unwrap_or_else(|_| Redactor::new(vec![]))
+    }
+
+    /// `load` for the read paths (diagnose, the MCP read tools, the log preview): the values are
+    /// read within `limit`. When the distro does not answer in time, or the read fails, this is an
+    /// error (`distro_not_responding`), never a redactor without the values: the caller then
+    /// returns nothing the distro said.
+    pub fn load_within(paths: &Paths, limit: std::time::Duration) -> Result<Self, String> {
+        Self::read(paths, &[], &|script| shell::distro_script_within(&paths.distro, script, &[], limit)).map_err(|_| "distro_not_responding".to_string())
+    }
+
+    /// The redactor from the `.env` files `run` reads; an error with wsl's text when the read failed.
+    fn read(paths: &Paths, extra: &[String], run: &dyn Fn(&str) -> shell::Out) -> Result<Self, String> {
         let mut names = secret_names(paths);
         names.extend(extra.iter().cloned());
         names.sort();
         names.dedup();
         let keys: Vec<&str> = names.iter().map(String::as_str).collect();
         if keys.is_empty() {
-            return Redactor::new(vec![]);
+            return Ok(Redactor::new(vec![]));
         }
-        let out = shell::distro_script(&paths.distro, "cat /var/lib/konak/apps/*/.env 2>/dev/null || true\n", &[]);
-        Redactor::new(if out.ok { env_values(&out.text, &keys) } else { vec![] })
+        let out = run("cat /var/lib/konak/apps/*/.env 2>/dev/null || true\n");
+        if !out.ok {
+            return Err(out.text);
+        }
+        Ok(Redactor::new(env_values(&out.text, &keys)))
     }
 
     pub fn apply(&self, text: &str) -> String {
@@ -150,6 +166,32 @@ mod tests {
         assert_eq!(f("cannot write the backup file: password=hunter22"), ("restore_app_failed".into(), Some("cannot write the backup file: password=[redacted]".into())));
         assert_eq!(f("stop of nextcloud failed"), ("restore_app_failed".into(), Some("stop of nextcloud failed".into())));
         assert_eq!(f("immich_server exited"), ("restore_app_failed".into(), Some("immich_server exited".into())));
+    }
+
+    /// The read paths (diagnose, the MCP read tools, the log preview) load the secret values within
+    /// a limit; a distro that does not answer, or a read that fails, is an error, never a redactor
+    /// that knows no secret value.
+    #[test]
+    fn a_hung_distro_gives_no_redactor() {
+        let paths = crate::settings::tests::temp_paths("redact-hung");
+        let hang = shell::fake::hanging_wsl("redact");
+        let started = std::time::Instant::now();
+        let p = paths.clone();
+        let out = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            Redactor::load_within(&p, std::time::Duration::from_secs(2)).map(|_| ())
+        });
+        while !out.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(out.is_finished(), "the load still runs after {:?}", started.elapsed());
+        assert_eq!(out.join().unwrap().unwrap_err(), "distro_not_responding");
+        // wsl.exe cannot be run: no redactor either.
+        assert!(Redactor::load_within(&paths, std::time::Duration::from_secs(2)).is_err());
+        // An answer masks the values it holds.
+        let _fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "DB_PASSWORD=0123456789abcdef\n".into() });
+        let r = Redactor::load_within(&paths, std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(r.apply("pw 0123456789abcdef"), "pw [redacted]");
     }
 
     #[test]

@@ -419,9 +419,15 @@ pub fn network(paths: &Paths) -> Result<Network, String> {
     Ok(Network { lan_ip, facts, konak_owns_port80, web_ports, port80_owner })
 }
 
-/// Output of a read-only script run as root in the distro, or `None` when it is not running.
+/// Output of a read-only script run as root in the distro, or `None` when it is not running. The
+/// status scripts end with exit 0; a failed run is wsl's own error (`Wsl/Service/E_UNEXPECTED`, a
+/// VM that did not answer), not script output, and counts as not answering
+/// (`distro_not_responding`).
 pub fn in_distro(paths: &Paths, d: &Distro, script: &str) -> Option<String> {
-    d.running.then(|| shell::distro_script_within(&paths.distro, script, &[], shell::STATUS_LIMIT).text)
+    d.running.then(|| {
+        let out = shell::distro_script_within(&paths.distro, script, &[], shell::STATUS_LIMIT);
+        if out.ok { out.text } else { "distro_not_responding".into() }
+    })
 }
 
 pub const FORWARD_SH: &str = "command -v nft >/dev/null && { echo '## nft'; nft list ruleset 2>&1 | grep -E 'hook forward' || true; }\n\
@@ -852,7 +858,7 @@ pub fn gather(paths: &Paths) -> Facts {
 /// running but hung.
 fn distro_unavailable(name: &'static str, f: &Facts) -> Check {
     if f.distro_hung {
-        let fix = "Restart Windows. Or quit Konak from the tray, run `wsl --shutdown` (it also stops every other WSL distro) and start Konak again.";
+        let fix = "Wait a minute and diagnose again: right after a Windows start the distro can be slow. If it still does not answer, restart Windows, or quit Konak from the tray, run `wsl --shutdown` (it also stops every other WSL distro) and start Konak again.";
         return check(name, "fail", format!("distro not responding: {} gave no answer within {} s", f.distro.name, crate::shell::STATUS_LIMIT.as_secs()), fix).msg("distro_hung", &[]);
     }
     check(name, "warn", not_running(&f.distro), "Start Konak from the tray so the distro runs, then diagnose again.").msg("distro_down", &[])
@@ -1110,6 +1116,29 @@ pub fn diagnose(f: &Facts) -> Vec<Check> {
     vec![forward_policy(f), stale_netavark(f), keepalive(f), port80(f), lan_adapter(f), wsl_networking(f), store(f), drive_space(f)]
 }
 
+/// The checks of `facts` as the panel and MCP clients get them: redacted with the secret values of
+/// the installed apps, read within `limit` (and only from a running distro, so nothing starts it).
+/// When those values cannot be read in time, nothing the distro answered is shown (it could hold a
+/// secret): the distro counts as hung, and the checks that need it say so.
+pub fn redacted_checks(paths: &Paths, mut facts: Facts, limit: std::time::Duration) -> Vec<Check> {
+    use crate::redact::Redactor;
+    let patterns_only = || Redactor::new(vec![]);
+    // A distro that hung during `gather` may have answered the reads before it: with no secret
+    // values to redact them, those answers go too.
+    let r = match (facts.distro.running && !facts.distro_hung).then(|| Redactor::load_within(paths, limit)) {
+        None if !facts.distro_hung => patterns_only(),
+        Some(Ok(r)) => r,
+        _ => {
+            facts = Facts { distro_hung: true, forward: None, netavark: None, wsl_net: None, store: None, probes: vec![], ..facts };
+            patterns_only()
+        }
+    };
+    diagnose(&facts)
+        .into_iter()
+        .map(|c| Check { evidence: r.apply(&c.evidence), fix: r.apply(&c.fix), args: c.args.iter().map(|(k, v)| (*k, r.apply(v))).collect(), ..c })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1177,9 +1206,65 @@ mod tests {
         let f = Facts { forward: None, netavark: None, wsl_net: None, store: None, distro_hung: true, ..facts() };
         for c in [forward_policy(&f), stale_netavark(&f), wsl_networking(&f), store(&f)] {
             assert_eq!((c.status, c.code), ("fail", "distro_hung"), "{}", c.check);
+            // A slow distro (right after a Windows start) answers a minute later: that comes first.
+            assert!(c.fix.starts_with("Wait a minute and diagnose again") && c.fix.contains("restart Windows"), "{}", c.fix);
         }
         let stopped = Facts { distro_hung: false, ..f };
         assert_eq!(forward_policy(&stopped).code, "distro_down");
+    }
+
+    /// Diagnose redacts what the distro answered with its `.env` secret values. When that read
+    /// does not answer within its limit, no answer of the distro is shown unredacted: the checks
+    /// that need the distro say it is hung, and the call still ends.
+    #[test]
+    fn diagnose_without_the_secret_values_shows_the_distro_hung() {
+        let paths = crate::settings::tests::temp_paths("diag-redact-hung");
+        let hang = crate::shell::fake::hanging_wsl("diag");
+        let f = Facts { forward: Some("## nft\nhook forward secret-from-the-distro\n".into()), ..facts() };
+        let started = std::time::Instant::now();
+        let checks = std::thread::spawn(move || {
+            let _wsl = crate::shell::fake::wsl_program(&hang);
+            redacted_checks(&paths, f, std::time::Duration::from_secs(2))
+        });
+        while !checks.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(checks.is_finished(), "diagnose still runs after {:?}", started.elapsed());
+        let checks = checks.join().unwrap();
+        for name in ["forward_policy", "stale_netavark", "wsl_networking", "store"] {
+            let c = checks.iter().find(|c| c.check == name).unwrap();
+            assert_eq!((c.status, c.code), ("fail", "distro_hung"), "{name}");
+        }
+        assert!(!format!("{checks:?}").contains("secret-from-the-distro") && !format!("{checks:?}").contains("jellyfin"), "{checks:?}");
+    }
+
+    /// A distro that hung after some reads answered (gather stops at the first read that did not):
+    /// those answers are not shown either; the secret values were never read to redact them.
+    #[test]
+    fn diagnose_of_a_distro_that_hung_midway_shows_none_of_its_answers() {
+        let paths = crate::settings::tests::temp_paths("diag-hung-midway");
+        let f = Facts { forward: Some("## nft
+hook forward policy accept; secret-from-the-distro
+".into()), netavark: None, wsl_net: None, store: None, distro_hung: true, ..facts() };
+        let checks = redacted_checks(&paths, f, std::time::Duration::from_secs(2));
+        for name in ["forward_policy", "stale_netavark", "wsl_networking", "store"] {
+            let c = checks.iter().find(|c| c.check == name).unwrap();
+            assert_eq!((c.status, c.code), ("fail", "distro_hung"), "{name}");
+        }
+        assert!(!format!("{checks:?}").contains("secret-from-the-distro") && !format!("{checks:?}").contains("jellyfin"), "{checks:?}");
+    }
+
+    /// A read that wsl itself failed (a WSL error, a non-zero exit) is not script output: the checks
+    /// would read it as a missing tool or an unmounted store. It counts as not answering.
+    #[test]
+    fn a_failed_wsl_read_counts_as_not_answering() {
+        let paths = crate::settings::tests::temp_paths("diag-wsl-failed");
+        let running = Distro { name: "konak".into(), exists: true, running: true, state: None, version: Some(2) };
+        let _fake = crate::shell::fake::distro(|_, _| crate::shell::Out { ok: false, code: Some(-1), text: "Wsl/Service/E_UNEXPECTED\r\n".into() });
+        assert_eq!(in_distro(&paths, &running, FORWARD_SH).as_deref(), Some("distro_not_responding"));
+        drop(_fake);
+        let _fake = crate::shell::fake::distro(|_, _| crate::shell::Out { ok: true, code: Some(0), text: "## nft\n".into() });
+        assert_eq!(in_distro(&paths, &running, FORWARD_SH).as_deref(), Some("## nft\n"));
     }
 
     fn facts() -> Facts {

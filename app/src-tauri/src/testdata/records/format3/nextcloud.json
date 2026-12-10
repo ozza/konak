@@ -1,0 +1,65 @@
+{
+  "format": 3,
+  "revision": 1,
+  "definition": {
+    "id": "nextcloud",
+    "default_name": "nextcloud",
+    "revision": 1,
+    "port": 17103,
+    "https": false,
+    "claim_at_install": false,
+    "health_path": "/status.php",
+    "secrets": [
+      "POSTGRES_PASSWORD"
+    ],
+    "storage": {
+      "NC_DB": {
+        "role": "state",
+        "path": "postgres"
+      },
+      "NC_FILES": {
+        "role": "content",
+        "owner": 33,
+        "mode": "0770"
+      },
+      "NC_HTML": {
+        "role": "state",
+        "path": "html"
+      },
+      "NC_REDIS": {
+        "role": "state",
+        "path": "redis"
+      }
+    },
+    "runs_as": [
+      33,
+      33
+    ],
+    "after_state_rewind": "occ() { docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nst=$(occ status --output=json)\ncase \"$st\" in *'\"installed\":true'*) ;; *) echo \"Nextcloud is not set up yet: nothing to scan\"; exit 0 ;; esac\nocc files:scan --all\nocc files:scan-app-data\n",
+    "after_state_rewind_timeout_s": 21600,
+    "min_ram_mb": 1024,
+    "env": {
+      "FORWARDED_FOR_HEADERS": "HTTP_X_FORWARDED_FOR",
+      "NEXTCLOUD_DATA_DIR": "/srv/nextcloud/data",
+      "NEXTCLOUD_TRUSTED_DOMAINS": "${KONAK_HOST}",
+      "OVERWRITEPROTOCOL": "http",
+      "POSTGRES_DB": "nextcloud",
+      "POSTGRES_USER": "nextcloud",
+      "TRUSTED_PROXIES": "${KONAK_PROXY_NET}"
+    },
+    "claimed_env": {
+      "OVERWRITECLIURL": "${KONAK_URL}",
+      "OVERWRITEHOST": "${KONAK_HOSTPORT}"
+    },
+    "post_rename": "occ() { docker-compose -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nst=$(occ status --output=json)\ncase \"$st\" in *'\"installed\":true'*) occ config:system:set trusted_domains 0 --value=\"$KONAK_HOST\"; occ config:system:set overwrite.cli.url --value=\"$KONAK_URL\" ;; esac\n",
+    "compose": "# Nextcloud 35.0.3 (apache) with PostgreSQL 18.7 and Redis 8.10.3: nextcloud/docker's\n# .examples/docker-compose/insecure/postgres/apache/compose.yaml. Changes: images pinned by digest\n# (postgres 18 instead of the example's floating `alpine` tag, which is now 19 and not yet supported\n# by Nextcloud), the port bound to 127.0.0.1:${KONAK_PORT}, and `env_file: db.env` read from Konak's\n# single `.env` (which also carries the trusted-domain and overwrite settings). Konak's storage\n# replaces the named volumes: /var/www/html (code, config, apps), the database and Redis are state;\n# the users' files are content, a Windows folder mounted at /srv/nextcloud owned by www-data (33)\n# with mode 0770, and NEXTCLOUD_DATA_DIR (/srv/nextcloud/data) is a subfolder of it, which\n# Nextcloud makes and keeps at 0770 itself. Its log goes to config/ on the state side (NC_logfile).\n---\nservices:\n  # Note: PostgreSQL is an external service. You can find more information about the configuration here:\n  # https://hub.docker.com/_/postgres\n  db:\n    # Note: Check the recommend version here: https://docs.nextcloud.com/server/latest/admin_manual/installation/system_requirements.html#server\n    image: docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71\n    restart: always\n    volumes:\n      - ${NC_DB}:/var/lib/postgresql:Z\n    env_file:\n      - .env\n\n  # Note: Redis is an external service. You can find more information about the configuration here:\n  # https://hub.docker.com/_/redis\n  redis:\n    image: docker.io/library/redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3\n    restart: always\n    # Konak: the image declares no volume, but Redis saves its snapshot in its working folder.\n    volumes:\n      - ${NC_REDIS}:/data\n\n  app:\n    image: docker.io/library/nextcloud:35.0.3-apache@sha256:f22d1dd63844bd15bbf6c2019149653c3d1c775ba48b173b56c3c6ad5f386196\n    restart: always\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:80\n    volumes:\n      - ${NC_HTML}:/var/www/html:z\n      - ${NC_FILES}:/srv/nextcloud\n      # NOTE: The `volumes` config of the `cron` and `app` containers must match\n    environment:\n      - POSTGRES_HOST=db\n      - REDIS_HOST=redis\n      # Konak: Nextcloud's log (an NC_<key> override of config.php) stays with the state, not in the\n      # users' files; config/ is closed to the web by its own .htaccess.\n      - NC_logfile=/var/www/html/config/nextcloud.log\n    env_file:\n      - .env\n    depends_on:\n      - db\n      - redis\n\n  cron:\n    image: docker.io/library/nextcloud:35.0.3-apache@sha256:f22d1dd63844bd15bbf6c2019149653c3d1c775ba48b173b56c3c6ad5f386196\n    restart: always\n    volumes:\n      - ${NC_HTML}:/var/www/html:z\n      - ${NC_FILES}:/srv/nextcloud\n      # NOTE: The `volumes` config of the `cron` and `app` containers must match\n    environment:\n      - NC_logfile=/var/www/html/config/nextcloud.log\n    entrypoint: /cron.sh\n    # Konak: busybox crond runs as PID 1 and ignores SIGTERM, so every stop waited the full timeout\n    # (60 s) and then killed it. It keeps no state of its own; a killed job runs again next time.\n    stop_signal: SIGKILL\n    depends_on:\n      - db\n      - redis\n",
+    "breaking": false,
+    "security": false,
+    "images": {
+      "docker.io/library/nextcloud": "35.0.3",
+      "docker.io/library/postgres": "18.7",
+      "docker.io/library/redis": "8.10.3"
+    },
+    "health_timeout_s": 300
+  }
+}

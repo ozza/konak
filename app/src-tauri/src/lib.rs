@@ -747,6 +747,11 @@ impl confirm::Host for PipeHost<'_> {
         let _ = self.app.emit("mcp-confirm-closed", serde_json::json!({ "id": id }));
     }
 
+    fn paused(&self, until_unix: u64) {
+        log(&self.k.paths, &format!("mcp requests: {} denials in {} minutes; every request is denied without a dialog until {until_unix}", confirm::PAUSE_AFTER_DENIALS, confirm::PAUSE_S / 60));
+        let _ = self.app.emit("mcp-paused", serde_json::json!({ "until_unix": until_unix }));
+    }
+
     fn approved(&self, payload: &confirm::Payload) {
         // Logged now: the operation may run for minutes before the audit line is written.
         log(&self.k.paths, &format!("mcp request {}: approved", payload.id));
@@ -903,18 +908,7 @@ async fn host_info(app: AppHandle) -> Result<serde_json::Value, String> {
 /// The MCP `diagnose` checks, redacted the same way. Never fixes anything or starts the distro.
 #[tauri::command]
 async fn diagnose(app: AppHandle) -> Result<Vec<diag::Check>, String> {
-    blocking(app, |p| {
-        let facts = diag::gather(p);
-        // Secret values are read only from a running distro, as the MCP server does.
-        let r = if facts.distro.running { redact::Redactor::load(p) } else { redact::Redactor::new(vec![]) };
-        diag::diagnose(&facts).into_iter().map(|c| diag::Check {
-                evidence: r.apply(&c.evidence),
-                fix: r.apply(&c.fix),
-                args: c.args.iter().map(|(k, v)| (*k, r.apply(v))).collect(),
-                ..c
-            }).collect()
-    })
-    .await
+    blocking(app, |p| diag::redacted_checks(p, diag::gather(p), shell::STATUS_LIMIT)).await
 }
 
 #[derive(Serialize)]
@@ -1440,9 +1434,13 @@ extern "system" {
 }
 
 /// Text outside the webview (tray, the konak.local page) follows the Windows display language, from
-/// the same locale files as the UI. `key` is dotted, e.g. `tray.open`.
+/// the same locale files as the UI. `key` is dotted, e.g. `tray.open`; `apps.<id>.<rest>` is read from
+/// the app's catalog folder (`catalog::text`).
 pub fn ui_text(key: &str) -> String {
     let turkish = unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f;
+    if let Some((id, rest)) = key.strip_prefix("apps.").and_then(|k| k.split_once('.')) {
+        return catalog::text(id, turkish, rest).unwrap_or_else(|| key.to_string());
+    }
     let lookup = |text: &str| {
         let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
         key.split('.').try_fold(&v, |v, part| v.get(part)).and_then(|v| v.as_str()).map(String::from)
@@ -1891,6 +1889,17 @@ mod tests {
             assert!(panel.iter().any(|m| m == c), "{c} is missing from api.ts errorText's list: {panel:?}");
             assert!(locales.iter().all(|l| l["errors"][c].is_string()), "{c} has no text");
         }
+    }
+
+    /// An app's texts come from its catalog folder; other keys from the central locale files.
+    #[test]
+    fn ui_text_reads_app_texts_from_the_catalog_folder() {
+        for m in catalog::all() {
+            let name = ui_text(&format!("apps.{}.name", m.id));
+            assert!(name == catalog::text(&m.id, false, "name").unwrap() || name == catalog::text(&m.id, true, "name").unwrap(), "{}: {name}", m.id);
+        }
+        assert_eq!(ui_text("apps.nosuchapp.name"), "apps.nosuchapp.name");
+        assert_ne!(ui_text("tray.open"), "tray.open");
     }
 
     #[test]

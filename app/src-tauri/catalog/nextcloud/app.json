@@ -2,7 +2,6 @@
   "id": "nextcloud",
   "default_name": "nextcloud",
   "revision": 1,
-  "port": 17103,
   "https": false,
   "health_path": "/status.php",
   "secrets": ["POSTGRES_PASSWORD"],
@@ -13,7 +12,6 @@
     "NC_REDIS": { "role": "state", "path": "redis" }
   },
   "runs_as": [33, 33],
-  "after_state_rewind": "occ() { docker-compose -f compose.yml -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nst=$(occ status --output=json)\ncase \"$st\" in *'\"installed\":true'*) ;; *) echo \"Nextcloud is not set up yet: nothing to scan\"; exit 0 ;; esac\nocc files:scan --all\nocc files:scan-app-data\n",
   "after_state_rewind_timeout_s": 21600,
   "min_ram_mb": 1024,
   "env": {
@@ -29,7 +27,6 @@
     "OVERWRITEHOST": "${KONAK_HOSTPORT}",
     "OVERWRITECLIURL": "${KONAK_URL}"
   },
-  "post_rename": "occ() { docker-compose -p nextcloud exec -T -u www-data app php occ \"$@\" </dev/null; }\nst=$(occ status --output=json)\ncase \"$st\" in *'\"installed\":true'*) occ config:system:set trusted_domains 0 --value=\"$KONAK_HOST\"; occ config:system:set overwrite.cli.url --value=\"$KONAK_URL\" ;; esac\n",
   "images": {
     "docker.io/library/postgres": "18.7",
     "docker.io/library/redis": "8.10.3",

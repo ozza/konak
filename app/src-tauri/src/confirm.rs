@@ -25,6 +25,16 @@ pub const COOLDOWN_S: u64 = 120;
 /// `Slot::open`'s error for a request inside the cooldown.
 pub const DECLINED_RECENTLY: &str = "declined_recently";
 
+/// After this many denials (of any requests) within `PAUSE_S`, every request is denied without a
+/// dialog for `PAUSE_S`: the cooldown alone holds only for identical requests, so an agent that
+/// varies its request (a new name, another app) could otherwise open a dialog, take the focus and
+/// notify after every Deny.
+pub const PAUSE_AFTER_DENIALS: usize = 3;
+pub const PAUSE_S: u64 = 600;
+
+/// `Slot::open`'s error while requests are paused.
+pub const PAUSED: &str = "declined_too_often";
+
 /// What the window shows, sent as the `mcp-confirm` event and returned by `mcp_pending`.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Payload {
@@ -71,6 +81,12 @@ pub struct Slot {
     pending: Option<Pending>,
     /// Denied requests and when, kept for `COOLDOWN_S`.
     declined: Vec<(Key, u64)>,
+    /// When the recent denials happened, kept for `PAUSE_S`.
+    denials: Vec<u64>,
+    /// Every request is denied without a dialog until then.
+    paused_until: Option<u64>,
+    /// A pause began and the window has not been told yet (`take_pause_notice`).
+    pause_notice: Option<u64>,
 }
 
 /// 128 random bits from the OS generator, hex encoded.
@@ -87,6 +103,9 @@ impl Slot {
     pub fn open(&mut self, payload: Payload, now: u64) -> Result<Receiver<bool>, String> {
         self.declined.retain(|(_, at)| now.saturating_sub(*at) < COOLDOWN_S);
         let key = Key::of(&payload);
+        if self.paused_until.is_some_and(|until| now < until) {
+            return Err(PAUSED.into());
+        }
         if self.declined.iter().any(|(k, _)| *k == key) {
             return Err(DECLINED_RECENTLY.into());
         }
@@ -114,7 +133,7 @@ impl Slot {
         }
         let p = self.pending.take().expect("checked above");
         if !approve {
-            self.declined.push((Key::of(&p.payload), now));
+            self.denied(Key::of(&p.payload), now);
         }
         // The handler may have stopped listening (client gone); then nothing runs either way.
         let _ = p.answer.send(approve);
@@ -125,7 +144,7 @@ impl Slot {
     /// was hidden, so nobody can see the dialog any more. True when there was one.
     pub fn deny_current(&mut self, now: u64) -> bool {
         let Some(p) = self.pending.take() else { return false };
-        self.declined.push((Key::of(&p.payload), now));
+        self.denied(Key::of(&p.payload), now);
         let _ = p.answer.send(false);
         true
     }
@@ -137,7 +156,7 @@ impl Slot {
         match self.pending.take() {
             Some(p) if p.payload.id == id => {
                 if timed_out {
-                    self.declined.push((Key::of(&p.payload), now));
+                    self.denied(Key::of(&p.payload), now);
                 }
                 true
             }
@@ -146,6 +165,26 @@ impl Slot {
                 false
             }
         }
+    }
+}
+
+impl Slot {
+    /// A request was denied (by the user, the timeout or hiding the window): its cooldown starts,
+    /// and the `PAUSE_AFTER_DENIALS`th denial within `PAUSE_S` pauses every request for `PAUSE_S`.
+    fn denied(&mut self, key: Key, now: u64) {
+        self.declined.push((key, now));
+        self.denials.retain(|at| now.saturating_sub(*at) < PAUSE_S);
+        self.denials.push(now);
+        if self.denials.len() >= PAUSE_AFTER_DENIALS {
+            self.denials.clear();
+            self.paused_until = Some(now + PAUSE_S);
+            self.pause_notice = Some(now + PAUSE_S);
+        }
+    }
+
+    /// The end of a pause that began since the last call, once: the window shows one notice.
+    pub fn take_pause_notice(&mut self) -> Option<u64> {
+        self.pause_notice.take()
     }
 }
 
@@ -165,6 +204,8 @@ pub trait Host {
     fn shown(&self, payload: &Payload);
     /// The request ended without approval.
     fn closed(&self, id: &str);
+    /// Requests are denied without a dialog until `until_unix` (`PAUSE_S`): tell the person once.
+    fn paused(&self, until_unix: u64);
     /// The user approved the request; it is checked again before it runs.
     fn approved(&self, payload: &Payload);
     /// Runs the approved, re-checked action and waits for its result.
@@ -223,6 +264,14 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
     };
     let answer = match host.slot().lock().unwrap().open(payload.clone(), now) {
         Ok(rx) => rx,
+        Err(e) if e == PAUSED => {
+            let msg = format!(
+                "the person declined (or did not answer) {PAUSE_AFTER_DENIALS} requests within {} minutes, so Konak declines every request without asking for {} minutes; nothing was changed. Ask them before trying again",
+                PAUSE_S / 60,
+                PAUSE_S / 60
+            );
+            return (reply(Denied, msg), None);
+        }
         Err(e) if e == DECLINED_RECENTLY => {
             let msg = format!("the person declined this same request in the Konak window less than {} minutes ago; nothing was changed. Ask them before trying again", COOLDOWN_S / 60);
             return (reply(Denied, msg), None);
@@ -235,6 +284,10 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
     drop(guard);
     if !approved {
         host.closed(&id);
+        let notice = host.slot().lock().unwrap_or_else(PoisonError::into_inner).take_pause_notice();
+        if let Some(until) = notice {
+            host.paused(until);
+        }
         return (reply(Denied, "the person did not approve this in the Konak window (or did not answer within 5 minutes); nothing was changed"), Some(id));
     }
     host.approved(&payload);
@@ -363,6 +416,52 @@ mod tests {
         assert!(s.open(payload("d2", 900), 231).is_ok());
     }
 
+    /// Three denials of any requests within 10 minutes (Deny, the timeout, hiding the window) pause
+    /// every request for 10 minutes, whatever it asks; the window is told once. Denials further apart
+    /// do not.
+    #[test]
+    fn three_denials_in_ten_minutes_pause_every_request() {
+        let mut s = Slot::default();
+        let deny = |s: &mut Slot, id: &str, app: &str, at: u64, how: u8| {
+            let _rx = s.open(Payload { app: app.into(), ..payload(id, at + 400) }, at).unwrap();
+            match how {
+                0 => s.answer(id, false, at).unwrap(),
+                1 => assert!(s.withdraw(id, at, true)),
+                _ => assert!(s.deny_current(at)),
+            }
+        };
+        deny(&mut s, "a1", "jellyfin", 100, 0);
+        deny(&mut s, "a2", "immich", 200, 1);
+        assert_eq!(s.take_pause_notice(), None);
+        deny(&mut s, "a3", "forgejo", 300, 2);
+        assert_eq!(s.take_pause_notice(), Some(300 + PAUSE_S));
+        assert_eq!(s.take_pause_notice(), None, "one notice");
+        assert_eq!(s.open(Payload { app: "nextcloud".into(), ..payload("b1", 2000) }, 301).unwrap_err(), PAUSED);
+        assert_eq!(s.open(Payload { app: "nextcloud".into(), ..payload("b2", 2000) }, 300 + PAUSE_S - 1).unwrap_err(), PAUSED);
+        assert!(s.open(Payload { app: "nextcloud".into(), ..payload("b3", 2000) }, 300 + PAUSE_S).is_ok());
+        // Spread over more than 10 minutes: no pause.
+        let mut s = Slot::default();
+        deny(&mut s, "c1", "jellyfin", 100, 0);
+        deny(&mut s, "c2", "immich", 400, 0);
+        deny(&mut s, "c3", "forgejo", 100 + PAUSE_S, 0);
+        assert_eq!(s.take_pause_notice(), None);
+        assert!(s.open(Payload { app: "nextcloud".into(), ..payload("c4", 2000) }, 100 + PAUSE_S + 1).is_ok());
+    }
+
+    /// Through `handle`: an agent that varies its request after each Deny gets three dialogs, then
+    /// denials without one; the window shows the pause once.
+    #[test]
+    fn a_request_varied_after_each_deny_is_paused_after_three() {
+        let renamed = |name: &str| Ok(Action { op: Op::Rename, name: Some(name.into()), delete_data: false, ..action() });
+        let f = fake(Some(false));
+        *f.validations.borrow_mut() = vec![renamed("a"), renamed("b"), renamed("c"), renamed("d")];
+        let replies: Vec<Reply> = (0..4).map(|_| run(&f).0).collect();
+        assert!(replies.iter().all(|r| r.outcome == Outcome::Denied), "{replies:?}");
+        assert_eq!(f.shown.borrow().len(), 3, "no dialog for the fourth");
+        assert!(replies[3].error.as_deref().is_some_and(|e| e.contains("without asking")), "{:?}", replies[3]);
+        assert_eq!(*f.paused.borrow(), [NOW + PAUSE_S]);
+    }
+
     #[test]
     fn hiding_the_window_denies_the_pending_request() {
         let mut s = Slot::default();
@@ -392,6 +491,7 @@ mod tests {
         panic_on_shown: bool,
         shown: RefCell<Vec<Payload>>,
         closed: RefCell<Vec<String>>,
+        paused: RefCell<Vec<u64>>,
         approved: Cell<u32>,
         runs: RefCell<Vec<Action>>,
         /// Apps whose disk need was measured for a dialog.
@@ -419,6 +519,7 @@ mod tests {
             panic_on_shown: false,
             shown: RefCell::default(),
             closed: RefCell::default(),
+            paused: RefCell::default(),
             approved: Cell::new(0),
             runs: RefCell::default(),
             sized: RefCell::default(),
@@ -456,6 +557,9 @@ mod tests {
         }
         fn closed(&self, id: &str) {
             self.closed.borrow_mut().push(id.into());
+        }
+        fn paused(&self, until_unix: u64) {
+            self.paused.borrow_mut().push(until_unix);
         }
         fn approved(&self, _: &Payload) {
             self.approved.set(self.approved.get() + 1);

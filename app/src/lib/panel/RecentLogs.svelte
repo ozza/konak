@@ -48,9 +48,10 @@
     void currentVersion;
     text = null;
     error = null;
-    load(current, false);
-    const poll = oneAtATime(() => load(current, true));
-    const timer = setInterval(() => document.visibilityState === "visible" && !selecting() && poll(), REFRESH_MS);
+    // The first load goes through the polls' guard too: while it has not answered, no poll starts.
+    const guarded = oneAtATime((quiet: boolean) => load(current, quiet));
+    guarded(false);
+    const timer = setInterval(() => document.visibilityState === "visible" && !selecting() && guarded(true), REFRESH_MS);
     return () => clearInterval(timer);
   });
 </script>

@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
-  import { t } from "$lib/i18n";
+  import { locale, t } from "$lib/i18n";
   import { appName, formatBytes, releaseNotes, UNDO_DAYS } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
@@ -32,6 +32,8 @@
   let armed = $state(false);
   let denyButton = $state<HTMLButtonElement>();
   let answerError = $state<string | null>(null);
+  // Requests were denied too often: until then the backend denies new ones without a dialog.
+  let pausedUntil = $state<number | null>(null);
   // The requester names itself (its file name), so it is cleaned and shown as unverified.
   let requester = $derived(pending?.requester ? clean(pending.requester) : null);
   let label = $derived(pending ? appName(pending.app) : "");
@@ -94,11 +96,13 @@
     const offClose = listen<{ id: string }>("mcp-confirm-closed", ({ payload }) => {
       if (pending?.id === payload.id) pending = null;
     });
+    const offPaused = listen<{ until_unix: number }>("mcp-paused", ({ payload }) => (pausedUntil = payload.until_unix));
     const timer = setInterval(() => (now = Date.now()), 1000);
     return () => {
       clearInterval(timer);
       offOpen.then((f) => f());
       offClose.then((f) => f());
+      offPaused.then((f) => f());
     };
   });
 </script>
@@ -164,6 +168,14 @@
 </Dialog>
 
 <svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
+
+{#if pausedUntil !== null && pausedUntil * 1000 > now}
+  <div role="status" class="fixed bottom-4 left-4 z-30 flex max-w-sm items-start gap-3 rounded-xl border border-border bg-raised p-4 text-sm shadow-lg">
+    <span class="mt-0.5 text-link"><Icon name="pulse" /></span>
+    <p class="flex-1">{t("panel.mcp.paused", { time: new Date(pausedUntil * 1000).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) })}</p>
+    <button type="button" class="text-xs underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => (pausedUntil = null)}>{t("panel.dismiss")}</button>
+  </div>
+{/if}
 
 {#if answerError}
   <div role="alert" class="fixed right-4 bottom-4 z-30 flex max-w-sm items-start gap-3 rounded-xl border border-error-border bg-error-bg p-4 text-sm shadow-lg">

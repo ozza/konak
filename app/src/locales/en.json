@@ -49,6 +49,7 @@
     "mb": "{n} MB"
   },
   "errors": {
+    "distro_not_responding": "Konak's Linux environment does not answer right now. Wait a minute and try again. If it lasts, run diagnostics on the This PC page.",
     "forget_run_running": "A backup, restore or update is running. Use Start afresh again when it is done.",
     "forget_running": "Konak is deleting the data a removed app left behind. Try again when it is done.",
     "restore_running_for_app": "A restore is bringing this app back right now. Install it after the restore, if it is still needed.",
@@ -169,6 +170,8 @@
     "undo_unavailable": "This update can no longer be undone: its saved state has expired or is missing, or the earlier version is no longer on this PC.",
     "update_changed": "This app changed after the update was confirmed, so nothing was done. Check its updates again.",
     "install_memory_low": "This PC has less memory than the app needs, so Konak did not install it.",
+    "install_no_free_port": "All the ports Konak keeps for apps are in use. Remove an app you no longer use, then try again.",
+    "install_no_port": "Konak does not know which port this app uses, so it cannot start it. Restore the app from a backup, or remove it and install it again.",
     "forget_installed": "This app is installed. Start afresh is only for an app that was removed with its data kept.",
     "forget_pending": "An update or a restore of this app has not finished yet. Quit Konak from the tray icon and open it again so Konak can finish it, then try again.",
     "forget_settings_failed": "Konak could not read or save its settings file, so it stopped before finishing. Nothing in your Windows folders was touched. You can try again."
@@ -349,6 +352,7 @@
       "apps": "Apps · {n}",
       "no_match": "No app matches the search.",
       "setup_needed": "Setup needed",
+      "no_port": "Port unknown",
       "updates_sub": "{n} available",
       "updates_none": "No updates to install"
     },
@@ -542,7 +546,7 @@
       }
     },
     "diag_fix": {
-      "distro_hung": "Restart Windows. If you know WSL: quit Konak from the tray, run wsl --shutdown in a terminal (it also stops your other WSL distributions) and start Konak again.",
+      "distro_hung": "Wait a minute and run diagnostics again: right after Windows starts, the environment can be slow. If it still does not answer, restart Windows. If you know WSL: quit Konak from the tray, run wsl --shutdown in a terminal (it also stops your other WSL distributions) and start Konak again.",
       "distro_down": "Start Konak from the tray icon, then run the diagnostics again.",
       "no_network": "Connect this PC to your home network.",
       "forward_policy": {
@@ -625,7 +629,8 @@
       "approve": "Approve",
       "deny": "Deny",
       "too_late": "Your approval arrived too late: the request had already expired or been withdrawn, so nothing was done.",
-      "notify": "An AI agent is waiting for your approval in the Konak window."
+      "notify": "An AI agent is waiting for your approval in the Konak window.",
+      "paused": "You declined or left unanswered 3 requests from AI agents within 10 minutes. Until {time}, Konak declines their requests without asking you."
     },
     "settings": {
       "title": "Settings",
@@ -1015,43 +1020,6 @@
       "own_data": "{name} keeps everything you made in it inside Konak, not in a Windows folder: accounts, repositories, entries, stored items and the files you added. All of it is deleted for good.",
       "same_folder": "A new install suggests the same folder again, and your earlier files are still in it. To start with an empty folder, choose another one during the install.",
       "after_no_folder": "Afterwards you install {name} as new."
-    }
-  },
-  "apps": {
-    "jellyfin": {
-      "name": "Jellyfin",
-      "description": "Watch your movies, shows and music on any device.",
-      "wizard": {
-        "library": {
-          "media": "Jellyfin reads your movies, shows and music from Konak's {folder} folder and lists them in its library. Copy your files into this folder in File Explorer; Jellyfin does not change or delete them. New files show up after Jellyfin's next library scan."
-        }
-      }
-    },
-    "immich": {
-      "name": "Immich",
-      "description": "Back up the photos and videos from your phone and browse them in one place.",
-      "wizard": {
-        "library": {
-          "photos": "Immich saves the photos and videos you back up from your phone, or upload on its web page, into Konak's {folder} folder, in sub-folders it makes. It can also change and delete them there, for example when you delete a photo in Immich."
-        }
-      }
-    },
-    "nextcloud": {
-      "name": "Nextcloud",
-      "description": "Your own cloud for files, calendars and contacts, synced across your devices.",
-      "wizard": {
-        "folder": {
-          "NC_FILES": "Nextcloud keeps the files you upload or sync from your phones and computers in this folder: the documents, photos and anything else you put in your cloud. Each Nextcloud account gets its own sub-folder in it. Add files through Nextcloud: files you copy into this folder in File Explorer do not show up in Nextcloud on their own."
-        }
-      }
-    },
-    "vaultwarden": {
-      "name": "Vaultwarden",
-      "description": "A password manager that works with the Bitwarden apps and browser extensions."
-    },
-    "forgejo": {
-      "name": "Forgejo",
-      "description": "Host your own Git repositories, with issues and pull requests."
     }
   }
 }

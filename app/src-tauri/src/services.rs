@@ -331,6 +331,8 @@ struct Procs {
     keepalive: Option<Child>,
     /// The keepalive's last start failed (its failure is logged once per streak).
     keepalive_failing: bool,
+    keepalive_restarts: Restarts,
+    mdns_restarts: Restarts,
     caddy: Option<Child>,
     mdns: Option<Child>,
     /// LAN IP, routes, HTTPS availability and web ports the running Caddy/mDNS were started with.
@@ -362,6 +364,47 @@ pub fn caddy_backoff(failures: u32) -> Duration {
     TICK * 2u32.pow(failures.clamp(1, 7) - 1)
 }
 
+/// How long the keepalive or mDNS waits before its next start after `failures` short runs in a row:
+/// the tick, doubling, up to `RESTART_MAX`.
+fn restart_backoff(failures: u32) -> Duration {
+    (TICK * 2u32.pow(failures.clamp(1, 6) - 1)).min(RESTART_MAX)
+}
+
+/// The longest wait before the keepalive or mDNS is started again.
+const RESTART_MAX: Duration = Duration::from_secs(300);
+/// A run of the keepalive or mDNS this long worked: the next start after it is not held back.
+const RUN_LASTED: Duration = Duration::from_secs(60);
+
+/// When the keepalive or mDNS may be started again. A run that ends before `RUN_LASTED`, or a start
+/// that fails, doubles the wait, from the tick up to `RESTART_MAX`; a run that lasted resets it. A
+/// wsl.exe that exits at once (an unregistered distro, WSL mid-update) is otherwise started, and
+/// logged, at every tick.
+#[derive(Default)]
+struct Restarts {
+    failures: u32,
+    started_at: Option<Instant>,
+    retry_at: Option<Instant>,
+}
+
+impl Restarts {
+    fn may_start(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    fn started(&mut self, now: Instant) {
+        self.started_at = Some(now);
+    }
+
+    /// The process ended, or did not start, at `now`; the wait before the next start.
+    fn ended(&mut self, now: Instant) -> Duration {
+        let lasted = self.started_at.take().is_some_and(|s| now.saturating_duration_since(s) >= RUN_LASTED);
+        self.failures = if lasted { 0 } else { self.failures + 1 };
+        let wait = if lasted { Duration::ZERO } else { restart_backoff(self.failures) };
+        self.retry_at = Some(now + wait);
+        wait
+    }
+}
+
 pub struct Supervisor {
     paths: Paths,
     procs: Mutex<Procs>,
@@ -382,6 +425,8 @@ pub struct Supervisor {
     /// Apps whose route is taken out while an update works on them (`pause_route`); in memory only,
     /// an update that did not finish is resumed by `update::recover` at the next start.
     paused: Mutex<HashSet<String>>,
+    /// A port 80 owner lookup runs (`look_up_port80_owner`): one at a time.
+    owner_lookup: AtomicBool,
 }
 
 fn alive(c: &mut Option<Child>) -> bool {
@@ -421,6 +466,58 @@ fn start_keepalive(paths: &Paths, failing: &mut bool) -> Option<Child> {
     }
 }
 
+/// Keeps the keepalive running, started again as `Restarts` allows. One that ran and ended means
+/// the distro stopped (or restarted), and the app store's mount with it, so the storage gate checks
+/// the store again before the next operation.
+fn keep_keepalive(paths: &Paths, p: &mut Procs, now: Instant) {
+    if alive(&mut p.keepalive) {
+        return;
+    }
+    if p.keepalive.take().is_some() {
+        crate::installer::storage_forget_ready();
+        let wait = p.keepalive_restarts.ended(now);
+        if !wait.is_zero() {
+            crate::log(paths, &format!("supervisor: keepalive ended soon after its start; next start in {} s", wait.as_secs()));
+        }
+    }
+    if !p.keepalive_restarts.may_start(now) {
+        return;
+    }
+    p.keepalive = start_keepalive(paths, &mut p.keepalive_failing);
+    if p.keepalive.is_some() {
+        p.keepalive_restarts.started(now);
+    } else {
+        p.keepalive_restarts.ended(now);
+    }
+}
+
+/// Keeps the mDNS responder running on `ip` for `names`, started again as `Restarts` allows.
+fn keep_mdns(paths: &Paths, p: &mut Procs, ip: &str, names: &[String], now: Instant) {
+    if alive(&mut p.mdns) {
+        return;
+    }
+    if p.mdns.take().is_some() {
+        let wait = p.mdns_restarts.ended(now);
+        if !wait.is_zero() {
+            crate::log(paths, &format!("supervisor: mdns ended soon after its start; next start in {} s (see mdns.log)", wait.as_secs()));
+        }
+    }
+    if !p.mdns_restarts.may_start(now) {
+        return;
+    }
+    match shell::spawn_hidden(&paths.mdns().to_string_lossy(), &[ip, "86400", &names.join(",")], Some(&paths.log_dir().join("mdns.log"))) {
+        Ok(c) => {
+            p.mdns = Some(c);
+            p.mdns_restarts.started(now);
+            crate::log(paths, "supervisor: mdns (re)started");
+        }
+        Err(e) => {
+            let wait = p.mdns_restarts.ended(now);
+            crate::log(paths, &format!("supervisor: mdns did not start: {e}; next start in {} s", wait.as_secs()));
+        }
+    }
+}
+
 impl Supervisor {
     pub fn new(paths: Paths) -> Arc<Self> {
         Arc::new(Supervisor {
@@ -434,6 +531,7 @@ impl Supervisor {
             after_tick: OnceLock::new(),
             lan_blocked: AtomicBool::new(false),
             paused: Mutex::new(HashSet::new()),
+            owner_lookup: AtomicBool::new(false),
         })
     }
 
@@ -592,10 +690,31 @@ impl Supervisor {
         changed
     }
 
-    /// Finds the program holding port 80 (one read-only PowerShell run) on its own thread.
+    /// Whether a port 80 owner lookup may start now; it ends with `end_owner_lookup`.
+    fn begin_owner_lookup(&self) -> bool {
+        !self.owner_lookup.swap(true, Ordering::SeqCst)
+    }
+
+    fn end_owner_lookup(&self) {
+        self.owner_lookup.store(false, Ordering::SeqCst);
+    }
+
+    /// Finds the program holding port 80 (one read-only PowerShell run) on its own thread, one
+    /// lookup at a time: a PowerShell that stalls (a broken CIM provider) would otherwise add a
+    /// thread and a powershell.exe at every retest while another program holds port 80.
     fn look_up_port80_owner(self: &Arc<Self>, ip: String) {
+        if !self.begin_owner_lookup() {
+            return;
+        }
+        struct Ends(Arc<Supervisor>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.end_owner_lookup();
+            }
+        }
         let me = Arc::clone(self);
         std::thread::spawn(move || {
+            let _ends = Ends(Arc::clone(&me));
             let caddy = me.paths.caddy().to_string_lossy().to_string();
             let hb = crate::diag::heartbeat(&me.paths);
             let konak = crate::diag::KonakCaddy::new(hb.as_ref(), crate::installer::now(), &caddy);
@@ -683,16 +802,8 @@ impl Supervisor {
         if !*self.started.lock().unwrap() {
             return;
         }
-        let log_dir = self.paths.log_dir();
 
-        if !alive(&mut p.keepalive) {
-            // One that ran and ended: the distro stopped (or restarted), and the app store's mount
-            // with it, so the storage gate checks the store again before the next operation.
-            if p.keepalive.is_some() {
-                crate::installer::storage_forget_ready();
-            }
-            p.keepalive = start_keepalive(&self.paths, &mut p.keepalive_failing);
-        }
+        keep_keepalive(&self.paths, &mut p, Instant::now());
 
         // A state.json that cannot be read keeps the running config rather than dropping every app.
         let state = State::try_load(&self.paths);
@@ -730,6 +841,7 @@ impl Supervisor {
                 // A new config gets an immediate start, whatever the old one's failures were.
                 p.caddy_failures = 0;
                 p.caddy_retry_at = None;
+                p.mdns_restarts = Restarts::default();
                 self.write_config(ip, &routes, https, ports);
                 crate::log(&self.paths, &format!("supervisor: LAN IP {ip}, names {}", names.join(",")));
                 if !skipped.is_empty() {
@@ -738,10 +850,7 @@ impl Supervisor {
                 p.config = config;
             }
             self.keep_caddy(&mut p);
-            if !alive(&mut p.mdns) {
-                p.mdns = shell::spawn_hidden(&self.paths.mdns().to_string_lossy(), &[ip, "86400", &names.join(",")], Some(&log_dir.join("mdns.log"))).ok();
-                crate::log(&self.paths, "supervisor: mdns (re)started");
-            }
+            keep_mdns(&self.paths, &mut p, ip, &names, Instant::now());
         }
 
         let pid = |c: &Option<Child>| c.as_ref().map(Child::id);
@@ -824,6 +933,70 @@ mod tests {
         assert_eq!(streak.matches("supervisor: keepalive did not start: ").count(), 1, "{streak}");
         assert_eq!(log.matches("supervisor: keepalive did not start: ").count(), 2, "{log}");
         assert!(!log.contains("(re)started"), "{log}");
+    }
+
+    /// A keepalive whose wsl.exe exits at once is started again after the tick, then after twice as
+    /// long each time, up to 5 minutes; a run that lasted starts it again at once.
+    #[test]
+    fn a_keepalive_that_ends_at_once_backs_off() {
+        let paths = crate::settings::tests::temp_paths("keepalive-backoff");
+        let dir = paths.home.join("fake");
+        std::fs::create_dir_all(&dir).unwrap();
+        let quick = dir.join("exits.cmd");
+        std::fs::write(&quick, "@exit /b 1\r\n").unwrap();
+        let _wsl = shell::fake::wsl_program(&quick.to_string_lossy());
+        let mut p = Procs::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let tick = |s: u64, p: &mut Procs| {
+            keep_keepalive(&paths, p, at(s));
+            // Wait for the stand-in to exit, as a keepalive whose distro is gone does.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while p.keepalive.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        for s in [0, 1, 11, 12, 25, 33, 34, 70, 74] {
+            tick(s, &mut p);
+        }
+        // Started at 0, 11 (after 10 s), 33 (after 20 s) and 74 (after 40 s).
+        let quick_starts = std::fs::read_to_string(paths.install_log()).unwrap_or_default().matches("keepalive (re)started").count();
+        // A run that lasted: started again at the next tick.
+        p.keepalive_restarts.started(at(200));
+        tick(300, &mut p);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(quick_starts, 4, "{log}");
+        assert_eq!(log.matches("keepalive (re)started").count(), 5, "{log}");
+        let waits: Vec<u64> = (1..=8).map(|n| restart_backoff(n).as_secs()).collect();
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    /// An mDNS responder that cannot start is not logged as started, and is tried again with the
+    /// same back-off.
+    #[test]
+    fn an_mdns_that_cannot_start_is_not_logged_as_started() {
+        let paths = crate::settings::tests::temp_paths("mdns-backoff");
+        let mut p = Procs::default();
+        let t0 = Instant::now();
+        // The test home has no mdns-responder.exe: every spawn fails.
+        for s in [0, 1, 11, 12, 31] {
+            keep_mdns(&paths, &mut p, "192.168.1.5", &["konak".to_string()], t0 + Duration::from_secs(s));
+        }
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!log.contains("mdns (re)started"), "{log}");
+        assert_eq!(log.matches("supervisor: mdns did not start: ").count(), 3, "tried at 0, 11 and 31 s: {log}");
+    }
+
+    /// One port 80 owner lookup at a time; once it ended, the next may start.
+    #[test]
+    fn port80_owner_lookups_run_one_at_a_time() {
+        let s = Supervisor::new(crate::settings::tests::temp_paths("owner-lookup"));
+        assert!(s.begin_owner_lookup());
+        assert!(!s.begin_owner_lookup(), "a second lookup while the first runs");
+        s.end_owner_lookup();
+        assert!(s.begin_owner_lookup());
     }
 
     #[test]
@@ -940,8 +1113,7 @@ mod tests {
     fn routes_use_serve() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("gone-from-catalog", "old"), app("other", "other")];
+        let s = State { apps: vec![app("gone-from-catalog", "old"), app("other", "other")], ..State::default() };
         let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![] });
         let (r, skipped) = routes_checked(&s, &serve);
         assert!(skipped.is_empty());
@@ -969,8 +1141,7 @@ mod tests {
     fn stopped_and_boot_skipped_apps_get_no_route_until_they_start() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, stopped| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("jellyfin", "movies", false), app("forgejo", "git", true)];
+        let s = State { apps: vec![app("jellyfin", "movies", false), app("forgejo", "git", true)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin"]);
         let paths = crate::settings::tests::temp_paths("route-skipped");
@@ -990,8 +1161,7 @@ mod tests {
     fn unclaimed_apps_get_no_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("jellyfin", "movies", true), app("forgejo", "git", false)];
+        let s = State { apps: vec![app("jellyfin", "movies", true), app("forgejo", "git", false)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].name, "movies");
@@ -1001,8 +1171,7 @@ mod tests {
     fn a_duplicate_name_drops_only_the_later_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
-        let mut s = State::default();
-        s.apps = vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")];
+        let s = State { apps: vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")], ..State::default() };
         let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin", "nextcloud"]);
         assert_eq!(skipped, ["immich", "forgejo"]);

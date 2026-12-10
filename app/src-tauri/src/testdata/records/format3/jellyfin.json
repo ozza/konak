@@ -1,0 +1,44 @@
+{
+  "format": 3,
+  "revision": 1,
+  "definition": {
+    "id": "jellyfin",
+    "default_name": "jellyfin",
+    "revision": 1,
+    "port": 17101,
+    "https": false,
+    "claim_at_install": false,
+    "health_path": "/health",
+    "secrets": [],
+    "storage": {
+      "JELLYFIN_CACHE": {
+        "role": "cache",
+        "path": "cache"
+      },
+      "JELLYFIN_CONFIG": {
+        "role": "state",
+        "path": "config"
+      },
+      "MEDIA_DIR": {
+        "role": "library",
+        "library": "media",
+        "access": "ro",
+        "owner": 0,
+        "mode": "0750"
+      }
+    },
+    "runs_as": [
+      0,
+      0
+    ],
+    "min_ram_mb": 2048,
+    "env": {},
+    "compose": "# From the Jellyfin docs compose example; image pinned by digest (the multi-platform index of 12.4) and\n# the port bound to 127.0.0.1 so the LAN reaches Jellyfin only through Caddy. Konak's storage replaces\n# the example's ./config, ./cache and media paths: /config (settings, library database) is state,\n# /cache (images, transcodes) is cache, and the Media library is mounted read-only.\nservices:\n  jellyfin:\n    image: docker.io/jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771\n    container_name: jellyfin\n    # Konak: the setup wizard proposes the hostname as the server name; without this it is the container id.\n    hostname: jellyfin\n    ports:\n      - 127.0.0.1:${KONAK_PORT}:8096/tcp\n    volumes:\n      - ${JELLYFIN_CONFIG}:/config\n      - ${JELLYFIN_CACHE}:/cache\n      - type: bind\n        source: ${MEDIA_DIR}\n        target: /media\n        read_only: true\n    restart: unless-stopped\n",
+    "breaking": false,
+    "security": false,
+    "images": {
+      "docker.io/jellyfin/jellyfin": "12.4"
+    },
+    "health_timeout_s": 300
+  }
+}

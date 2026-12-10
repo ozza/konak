@@ -2,7 +2,6 @@
   "id": "immich",
   "default_name": "immich",
   "revision": 1,
-  "port": 17102,
   "https": false,
   "health_path": "/api/server/ping",
   "secrets": ["DB_PASSWORD"],
@@ -17,7 +16,6 @@
     "VALKEY_DATA": { "role": "state", "path": "valkey" }
   },
   "runs_as": [0, 0],
-  "after_state_rewind": "# Immich has no command that checks its media folder against its database: immich-admin offers\n# none, and library scans cover external libraries only (the Photos folder is its upload folder).\n# The admin's job pages regenerate what is missing; nothing runs here.\ntrue\n",
   "min_ram_mb": 6144,
   "env": {
     "IMMICH_VERSION": "v3.4.2",

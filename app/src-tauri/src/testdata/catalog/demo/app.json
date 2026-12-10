@@ -8,9 +8,7 @@
     "example.test/demo": "2.0",
     "docker.io/library/postgres": "16.4"
   },
-  "migration_probe": "test -f ./migrated",
   "health_timeout_s": 600,
-  "port": 17150,
   "health_path": "/",
   "secrets": ["DB_PASSWORD"],
   "storage": { "STATE_DIR": { "role": "state", "path": "state" } },

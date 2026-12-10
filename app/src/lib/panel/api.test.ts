@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
-import { oneAtATime, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { appMeta, appTexts } from "$lib/catalog";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -45,8 +46,38 @@ describe("errorText", () => {
   });
 });
 
+describe("app texts and colours come from the catalog folders", () => {
+  it("every app folder gives the name, description and tile colour", () => {
+    const ids = Object.keys(appMeta);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(Object.keys(appTexts.en).sort()).toEqual([...ids].sort());
+    expect(Object.keys(appTexts.tr).sort()).toEqual([...ids].sort());
+    for (const id of ids) {
+      expect(appName(id)).toBe(appTexts.en[id].name);
+      expect(appDescription(id)).toBe(appTexts.en[id].description);
+      expect(tileColor(id)).toBe(appMeta[id].color);
+    }
+    setLanguage("tr");
+    for (const id of ids) expect(appName(id)).toBe(appTexts.tr[id].name);
+  });
+  it("release notes are read from the app's locale file", () => {
+    appTexts.en.notesdemo = { name: "Demo", notes: { "2": "Fixed." } };
+    try {
+      expect(releaseNotes("notesdemo", 2)).toBe("Fixed.");
+      expect(releaseNotes("notesdemo", 3)).toBeNull();
+    } finally {
+      delete appTexts.en.notesdemo;
+    }
+  });
+  it("an id without a folder gets its id as the name and the default colour", () => {
+    expect(appName("nosuchapp")).toBe("nosuchapp");
+    expect(appDescription("nosuchapp")).toBeNull();
+    expect(tileColor("nosuchapp")).toBe("#475569");
+  });
+});
+
 describe("folderWriters, folderUsers, contentApps", () => {
-  const m = (id: string, storage: Manifest["storage"]): Manifest => ({ id, default_name: id, port: 17100, https: false, min_ram_mb: 0, claim_at_install: false, storage });
+  const m = (id: string, storage: Manifest["storage"]): Manifest => ({ id, default_name: id, https: false, min_ram_mb: 0, claim_at_install: false, storage });
   const catalog = [
     m("writer", [{ var: "P", role: "library", library: "photos", access: "rw" }, { var: "D", role: "content" }]),
     m("reader", [{ var: "P", role: "library", library: "photos", access: "ro" }]),
@@ -92,7 +123,7 @@ describe("failureOp", () => {
 });
 
 describe("dataOnlyInKonak", () => {
-  const app = (storage: Manifest["storage"]) => ({ id: "x", default_name: "x", port: 1, https: false, min_ram_mb: 1, claim_at_install: false, storage }) as Manifest;
+  const app = (storage: Manifest["storage"]) => ({ id: "x", default_name: "x", https: false, min_ram_mb: 1, claim_at_install: false, storage }) as Manifest;
   it("an app without a content folder keeps everything the user made inside Konak", () => {
     expect(dataOnlyInKonak(app([]))).toBe(true);
     expect(dataOnlyInKonak(app([{ var: "M", role: "library", library: "media", access: "ro" }]))).toBe(true);
@@ -133,6 +164,32 @@ describe("restoreFolderChoices (restore: what is sent)", () => {
   });
 });
 
+describe("newestOnly", () => {
+  it("a reply older than the last applied one is dropped", async () => {
+    const answers: ((v: string) => void)[] = [];
+    const applied: string[] = [];
+    const refresh = newestOnly(
+      () => new Promise<string>((r) => answers.push(r)),
+      (v) => applied.push(v),
+    );
+    const older = refresh();
+    const newer = refresh();
+    answers[1]("new list");
+    await newer;
+    answers[0]("old list");
+    await older;
+    expect(applied).toEqual(["new list"]);
+  });
+  it("replies in order are all applied", async () => {
+    const applied: number[] = [];
+    let n = 0;
+    const refresh = newestOnly(async () => ++n, (v) => applied.push(v));
+    await refresh();
+    await refresh();
+    expect(applied).toEqual([1, 2]);
+  });
+});
+
 describe("oneAtATime", () => {
   it("a poll that has not answered is not started again", async () => {
     let calls = 0;
@@ -154,5 +211,15 @@ describe("oneAtATime", () => {
     await poll().catch(() => {});
     await poll();
     expect(calls).toBe(2);
+  });
+  it("passes its arguments, so a first load and the polls after it share one guard", () => {
+    const seen: boolean[] = [];
+    const load = oneAtATime((quiet: boolean) => {
+      seen.push(quiet);
+      return new Promise<void>(() => {});
+    });
+    load(false);
+    load(true);
+    expect(seen).toEqual([false]);
   });
 });
