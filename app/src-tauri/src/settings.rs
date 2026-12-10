@@ -285,8 +285,9 @@ fn validate_fields(paths: &Paths, s: &Settings) -> Result<(), String> {
     if !(1..=MAX_KEEP).contains(&b.keep) {
         return Err("settings_keep".into());
     }
-    // An app the catalog no longer has is still backed up while it is installed (its record serves it).
-    let installed = |id: &str| crate::installer::State::try_load(paths).is_ok_and(|st| st.apps.iter().any(|a| a.id == id)) && crate::apps::serve(paths, id).is_some();
+    // An app the catalog no longer has is still backed up while it is installed and known to a run
+    // (`backup::known_app`, the rule of the run's `included`).
+    let installed = |id: &str| crate::installer::State::try_load(paths).is_ok_and(|st| st.apps.iter().any(|a| a.id == id)) && crate::backup::known_app(paths, id);
     if b.include.apps.iter().chain(&b.include.content).any(|id| crate::catalog::get(id).is_none() && !installed(id)) {
         return Err("settings_unknown_app".into());
     }
@@ -645,6 +646,31 @@ pub(crate) mod tests {
         assert_eq!(both.libraries, ["media", "photos"]);
         let written = serde_json::to_value(&old.backup.include).unwrap();
         assert_eq!(written, serde_json::json!({"apps": [], "libraries": ["photos"], "content": []}), "the old fields are not written again");
+    }
+
+    /// The choice keeps every app a backup run includes (`backup::known_app`): also an installed app
+    /// the catalog lacks whose record has no port, or whose record cannot be read; never one with a
+    /// record of the layout before storage roles (a run leaves it out).
+    #[test]
+    fn the_backup_choice_knows_the_apps_a_run_includes() {
+        let paths = temp_paths("validate-known");
+        let st = crate::installer::State { apps: ["no-port", "unreadable", "legacy"].iter().map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": id, "installed_unix": 1})).unwrap()).collect(), ..crate::installer::State::default() };
+        st.save(&paths);
+        let mut rec = crate::records::from_catalog(&crate::catalog::all()[0]);
+        rec.definition.id = "no-port".into();
+        crate::records::save(&paths, &rec).unwrap();
+        std::fs::write(paths.records_dir().join("unreadable.json"), b"{not json").unwrap();
+        std::fs::write(paths.records_dir().join("legacy.json"), br#"{"format":1,"definition":{"id":"legacy"}}"#).unwrap();
+        let choice = |id: &str| {
+            let mut s = Settings::default();
+            s.backup.include.apps = vec![id.into()];
+            validate(&paths, &s).err()
+        };
+        let (no_port, unreadable, legacy) = (choice("no-port"), choice("unreadable"), choice("legacy"));
+        let run = crate::backup::known_app(&paths, "legacy");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((no_port, unreadable), (None, Some("settings_unknown_app".to_string())), "an unreadable off-catalog record is not known to a run either");
+        assert_eq!((legacy.as_deref(), run), (Some("settings_unknown_app"), false));
     }
 
     #[test]
