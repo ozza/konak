@@ -1401,6 +1401,103 @@ pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), S
     Ok(())
 }
 
+/// What a backup an MCP agent asks for would hold, refused before any dialog when no location or
+/// password is set (`precheck`'s codes) or when its own choice names something that is not there
+/// (`check_include`). `include` is the run's own choice; `None` takes the settings' choice, which is
+/// not checked (a run with it skips what is gone, as the panel's does). The apps are resolved as the
+/// run resolves them (`included`); an app's files are listed only with the app, and only for an app
+/// that has any. The estimate is left to the caller (`estimate_bytes`).
+pub fn choice(paths: &Paths, include: Option<&settings::Include>) -> Result<crate::confirm::BackupChoice, String> {
+    let s = settings::load(paths);
+    if s.backup.location.is_none() {
+        return Err("backup_no_location".into());
+    }
+    if !s.backup.password_set {
+        return Err("backup_no_password".into());
+    }
+    if let Some(i) = include {
+        check_include(paths, i)?;
+    }
+    let state = State::try_load(paths)?;
+    Ok(resolve(paths, &state, include.unwrap_or(&s.backup.include), include.is_none()))
+}
+
+/// `choice` without the checks, for `backup_info` (what the settings would back up).
+pub fn resolve(paths: &Paths, state: &State, chosen: &settings::Include, from_settings: bool) -> crate::confirm::BackupChoice {
+    let apps: Vec<String> = included(paths, state, &chosen.apps).iter().map(|a| a.id.clone()).collect();
+    let libraries = crate::catalog::LIBRARIES.iter().filter(|l| chosen.libraries.iter().any(|c| c == *l)).map(|l| l.to_string()).collect();
+    let content = apps.iter().filter(|id| chosen.content.contains(id) && !content_folders(paths, id).is_empty()).cloned().collect();
+    crate::confirm::BackupChoice { apps, libraries, content, estimate_bytes: None, from_settings }
+}
+
+/// What the user files of `choice` (its libraries and its apps' files) add to a backup now, from
+/// the folders that exist (the Settings page's sizes, `user_file_sizes`). The apps' own data comes
+/// on top; measuring it needs the distro. Walks every folder, so it takes a while on a large library.
+pub fn estimate_bytes(paths: &Paths, choice: &crate::confirm::BackupChoice) -> u64 {
+    let size_of = |p: &Path| if p.is_dir() { folder_size(p) } else { 0 };
+    let libraries: u64 = choice.libraries.iter().filter_map(|l| paths.library(l)).map(|p| size_of(p)).sum();
+    let content: u64 = choice.content.iter().flat_map(|id| content_folders(paths, id).into_values()).map(|f| size_of(Path::new(&f))).sum();
+    libraries + content
+}
+
+/// A left-out note's reason code (the notes `write_steps` and `walk` make), for MCP: the code
+/// only, never the note, whose file names are the user's.
+pub fn left_out_code(note: &str) -> &'static str {
+    if note.starts_with("apps/") && note.ends_with(" (left out: busy)") {
+        "app_busy"
+    } else if note.starts_with("apps/") && note.contains(" (left out: ") {
+        "app_not_copied"
+    } else if note.ends_with(" (removed during the backup)") {
+        "app_removed"
+    } else if note.contains(" (backed up, but ") {
+        "app_not_started_again"
+    } else if note.ends_with(NESTED_NOTE) {
+        "nested_volume"
+    } else if note.ends_with(NOT_FILE_NOTE) || note.ends_with(" that are not files or folders: left out)") {
+        "not_a_file"
+    } else if note.ends_with(" (folder missing: left out)") {
+        "missing_folder"
+    } else if note.ends_with(" (changed while it was read)") {
+        "file_changed_while_read"
+    } else if note.ends_with(" (name is not Unicode)") {
+        "non_unicode_name"
+    } else if note.contains(" (unreadable") {
+        "unreadable"
+    } else {
+        "other"
+    }
+}
+
+/// One recent run for MCP (`recent_runs`): no file, no path.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct RunSummary {
+    pub created_unix: u64,
+    pub size_bytes: u64,
+    /// finished | finished_with_items_left_out | failed | cancelled
+    pub result: &'static str,
+    /// The reason codes (`left_out_code`) of the notes the history kept.
+    pub left_out: Vec<&'static str>,
+}
+
+/// The newest `n` runs of the backup history, newest first.
+pub fn recent_runs(paths: &Paths, n: usize) -> Vec<RunSummary> {
+    load_history(paths)
+        .into_iter()
+        .take(n)
+        .map(|h| RunSummary {
+            created_unix: h.created_unix,
+            size_bytes: h.size_bytes,
+            result: match h.status.as_str() {
+                "ok" => "finished",
+                "partial" => "finished_with_items_left_out",
+                "cancelled" => "cancelled",
+                _ => "failed",
+            },
+            left_out: h.notes.iter().map(|n| left_out_code(n)).collect(),
+        })
+        .collect()
+}
+
 /// The result a backup run reports from its final progress `state` and `error` code: `done` is `Ok`,
 /// `failed` and `cancelled` carry their code, and no final state at all is `backup_failed`.
 pub fn outcome(state: Option<&str>, error: Option<&str>) -> Result<(), String> {
@@ -3599,5 +3696,121 @@ pub(crate) mod tests {
         assert_eq!(outcome(Some("failed"), None), Err("backup_failed".into()));
         assert_eq!(outcome(None, None), Err("backup_failed".into()));
         assert_eq!(outcome(Some("running"), None), Err("backup_failed".into()));
+    }
+
+    /// The choice an MCP backup request resolves to: what the run holds, checked before any dialog.
+    #[test]
+    fn an_mcp_choice_resolves_what_the_run_holds() {
+        let (paths, out) = konak_with_apps("mcp-choice", &["nextcloud", "jellyfin"]);
+        let files = paths.home.join("nc-files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.txt"), b"12345").unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let inc = |apps: &[&str], libs: &[&str], content: &[&str]| settings::Include {
+            apps: apps.iter().map(|s| s.to_string()).collect(),
+            libraries: libs.iter().map(|s| s.to_string()).collect(),
+            content: content.iter().map(|s| s.to_string()).collect(),
+        };
+        // The settings' choice: every installed app, Photos.
+        let from_settings = choice(&paths, None);
+        // Its own: one app, its files, no library; the content of an app it leaves out is not held.
+        let own = choice(&paths, Some(&inc(&["nextcloud"], &[], &["nextcloud"])));
+        let other_content = choice(&paths, Some(&inc(&["jellyfin"], &["media"], &["nextcloud"])));
+        let bad = (choice(&paths, Some(&inc(&["no-such-app"], &[], &[]))), choice(&paths, Some(&inc(&[], &["music"], &[]))), choice(&paths, Some(&inc(&[], &[], &["forgejo"]))));
+        let sizes = estimate_bytes(&paths, &own.clone().unwrap());
+        let photos = estimate_bytes(&paths, &from_settings.clone().unwrap());
+        // No location, then no password: refused with the panel's codes.
+        let mut s = settings::load(&paths);
+        s.backup.location = None;
+        settings::save(&paths, &s).unwrap();
+        let no_location = choice(&paths, None);
+        let unset = crate::settings::tests::temp_paths("mcp-choice-nopw");
+        State { done: true, ..State::default() }.save(&unset);
+        let mut s = settings::Settings::default();
+        s.backup.location = Some(out.to_string_lossy().to_string());
+        settings::save(&unset, &s).unwrap();
+        let no_password = choice(&unset, None);
+        let _ = std::fs::remove_dir_all(&unset.home);
+        cleanup(&paths, &out);
+        let want = |apps: &[&str], libs: &[&str], content: &[&str], from_settings: bool| crate::confirm::BackupChoice {
+            apps: apps.iter().map(|s| s.to_string()).collect(),
+            libraries: libs.iter().map(|s| s.to_string()).collect(),
+            content: content.iter().map(|s| s.to_string()).collect(),
+            estimate_bytes: None,
+            from_settings,
+        };
+        assert_eq!(from_settings, Ok(want(&["nextcloud", "jellyfin"], &["photos"], &[], true)));
+        assert_eq!(own, Ok(want(&["nextcloud"], &[], &["nextcloud"], false)));
+        assert_eq!(other_content, Ok(want(&["jellyfin"], &["media"], &[], false)));
+        assert_eq!(bad, (Err("backup_unknown_app".into()), Err("backup_unknown_library".into()), Err("backup_content_not_installed".into())));
+        assert_eq!((sizes, photos), (5, 4), "the chosen user files only");
+        assert_eq!(no_location, Err("backup_no_location".into()));
+        assert_eq!(no_password, Err("backup_no_password".into()));
+    }
+
+    /// Every note a run can leave has a reason code; the code never carries the note's file name.
+    #[test]
+    fn left_out_notes_have_reason_codes() {
+        let cases = [
+            ("apps/nextcloud (left out: busy)", "app_busy"),
+            ("apps/nextcloud (left out: stop failed: .env line 3: [redacted])", "app_not_copied"),
+            ("apps/nextcloud (removed during the backup)", "app_removed"),
+            ("apps/nextcloud (backed up, but nextcloud did not start again: x)", "app_not_started_again"),
+            (&format!("apps/nextcloud/sub{NESTED_NOTE}"), "nested_volume"),
+            (&format!("apps/nextcloud/link{NOT_FILE_NOTE}"), "not_a_file"),
+            ("apps/nextcloud (12 more entries that are not files or folders: left out)", "not_a_file"),
+            ("media (folder missing: left out)", "missing_folder"),
+            ("photos/2026/a.jpg (changed while it was read)", "file_changed_while_read"),
+            ("photos/x (unreadable: Access is denied. (os error 5))", "unreadable"),
+            ("photos/x (unreadable)", "unreadable"),
+            ("photos/x/\u{FFFD} (name is not Unicode)", "non_unicode_name"),
+            ("something new", "other"),
+        ];
+        for (note, code) in cases {
+            assert_eq!(left_out_code(note), code, "{note}");
+        }
+    }
+
+    /// The newest runs for MCP: time, size, result and the left-out reason codes; never the file's path.
+    #[test]
+    fn recent_runs_say_how_each_ended() {
+        let paths = crate::settings::tests::temp_paths("recent-runs");
+        let entry = |created_unix: u64, status: &str, size_bytes: u64, notes: &[&str]| HistoryEntry {
+            file: r"D:\Backups\Jane Doe\konak.age".into(),
+            created_unix,
+            size_bytes,
+            apps: vec![],
+            status: status.into(),
+            error: None,
+            detail: None,
+            step: None,
+            skipped: notes.len() as u64,
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+            scheduled: false,
+        };
+        for e in [
+            entry(1, "ok", 10, &[]),
+            entry(2, "failed", 0, &[]),
+            entry(3, "partial", 30, &["apps/nextcloud (left out: busy)", "media (folder missing: left out)"]),
+            entry(4, "cancelled", 0, &[]),
+            entry(5, "ok", 50, &[]),
+            entry(6, "ok", 60, &[]),
+        ] {
+            record(&paths, e);
+        }
+        let runs = recent_runs(&paths, 5);
+        let none = recent_runs(&crate::settings::tests::temp_paths("recent-runs-none"), 5);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let r = |created_unix, size_bytes, result, left_out: &[&'static str]| RunSummary { created_unix, size_bytes, result, left_out: left_out.to_vec() };
+        assert_eq!(
+            runs,
+            [r(6, 60, "finished", &[]), r(5, 50, "finished", &[]), r(4, 0, "cancelled", &[]), r(3, 30, "finished_with_items_left_out", &["app_busy", "missing_folder"]), r(2, 0, "failed", &[])]
+        );
+        assert!(none.is_empty());
+        let text = serde_json::to_string(&runs).unwrap();
+        assert!(!text.contains(":\\") && !text.contains("\\\\") && !text.contains("Jane"), "{text}");
     }
 }

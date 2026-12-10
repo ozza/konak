@@ -42,7 +42,7 @@ pub struct Payload {
     /// File name of the program on the other end of the pipe, when it could be read.
     pub requester: Option<String>,
     pub op: &'static str,
-    /// Catalog id.
+    /// Catalog id; empty for a backup.
     pub app: String,
     /// Rename target.
     pub name: Option<String>,
@@ -51,7 +51,24 @@ pub struct Payload {
     pub update: Option<UpdatePlan>,
     /// Update: the disk space it needs (two copies of the app), when it could be measured.
     pub disk_bytes: Option<u64>,
+    /// Backup: exactly what the run holds, and its estimate.
+    pub backup: Option<BackupChoice>,
     pub expires_unix: u64,
+}
+
+/// What a backup an MCP agent asks for holds, as the dialog lists it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct BackupChoice {
+    /// Resolved: the installed apps this run backs up (all of them when the choice names none).
+    pub apps: Vec<String>,
+    /// The libraries whose folder is copied (`catalog::LIBRARIES`).
+    pub libraries: Vec<String>,
+    /// The apps of `apps` whose own files are copied.
+    pub content: Vec<String>,
+    /// What the chosen user files add now (`backup::estimate_bytes`); `None` when not measured.
+    pub estimate_bytes: Option<u64>,
+    /// The backup settings' choice, not one made for this run.
+    pub from_settings: bool,
 }
 
 struct Pending {
@@ -68,11 +85,14 @@ struct Key {
     delete_data: bool,
     /// An update's target revision.
     to: Option<u32>,
+    /// A backup's apps, libraries and app files (not its estimate).
+    backup: Option<[Vec<String>; 3]>,
 }
 
 impl Key {
     fn of(p: &Payload) -> Self {
-        Key { op: p.op, app: p.app.clone(), name: p.name.clone(), delete_data: p.delete_data, to: p.update.as_ref().map(|u| u.to) }
+        let backup = p.backup.as_ref().map(|b| [b.apps.clone(), b.libraries.clone(), b.content.clone()]);
+        Key { op: p.op, app: p.app.clone(), name: p.name.clone(), delete_data: p.delete_data, to: p.update.as_ref().map(|u| u.to), backup }
     }
 }
 
@@ -193,8 +213,9 @@ impl Slot {
 pub trait Host {
     /// The saved state, checked against `req` (`pipe::validate`).
     fn validate(&self, req: &Request) -> Result<Action, String>;
-    /// True while an operation on app `id` is in progress.
-    fn busy(&self, id: &str) -> bool;
+    /// Why `action` cannot start now (an operation on its app in progress; for a backup, a backup,
+    /// restore or update running), or `None`.
+    fn busy(&self, action: &Action) -> Option<String>;
     fn slot(&self) -> &Mutex<Slot>;
     /// Wall-clock seconds, as the slot counts them.
     fn now(&self) -> u64;
@@ -212,6 +233,8 @@ pub trait Host {
     fn run(&self, action: &Action) -> Reply;
     /// The disk space an update of app `id` needs, for its dialog; `None` when it cannot be measured.
     fn disk_bytes(&self, id: &str) -> Option<u64>;
+    /// What a backup of `choice` adds in user files, for its dialog; `None` when it cannot be measured.
+    fn backup_estimate(&self, choice: &BackupChoice) -> Option<u64>;
 }
 
 fn reply(outcome: Outcome, error: impl Into<String>) -> Reply {
@@ -241,8 +264,8 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         Ok(a) => a,
         Err(e) => return (reply(Invalid, e), None),
     };
-    if host.busy(&action.id) {
-        return (reply(Busy, format!("{} has an operation in progress", action.id)), None);
+    if let Some(why) = host.busy(&action) {
+        return (reply(Busy, why), None);
     }
     let id = match new_id() {
         Ok(id) => id,
@@ -250,6 +273,7 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
     };
     // Measured before the clock starts: it may take a few seconds.
     let disk_bytes = action.update.as_ref().and_then(|_| host.disk_bytes(&action.id));
+    let backup = action.backup.as_ref().map(|b| BackupChoice { estimate_bytes: host.backup_estimate(b), ..b.clone() });
     let now = host.now();
     let payload = Payload {
         id: id.clone(),
@@ -260,6 +284,7 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         delete_data: action.delete_data,
         update: action.update.clone(),
         disk_bytes,
+        backup,
         expires_unix: now + ANSWER_TIMEOUT_S,
     };
     let answer = match host.slot().lock().unwrap().open(payload.clone(), now) {
@@ -327,7 +352,7 @@ mod tests {
     use super::*;
 
     fn payload(id: &str, expires_unix: u64) -> Payload {
-        Payload { id: id.into(), requester: Some("konak.exe".into()), op: "remove", app: "jellyfin".into(), name: None, delete_data: true, update: None, disk_bytes: None, expires_unix }
+        Payload { id: id.into(), requester: Some("konak.exe".into()), op: "remove", app: "jellyfin".into(), name: None, delete_data: true, update: None, disk_bytes: None, backup: None, expires_unix }
     }
 
     #[test]
@@ -496,16 +521,18 @@ mod tests {
         runs: RefCell<Vec<Action>>,
         /// Apps whose disk need was measured for a dialog.
         sized: RefCell<Vec<String>>,
+        /// Backup choices whose size was estimated for a dialog.
+        estimated: RefCell<Vec<BackupChoice>>,
     }
 
     const NOW: u64 = 1000;
 
     fn action() -> Action {
-        Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true, update: None }
+        Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true, update: None, backup: None, include: None }
     }
 
     fn request() -> Request {
-        Request { op: Op::Remove, app: "movies".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None }
+        Request { op: Op::Remove, app: "movies".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None, include: None }
     }
 
     fn fake(answer: Option<bool>) -> Fake {
@@ -523,6 +550,7 @@ mod tests {
             approved: Cell::new(0),
             runs: RefCell::default(),
             sized: RefCell::default(),
+            estimated: RefCell::default(),
         }
     }
 
@@ -531,8 +559,12 @@ mod tests {
             let mut v = self.validations.borrow_mut();
             if v.len() > 1 { v.remove(0) } else { v[0].clone() }
         }
-        fn busy(&self, _: &str) -> bool {
-            self.busy
+        fn busy(&self, a: &Action) -> Option<String> {
+            match (self.busy, a.op) {
+                (false, _) => None,
+                (true, Op::Backup) => Some("backup_running: a backup, restore or update is running".into()),
+                (true, _) => Some(format!("{} has an operation in progress", a.id)),
+            }
         }
         fn slot(&self) -> &Mutex<Slot> {
             &self.slot
@@ -571,6 +603,10 @@ mod tests {
         fn disk_bytes(&self, id: &str) -> Option<u64> {
             self.sized.borrow_mut().push(id.into());
             Some(6 << 30)
+        }
+        fn backup_estimate(&self, choice: &BackupChoice) -> Option<u64> {
+            self.estimated.borrow_mut().push(choice.clone());
+            Some(5 << 30)
         }
     }
 
@@ -709,11 +745,11 @@ mod tests {
     fn update_action(to: u32) -> Action {
         use crate::updates::Step;
         let steps = vec![Step { from: Some(1), to: 2, breaking: false, security: true }, Step { from: Some(2), to, breaking: true, security: false }];
-        Action { op: Op::Update, id: "jellyfin".into(), name: None, delete_data: false, update: Some(UpdatePlan { from: Some(1), to, steps, accepted_breaking: vec![to], downtime_s: 420 }) }
+        Action { op: Op::Update, id: "jellyfin".into(), name: None, delete_data: false, update: Some(UpdatePlan { from: Some(1), to, steps, accepted_breaking: vec![to], downtime_s: 420 }), backup: None, include: None }
     }
 
     fn update_request(to: u32) -> Request {
-        Request { op: Op::Update, app: "movies".into(), name: None, delete_data: None, to: Some(to), accept_breaking: Some(vec![to]) }
+        Request { op: Op::Update, app: "movies".into(), name: None, delete_data: None, to: Some(to), accept_breaking: Some(vec![to]), include: None }
     }
 
     #[test]
@@ -751,5 +787,68 @@ mod tests {
         run(&f);
         assert!(f.sized.borrow().is_empty());
         assert_eq!(f.shown.borrow()[0].disk_bytes, None);
+        assert!(f.estimated.borrow().is_empty());
+        assert_eq!(f.shown.borrow()[0].backup, None);
+    }
+
+    fn choice(apps: &[&str], libraries: &[&str]) -> BackupChoice {
+        BackupChoice { apps: apps.iter().map(|s| s.to_string()).collect(), libraries: libraries.iter().map(|s| s.to_string()).collect(), content: vec![], estimate_bytes: None, from_settings: false }
+    }
+
+    fn backup_action(c: BackupChoice) -> Action {
+        Action { op: Op::Backup, id: String::new(), name: None, delete_data: false, update: None, backup: Some(c), include: None }
+    }
+
+    fn backup_request() -> Request {
+        Request { op: Op::Backup, app: String::new(), name: None, delete_data: None, to: None, accept_breaking: None, include: None }
+    }
+
+    #[test]
+    fn pipe_backup_needs_confirmation() {
+        // Denied: nothing runs; the dialog listed the resolved choice and its estimate.
+        let f = fake(Some(false));
+        *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&["jellyfin"], &["photos"])))];
+        let (r, _) = handle(&f, &backup_request(), None, Duration::from_secs(60));
+        assert_eq!(r.outcome, Outcome::Denied);
+        assert!(f.runs.borrow().is_empty());
+        let shown = f.shown.borrow()[0].clone();
+        assert_eq!((shown.op, shown.app.as_str()), ("backup", ""));
+        assert_eq!(shown.backup, Some(BackupChoice { estimate_bytes: Some(5 << 30), ..choice(&["jellyfin"], &["photos"]) }));
+        assert_eq!(*f.estimated.borrow(), [choice(&["jellyfin"], &["photos"])]);
+        assert!(f.sized.borrow().is_empty(), "no update disk need for a backup");
+        let json = serde_json::to_value(&shown).unwrap();
+        assert_eq!(json["backup"], serde_json::json!({"apps": ["jellyfin"], "libraries": ["photos"], "content": [], "estimate_bytes": 5u64 << 30, "from_settings": false}));
+        // The cooldown holds for that choice only.
+        assert_eq!(reopen(&f).unwrap_err(), DECLINED_RECENTLY);
+        let other = Payload { id: "b2".into(), backup: Some(choice(&["jellyfin"], &[])), ..shown.clone() };
+        assert!(f.slot.lock().unwrap().open(other, NOW + 1).is_ok());
+        // A different estimate alone is the same request.
+        let mut s = Slot::default();
+        let _rx = s.open(shown.clone(), NOW).unwrap();
+        s.answer(&shown.id, false, NOW).unwrap();
+        let same = Payload { id: "b3".into(), backup: Some(BackupChoice { estimate_bytes: Some(1), ..choice(&["jellyfin"], &["photos"]) }), ..shown };
+        assert_eq!(s.open(same, NOW + 1).unwrap_err(), DECLINED_RECENTLY);
+        // Approved and unchanged (the estimate is not part of the check): runs once, as shown.
+        let f = fake(Some(true));
+        *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&[], &[])))];
+        assert_eq!(handle(&f, &backup_request(), None, Duration::from_secs(60)).0, Reply::new(Outcome::Done, None));
+        assert_eq!(f.runs.borrow().as_slice(), [backup_action(choice(&[], &[]))]);
+        // A choice that changed while the dialog was open never runs.
+        let f = fake(Some(true));
+        *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&["jellyfin"], &[]))), Ok(backup_action(choice(&[], &[])))];
+        assert_eq!(handle(&f, &backup_request(), None, Duration::from_secs(60)).0.outcome, Outcome::Failed);
+        assert!(f.runs.borrow().is_empty());
+    }
+
+    /// A backup while a backup, restore or update runs is refused with the host's reason, before any dialog.
+    #[test]
+    fn a_busy_backup_gets_no_dialog() {
+        let f = Fake { busy: true, ..fake(Some(true)) };
+        *f.validations.borrow_mut() = vec![Ok(backup_action(choice(&[], &[])))];
+        let (r, id) = handle(&f, &backup_request(), None, Duration::from_secs(60));
+        assert_eq!((r.outcome, id), (Outcome::Busy, None));
+        assert_eq!(r.error.as_deref(), Some("backup_running: a backup, restore or update is running"));
+        assert!(f.shown.borrow().is_empty() && f.runs.borrow().is_empty() && f.estimated.borrow().is_empty());
+        assert!(f.slot.lock().unwrap().current(NOW).is_none());
     }
 }

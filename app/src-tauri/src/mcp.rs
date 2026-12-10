@@ -3,7 +3,7 @@
 //! through the redactor. Stdout carries protocol messages only: nothing else may print to it.
 //!
 //! The read-only tools work here directly. The write tools (install, remove, start, stop,
-//! restart, rename, claim, update) never act here: they forward the request over the pipe to the running
+//! restart, rename, claim, update, backup_now) never act here: they forward the request over the pipe to the running
 //! Konak window (`pipe`), where a person approves or denies each one, and the call waits for that.
 
 use crate::diag::{self, Distro};
@@ -13,7 +13,7 @@ use crate::pipe::{self, Op, Outcome, Request};
 use crate::redact::Redactor;
 use crate::services::{active_ports, lan_ip, HOME_NAME};
 use crate::shell::{self, tail};
-use crate::{apps, catalog};
+use crate::{apps, backup, catalog, settings};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
@@ -83,8 +83,74 @@ pub struct UpdateArgs {
     pub accept_breaking: Option<Vec<u32>>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupArgs {
+    /// Installed apps to back up, by their id as konak_status lists it. Omitted: the backup settings'
+    /// apps. An empty list means every installed app, as in the settings. An installed app listed here
+    /// is backed up this time even when the settings leave it out.
+    pub apps: Option<Vec<String>>,
+    /// Libraries whose Windows folder is copied: `photos`, `media`. Omitted: the backup settings'
+    /// choice; an empty list: none.
+    pub libraries: Option<Vec<String>>,
+    /// Installed apps whose own Windows folders of files are copied, with the app. Omitted: the backup
+    /// settings' choice; an empty list: none.
+    pub content: Option<Vec<String>>,
+}
+
+/// The pipe request for `backup_now`: each argument given replaces that field of the settings'
+/// choice (`saved`), each omitted one keeps it. With none given, the request carries no choice of
+/// its own, so the run takes the settings' choice as it is then.
+fn backup_request(saved: &settings::Include, args: BackupArgs) -> Request {
+    let own = args.apps.is_some() || args.libraries.is_some() || args.content.is_some();
+    let include = own.then(|| settings::Include {
+        apps: args.apps.unwrap_or_else(|| saved.apps.clone()),
+        libraries: args.libraries.unwrap_or_else(|| saved.libraries.clone()),
+        content: args.content.unwrap_or_else(|| saved.content.clone()),
+    });
+    Request { op: Op::Backup, app: String::new(), name: None, delete_data: None, to: None, accept_breaking: None, include }
+}
+
+/// What a backup would hold and whether one can run, for `backup_info`. No path: not the location,
+/// not a folder, not a backup file. Never starts the distro.
+fn backup_info(paths: &Paths) -> Value {
+    let b = settings::load(paths).backup;
+    let chosen = backup::resolve(paths, &State::load(paths), &b.include, true);
+    // A run of the Konak window holds the run marker; an install's marker is not a run.
+    let running = std::env::current_exe().ok().and_then(|exe| backup::running_elsewhere(paths, &exe)).is_some_and(|(_, op)| op != "install");
+    json!({
+        "location_set": b.location.is_some(),
+        "free_bytes": b.location.as_deref().and_then(|l| backup::free_space(std::path::Path::new(l)).ok()),
+        "password_set": b.password_set,
+        "settings": {
+            "apps": if b.include.apps.is_empty() { json!("all") } else { json!(b.include.apps) },
+            "libraries": b.include.libraries,
+            "content": b.include.content,
+        },
+        "estimate_bytes": backup::estimate_bytes(paths, &chosen),
+        "schedule": {"kind": b.schedule.kind, "time": b.schedule.time, "weekday": b.schedule.weekday},
+        "running": running,
+        "last": backup::recent_runs(paths, 5),
+    })
+}
+
+/// Konak's reply to a `backup_now` request as a tool result. A run that ended (`done`, which a run
+/// with items left out is too) answers from its history entry, the newest one written since
+/// `started`; anything else as the other write tools.
+fn backup_result(paths: &Paths, started: u64, reply: pipe::Reply) -> Result<Value, String> {
+    let what = json!({"op": Op::Backup.as_str()});
+    match reply.outcome {
+        Outcome::Done => match backup::recent_runs(paths, 1).into_iter().find(|r| r.created_unix >= started) {
+            Some(r) => Ok(json!({"result": r.result, "size_bytes": r.size_bytes, "left_out": r.left_out})),
+            None => reply_result(what, reply),
+        },
+        Outcome::Running => Ok(json!({"outcome": "running", "request": what, "note": "approved and still running after 15 minutes; backup_info lists its result under last once it ends"})),
+        _ => reply_result(what, reply),
+    }
+}
+
 fn update_request(args: UpdateArgs) -> Request {
-    Request { op: Op::Update, app: args.app, name: None, delete_data: None, to: Some(args.to), accept_breaking: Some(args.accept_breaking.unwrap_or_default()) }
+    Request { op: Op::Update, app: args.app, name: None, delete_data: None, to: Some(args.to), accept_breaking: Some(args.accept_breaking.unwrap_or_default()), include: None }
 }
 
 /// Every installed app's update state (`updates::pending_apps`).
@@ -413,7 +479,7 @@ impl Server {
 
     /// Sends a write request to the Konak window and waits for the person's answer and the result.
     async fn write(&self, op: Op, app: String, name: Option<String>, delete_data: Option<bool>) -> Result<String, String> {
-        self.send(Request { op, app, name, delete_data, to: None, accept_breaking: None }).await
+        self.send(Request { op, app, name, delete_data, to: None, accept_breaking: None, include: None }).await
     }
 
     async fn send(&self, req: Request) -> Result<String, String> {
@@ -462,6 +528,25 @@ impl Server {
         self.write(Op::Claim, args.app, None, None).await
     }
 
+    #[tool(description = "What a backup would hold and whether one can run: whether a backup location is set and its free space (never its path), whether a backup password is set (never the password), the backup settings' choice (apps: \"all\" or the listed ids; libraries: photos, media; content: the apps whose own files are copied), estimate_bytes (what the chosen user files add now; the apps' own data comes on top), the schedule, whether a backup, restore or update runs now, and the last 5 backups (result finished, finished_with_items_left_out, failed or cancelled; left_out: a reason code per item left out). Read-only; never starts the distro.")]
+    async fn backup_info(&self) -> Result<String, String> {
+        self.run(|p, _| Ok(backup_info(p))).await
+    }
+
+    #[tool(description = "Takes a backup now into the backup location, with the backup settings' choice or with changes for this backup only; the saved settings never change. Each omitted argument takes the settings' value. Ask the person what to back up first (backup_info shows the settings' choice). A backup location and password must be set in the Konak window; the password is never given to agents. A person must approve this in the Konak window, which lists what the backup holds; the call waits for that answer (up to 5 minutes) and then for the backup (up to 15 minutes; a longer one keeps running and backup_info shows its result). The reply: result (finished, or finished_with_items_left_out: the file was written without some items), size_bytes, and left_out (a reason code per item left out). Fails if Konak is not running, or a backup, restore or update runs.")]
+    async fn backup_now(&self, Parameters(args): Parameters<BackupArgs>) -> Result<String, String> {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let d = diag::distro(&paths);
+            let req = backup_request(&settings::load(&paths).backup.include, args);
+            let started = now();
+            let result = pipe::call(&paths.distro, &req).and_then(|reply| backup_result(&paths, started, reply));
+            write_reply(&paths, &d, result, shell::STATUS_LIMIT)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     #[tool(description = "Updates an installed app to a newer revision, along the steps pending_updates lists. Konak saves the app's state first and puts it back if any step fails. Every breaking step up to `to` must be in accept_breaking, after you asked the person about it. A person must approve this in the Konak window, which lists every step, the downtime and the disk space; the call waits for that answer (up to 5 minutes) and then for the update (up to 15 minutes). Fails if Konak is not running, the app is stopped, or a backup, restore or update runs.")]
     async fn update_app(&self, Parameters(args): Parameters<UpdateArgs>) -> Result<String, String> {
         self.send(update_request(args)).await
@@ -473,7 +558,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("konak", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Tools for a Konak home server on this Windows PC. The read-only tools (konak_status, app_logs, network_check, mdns_check, resources, diagnose, pending_updates) never start the Konak distro; when it is stopped they say so. The read-only pending_updates lists available app updates. The write tools (install_app, remove_app, start_app, stop_app, restart_app, rename_app, claim_app, update_app) need the Konak app running: a person approves or denies each request in the Konak window, and the call waits for that answer (up to 5 minutes) and for the operation (up to 15 minutes). A denied request changes nothing; do not retry it without asking the person.")
+            .with_instructions("Tools for a Konak home server on this Windows PC. The read-only tools (konak_status, app_logs, network_check, mdns_check, resources, diagnose, pending_updates, backup_info) never start the Konak distro; when it is stopped they say so. The read-only pending_updates lists available app updates; backup_info shows what a backup would hold. The write tools (install_app, remove_app, start_app, stop_app, restart_app, rename_app, claim_app, update_app, backup_now) need the Konak app running: a person approves or denies each request in the Konak window, and the call waits for that answer (up to 5 minutes) and for the operation (up to 15 minutes). A denied request changes nothing; do not retry it without asking the person.")
     }
 }
 
@@ -623,13 +708,13 @@ mod tests {
     fn write_tools_say_a_person_confirms() {
         let tools = Server::tool_router().list_all();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        for w in ["install_app", "remove_app", "start_app", "stop_app", "restart_app", "rename_app", "claim_app", "update_app"] {
+        for w in ["install_app", "remove_app", "start_app", "stop_app", "restart_app", "rename_app", "claim_app", "update_app", "backup_now"] {
             let t = tools.iter().find(|t| t.name == w).unwrap_or_else(|| panic!("{w} missing from {names:?}"));
             let d = t.description.as_deref().unwrap_or_default();
             assert!(d.contains("A person must approve this in the Konak window") && d.contains("waits"), "{w}: {d}");
         }
-        assert_eq!(tools.len(), 15, "{names:?}");
-        assert!(names.contains(&"pending_updates"), "{names:?}");
+        assert_eq!(tools.len(), 17, "{names:?}");
+        assert!(names.contains(&"pending_updates") && names.contains(&"backup_info"), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("undo")), "no MCP Undo: {names:?}");
     }
 
@@ -656,7 +741,7 @@ mod tests {
     fn write_without_konak_running_says_so() {
         let home = std::env::temp_dir().join("konak-mcp-nopipe");
         let paths = Paths { home: home.clone(), distro: format!("konak-nopipe-{}", std::process::id()), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let err = forward(&paths, Request { op: Op::Start, app: "jellyfin".into(), name: None, delete_data: None, to: None, accept_breaking: None }).unwrap_err();
+        let err = forward(&paths, Request { op: Op::Start, app: "jellyfin".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None }).unwrap_err();
         assert_eq!(err, pipe::NOT_RUNNING);
     }
 
@@ -789,11 +874,118 @@ mod tests {
         // The pipe request carries exactly what the person is asked about.
         assert_eq!(
             update_request(UpdateArgs { app: "movies".into(), to: 3, accept_breaking: None }),
-            Request { op: Op::Update, app: "movies".into(), name: None, delete_data: None, to: Some(3), accept_breaking: Some(vec![]) }
+            Request { op: Op::Update, app: "movies".into(), name: None, delete_data: None, to: Some(3), accept_breaking: Some(vec![]), include: None }
         );
         let tools = Server::tool_router().list_all();
         let schema = &tools.iter().find(|t| t.name == "update_app").unwrap().input_schema;
         assert!(schema["properties"].get("to").is_some() && schema["properties"].get("accept_breaking").is_some(), "{schema:?}");
+    }
+
+    fn include(apps: &[&str], libraries: &[&str], content: &[&str]) -> settings::Include {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        settings::Include { apps: v(apps), libraries: v(libraries), content: v(content) }
+    }
+
+    /// Each argument of backup_now that is given replaces the settings' field; the others keep it.
+    /// With none given, the request carries no choice of its own (the settings' choice).
+    #[test]
+    fn backup_now_merges_its_arguments_over_the_settings() {
+        let saved = include(&["jellyfin"], &["photos"], &["nextcloud"]);
+        let args = |v: Value| serde_json::from_value::<BackupArgs>(v).unwrap();
+        let sent = |v: Value| backup_request(&saved, args(v));
+        assert_eq!(sent(json!({})), Request { op: Op::Backup, app: String::new(), name: None, delete_data: None, to: None, accept_breaking: None, include: None });
+        assert_eq!(sent(json!({"apps": []})).include, Some(include(&[], &["photos"], &["nextcloud"])), "every installed app, the settings' files");
+        assert_eq!(sent(json!({"apps": ["forgejo"]})).include, Some(include(&["forgejo"], &["photos"], &["nextcloud"])));
+        assert_eq!(sent(json!({"libraries": []})).include, Some(include(&["jellyfin"], &[], &["nextcloud"])));
+        assert_eq!(sent(json!({"content": [], "libraries": ["media"]})).include, Some(include(&["jellyfin"], &["media"], &[])));
+        assert_eq!(sent(json!({"apps": null})).include, None, "null is omitted");
+        assert!(serde_json::from_value::<BackupArgs>(json!({"apps": [], "password": "x"})).err().unwrap().to_string().contains("unknown field"));
+        assert!(serde_json::from_value::<BackupArgs>(json!({"apps": "all"})).is_err());
+        let tools = Server::tool_router().list_all();
+        let schema = &tools.iter().find(|t| t.name == "backup_now").unwrap().input_schema;
+        assert_eq!(schema.get("additionalProperties"), Some(&json!(false)), "{schema:?}");
+        for p in ["apps", "libraries", "content"] {
+            assert!(schema["properties"].get(p).is_some(), "{p}: {schema:?}");
+        }
+        assert!(schema["properties"]["apps"].to_string().contains("every installed app"), "{schema:?}");
+    }
+
+    /// backup_info on a home with no location and no password, a settings choice and a history
+    /// whose entries name a Windows file: every field, and no path anywhere.
+    #[test]
+    fn backup_info_has_its_fields_and_no_windows_path() {
+        let paths = crate::settings::tests::temp_paths("mcp-backup-info");
+        let mut s = State { done: true, ..State::default() };
+        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let mut settings = settings::Settings::default();
+        settings.backup.include = include(&["jellyfin"], &["photos"], &[]);
+        settings.backup.schedule = settings::Schedule { kind: "weekly".into(), time: "02:30".into(), weekday: 3 };
+        settings::save(&paths, &settings).unwrap();
+        std::fs::create_dir_all(&paths.photos).unwrap();
+        std::fs::write(paths.photos.join("a.jpg"), b"1234567").unwrap();
+        let history = json!([
+            {"file": r"C:\Users\Jane Doe\Backups\konak-20261209-030000.konakbackup", "created_unix": 20, "size_bytes": 900, "apps": ["jellyfin"], "status": "partial", "error": null, "step": null, "skipped": 1, "notes": [r"photos/Jane Doe/a.jpg (unreadable: C:\Users\Jane Doe\a.jpg)"]},
+            {"file": "", "created_unix": 10, "size_bytes": 0, "apps": [], "status": "failed", "error": "backup_no_space", "detail": r"\\nas\Jane Doe", "step": "prepare"},
+        ]);
+        std::fs::write(paths.home.join("backup-history.json"), history.to_string()).unwrap();
+        let v = backup_info(&paths);
+        let mut all = settings::Settings::default();
+        let location = std::env::temp_dir().join(format!("konak-mcp-backup-info-out-{}", std::process::id()));
+        std::fs::create_dir_all(&location).unwrap();
+        all.backup.location = Some(location.to_string_lossy().into_owned());
+        settings::save(&paths, &all).unwrap();
+        let every = backup_info(&paths);
+        let _ = std::fs::remove_dir_all(&location);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let text = v.to_string();
+        assert!(!text.contains(":\\") && !text.contains("\\\\") && !text.contains("Jane"), "{text}");
+        assert_eq!(
+            v,
+            json!({
+                "location_set": false,
+                "free_bytes": null,
+                "password_set": false,
+                "settings": {"apps": ["jellyfin"], "libraries": ["photos"], "content": []},
+                "estimate_bytes": 7,
+                "schedule": {"kind": "weekly", "time": "02:30", "weekday": 3},
+                "running": false,
+                "last": [
+                    {"created_unix": 20, "size_bytes": 900, "result": "finished_with_items_left_out", "left_out": ["unreadable"]},
+                    {"created_unix": 10, "size_bytes": 0, "result": "failed", "left_out": []},
+                ],
+            })
+        );
+        assert_eq!((every["location_set"].clone(), every["settings"]["apps"].clone(), every["estimate_bytes"].clone()), (json!(true), json!("all"), json!(0)));
+        assert!(every["free_bytes"].as_u64().is_some_and(|b| b > 0), "{every}");
+        assert!(!every.to_string().contains(":\\") && !every.to_string().contains("\\\\"), "{every}");
+    }
+
+    /// backup_now's reply is the run's own history entry: finished, or finished with items left
+    /// out and their reason codes, never success for the latter; a refusal or denial is an error.
+    #[test]
+    fn backup_now_replies_from_the_runs_history_entry() {
+        let paths = crate::settings::tests::temp_paths("mcp-backup-reply");
+        let done = || pipe::Reply::new(Outcome::Done, None);
+        let write = |entries: Value| std::fs::write(paths.home.join("backup-history.json"), entries.to_string()).unwrap();
+        let entry = |created_unix: u64, status: &str, notes: Value| json!({"file": r"D:\B\x.konakbackup", "created_unix": created_unix, "size_bytes": 4096, "apps": [], "status": status, "error": null, "step": null, "skipped": notes.as_array().unwrap().len(), "notes": notes});
+        write(json!([entry(100, "ok", json!([]))]));
+        let finished = backup_result(&paths, 100, done());
+        write(json!([entry(101, "partial", json!(["apps/jellyfin (left out: busy)", "media/a.mkv (changed while it was read)"])), entry(100, "ok", json!([]))]));
+        let partial = backup_result(&paths, 100, done());
+        // An older entry is not this run's.
+        let unknown = backup_result(&paths, 200, done());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(finished, Ok(json!({"result": "finished", "size_bytes": 4096, "left_out": []})));
+        assert_eq!(partial, Ok(json!({"result": "finished_with_items_left_out", "size_bytes": 4096, "left_out": ["app_busy", "file_changed_while_read"]})));
+        assert_eq!(unknown.unwrap()["outcome"], "done");
+        let err = |o, e: &str| backup_result(&paths, 0, pipe::Reply::new(o, Some(e.into()))).unwrap_err();
+        assert_eq!(err(Outcome::Failed, "backup_no_space"), "failed: backup_no_space");
+        assert!(err(Outcome::Busy, "backup_running: a backup, restore or update is running").starts_with("busy: backup_running"));
+        assert!(err(Outcome::Invalid, "backup_no_password").starts_with("invalid: backup_no_password"));
+        assert!(err(Outcome::Denied, "the person did not approve this").starts_with("denied: "));
+        let running = backup_result(&paths, 0, pipe::Reply::new(Outcome::Running, None)).unwrap();
+        assert!(running["note"].as_str().unwrap().contains("backup_info"), "{running}");
     }
 
     #[test]

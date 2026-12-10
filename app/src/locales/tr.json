@@ -602,7 +602,8 @@
         "restart": "{app} yeniden başlatılsın mı?",
         "rename": "{app} adı değiştirilsin mi?",
         "claim": "{app} ağınızda erişime açılsın mı?",
-        "update": "{app} güncellensin mi?"
+        "update": "{app} güncellensin mi?",
+        "backup": "Şimdi yedeklensin mi?"
       },
       "intro": "Bir yapay zekâ ajanı, MCP bağlantısı üzerinden Konak'tan bunu yapmasını istiyor.",
       "requester": "İsteği yapan program kendini {requester} olarak tanıtıyor; Konak bunu doğrulayamaz.",

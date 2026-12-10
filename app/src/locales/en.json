@@ -602,7 +602,8 @@
         "restart": "Restart {app}?",
         "rename": "Rename {app}?",
         "claim": "Make {app} available on your network?",
-        "update": "Update {app}?"
+        "update": "Update {app}?",
+        "backup": "Back up now?"
       },
       "intro": "An AI agent asks Konak to do this through its MCP connection.",
       "requester": "The requesting program calls itself {requester}; Konak cannot verify this.",

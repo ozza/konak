@@ -712,15 +712,29 @@ impl confirm::Host for PipeHost<'_> {
             records::Loaded::Legacy { .. } => Err("record_legacy".to_string()),
             records::Loaded::Missing => Err("update_no_record".to_string()),
         };
-        State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
+        let mut action = State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))?;
+        // A backup: what it holds, refused here (no dialog) without a location or password, or for a
+        // choice that names something that is not there.
+        if action.op == pipe::Op::Backup {
+            action.backup = Some(backup::choice(p, action.include.as_ref())?);
+        }
+        Ok(action)
     }
 
     fn disk_bytes(&self, id: &str) -> Option<u64> {
         update::state_bytes(&self.k.paths, id).ok().map(update::disk_needed)
     }
 
-    fn busy(&self, id: &str) -> bool {
-        self.k.busy.lock().unwrap().contains(id)
+    fn backup_estimate(&self, choice: &confirm::BackupChoice) -> Option<u64> {
+        Some(backup::estimate_bytes(&self.k.paths, choice))
+    }
+
+    fn busy(&self, a: &pipe::Action) -> Option<String> {
+        // A backup needs the run lock: refused at once while it is held, never queued.
+        if a.op == pipe::Op::Backup {
+            return backup::running().then(|| format!("{}: a backup, restore or update is running; try again when it is done", held_reason(backup::running_op().as_deref())));
+        }
+        self.k.busy.lock().unwrap().contains(&a.id).then(|| format!("{} has an operation in progress", a.id))
     }
 
     fn slot(&self) -> &Mutex<confirm::Slot> {
@@ -737,7 +751,8 @@ impl confirm::Host for PipeHost<'_> {
 
     fn shown(&self, payload: &confirm::Payload) {
         let update = payload.update.as_ref().map(|u| format!(", update {:?} -> {} accepting {:?}", u.from, u.to, u.accepted_breaking)).unwrap_or_default();
-        log(&self.k.paths, &format!("mcp request {}: {} {} (delete_data={}, name={:?}{update}) from {}", payload.id, payload.op, payload.app, payload.delete_data, payload.name, self.requester.unwrap_or("unknown")));
+        let backup = payload.backup.as_ref().map(|b| format!(", backup apps={:?} libraries={:?} content={:?} from_settings={}", b.apps, b.libraries, b.content, b.from_settings)).unwrap_or_default();
+        log(&self.k.paths, &format!("mcp request {}: {} {} (delete_data={}, name={:?}{update}{backup}) from {}", payload.id, payload.op, payload.app, payload.delete_data, payload.name, self.requester.unwrap_or("unknown")));
         call_attention(self.app, payload);
         let _ = self.app.emit("mcp-confirm", payload);
     }
@@ -830,7 +845,7 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
     if let Err(e) = start_action(app.clone(), action, tx) {
         return match e.as_str() {
             "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
-            "backup_running" | "update_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
+            "backup_running" | "update_running" | "backup_housekeeping" | "forget_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
             _ => reply(Failed, e),
         };
     }
@@ -877,6 +892,8 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
             let req = plan.request(&id2);
             spawn_update_op(app, id, "update", done, move |p, h, t, g| update::run(p, h, t, g, &req).map(|_| ()))
         }
+        // The run's own choice as approved (`None`: the settings'); `start_backup` checks it again.
+        pipe::Op::Backup => start_backup(app, "mcp", a.include.clone(), done),
     }
 }
 
@@ -1856,7 +1873,7 @@ mod tests {
         let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
         // Literals of that shape that are not codes (a settings field in tests, a record field, MCP tool names and
         // fields).
-        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app"];
+        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app", "backup_now", "backup_info"];
         let mut missing: Vec<&str> = sources
             .iter()
             .flat_map(|s| re.captures_iter(s).map(|c| c.get(1).unwrap().as_str()))
@@ -1927,6 +1944,9 @@ mod tests {
         }
         // An id without a display name is shown as it is.
         assert!(attention_text("install", "nosuchapp").0.contains("nosuchapp"));
+        // A backup names no app.
+        let (title, _) = attention_text(pipe::Op::Backup.as_str(), "");
+        assert!(!title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{title}");
     }
 
     /// The tray's Quit and the panel name an update as what runs, not a restore.
