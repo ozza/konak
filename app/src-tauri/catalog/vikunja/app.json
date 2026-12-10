@@ -1,0 +1,18 @@
+{
+  "id": "vikunja",
+  "default_name": "vikunja",
+  "revision": 1,
+  "lan_access": true,
+  "https": false,
+  "claim_at_install": false,
+  "health_path": "/health",
+  "secrets": ["VIKUNJA_SERVICE_SECRET"],
+  "storage": {
+    "VIKUNJA_DB": { "role": "state", "path": "db" },
+    "VIKUNJA_FILES": { "role": "state", "path": "files" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 256,
+  "env": {},
+  "images": { "docker.io/vikunja/vikunja": "2.8.0" }
+}
