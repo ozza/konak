@@ -15,6 +15,9 @@ Konak has no published release yet. Until the first one, every change goes under
   and whether its files go into backups. A summary page lists every choice before anything is installed.
 - **Files and backups on the app page.** Each app's page shows its folders (with "Show in File
   Explorer"), whether its files are backed up, and where each choice can be changed.
+- **Backups for AI agents.** AI agents can show what a backup would hold and, after you approve it in the
+  Konak window, take one, with the backup settings' choices or with changes for that backup only. The
+  backup password is never given to them.
 - **Snapshot-based updates.** Before an update, Konak takes an instant snapshot of the app's settings and
   databases instead of a full copy. A failed update returns to it, and Undo uses it for 7 days. A stopped
   app stays stopped after an Undo.

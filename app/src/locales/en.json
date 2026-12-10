@@ -119,6 +119,12 @@
     "backup_not_set_up": "Konak's setup has not finished yet. Finish it first, then try again.",
     "backup_no_location": "Choose a backup folder first.",
     "backup_no_password": "Set a backup password first.",
+    "backup_unknown_app": "This backup names an app that Konak does not know.",
+    "backup_app_not_installed": "This backup asks for an app that is not installed.",
+    "backup_changed": "This backup asks for something that changed after you were asked. Ask for it again.",
+    "backup_settings_apps_gone": "The apps the backup settings name are no longer installed. Choose the apps again in Settings > Backups, or name the apps for this backup.",
+    "backup_unknown_library": "This backup names a shared folder that Konak does not know.",
+    "backup_content_not_installed": "This backup asks for the files of an app that is not installed.",
     "backup_no_space": "The backup folder does not have enough free space.",
     "backup_exists": "A backup with this name already exists. Try again in a minute.",
     "backup_not_konak": "This file is not a Konak backup.",
@@ -598,7 +604,8 @@
         "restart": "Restart {app}?",
         "rename": "Rename {app}?",
         "claim": "Make {app} available on your network?",
-        "update": "Update {app}?"
+        "update": "Update {app}?",
+        "backup": "Back up now?"
       },
       "intro": "An AI agent asks Konak to do this through its MCP connection.",
       "requester": "The requesting program calls itself {requester}; Konak cannot verify this.",
@@ -611,7 +618,8 @@
         "restart": "{app} restarts and is unavailable for a short time.",
         "rename": "{app} moves to the new address {name}.local. Bookmarks and phone apps that use the old address stop working.",
         "claim": "{app} becomes reachable from every device on your home network. Do this only after you have created its admin account.",
-        "update": "{app} is updated from revision {from} to {to}. Konak saves the app's state first and puts it back if any step fails. The app is unavailable while it updates."
+        "update": "{app} is updated from revision {from} to {to}. Konak saves the app's state first and puts it back if any step fails. The app is unavailable while it updates.",
+        "backup": "Konak copies what is listed below into one encrypted file in the backup folder. Each app stops briefly while it is backed up."
       },
       "update": {
         "unknown": "unknown",
@@ -623,6 +631,14 @@
         "disk_unknown": "The disk space it needs could not be measured now.",
         "accept": "I accept this breaking change",
         "tick_all": "Tick every breaking change to approve."
+      },
+      "backup": {
+        "files_of": "Files of {app}",
+        "estimate": "The chosen files add about {size}.",
+        "estimate_unknown": "The size of the chosen files could not be measured now.",
+        "from_settings": "These are the backup settings' choices.",
+        "this_run": "Chosen for this backup only; the backup settings stay as they are.",
+        "always": "Konak's own settings and its certificate, if it has made one, are always in a backup."
       },
       "check": "Approve only if you asked an AI agent for this.",
       "countdown": "Denied automatically in {time}.",

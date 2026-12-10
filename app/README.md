@@ -86,12 +86,17 @@ The dev environment variables above (`KONAK_HOME`, `KONAK_DISTRO`) apply to it t
 | `resources` | Free space on the Konak drive, distro disk size, host RAM, memory and disk inside the distro when running |
 | `diagnose` | ok/warn/fail, evidence and a suggested fix for: shared-namespace `FORWARD` policy, stale netavark rules, distro keepalive, port 80 owner, LAN adapter choice |
 | `pending_updates` | Per installed app: up to date, the update steps with their breaking and security flags (or why there is none), the last update, a skipped revision, and an estimate of downtime and disk space |
+| `backup_info` | What a backup would hold with the backup settings' choices (apps, shared folders, app files, estimate) and whether one can run now; no paths, never the password |
 
 Write tools, each confirmed in the Konak window: `install_app {app}`, `remove_app {app, delete_data?}`,
 `start_app {app}`, `stop_app {app}`, `restart_app {app}`, `rename_app {app, name}`, `claim_app {app}`,
-`update_app {app, to, accept_breaking?}` (every breaking step up to `to` must be listed).
+`update_app {app, to, accept_breaking?}` (every breaking step up to `to` must be listed), `backup_now`
+(its dialog lists the apps, shared folders and app files the run holds, and whether that is the backup
+settings' choice or one made for this backup only).
 A call waits for the answer (5 minutes) and then for the operation (up to 15 minutes) and returns
-`done`, `failed`, `denied`, `busy`, `invalid` or `running`.
+`done`, `failed`, `denied`, `busy`, `invalid` or `running`. A finished `backup_now` returns its run's own
+entry instead of `done`: `{result, size_bytes, left_out}`, where `result` is `finished` or
+`finished_with_items_left_out` and `left_out` holds a reason code per item left out.
 
 How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/panel/McpConfirm.svelte`):
 - `konak.exe --mcp` sends each request over a named pipe, `\\.\pipe\konak-<user hash>-<distro>`, to the

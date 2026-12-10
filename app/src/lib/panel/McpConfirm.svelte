@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { locale, t } from "$lib/i18n";
-  import { appName, formatBytes, releaseNotes, UNDO_DAYS } from "./api";
+  import { appName, backupLines, formatBytes, type BackupChoice, releaseNotes, UNDO_DAYS } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
 
@@ -12,11 +12,12 @@
   type Request = {
     id: string;
     requester: string | null;
-    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim" | "update";
+    op: "install" | "remove" | "start" | "stop" | "restart" | "rename" | "claim" | "update" | "backup";
     app: string;
     name: string | null;
     delete_data: boolean;
     update: UpdatePlan | null;
+    backup: BackupChoice | null;
     disk_bytes: number | null;
     expires_unix: number;
   };
@@ -41,6 +42,7 @@
   let effectKey = $derived(destructive ? "remove_delete" : pending?.op);
   let left = $derived(pending ? Math.max(0, Math.round(pending.expires_unix - now / 1000)) : 0);
   let update = $derived(pending?.update ?? null);
+  let backup = $derived(pending?.backup ? backupLines(pending.backup) : null);
   // An update is approved only once the person has ticked every breaking step themselves; the
   // agent's accept_breaking does not count here.
   let ticked = $state<number[]>([]);
@@ -122,6 +124,15 @@
     >
       {#if destructive}<span aria-hidden="true" class="mr-1">⚠</span>{/if}{t(`panel.mcp.effect.${effectKey}`, { app: label, name: pending.name ?? "", from: revision(update?.from ?? null), to: String(update?.to ?? "") })}
     </p>
+    {#if backup}
+      <!-- Exactly what this run holds, as the backend resolved it. -->
+      <ul class="list-inside list-disc space-y-1 text-sm">
+        {#each backup.items as item, i (i)}<li>{item}</li>{/each}
+      </ul>
+      {#if backup.estimate}<p class="text-sm text-muted">{backup.estimate}</p>{/if}
+      <p class="text-sm">{backup.source}</p>
+      <p class="text-sm text-muted">{t("panel.mcp.backup.always")}</p>
+    {/if}
     {#if update}
       <!-- Every step the update takes, each breaking and security one named in words. -->
       <ul class="space-y-1 text-sm">

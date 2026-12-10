@@ -258,6 +258,8 @@
     // After the user approves an AI agent's request, show where its progress appears: the install
     // panel for an install, the app's page for everything else.
     const unlistenApproved = listen<{ id: string; op: Op; app: string }>("mcp-approved", ({ payload: p }) => {
+      // A backup belongs to no app page; its progress shows in the backup views, so nothing opens.
+      if (p.op === "backup") return;
       addFocus = p.op === "install" ? p.app : null;
       select(p.op === "install" ? "add" : p.app);
     });

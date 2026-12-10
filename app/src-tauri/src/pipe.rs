@@ -75,6 +75,8 @@ pub enum Op {
     Rename,
     Claim,
     Update,
+    /// A backup now (`backup_now`); it names no app.
+    Backup,
 }
 
 impl Op {
@@ -88,6 +90,7 @@ impl Op {
             Op::Rename => "rename",
             Op::Claim => "claim",
             Op::Update => "update",
+            Op::Backup => "backup",
         }
     }
 }
@@ -96,7 +99,8 @@ impl Op {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub op: Op,
-    /// Catalog id (install), or an installed app's id or `.local` name.
+    /// Catalog id (install), or an installed app's id or `.local` name; empty for a backup, which
+    /// names no app.
     pub app: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -108,6 +112,24 @@ pub struct Request {
     /// Update: the breaking steps' revisions the person agreed to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept_breaking: Option<Vec<u32>>,
+    /// Backup: the fields of the backup settings' choice this run changes; `None` changes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<RunChoice>,
+}
+
+/// A backup request's own choice: only the fields the agent gave (`None`: the settings' value, as
+/// the settings mean it when the run starts). The three lists and nothing else: not the settings
+/// file's legacy `photos` and `media` keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RunChoice {
+    /// Installed app ids; empty means every installed app, as in the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libraries: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,11 +163,14 @@ pub struct Reply {
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A backup that ran: its own history entry (no path), found by the file it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<crate::backup::RunSummary>,
 }
 
 impl Reply {
     pub fn new(outcome: Outcome, error: Option<String>) -> Self {
-        Reply { outcome, error }
+        Reply { outcome, error, backup: None }
     }
 }
 
@@ -153,12 +178,18 @@ impl Reply {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action {
     pub op: Op,
-    /// Catalog id.
+    /// Catalog id; empty for a backup.
     pub id: String,
     pub name: Option<String>,
     pub delete_data: bool,
     /// Update: what the dialog lists, checked against the catalog and the app's install record.
     pub update: Option<UpdatePlan>,
+    /// Backup: what the dialog lists, resolved against the settings and the installed apps (by the
+    /// host: `validate` leaves it `None`). Its estimate stays `None` here, so a folder that grew
+    /// while the dialog was open does not count as a changed request.
+    pub backup: Option<crate::confirm::BackupChoice>,
+    /// Backup: the request's own fields as sent (`Request::include`).
+    pub include: Option<RunChoice>,
 }
 
 /// An update request as checked: from and to, every step with its breaking and security flags, the
@@ -215,10 +246,19 @@ pub fn validate(state: &State, req: &Request, revision: &dyn Fn(&str) -> Result<
     if req.op != Op::Update && (req.to.is_some() || req.accept_breaking.is_some()) {
         return Err("to and accept_breaking are only for update".into());
     }
+    if req.op != Op::Backup && req.include.is_some() {
+        return Err("include is only for backup".into());
+    }
     match (req.op, &req.name) {
         (Op::Rename, None) => return Err("rename needs a name".into()),
         (op, Some(_)) if op != Op::Rename => return Err("name is only for rename".into()),
         _ => {}
+    }
+    if req.op == Op::Backup {
+        if !req.app.is_empty() {
+            return Err("backup names no app".into());
+        }
+        return Ok(Action { op: Op::Backup, id: String::new(), name: None, delete_data: false, update: None, backup: None, include: req.include.clone() });
     }
     let id = if req.op == Op::Install {
         let app = req.app.trim();
@@ -245,7 +285,7 @@ pub fn validate(state: &State, req: &Request, revision: &dyn Fn(&str) -> Result<
         }
     }
     let update = if req.op == Op::Update { Some(plan_update(req, &id, revision)?) } else { None };
-    Ok(Action { op: req.op, id, name: req.name.clone(), delete_data: req.delete_data.unwrap_or(false), update })
+    Ok(Action { op: req.op, id, name: req.name.clone(), delete_data: req.delete_data.unwrap_or(false), update, backup: None, include: None })
 }
 
 fn plan_update(req: &Request, id: &str, revision: &dyn Fn(&str) -> Result<Option<u32>, String>) -> Result<UpdatePlan, String> {
@@ -787,7 +827,7 @@ mod tests {
 
     #[test]
     fn parsing() {
-        assert_eq!(req(r#"{"op":"start","app":"movies"}"#).unwrap(), Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None });
+        assert_eq!(req(r#"{"op":"start","app":"movies"}"#).unwrap(), Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None });
         assert!(req(r#"{"op":"start","app":"x","force":true}"#).unwrap_err().contains("unknown field"));
         assert!(req(r#"{"op":"format_disk","app":"x"}"#).unwrap_err().contains("unknown variant"));
         assert!(req(r#"{"op":"start"}"#).unwrap_err().contains("missing field"));
@@ -823,7 +863,7 @@ mod tests {
     fn validation() {
         let s = state();
         let v = |j: &str| validate(&s, &req(j).unwrap(), &NO_REV);
-        assert_eq!(v(r#"{"op":"remove","app":"movies.local","delete_data":true}"#).unwrap(), Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true, update: None });
+        assert_eq!(v(r#"{"op":"remove","app":"movies.local","delete_data":true}"#).unwrap(), Action { op: Op::Remove, id: "jellyfin".into(), name: None, delete_data: true, update: None, backup: None, include: None });
         assert!(!v(r#"{"op":"remove","app":"jellyfin"}"#).unwrap().delete_data);
         assert_eq!(v(r#"{"op":"stop","app":"jellyfin","delete_data":false}"#).unwrap_err(), "delete_data is only for remove");
         assert_eq!(v(r#"{"op":"install","app":"vaultwarden","delete_data":true}"#).unwrap_err(), "delete_data is only for remove");
@@ -885,7 +925,7 @@ mod tests {
             accepted_breaking: vec![to],
             downtime_s: timeout,
         };
-        assert_eq!(a, Action { op: Op::Update, id: "jellyfin".into(), name: None, delete_data: false, update: Some(plan) });
+        assert_eq!(a, Action { op: Op::Update, id: "jellyfin".into(), name: None, delete_data: false, update: Some(plan), backup: None, include: None });
         // Up to date, a record that cannot be read, a stopped app, an app not installed.
         let current = |_: &str| Ok(Some(to));
         assert!(validate(&s, &req(&format!(r#"{{"op":"update","app":"movies","to":{to}}}"#)).unwrap(), &current).unwrap_err().starts_with("update_up_to_date"));
@@ -897,6 +937,39 @@ mod tests {
         assert!(v(r#"{"op":"update","app":"vaultwarden","to":1}"#).unwrap_err().starts_with("not_installed"));
         // Other ops carry no plan.
         assert_eq!(v(r#"{"op":"stop","app":"movies"}"#).unwrap().update, None);
+    }
+
+    /// A backup names no app (an empty `app`), takes `include` and nothing else; other ops never take `include`.
+    #[test]
+    fn backup_requests() {
+        let s = state();
+        let v = |j: &str| validate(&s, &req(j).unwrap(), &NO_REV);
+        let own = RunChoice { apps: Some(vec!["jellyfin".into()]), libraries: Some(vec!["photos".into()]), content: Some(vec![]) };
+        let r = req(r#"{"op":"backup","app":"","include":{"apps":["jellyfin"],"libraries":["photos"],"content":[]}}"#).unwrap();
+        assert_eq!(r.include, Some(own.clone()));
+        let backup = |include| Action { op: Op::Backup, id: String::new(), name: None, delete_data: false, update: None, backup: None, include };
+        assert_eq!(validate(&s, &r, &NO_REV).unwrap(), backup(Some(own)));
+        assert_eq!(v(r#"{"op":"backup","app":""}"#).unwrap(), backup(None));
+        assert_eq!(v(r#"{"op":"backup","app":"movies"}"#).unwrap_err(), "backup names no app");
+        assert_eq!(v(r#"{"op":"backup","app":"","name":"x"}"#).unwrap_err(), "name is only for rename");
+        assert_eq!(v(r#"{"op":"backup","app":"","delete_data":true}"#).unwrap_err(), "delete_data is only for remove");
+        assert_eq!(v(r#"{"op":"backup","app":"","to":3}"#).unwrap_err(), "to and accept_breaking are only for update");
+        assert_eq!(v(r#"{"op":"start","app":"git","include":{"apps":[]}}"#).unwrap_err(), "include is only for backup");
+        assert!(req(r#"{"op":"backup","app":"","include":{"apps":"all"}}"#).is_err());
+        // Nothing but the three lists inside include: not the settings file's legacy keys, not anything else.
+        for extra in [r#""photos":true"#, r#""media":true"#, r#""password":"x""#] {
+            let e = req(&format!(r#"{{"op":"backup","app":"","include":{{"apps":[],{extra}}}}}"#)).unwrap_err();
+            assert!(e.contains("unknown field"), "{extra}: {e}");
+        }
+        // A field not given stays unset (the settings' value), unlike one given empty.
+        assert_eq!(req(r#"{"op":"backup","app":"","include":{"libraries":["media"]}}"#).unwrap().include, Some(RunChoice { libraries: Some(vec!["media".into()]), ..RunChoice::default() }));
+        assert_eq!(req(r#"{"op":"backup","app":"","include":{"apps":[]}}"#).unwrap().include, Some(RunChoice { apps: Some(vec![]), ..RunChoice::default() }));
+        assert_eq!(serde_json::to_string(&RunChoice { libraries: Some(vec![]), ..RunChoice::default() }).unwrap(), r#"{"libraries":[]}"#);
+        assert_eq!(req(r#"{"op":"backup","app":"","include":null}"#).unwrap().include, None);
+        let mut early = state();
+        early.done = false;
+        assert!(validate(&early, &req(r#"{"op":"backup","app":""}"#).unwrap(), &NO_REV).unwrap_err().starts_with("setup_not_done"));
+        assert_eq!(Op::Backup.as_str(), "backup");
     }
 
     /// What runs after approval: from the revision the dialog showed, and only the breaking steps it listed.
@@ -926,7 +999,7 @@ mod tests {
         let r: Reply = serde_json::from_str(r#"{"outcome":"failed","error":"x"}"#).unwrap();
         assert_eq!(r, Reply::new(Outcome::Failed, Some("x".into())));
         assert!(serde_json::from_str::<Reply>(r#"{"outcome":"ok"}"#).is_err());
-        assert_eq!(serde_json::to_string(&Request { op: Op::Rename, app: "git".into(), name: Some("code".into()), delete_data: None, to: None, accept_breaking: None }).unwrap(), r#"{"op":"rename","app":"git","name":"code"}"#);
+        assert_eq!(serde_json::to_string(&Request { op: Op::Rename, app: "git".into(), name: Some("code".into()), delete_data: None, to: None, accept_breaking: None, include: None }).unwrap(), r#"{"op":"rename","app":"git","name":"code"}"#);
     }
 
     #[test]
@@ -1066,7 +1139,7 @@ mod tests {
             let client = std::thread::spawn(move || {
                 let p = connect(&n2).unwrap();
                 let pid = p.server_pid().unwrap();
-                let r = exchange(&p, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None });
+                let r = exchange(&p, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None });
                 (pid, r)
             });
             assert_eq!(serve_once(server, &Reply::new(Outcome::Denied, None)).app, "movies", "round {round}");
@@ -1177,7 +1250,7 @@ mod tests {
     fn call_checks_the_server_and_returns_its_reply() {
         let distro = format!("test-call-{}-{}", std::process::id(), crate::confirm::new_id().unwrap());
         let l = Listener::bind(&name_for(&distro).unwrap(), 1).unwrap();
-        let client = std::thread::spawn(move || call(&distro, &Request { op: Op::Remove, app: "git".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None }));
+        let client = std::thread::spawn(move || call(&distro, &Request { op: Op::Remove, app: "git".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None, include: None }));
         let server = &l.instances[0];
         assert!(server.accept());
         let got = parse(&server.read_line(MAX_REQUEST, Some(Instant::now() + REQUEST_TIMEOUT)).ok().unwrap()).unwrap();
@@ -1258,7 +1331,7 @@ mod tests {
             .unwrap();
         let mut out = std::io::BufReader::new(ps.stdout.take().unwrap()).lines();
         assert_eq!(out.next().unwrap().unwrap(), "ready");
-        let err = call(&distro, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None }).unwrap_err();
+        let err = call(&distro, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None }).unwrap_err();
         assert!(err.starts_with("refused: the pipe is served by ") && err.to_lowercase().ends_with("powershell.exe, not by this konak"), "{err}");
         // The server saw the connection end without a single byte of the request.
         assert_eq!(out.next().unwrap().unwrap(), "read -1");

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -221,5 +221,38 @@ describe("oneAtATime", () => {
     load(false);
     load(true);
     expect(seen).toEqual([false]);
+  });
+});
+
+describe("backupLines", () => {
+  const settings = { apps: ["alpha", "beta"], libraries: ["photos", "media"], content: ["alpha"], estimate_bytes: 3 * 1_048_576, from_settings: true };
+
+  it("lists apps, shared folders and app files for the settings' choice", () => {
+    const r = backupLines(settings);
+    expect(r.items).toEqual([appName("alpha"), appName("beta"), "Photos folder", "Media folder", `Files of ${appName("alpha")}`]);
+    expect(r.estimate).toBe("The chosen files add about 3 MB.");
+    expect(r.source).toBe("These are the backup settings' choices.");
+  });
+  it("a per-run choice says it is for this backup only and lists only what it holds", () => {
+    const r = backupLines({ apps: ["beta"], libraries: [], content: [], estimate_bytes: null, from_settings: false });
+    expect(r.items).toEqual([appName("beta")]);
+    expect(r.estimate).toBeNull();
+    expect(r.source).toBe("Chosen for this backup only; the backup settings stay as they are.");
+  });
+  it("a per-run choice with one library and app files lists just those", () => {
+    const r = backupLines({ apps: ["alpha", "beta"], libraries: ["media"], content: ["beta"], estimate_bytes: 2048, from_settings: false });
+    expect(r.items).toEqual([appName("alpha"), appName("beta"), "Media folder", `Files of ${appName("beta")}`]);
+    expect(r.estimate).toBe("The chosen files add about 2 KB.");
+    expect(r.source).toBe("Chosen for this backup only; the backup settings stay as they are.");
+  });
+  it("says when the size of the chosen files could not be measured", () => {
+    expect(backupLines({ ...settings, estimate_bytes: null }).estimate).toBe("The size of the chosen files could not be measured now.");
+  });
+  it("has the dialog's backup texts in English and Turkish", () => {
+    expect(t("panel.mcp.effect.backup")).toBe("Konak copies what is listed below into one encrypted file in the backup folder. Each app stops briefly while it is backed up.");
+    expect(t("panel.mcp.backup.always")).toContain("always in a backup");
+    for (const k of ["files_of", "estimate", "estimate_unknown", "from_settings", "this_run", "always"]) expect((tr as any).panel.mcp.backup[k]).toBeTruthy();
+    expect((tr as any).panel.mcp.effect.backup).toBeTruthy();
+    expect((tr as any).errors.backup_changed).toBeTruthy();
   });
 });

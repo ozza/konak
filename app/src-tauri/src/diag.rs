@@ -716,9 +716,15 @@ fn folder_drives(konak: &Path, folders: &[String], network: &dyn Fn(&str) -> boo
     letters
 }
 
+/// Whether Windows folder `path` is on the network: a share (`\\server\share`) or a mapped network
+/// drive (`network`, `is_network_drive`). Asking an offline one for its free room can take seconds.
+pub fn on_network(path: &str, network: &dyn Fn(&str) -> bool) -> bool {
+    path.starts_with(r"\\") || path.starts_with("//") || drive_letter(path).is_some_and(|l| network(&l))
+}
+
 /// Whether drive `letter` (`D:`) is a mapped network drive. Windows answers from its own table,
 /// without asking the server.
-fn is_network_drive(letter: &str) -> bool {
+pub fn is_network_drive(letter: &str) -> bool {
     const DRIVE_REMOTE: u32 = 4;
     let wide: Vec<u16> = format!("{letter}\\").encode_utf16().chain(Some(0)).collect();
     // SAFETY: a NUL-terminated root path.
@@ -1154,6 +1160,9 @@ mod tests {
         // A network drive is left out: an offline one would hold up every This PC poll.
         assert_eq!(folder_drives(konak, &folders, &|l| l == "E:"), ["D:"]);
         assert!(!is_network_drive("C:"), "the system drive is local");
+        assert!(on_network(r"\\nas\Backups", &|_| false) && on_network("//nas/Backups", &|_| false));
+        assert!(on_network(r"Z:\Backups", &|l| l == "Z:") && !on_network(r"D:\Backups", &|l| l == "Z:"));
+        assert!(!on_network(r"C:\Users\x", &is_network_drive));
         let paths = crate::settings::tests::temp_paths("host-drives");
         let (konak, others) = drives(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);

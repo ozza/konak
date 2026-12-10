@@ -712,15 +712,25 @@ impl confirm::Host for PipeHost<'_> {
             records::Loaded::Legacy { .. } => Err("record_legacy".to_string()),
             records::Loaded::Missing => Err("update_no_record".to_string()),
         };
-        State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))
+        let mut action = State::try_load(p).and_then(|s| pipe::validate(&s, req, &revision))?;
+        // A backup: what it holds, refused here (no dialog) without a location or password, or for a
+        // choice that names something that is not there.
+        if action.op == pipe::Op::Backup {
+            action.backup = Some(backup::choice(p, action.include.as_ref())?);
+        }
+        Ok(action)
     }
 
     fn disk_bytes(&self, id: &str) -> Option<u64> {
         update::state_bytes(&self.k.paths, id).ok().map(update::disk_needed)
     }
 
-    fn busy(&self, id: &str) -> bool {
-        self.k.busy.lock().unwrap().contains(id)
+    fn backup_estimate(&self, choice: &confirm::BackupChoice) -> Option<u64> {
+        Some(backup::estimate_bytes(&self.k.paths, choice))
+    }
+
+    fn busy(&self, a: &pipe::Action) -> Option<String> {
+        busy_reason(a, &self.k.busy)
     }
 
     fn slot(&self) -> &Mutex<confirm::Slot> {
@@ -737,7 +747,8 @@ impl confirm::Host for PipeHost<'_> {
 
     fn shown(&self, payload: &confirm::Payload) {
         let update = payload.update.as_ref().map(|u| format!(", update {:?} -> {} accepting {:?}", u.from, u.to, u.accepted_breaking)).unwrap_or_default();
-        log(&self.k.paths, &format!("mcp request {}: {} {} (delete_data={}, name={:?}{update}) from {}", payload.id, payload.op, payload.app, payload.delete_data, payload.name, self.requester.unwrap_or("unknown")));
+        let backup = payload.backup.as_ref().map(|b| format!(", backup apps={:?} libraries={:?} content={:?} from_settings={}", b.apps, b.libraries, b.content, b.from_settings)).unwrap_or_default();
+        log(&self.k.paths, &format!("mcp request {}: {} {} (delete_data={}, name={:?}{update}{backup}) from {}", payload.id, payload.op, payload.app, payload.delete_data, payload.name, self.requester.unwrap_or("unknown")));
         call_attention(self.app, payload);
         let _ = self.app.emit("mcp-confirm", payload);
     }
@@ -762,6 +773,16 @@ impl confirm::Host for PipeHost<'_> {
     fn run(&self, action: &pipe::Action) -> pipe::Reply {
         execute(self.app, action)
     }
+}
+
+/// Why a pipe request's action cannot start now, before any dialog: a backup while the run guard is
+/// held (a backup, restore or update runs; refused at once, never queued), any other op while its
+/// app is in `busy`.
+fn busy_reason(a: &pipe::Action, busy: &Mutex<HashSet<String>>) -> Option<String> {
+    if a.op == pipe::Op::Backup {
+        return backup::running().then(|| format!("{}: a backup, restore or update is running; try again when it is done", held_reason(backup::running_op().as_deref())));
+    }
+    busy.lock().unwrap().contains(&a.id).then(|| format!("{} has an operation in progress", a.id))
 }
 
 /// Makes a request that waits for an answer hard to miss. Showing and focusing the window is not
@@ -826,16 +847,33 @@ fn requester_image(pid: u32) -> Option<String> {
 fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
     use pipe::Outcome::{Busy, Done, Failed, Running};
     let k = app.state::<Konak>();
-    let (tx, rx) = mpsc::channel();
-    if let Err(e) = start_action(app.clone(), action, tx) {
-        return match e.as_str() {
-            "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
-            "backup_running" | "update_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
-            _ => reply(Failed, e),
+    // A backup's result names its own history entry; an app operation's names nothing.
+    let waited = if action.op == pipe::Op::Backup {
+        let (tx, rx) = mpsc::channel();
+        // The run takes exactly the choice the dialog showed, not what the settings or the installed
+        // apps have become since.
+        let include = match action.backup.as_ref() {
+            Some(approved) => backup::approved_include(&k.paths, approved).map(Some),
+            // `PipeHost::validate` always resolves a backup's choice.
+            None => Err("backup_changed".to_string()),
         };
-    }
-    match rx.recv_timeout(OP_WAIT) {
-        Ok(Ok(())) => pipe::Reply::new(Done, None),
+        include.and_then(|include| start_backup(app.clone(), "mcp", include, Some(tx))).map(|()| rx.recv_timeout(OP_WAIT))
+    } else {
+        let (tx, rx) = mpsc::channel();
+        start_action(app.clone(), action, tx).map(|()| rx.recv_timeout(OP_WAIT).map(|r| r.map(|()| None)))
+    };
+    let waited = match waited {
+        Ok(w) => w,
+        Err(e) => {
+            return match e.as_str() {
+                "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
+                "backup_running" | "update_running" | "backup_housekeeping" | "forget_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
+                _ => reply(Failed, e),
+            }
+        }
+    };
+    match waited {
+        Ok(Ok(backup)) => pipe::Reply { backup, ..pipe::Reply::new(Done, None) },
         Ok(Err(e)) => reply(Failed, failure_redactor(&k.paths).apply(&e)),
         Err(mpsc::RecvTimeoutError::Timeout) => pipe::Reply::new(Running, None),
         Err(mpsc::RecvTimeoutError::Disconnected) => reply(Failed, "the operation ended without a result"),
@@ -877,6 +915,8 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
             let req = plan.request(&id2);
             spawn_update_op(app, id, "update", done, move |p, h, t, g| update::run(p, h, t, g, &req).map(|_| ()))
         }
+        // `execute` starts a backup itself (`start_backup`), whose result carries its history entry.
+        pipe::Op::Backup => Err("a backup does not start here".into()),
     }
 }
 
@@ -958,10 +998,15 @@ async fn set_backup_password(app: AppHandle, current: Option<String>, new: Strin
 
 /// `backup::Host` for the running Konak: `backup-progress` events, and the panel's busy set (op
 /// `backup`, reported through `app-progress` like any app operation).
-struct BackupHost(AppHandle);
+/// It also keeps the run's final state (`done`/`partial`: `Ok`; `failed`/`cancelled`: the code the
+/// progress carries) for `start_backup`'s `done` sender.
+struct BackupHost(AppHandle, std::sync::Mutex<Option<Result<(), String>>>);
 
 impl backup::Host for BackupHost {
     fn progress(&self, p: &backup::Progress) {
+        if matches!(p.state, "done" | "partial" | "failed" | "cancelled") {
+            *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(backup::outcome(Some(p.state), p.error.as_deref()));
+        }
         let _ = self.0.emit("backup-progress", p);
     }
     fn try_busy(&self, id: &str) -> bool {
@@ -985,11 +1030,18 @@ impl backup::Host for BackupHost {
 
 /// Starts a backup on its own thread; `why` is for the log (`manual`, `scheduled`). A scheduled
 /// run marks its slot as done only here, once it has passed the checks and holds the run guard.
-fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
+/// `include` is this run's own choice of what to hold (`None`: the settings' choice; `backup::check_include`
+/// refuses a bad one before anything starts). `done`, when given, gets the run's final state: `Ok`
+/// for `done` or `partial`, with the history entry of the file this run wrote (`backup::run_summary`),
+/// `Err(code)` for a failed or cancelled run (or `backup_failed` if it panics).
+fn start_backup(app: AppHandle, why: &'static str, include: Option<settings::Include>, done: Option<std::sync::mpsc::Sender<Result<Option<backup::RunSummary>, String>>>) -> Result<(), String> {
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
     let paths = app.state::<Konak>().paths.clone();
     backup::precheck(&paths)?;
+    if let Some(i) = &include {
+        backup::check_include(&paths, i)?;
+    }
     let guard = backup::Guard::acquire("backup").map_err(|_| backup::busy_code())?;
     let scheduled = why == "scheduled";
     if scheduled {
@@ -999,10 +1051,12 @@ fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
     std::thread::spawn(move || {
         let _awake = backup::KeepAwake::new();
         let k = app.state::<Konak>();
-        let host = BackupHost(app.clone());
+        let host = BackupHost(app.clone(), std::sync::Mutex::new(None));
         let apps = backup::DistroApps(&k.paths);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::run(&k.paths, &host, &apps, &guard, backup_format::SCRYPT_LOG_N, scheduled)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::run(&k.paths, &host, &apps, &guard, backup_format::SCRYPT_LOG_N, scheduled, include.as_ref())));
+        let mut outcome = host.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_else(|| backup::outcome(None, None));
         if r.is_err() {
+            outcome = Err("backup_failed".into());
             // The app being archived, if any, is started again and released, as at the next start.
             log(&k.paths, "backup: the run panicked");
             if let Some(id) = backup::recover(&k.paths, &apps) {
@@ -1011,6 +1065,13 @@ fn start_backup(app: AppHandle, why: &'static str) -> Result<(), String> {
             let _ = app.emit("backup-progress", backup::Progress { state: "failed", step: "prepare", app: None, done_bytes: None, total_bytes: None, error: Some("backup_failed".into()), detail: Some("internal error".into()), skipped: None, notes: None });
         }
         drop(guard);
+        if let Some(done) = done {
+            let file = match &r {
+                Ok(Ok(file)) => Some(file.clone()),
+                _ => None,
+            };
+            let _ = done.send(outcome.map(|()| file.and_then(|f| backup::run_summary(&k.paths, &f))));
+        }
     });
     Ok(())
 }
@@ -1162,7 +1223,7 @@ fn undo_update(app: AppHandle, id: String) -> Result<(), String> {
 /// Starts a backup; progress arrives as `backup-progress` events.
 #[tauri::command]
 fn backup_now(app: AppHandle) -> Result<(), String> {
-    start_backup(app, "manual")
+    start_backup(app, "manual", None, None)
 }
 
 #[tauri::command]
@@ -1494,7 +1555,7 @@ pub fn run() {
                 let Some(k) = handle.try_state::<Konak>() else { return };
                 if backup::scheduled_due(&k.paths) {
                     // The slot stays due, so this is retried every tick: logged once per slot.
-                    if let Err(e) = start_backup(handle.clone(), "scheduled") {
+                    if let Err(e) = start_backup(handle.clone(), "scheduled", None, None) {
                         backup::log_once_per_slot(&k.paths, &format!("scheduled backup not started: {e}"));
                     }
                 }
@@ -1840,7 +1901,7 @@ mod tests {
         let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
         // Literals of that shape that are not codes (a settings field in tests, a record field, MCP tool names and
         // fields).
-        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app"];
+        const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app", "backup_now", "backup_info"];
         let mut missing: Vec<&str> = sources
             .iter()
             .flat_map(|s| re.captures_iter(s).map(|c| c.get(1).unwrap().as_str()))
@@ -1911,6 +1972,9 @@ mod tests {
         }
         // An id without a display name is shown as it is.
         assert!(attention_text("install", "nosuchapp").0.contains("nosuchapp"));
+        // A backup names no app.
+        let (title, _) = attention_text(pipe::Op::Backup.as_str(), "");
+        assert!(!title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{title}");
     }
 
     /// The tray's Quit and the panel name an update as what runs, not a restore.

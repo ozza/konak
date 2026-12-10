@@ -1377,6 +1377,176 @@ fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>
     }
 }
 
+/// Refuses a per-run choice that names something that is not there: an app that is neither in the
+/// catalog nor installed (`backup_unknown_app`), a catalog app that is not installed
+/// (`backup_app_not_installed`), an installed app a run leaves out because its install record is of
+/// the old kind (`record_legacy`, see `known_app`), a library Konak does not have
+/// (`backup_unknown_library`), a content folder of an app that is not installed
+/// (`backup_content_not_installed`).
+pub fn check_include(paths: &Paths, include: &settings::Include) -> Result<(), String> {
+    let state = State::try_load(paths)?;
+    let installed = |id: &str| state.apps.iter().any(|a| a.id == id);
+    if include.apps.iter().any(|id| !installed(id) && crate::catalog::get(id).is_none()) {
+        return Err("backup_unknown_app".into());
+    }
+    // Asking for an app that is not here must never become a run without it.
+    if include.apps.iter().any(|id| !installed(id)) {
+        return Err("backup_app_not_installed".into());
+    }
+    // Named, but a run would leave it out: refused rather than shown as a backup without it.
+    if include.apps.iter().any(|id| !known_app(paths, id)) {
+        return Err("record_legacy".into());
+    }
+    if include.libraries.iter().any(|l| !crate::catalog::LIBRARIES.contains(&l.as_str())) {
+        return Err("backup_unknown_library".into());
+    }
+    if include.content.iter().any(|id| !installed(id)) {
+        return Err("backup_content_not_installed".into());
+    }
+    Ok(())
+}
+
+/// What a backup an MCP agent asks for would hold, refused before any dialog when no location or
+/// password is set (`precheck`'s codes) or when a field the agent gave names something that is not
+/// there (`check_include`, on the agent's fields only). `own` holds the fields the agent gave; every
+/// other field is the settings' list, which is not checked and means what it means for a run from
+/// the settings (an app removed since is skipped, as in the panel's run). The apps are resolved as
+/// the run resolves them (`included`); an app's files are listed only with the app, and only for an
+/// app that has any. The estimate is left to the caller (`estimate_bytes`).
+pub fn choice(paths: &Paths, own: Option<&crate::pipe::RunChoice>) -> Result<crate::confirm::BackupChoice, String> {
+    let s = settings::load(paths);
+    if s.backup.location.is_none() {
+        return Err("backup_no_location".into());
+    }
+    if !s.backup.password_set {
+        return Err("backup_no_password".into());
+    }
+    let given = |f: Option<&Vec<String>>| f.cloned().unwrap_or_default();
+    let field = |f: Option<&Vec<String>>, saved: &Vec<String>| f.unwrap_or(saved).clone();
+    if let Some(o) = own {
+        check_include(paths, &settings::Include { apps: given(o.apps.as_ref()), libraries: given(o.libraries.as_ref()), content: given(o.content.as_ref()) })?;
+    }
+    let o = own.cloned().unwrap_or_default();
+    let saved = &s.backup.include;
+    let chosen = settings::Include { apps: field(o.apps.as_ref(), &saved.apps), libraries: field(o.libraries.as_ref(), &saved.libraries), content: field(o.content.as_ref(), &saved.content) };
+    let state = State::try_load(paths)?;
+    let resolved = resolve(paths, &state, &chosen, own.is_none());
+    // The settings name apps, none of which a run can back up any more (removed with their data
+    // kept, or an old install record), while other apps are installed: refused here, since an
+    // approved choice of no app could not be told from "every app" (`approved_include`).
+    let from_saved = o.apps.is_none() && !saved.apps.is_empty();
+    if from_saved && resolved.apps.is_empty() && !included(paths, &state, &[]).is_empty() {
+        return Err("backup_settings_apps_gone".into());
+    }
+    Ok(resolved)
+}
+
+/// The per-run `Include` that makes a run hold exactly what an approved dialog showed (`choice`'s
+/// resolved apps, libraries and files), whatever the settings or the installed apps became while the
+/// dialog was open. An app that was removed meanwhile is refused by `check_include`
+/// (`backup_app_not_installed`). A choice that resolved to no app cannot be told apart from "every
+/// installed app" in an `Include`, so it is refused (`backup_changed`) when an app is installed by now.
+pub fn approved_include(paths: &Paths, approved: &crate::confirm::BackupChoice) -> Result<settings::Include, String> {
+    if approved.apps.is_empty() {
+        let state = State::try_load(paths)?;
+        if !resolve(paths, &state, &settings::Include::default(), false).apps.is_empty() {
+            return Err("backup_changed".into());
+        }
+    }
+    Ok(settings::Include { apps: approved.apps.clone(), libraries: approved.libraries.clone(), content: approved.content.clone() })
+}
+
+/// `choice` without the checks, for `backup_info` (what the settings would back up).
+pub fn resolve(paths: &Paths, state: &State, chosen: &settings::Include, from_settings: bool) -> crate::confirm::BackupChoice {
+    let apps: Vec<String> = included(paths, state, &chosen.apps).iter().map(|a| a.id.clone()).collect();
+    let libraries = crate::catalog::LIBRARIES.iter().filter(|l| chosen.libraries.iter().any(|c| c == *l)).map(|l| l.to_string()).collect();
+    let content = apps.iter().filter(|id| chosen.content.contains(id) && !content_folders(paths, id).is_empty()).cloned().collect();
+    crate::confirm::BackupChoice { apps, libraries, content, estimate_bytes: None, from_settings }
+}
+
+/// What the user files of `choice` (its libraries and its apps' files) add to a backup now, from
+/// the folders that exist (the Settings page's sizes, `user_file_sizes`). The apps' own data comes
+/// on top; measuring it needs the distro. Walks every folder, so it takes a while on a large library.
+pub fn estimate_bytes(paths: &Paths, choice: &crate::confirm::BackupChoice) -> u64 {
+    let size_of = |p: &Path| if p.is_dir() { folder_size(p) } else { 0 };
+    let libraries: u64 = choice.libraries.iter().filter_map(|l| paths.library(l)).map(|p| size_of(p)).sum();
+    let content: u64 = choice.content.iter().flat_map(|id| content_folders(paths, id).into_values()).map(|f| size_of(Path::new(&f))).sum();
+    libraries + content
+}
+
+/// A left-out note's reason code (the notes `write_steps` and `walk` make), for MCP: the code
+/// only, never the note, whose file names are the user's.
+pub fn left_out_code(note: &str) -> &'static str {
+    if note.starts_with("apps/") && note.ends_with(" (left out: busy)") {
+        "app_busy"
+    } else if note.starts_with("apps/") && note.contains(" (left out: ") {
+        "app_not_copied"
+    } else if note.ends_with(" (removed during the backup)") {
+        "app_removed"
+    } else if note.contains(" (backed up, but ") {
+        "app_not_started_again"
+    } else if note.ends_with(NESTED_NOTE) {
+        "nested_volume"
+    } else if note.ends_with(NOT_FILE_NOTE) || note.ends_with(" that are not files or folders: left out)") {
+        "not_a_file"
+    } else if note.ends_with(" (folder missing: left out)") {
+        "missing_folder"
+    } else if note.ends_with(" (changed while it was read)") {
+        "file_changed_while_read"
+    } else if note.ends_with(" (name is not Unicode)") {
+        "non_unicode_name"
+    } else if note.contains(" (unreadable") {
+        "unreadable"
+    } else {
+        "other"
+    }
+}
+
+/// One run for MCP (`recent_runs`, `run_summary`): no file, no path.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RunSummary {
+    pub created_unix: u64,
+    pub size_bytes: u64,
+    /// finished | finished_with_items_left_out | failed | cancelled
+    pub result: String,
+    /// The reason codes (`left_out_code`) of the notes the history kept.
+    pub left_out: Vec<String>,
+}
+
+fn summary(h: &HistoryEntry) -> RunSummary {
+    let result = match h.status.as_str() {
+        "ok" => "finished",
+        "partial" => "finished_with_items_left_out",
+        "cancelled" => "cancelled",
+        _ => "failed",
+    };
+    RunSummary { created_unix: h.created_unix, size_bytes: h.size_bytes, result: result.into(), left_out: h.notes.iter().map(|n| left_out_code(n).to_string()).collect() }
+}
+
+/// The newest `n` runs of the backup history, newest first.
+pub fn recent_runs(paths: &Paths, n: usize) -> Vec<RunSummary> {
+    load_history(paths).iter().take(n).map(summary).collect()
+}
+
+/// The history entry of the run that wrote `file` (`run`'s result): one run's own entry, whatever
+/// ran before or after it. File names carry the second they were made and a run never overwrites
+/// one (`backup_exists`).
+pub fn run_summary(paths: &Paths, file: &Path) -> Option<RunSummary> {
+    let file = file.to_string_lossy();
+    load_history(paths).iter().find(|h| has_file(&h.status) && same_file(&h.file, &file)).map(summary)
+}
+
+/// The result a backup run reports from its final progress `state` and `error` code: `done` is `Ok`,
+/// `failed` and `cancelled` carry their code, and no final state at all is `backup_failed`.
+pub fn outcome(state: Option<&str>, error: Option<&str>) -> Result<(), String> {
+    match state {
+        Some("done" | "partial") => Ok(()),
+        Some("failed" | "cancelled") => Err(error.unwrap_or("backup_failed").to_string()),
+        _ => Err("backup_failed".into()),
+    }
+}
+
 /// The quick checks `backup_now` answers at once.
 pub fn precheck(paths: &Paths) -> Result<(), String> {
     if running() {
@@ -1426,15 +1596,16 @@ pub fn recover(paths: &Paths, apps: &dyn Apps) -> Option<String> {
 /// One backup run, start to end. `_guard` proves no other run is going on; `scheduled` says who
 /// started it (the history keeps it for `last_scheduled`). On failure or cancel the partial file is
 /// gone and every app is back in its previous running state. The result is recorded in the history
-/// and reported through `host` (`done`, `failed` or `cancelled`).
-pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_n: u8, scheduled: bool) -> Result<PathBuf, Failed> {
+/// and reported through `host` (`done`, `failed` or `cancelled`). `include` is this run's own choice
+/// of what to hold (`None`: the settings' choice); it is never saved, and retention keeps reading the settings.
+pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_n: u8, scheduled: bool, include: Option<&settings::Include>) -> Result<PathBuf, Failed> {
     let t0 = Instant::now();
     let _marker = RunMarker::new(paths, "backup");
     let created = now();
     let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
     let mut ids = vec![];
-    let result = run_steps(paths, &ctx, apps, created, log_n, &mut partial, &mut ids);
+    let result = run_steps(paths, &ctx, apps, created, log_n, include, &mut partial, &mut ids);
     let was_cancelled = result.is_err() && cancelled();
     CANCEL.store(false, Ordering::SeqCst);
     let file_for_history = match (&result, &partial) {
@@ -1513,7 +1684,7 @@ pub struct CopySpec {
 /// The run; on success the backup file and what it left out (from `checksums.json`, plus apps that
 /// were archived but did not start again).
 #[allow(clippy::too_many_arguments)]
-fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
+fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8, include: Option<&settings::Include>, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
     ctx.step("prepare", None, 0);
     let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
     if !state.done {
@@ -1524,15 +1695,16 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
     let pw = settings::password(paths).map_err(|e| fail("prepare", e))?.ok_or_else(|| fail("prepare", "backup_no_password"))?;
     settings::check_location(paths, &loc).map_err(|e| fail("prepare", e))?;
     let dir = PathBuf::from(&loc);
+    let chosen = include.unwrap_or(&s.backup.include);
     remove_stale_partials(paths, &dir);
     let local = local_of(created).ok_or_else(|| fail("prepare", "cannot read the local time"))?;
     let spec = CopySpec {
         dir,
         file_name: file_name(local),
         passphrase: pw,
-        apps: included(paths, &state, &s.backup.include.apps).iter().map(|a| a.id.clone()).collect(),
-        libraries: s.backup.include.libraries.clone(),
-        content: s.backup.include.content.clone(),
+        apps: included(paths, &state, &chosen.apps).iter().map(|a| a.id.clone()).collect(),
+        libraries: chosen.libraries.clone(),
+        content: chosen.content.clone(),
         log_n,
     };
     let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out)?;
@@ -2358,7 +2530,7 @@ pub(crate) mod tests {
         let host = FakeHost { events: RefCell::new(vec![]), busy: RefCell::new(vec![]), released: RefCell::new(vec![]) };
         let guard = test_guard();
         assert_eq!(Guard::acquire("backup").err().as_deref(), Some("backup_running"));
-        let r = run(&paths, &host, &FakeApps::new(true), &guard, 10, true);
+        let r = run(&paths, &host, &FakeApps::new(true), &guard, 10, true, None);
         drop(guard);
         let listed = list(&paths);
         let history = load_history(&paths);
@@ -2437,7 +2609,7 @@ pub(crate) mod tests {
         let before: Vec<bool> = ["vaultwarden", "nextcloud"].iter().map(|id| apps.running(id).unwrap()).collect();
         let t1 = Instant::now();
         let guard = Guard::acquire("backup").unwrap();
-        let file = run(&paths, &Print, &apps, &guard, fmt::SCRYPT_LOG_N, false).unwrap();
+        let file = run(&paths, &Print, &apps, &guard, fmt::SCRYPT_LOG_N, false, None).unwrap();
         println!("backup took {:.1} s, {} bytes: {}", t1.elapsed().as_secs_f64(), std::fs::metadata(&file).unwrap().len(), file.display());
         let after: Vec<bool> = ["vaultwarden", "nextcloud"].iter().map(|id| apps.running(id).unwrap()).collect();
         assert_eq!(before, after, "apps back in their previous state");
@@ -2489,7 +2661,7 @@ pub(crate) mod tests {
         std::fs::write(out.join("konak-20200101-000000.konakbackup.partial"), b"").unwrap();
         let host = FakeHost { events: RefCell::new(vec![]), busy: RefCell::new(vec![]), released: RefCell::new(vec![]) };
         let guard = test_guard();
-        let r = run(&paths, &host, &FakeApps::new(true), &guard, 10, false);
+        let r = run(&paths, &host, &FakeApps::new(true), &guard, 10, false, None);
         drop(guard);
         let file = r.unwrap();
         let (m, sums) = fmt::verify(&file, &SecretString::from("a long enough secret".to_string())).unwrap();
@@ -2580,7 +2752,7 @@ pub(crate) mod tests {
         apps.on_read = Some(Box::new(move |what| log.borrow_mut().push((what.to_string(), inflight_app(&p2)))));
         let host = fake_host();
         let guard = test_guard();
-        let r = run(&paths, &host, &apps, &guard, 10, false);
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
         drop(guard);
         let file = r.unwrap();
         let mut settings_entry = String::new();
@@ -2629,7 +2801,7 @@ pub(crate) mod tests {
         let apps = FakeApps { sizes: vec![size("nextcloud", &[])], ..apps };
         let host = fake_host();
         let guard = test_guard();
-        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        let file = run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
         drop(guard);
         let sums = fmt::open(&file, &SecretString::from(PW.to_string())).unwrap().for_each_entry(|_, _, _| Ok(())).unwrap();
         let history = load_history(&paths);
@@ -2710,7 +2882,7 @@ pub(crate) mod tests {
         apps.not_files = vec!["data/current".into(), "run/db.sock".into()];
         let host = fake_host();
         let guard = test_guard();
-        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        let file = run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
         drop(guard);
         let b = fmt::open(&file, &SecretString::from(PW.to_string())).unwrap();
         let sums = b.for_each_entry(|_, _, _| Ok(())).unwrap();
@@ -2797,7 +2969,7 @@ pub(crate) mod tests {
         apps.sizes = vec![size("nextcloud", &["db"]), size("forgejo", &[])];
         let host = fake_host();
         let guard = test_guard();
-        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
         drop(guard);
         cleanup(&paths, &out);
         let calls = apps.calls.borrow().clone();
@@ -2816,7 +2988,7 @@ pub(crate) mod tests {
         apps.drop_fails.set(1);
         let host = fake_host();
         let guard = test_guard();
-        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
         drop(guard);
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         cleanup(&paths, &out);
@@ -2857,7 +3029,7 @@ pub(crate) mod tests {
         apps.not_files = vec![format!("{NESTED_MARK}data/sub"), "run/db.sock".into()];
         let host = fake_host();
         let guard = test_guard();
-        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
         drop(guard);
         let history = load_history(&paths);
         cleanup(&paths, &out);
@@ -2890,7 +3062,7 @@ pub(crate) mod tests {
         apps.sizes = vec![size("nextcloud", &[]), size("forgejo", &[])];
         let host = fake_host();
         let guard = test_guard();
-        let r = run(&paths, &host, &apps, &guard, 10, false);
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
         drop(guard);
         let file = r.unwrap();
         let (m, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
@@ -2919,7 +3091,7 @@ pub(crate) mod tests {
         apps.sizes = vec![size("nextcloud", &[])];
         let host = fake_host();
         let guard = test_guard();
-        let file = run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        let file = run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
         drop(guard);
         let (m, _) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
         let history = load_history(&paths);
@@ -2941,7 +3113,7 @@ pub(crate) mod tests {
         apps.sizes = vec![size("jellyfin", &[])];
         let host = fake_host();
         let guard = test_guard();
-        run(&paths, &host, &apps, &guard, 10, false).unwrap();
+        run(&paths, &host, &apps, &guard, 10, false, None).unwrap();
         drop(guard);
         let history = load_history(&paths);
         cleanup(&paths, &out);
@@ -2969,7 +3141,7 @@ pub(crate) mod tests {
         apps.stop_detail = ": .env line 3: s3cret-of-the-app";
         let host = fake_host();
         let guard = test_guard();
-        let r = run(&paths, &host, &apps, &guard, 10, false);
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
         drop(guard);
         let file = r.unwrap();
         let (_, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
@@ -3024,7 +3196,7 @@ pub(crate) mod tests {
         }));
         let host = fake_host();
         let guard = test_guard();
-        let r = run(&paths, &host, &apps, &guard, 10, false);
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
         drop(guard);
         let left = files_in(&out);
         cleanup(&paths, &out);
@@ -3177,7 +3349,7 @@ pub(crate) mod tests {
         }));
         let host = fake_host();
         let guard = test_guard();
-        let r = run(&paths, &host, &apps, &guard, 10, false);
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
         let after = cancelled();
         drop(guard);
         let left = files_in(&out);
@@ -3362,7 +3534,7 @@ pub(crate) mod tests {
         apps.sizes = vec![size("jellyfin", &[])];
         let host = fake_host();
         let guard = test_guard();
-        let r = run(&paths, &host, &apps, &guard, 10, false);
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
         drop(guard);
         let manifest = fmt::open(&r.unwrap(), &SecretString::from(PW.to_string())).unwrap().manifest;
         cleanup(&paths, &out);
@@ -3383,7 +3555,7 @@ pub(crate) mod tests {
         apps.sizes = vec![size("jellyfin", &[])];
         let host = fake_host();
         let guard = test_guard();
-        let r = run(&paths, &host, &apps, &guard, 10, false);
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
         drop(guard);
         let manifest = fmt::open(&r.unwrap(), &SecretString::from(PW.to_string())).unwrap().manifest;
         cleanup(&paths, &out);
@@ -3477,5 +3649,339 @@ pub(crate) mod tests {
             assert_eq!(crate::apps::definition(&paths, id), Err("record_newer".to_string()), "{id}: definition");
             let _ = std::fs::remove_dir_all(&paths.home);
         }
+    }
+
+    /// A run given its own choice archives exactly that, and leaves the settings file alone.
+    #[test]
+    fn a_run_with_its_own_include_holds_exactly_that() {
+        let (paths, out) = konak_with_apps("run-own-include", &["nextcloud", "forgejo"]);
+        // The settings say: every app plus Photos. This run says: forgejo and Media only.
+        std::fs::create_dir_all(&paths.media).unwrap();
+        std::fs::write(paths.media.join("film.mkv"), b"film").unwrap();
+        let before = std::fs::read(paths.home.join("settings.json")).unwrap();
+        let own = settings::Include { apps: vec!["forgejo".into()], libraries: vec!["media".into()], content: vec![] };
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[]), size("forgejo", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false, Some(&own)).unwrap();
+        drop(guard);
+        let (m, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        let after = std::fs::read(paths.home.join("settings.json")).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        let order: Vec<&str> = sums.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(order, ["manifest.json", "konak/state.json", "konak/settings.json", "apps/forgejo/folder/000000", "media/film.mkv"]);
+        assert_eq!(m.libraries, BTreeMap::from([("media".to_string(), 4)]));
+        assert_eq!(before, after, "settings.json must not change");
+        assert_eq!(history[0].apps, ["forgejo"], "the history records what it held");
+    }
+
+    #[test]
+    fn check_include_refuses_what_is_not_there_and_accepts_what_is() {
+        let (paths, out) = konak_with_apps("check-include", &["nextcloud"]);
+        let inc = |apps: &[&str], libs: &[&str], content: &[&str]| settings::Include {
+            apps: apps.iter().map(|s| s.to_string()).collect(),
+            libraries: libs.iter().map(|s| s.to_string()).collect(),
+            content: content.iter().map(|s| s.to_string()).collect(),
+        };
+        let r = (
+            check_include(&paths, &inc(&["nextcloud"], &["photos", "media"], &["nextcloud"])),
+            check_include(&paths, &inc(&[], &[], &[])),
+            check_include(&paths, &inc(&["no-such-app"], &[], &[])),
+            check_include(&paths, &inc(&["forgejo"], &[], &[])),
+            check_include(&paths, &inc(&[], &["music"], &[])),
+            check_include(&paths, &inc(&[], &[], &["forgejo"])),
+        );
+        cleanup(&paths, &out);
+        assert_eq!(r.0, Ok(()));
+        assert_eq!(r.1, Ok(()));
+        assert_eq!(r.2, Err("backup_unknown_app".into()));
+        assert_eq!(r.3, Err("backup_app_not_installed".into()));
+        assert_eq!(r.4, Err("backup_unknown_library".into()));
+        assert_eq!(r.5, Err("backup_content_not_installed".into()));
+    }
+
+    /// A per-run choice that names an app's content puts that app's files in the archive.
+    #[test]
+    fn a_run_with_its_own_include_can_hold_content() {
+        let (paths, out) = konak_with_apps("run-own-content", &["nextcloud"]);
+        let dir = paths.home.join("nextcloud-files");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("doc.txt"), b"document").unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.storage_paths.insert("FILES".into(), dir.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let own = settings::Include { apps: vec![], libraries: vec![], content: vec!["nextcloud".into()] };
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let file = run(&paths, &host, &apps, &guard, 10, false, Some(&own)).unwrap();
+        drop(guard);
+        let (m, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        cleanup(&paths, &out);
+        assert!(sums.entries.iter().any(|e| e.path == "content/nextcloud/FILES/sub/doc.txt"));
+        assert_eq!(m.content, BTreeMap::from([("nextcloud".to_string(), 8)]));
+        assert!(m.libraries.is_empty(), "the settings' Photos choice does not apply: {:?}", m.libraries);
+    }
+
+    #[test]
+    fn the_outcome_follows_the_final_progress() {
+        assert_eq!(outcome(Some("done"), None), Ok(()));
+        assert_eq!(outcome(Some("failed"), Some("backup_app_failed")), Err("backup_app_failed".into()));
+        assert_eq!(outcome(Some("cancelled"), Some("backup_cancelled")), Err("backup_cancelled".into()));
+        assert_eq!(outcome(Some("failed"), None), Err("backup_failed".into()));
+        assert_eq!(outcome(None, None), Err("backup_failed".into()));
+        assert_eq!(outcome(Some("running"), None), Err("backup_failed".into()));
+    }
+
+    /// The choice an MCP backup request resolves to: what the run holds, checked before any dialog.
+    #[test]
+    fn an_mcp_choice_resolves_what_the_run_holds() {
+        let (paths, out) = konak_with_apps("mcp-choice", &["nextcloud", "jellyfin"]);
+        let files = paths.home.join("nc-files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.txt"), b"12345").unwrap();
+        let mut rec = crate::records::from_catalog(crate::catalog::get("nextcloud").unwrap());
+        rec.definition.storage.insert("FILES".into(), crate::catalog::Storage::Content { owner: 33, mode: "0770".into() });
+        rec.storage_paths.insert("FILES".into(), files.to_string_lossy().into_owned());
+        crate::records::save(&paths, &rec).unwrap();
+        let list = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect());
+        let inc = |apps: &[&str], libs: &[&str], content: &[&str]| crate::pipe::RunChoice { apps: list(apps), libraries: list(libs), content: list(content) };
+        // The settings' choice: every installed app, Photos.
+        let from_settings = choice(&paths, None);
+        // Its own: one app, its files, no library; the content of an app it leaves out is not held.
+        let own = choice(&paths, Some(&inc(&["nextcloud"], &[], &["nextcloud"])));
+        let other_content = choice(&paths, Some(&inc(&["jellyfin"], &["media"], &["nextcloud"])));
+        let bad = (choice(&paths, Some(&inc(&["no-such-app"], &[], &[]))), choice(&paths, Some(&inc(&[], &["music"], &[]))), choice(&paths, Some(&inc(&[], &[], &["forgejo"]))));
+        let sizes = estimate_bytes(&paths, &own.clone().unwrap());
+        let photos = estimate_bytes(&paths, &from_settings.clone().unwrap());
+        // No location, then no password: refused with the panel's codes.
+        let mut s = settings::load(&paths);
+        s.backup.location = None;
+        settings::save(&paths, &s).unwrap();
+        let no_location = choice(&paths, None);
+        let unset = crate::settings::tests::temp_paths("mcp-choice-nopw");
+        State { done: true, ..State::default() }.save(&unset);
+        let mut s = settings::Settings::default();
+        s.backup.location = Some(out.to_string_lossy().to_string());
+        settings::save(&unset, &s).unwrap();
+        let no_password = choice(&unset, None);
+        let _ = std::fs::remove_dir_all(&unset.home);
+        cleanup(&paths, &out);
+        let want = |apps: &[&str], libs: &[&str], content: &[&str], from_settings: bool| crate::confirm::BackupChoice {
+            apps: apps.iter().map(|s| s.to_string()).collect(),
+            libraries: libs.iter().map(|s| s.to_string()).collect(),
+            content: content.iter().map(|s| s.to_string()).collect(),
+            estimate_bytes: None,
+            from_settings,
+        };
+        assert_eq!(from_settings, Ok(want(&["nextcloud", "jellyfin"], &["photos"], &[], true)));
+        assert_eq!(own, Ok(want(&["nextcloud"], &[], &["nextcloud"], false)));
+        assert_eq!(other_content, Ok(want(&["jellyfin"], &["media"], &[], false)));
+        assert_eq!(bad, (Err("backup_unknown_app".into()), Err("backup_unknown_library".into()), Err("backup_content_not_installed".into())));
+        assert_eq!((sizes, photos), (5, 4), "the chosen user files only");
+        assert_eq!(no_location, Err("backup_no_location".into()));
+        assert_eq!(no_password, Err("backup_no_password".into()));
+    }
+
+    /// A request that changes some fields takes the others from the settings as the settings mean
+    /// them: a settings list naming an app removed with its data kept does not refuse a request
+    /// that only changes the libraries. Only the agent's own fields are checked.
+    #[test]
+    fn a_partial_choice_takes_the_other_fields_from_the_settings() {
+        let (paths, out) = konak_with_apps("mcp-partial", &["nextcloud", "jellyfin"]);
+        let mut s = settings::load(&paths);
+        // `forgejo` was removed with its data kept: still in the settings, no longer installed.
+        s.backup.include = settings::Include { apps: vec!["nextcloud".into(), "forgejo".into()], libraries: vec!["photos".into()], content: vec!["forgejo".into()] };
+        settings::save(&paths, &s).unwrap();
+        let libraries_only = crate::pipe::RunChoice { libraries: Some(vec!["media".into()]), ..Default::default() };
+        let changed = choice(&paths, Some(&libraries_only));
+        let unchanged = choice(&paths, None);
+        // The agent's own field is still checked.
+        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["forgejo".into()]), ..Default::default() }));
+        let content = choice(&paths, Some(&crate::pipe::RunChoice { content: Some(vec!["forgejo".into()]), ..Default::default() }));
+        cleanup(&paths, &out);
+        let want = |libraries: &[&str], from_settings| crate::confirm::BackupChoice {
+            apps: vec!["nextcloud".into()],
+            libraries: libraries.iter().map(|s| s.to_string()).collect(),
+            content: vec![],
+            estimate_bytes: None,
+            from_settings,
+        };
+        assert_eq!(changed, Ok(want(&["media"], false)), "the dialog lists what is backed up");
+        assert_eq!(unchanged, Ok(want(&["photos"], true)));
+        assert_eq!(named, Err("backup_app_not_installed".into()));
+        assert_eq!(content, Err("backup_content_not_installed".into()));
+    }
+
+    /// The settings name apps that are all gone while other apps are installed: a request that takes
+    /// its apps from the settings is refused before any dialog; one that names its apps is not.
+    #[test]
+    fn settings_apps_that_are_all_gone_are_refused() {
+        let (paths, out) = konak_with_apps("mcp-settings-gone", &["nextcloud", "jellyfin"]);
+        let old = r#"{"format":2,"revision":1,"definition":{"id":"jellyfin","port":17101,"health_path":"/health","secrets":["A"],"mounts":{"MEDIA_DIR":"media"}}}"#;
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(crate::records::path(&paths, "jellyfin").unwrap(), old).unwrap();
+        let mut s = settings::load(&paths);
+        // `forgejo` was removed with its data kept; `jellyfin` has an old record.
+        s.backup.include.apps = vec!["forgejo".into(), "jellyfin".into()];
+        settings::save(&paths, &s).unwrap();
+        let none = choice(&paths, None);
+        let libraries_only = choice(&paths, Some(&crate::pipe::RunChoice { libraries: Some(vec![]), ..Default::default() }));
+        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["nextcloud".into()]), ..Default::default() }));
+        let every = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec![]), ..Default::default() }));
+        // With no app a run can back up installed at all, the settings' choice holds the files only.
+        let mut state = State::try_load(&paths).unwrap();
+        state.apps.retain(|a| a.id == "jellyfin");
+        state.save(&paths);
+        let only_old = choice(&paths, None);
+        cleanup(&paths, &out);
+        assert_eq!(none, Err("backup_settings_apps_gone".into()));
+        assert_eq!(libraries_only, Err("backup_settings_apps_gone".into()));
+        assert_eq!(named.unwrap().apps, ["nextcloud"]);
+        assert_eq!(every.unwrap().apps, ["nextcloud"]);
+        assert!(only_old.unwrap().apps.is_empty());
+    }
+
+    /// An installed app whose install record is of the old kind is left out of every run: naming it
+    /// is refused before any dialog, not shown as a backup without it.
+    #[test]
+    fn naming_an_app_with_an_old_record_is_refused() {
+        let (paths, out) = konak_with_apps("mcp-legacy", &["nextcloud", "jellyfin"]);
+        let old = r#"{"format":2,"revision":1,"definition":{"id":"jellyfin","port":17101,"health_path":"/health","secrets":["A"],"mounts":{"MEDIA_DIR":"media"}}}"#;
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(crate::records::path(&paths, "jellyfin").unwrap(), old).unwrap();
+        let named = choice(&paths, Some(&crate::pipe::RunChoice { apps: Some(vec!["jellyfin".into()]), ..Default::default() }));
+        let checked = check_include(&paths, &settings::Include { apps: vec!["jellyfin".into()], ..Default::default() });
+        // Not named: the settings' "every app" skips it, as the panel's run does.
+        let all = choice(&paths, None);
+        cleanup(&paths, &out);
+        assert_eq!(named, Err("record_legacy".into()));
+        assert_eq!(checked, Err("record_legacy".into()));
+        assert_eq!(all.unwrap().apps, ["nextcloud"]);
+    }
+
+    /// An approved settings-based choice is what the run holds, even when the settings or the
+    /// installed apps change while the dialog is open.
+    #[test]
+    fn an_approved_choice_is_what_the_run_holds() {
+        let (paths, out) = konak_with_apps("approved-choice", &["nextcloud", "jellyfin"]);
+        let approved = choice(&paths, None).unwrap();
+        assert!(approved.from_settings);
+        // The settings change after the approval: one app only, Media instead of Photos.
+        let mut s = settings::load(&paths);
+        s.backup.include = settings::Include { apps: vec!["jellyfin".into()], libraries: vec!["media".into()], content: vec![] };
+        settings::save(&paths, &s).unwrap();
+        let include = approved_include(&paths, &approved).unwrap();
+        let state = State::try_load(&paths).unwrap();
+        let held = resolve(&paths, &state, &include, true);
+        assert_eq!((held.apps, held.libraries), (approved.apps.clone(), approved.libraries.clone()));
+        // An app removed meanwhile is a clear refusal, not a smaller run.
+        let mut state = State::try_load(&paths).unwrap();
+        state.apps.retain(|a| a.id != "nextcloud");
+        state.save(&paths);
+        let removed = approved_include(&paths, &approved).and_then(|i| check_include(&paths, &i).map(|()| i));
+        // A choice with no app, and an app installed afterwards, is refused too.
+        let none = crate::confirm::BackupChoice { apps: vec![], ..approved.clone() };
+        let appeared = approved_include(&paths, &none);
+        cleanup(&paths, &out);
+        assert_eq!(removed.map(|_| ()), Err("backup_app_not_installed".into()));
+        assert_eq!(appeared.map(|_| ()), Err("backup_changed".into()));
+    }
+
+    /// Every note a run can leave has a reason code; the code never carries the note's file name.
+    #[test]
+    fn left_out_notes_have_reason_codes() {
+        let cases = [
+            ("apps/nextcloud (left out: busy)", "app_busy"),
+            ("apps/nextcloud (left out: stop failed: .env line 3: [redacted])", "app_not_copied"),
+            ("apps/nextcloud (removed during the backup)", "app_removed"),
+            ("apps/nextcloud (backed up, but nextcloud did not start again: x)", "app_not_started_again"),
+            (&format!("apps/nextcloud/sub{NESTED_NOTE}"), "nested_volume"),
+            (&format!("apps/nextcloud/link{NOT_FILE_NOTE}"), "not_a_file"),
+            ("apps/nextcloud (12 more entries that are not files or folders: left out)", "not_a_file"),
+            ("media (folder missing: left out)", "missing_folder"),
+            ("photos/2026/a.jpg (changed while it was read)", "file_changed_while_read"),
+            ("photos/x (unreadable: Access is denied. (os error 5))", "unreadable"),
+            ("photos/x (unreadable)", "unreadable"),
+            ("photos/x/\u{FFFD} (name is not Unicode)", "non_unicode_name"),
+            ("something new", "other"),
+        ];
+        for (note, code) in cases {
+            assert_eq!(left_out_code(note), code, "{note}");
+        }
+    }
+
+    /// The newest runs for MCP: time, size, result and the left-out reason codes; never the file's path.
+    #[test]
+    fn recent_runs_say_how_each_ended() {
+        let paths = crate::settings::tests::temp_paths("recent-runs");
+        let entry = |created_unix: u64, status: &str, size_bytes: u64, notes: &[&str]| HistoryEntry {
+            file: r"D:\Backups\Jane Doe\konak.age".into(),
+            created_unix,
+            size_bytes,
+            apps: vec![],
+            status: status.into(),
+            error: None,
+            detail: None,
+            step: None,
+            skipped: notes.len() as u64,
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+            scheduled: false,
+        };
+        for e in [
+            entry(1, "ok", 10, &[]),
+            entry(2, "failed", 0, &[]),
+            entry(3, "partial", 30, &["apps/nextcloud (left out: busy)", "media (folder missing: left out)"]),
+            entry(4, "cancelled", 0, &[]),
+            entry(5, "ok", 50, &[]),
+            entry(6, "ok", 60, &[]),
+        ] {
+            record(&paths, e);
+        }
+        let runs = recent_runs(&paths, 5);
+        let none = recent_runs(&crate::settings::tests::temp_paths("recent-runs-none"), 5);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let r = |created_unix, size_bytes, result: &str, left_out: &[&str]| RunSummary { created_unix, size_bytes, result: result.into(), left_out: left_out.iter().map(|c| c.to_string()).collect() };
+        assert_eq!(
+            runs,
+            [r(6, 60, "finished", &[]), r(5, 50, "finished", &[]), r(4, 0, "cancelled", &[]), r(3, 30, "finished_with_items_left_out", &["app_busy", "missing_folder"]), r(2, 0, "failed", &[])]
+        );
+        assert!(none.is_empty());
+        let text = serde_json::to_string(&runs).unwrap();
+        assert!(!text.contains(":\\") && !text.contains("\\\\") && !text.contains("Jane"), "{text}");
+    }
+
+    /// A run's own entry is found by the file it wrote, also when a scheduled run finished after it
+    /// (its entry is then the newest).
+    #[test]
+    fn a_runs_summary_is_its_own_entry() {
+        let paths = crate::settings::tests::temp_paths("run-summary");
+        let entry = |file: &str, created_unix: u64, status: &str, scheduled: bool, notes: &[&str]| HistoryEntry {
+            file: file.into(),
+            created_unix,
+            size_bytes: created_unix * 10,
+            apps: vec![],
+            status: status.into(),
+            error: None,
+            detail: None,
+            step: None,
+            skipped: notes.len() as u64,
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+            scheduled,
+        };
+        record(&paths, entry(r"D:\B\konak-20261210-100000.konakbackup", 100, "partial", false, &["apps/nextcloud (left out: busy)"]));
+        record(&paths, entry("", 101, "failed", true, &[]));
+        record(&paths, entry(r"D:\B\konak-20261210-100005.konakbackup", 105, "ok", true, &[]));
+        let mine = run_summary(&paths, Path::new("d:/B/konak-20261210-100000.konakbackup"));
+        let scheduled = run_summary(&paths, Path::new(r"D:\B\konak-20261210-100005.konakbackup"));
+        let none = run_summary(&paths, Path::new(r"D:\B\konak-20261210-110000.konakbackup"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(mine, Some(RunSummary { created_unix: 100, size_bytes: 1000, result: "finished_with_items_left_out".into(), left_out: vec!["app_busy".into()] }));
+        assert_eq!(scheduled.map(|s| s.created_unix), Some(105));
+        assert_eq!(none, None);
     }
 }
