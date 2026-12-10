@@ -184,7 +184,7 @@ Designed, not available yet: a moment is built with the first app that needs it,
 designed, and may still change when one is built:
 - `AfterInstall`: once, after the first successful start of a new install; a failure rolls the install back.
 - `AfterStart`: after every start and restart, once healthy; a failure is logged and the app stays up.
-- `BeforeStop`: before a stop, a remove, an update step or a backup snapshot; a failure is logged and the stop goes on.
+- `BeforeStop`: before a stop, a remove or an update step (a backup runs `BeforeBackup` instead); a failure is logged and the stop goes on.
 - `BeforeBackup`: before the app's snapshot in a backup, for example to dump a database; a failure leaves the app out of that backup, with a reason.
 - `AfterRestore`: after a restore brought the app back, before it is served; a failure fails and rolls back that app's restore.
 - `AfterUpdate`: after the last step of a successful update; a failure rolls the update back.
