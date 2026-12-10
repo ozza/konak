@@ -297,7 +297,7 @@ pub(crate) enum Volume {
 fn volume_of(p: &std::path::Path) -> Volume {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW};
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
     /// DRIVE_REMOTE
     const REMOTE: u32 = 4;
     /// FILE_PERSISTENT_ACLS
@@ -314,12 +314,10 @@ fn volume_of(p: &std::path::Path) -> Volume {
     let Some(existing) = p.ancestors().find(|a| !a.as_os_str().is_empty() && a.exists()) else {
         return Volume::Local;
     };
-    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut root = [0u16; 1024];
-    // SAFETY: `wide` is NUL-terminated; `root` is written up to its length, which is passed.
-    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+    let Some(root) = volume_root(existing) else {
         return Volume::Local;
-    }
+    };
+    let root: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `root` holds a NUL-terminated volume path.
     if unsafe { GetDriveTypeW(root.as_ptr()) } == REMOTE {
         return Volume::Remote;
@@ -333,20 +331,53 @@ fn volume_of(p: &std::path::Path) -> Volume {
     Volume::Local
 }
 
+/// The root of the volume that holds the existing folder `existing` (`C:\`, a mounted folder,
+/// `\\server\share\`), asked in the long-path form; where Windows cannot answer, a drive path's
+/// `X:\`.
+fn volume_root(existing: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+    let asked = long_path(existing).ok().and_then(|p| {
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut root = [0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated; `root` is written up to its length, which is passed.
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+            return None;
+        }
+        let n = root.iter().position(|&c| c == 0).unwrap_or(root.len());
+        let root = std::ffi::OsString::from_wide(&root[..n]).to_string_lossy().into_owned();
+        // `\\?\C:\` for a long path: the plain `C:\`, as the drive calls take it.
+        Some(std::path::PathBuf::from(match root.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+            _ => root,
+        }))
+    });
+    asked.or_else(|| match existing.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(std::path::PathBuf::from(format!(r"{}:\", d as char))),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 /// Gives the empty folder `dir`, one the user chose for an app's files, the private permissions
 /// of `create_private_dir` in place of its own. A folder holding anything, a link or junction, a
-/// network folder or a disk without permissions is left as it is (an error says why).
+/// network folder or a disk without permissions is left as it is (an error says why). The folder
+/// is opened once, never through a link (as `set_case_sensitive` does), and held without delete
+/// sharing, so it cannot be swapped for a junction between the checks and the change: every check
+/// and the change are made on that handle.
 pub fn make_private(dir: &std::path::Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
     let left = |why: &str| Err(format!("{}: left with its own permissions: {why}", dir.display()));
-    if !is_plain_folder(dir) {
-        return left("not a plain folder");
-    }
-    if std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some()) {
-        return left("it is not empty");
-    }
     match volume_of(dir) {
         Volume::Remote => return left("a network folder keeps the server's permissions"),
         Volume::NoAcls => return left("the disk keeps no permissions (FAT or exFAT)"),
@@ -359,16 +390,81 @@ pub fn make_private(dir: &std::path::Path) -> Result<(), String> {
     if unsafe { GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 {
         return left(&std::io::Error::last_os_error().to_string());
     }
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `wide` is NUL-terminated; `dacl` is valid while `sd` lives; owner, group and SACL stay.
-    let e = unsafe { SetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null()) };
-    if e != 0 {
-        return left(&std::io::Error::from_raw_os_error(e as i32).to_string());
+    let wide: Vec<u16> = match long_path(dir) {
+        Ok(p) => p.as_os_str().encode_wide().chain(Some(0)).collect(),
+        Err(e) => return left(&e.to_string()),
+    };
+    // SAFETY: `wide` is a NUL-terminated path; the handle is closed below.
+    let h = unsafe { CreateFileW(wide.as_ptr(), READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        return left(&std::io::Error::last_os_error().to_string());
     }
-    Ok(())
+    let result = (|| {
+        // What the handle is, not what the path was when it was looked at.
+        // SAFETY: `info` is written by the call.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let read = unsafe { GetFileInformationByHandle(h, &mut info) };
+        if read == 0 || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return left("not a plain folder");
+        }
+        match is_empty(h) {
+            Ok(true) => {}
+            Ok(false) => return left("it is not empty"),
+            Err(e) => return left(&e.to_string()),
+        }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_SET_HOOK.with(|f| f.get()) {
+            let _ = hook(dir);
+        }
+        // SAFETY: `h` is the folder's handle with WRITE_DAC; `dacl` is valid while `sd` lives;
+        // owner, group and SACL stay.
+        let e = unsafe { SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null()) };
+        if e != 0 {
+            return left(&std::io::Error::from_raw_os_error(e as i32).to_string());
+        }
+        Ok(())
+    })();
+    // SAFETY: `h` is the handle opened above.
+    unsafe { CloseHandle(h) };
+    result
 }
 
-/// Test seam type: what `create_private_dir` runs instead.
+/// Whether the folder open at `h` (with FILE_LIST_DIRECTORY) holds nothing but `.` and `..`.
+fn is_empty(h: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::{FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx, FILE_ID_BOTH_DIR_INFO};
+    // u64 storage keeps the entries aligned.
+    let mut buf = vec![0u64; 8192];
+    let mut class = FileIdBothDirectoryRestartInfo;
+    loop {
+        // SAFETY: `buf` is writable for the size passed.
+        if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } == 0 {
+            let e = std::io::Error::last_os_error();
+            return if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(true) } else { Err(e) };
+        }
+        class = FileIdBothDirectoryInfo;
+        let base = buf.as_ptr().cast::<u8>();
+        let mut off = 0usize;
+        loop {
+            // SAFETY: the system wrote a chain of entries into `buf`, each at `NextEntryOffset`
+            // from the one before, each followed by its `FileNameLength` bytes of name.
+            let (next, name) = unsafe {
+                let entry = base.add(off).cast::<FILE_ID_BOTH_DIR_INFO>();
+                let len = (*entry).FileNameLength as usize / 2;
+                let name = std::slice::from_raw_parts(base.add(off + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)).cast::<u16>(), len);
+                ((*entry).NextEntryOffset as usize, name)
+            };
+            if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                return Ok(false);
+            }
+            if next == 0 {
+                break;
+            }
+            off += next;
+        }
+    }
+}
+
 #[cfg(test)]
 type CreateHook = fn(&std::path::Path) -> std::io::Result<()>;
 
@@ -376,6 +472,7 @@ type CreateHook = fn(&std::path::Path) -> std::io::Result<()>;
 thread_local! {
     static PRIVATE_CREATE_HOOK: std::cell::Cell<Option<CreateHook>> = const { std::cell::Cell::new(None) };
     static VOLUME_HOOK: std::cell::Cell<Option<Volume>> = const { std::cell::Cell::new(None) };
+    static BEFORE_SET_HOOK: std::cell::Cell<Option<CreateHook>> = const { std::cell::Cell::new(None) };
 }
 
 /// Test seam: `create_private_dir` on this thread runs `hook` instead (a failure, a race).
@@ -397,7 +494,7 @@ pub fn dacl(p: &std::path::Path) -> String {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
-    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide: Vec<u16> = long_path(p).unwrap().as_os_str().encode_wide().chain(Some(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let mut s: *mut u16 = std::ptr::null_mut();
     // SAFETY: `wide` is NUL-terminated; the system allocates `sd` and `s`, both freed here.
@@ -761,6 +858,88 @@ mod tests {
         assert_eq!(empty_acl, private(&user()).replacen("D:P", "D:PAI", 1));
         assert!(u.is_err(), "{u:?}");
         assert_eq!(used_before, used_after);
+    }
+
+    /// N1: a junction at the chosen folder is refused; its target, holding a file, keeps its
+    /// permissions.
+    #[test]
+    fn make_private_leaves_a_junctions_target_alone() {
+        let base = std::env::temp_dir().join(format!("konak-acl-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (target, chosen) = (base.join("target"), base.join("chosen"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.txt"), "user file").unwrap();
+        let linked = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&chosen).arg(&target).output().unwrap();
+        let (before, file_before) = (dacl(&target), dacl(&target.join("a.txt")));
+        let r = make_private(&chosen);
+        let (after, file_after) = (dacl(&target), dacl(&target.join("a.txt")));
+        let _ = std::fs::remove_dir(&chosen);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(linked.status.success(), "{linked:?}");
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!((before, file_before), (after, file_after));
+    }
+
+    /// N1: a junction swapped in for the chosen folder after it was checked (the seam runs right
+    /// before the permissions are set) is never followed: its target keeps its permissions.
+    #[test]
+    fn make_private_never_follows_a_junction_swapped_in() {
+        let base = std::env::temp_dir().join(format!("konak-acl-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (target, chosen) = (base.join("target"), base.join("chosen"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&chosen).unwrap();
+        std::fs::write(target.join("a.txt"), "user file").unwrap();
+        let (before, file_before) = (dacl(&target), dacl(&target.join("a.txt")));
+        BEFORE_SET_HOOK.with(|f| {
+            f.set(Some(|p| {
+                std::fs::rename(p, p.with_extension("gone"))?;
+                let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(p).arg(p.with_file_name("target")).output()?;
+                assert!(made.status.success(), "{made:?}");
+                Ok(())
+            }))
+        });
+        let r = make_private(&chosen);
+        BEFORE_SET_HOOK.with(|f| f.set(None));
+        let (after, file_after) = (dacl(&target), dacl(&target.join("a.txt")));
+        let (still_plain, chosen_acl) = (is_plain_folder(&chosen), dacl(&chosen));
+        let _ = std::fs::remove_dir(&chosen);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((before, file_before), (after, file_after), "the target was not touched");
+        // Held open without delete sharing, the folder cannot be renamed away meanwhile: it is the
+        // one made private.
+        assert_eq!(r, Ok(()));
+        assert!(still_plain, "the swap was refused");
+        assert!(chosen_acl.starts_with("D:P") && chosen_acl.contains(";;;SY)"), "{chosen_acl}");
+    }
+
+    /// N4: a chosen folder with a long path is made private too.
+    #[test]
+    fn make_private_takes_a_long_path() {
+        let base = std::env::temp_dir().join(format!("konak-acl-long-chosen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let chosen = base.join("a".repeat(100)).join("b".repeat(100)).join("c".repeat(60));
+        std::fs::create_dir_all(&chosen).unwrap();
+        let r = make_private(&chosen);
+        let acl = dacl(&chosen);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(r, Ok(()));
+        assert!(acl.starts_with("D:P") && acl.contains(";;;SY)"), "{acl}");
+    }
+
+    /// N3: Windows names the volume of a long path; a path it cannot answer for falls back to its
+    /// drive root.
+    #[test]
+    fn the_volume_root_of_a_long_or_unknown_path() {
+        let base = std::env::temp_dir().join(format!("konak-acl-vol-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let long = base.join("a".repeat(100)).join("b".repeat(100)).join("c".repeat(60));
+        std::fs::create_dir_all(&long).unwrap();
+        let got = volume_root(&long);
+        let _ = std::fs::remove_dir_all(&base);
+        let drive = std::env::temp_dir().to_string_lossy()[..3].to_string();
+        assert_eq!(got, Some(std::path::PathBuf::from(&drive)));
+        assert_eq!(volume_root(std::path::Path::new(r"Q:\\no\such")).map(|p| p.to_string_lossy().to_uppercase()), Some(r"Q:\".to_string()));
     }
 
     #[test]

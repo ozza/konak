@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { has, setLanguage } from "$lib/i18n";
 import type { AppInfo, HostInfo, Manifest, Settings } from "../api";
-import { backupContent, backupCoverage, backupMode, folderProblemKey, memoryFits, memoryStatus, pages } from "./pages";
+import { backupContent, backupCoverage, backupMode, folderProblemKey, folderStateKey, memoryFits, memoryStatus, pages } from "./pages";
 
 const GiB = 1024 ** 3;
 const entry = (storage: Manifest["storage"], min_ram_mb = 2048): Manifest => ({
@@ -92,6 +92,24 @@ describe("memoryStatus (wizard page 1 and the catalog card)", () => {
     expect(memoryStatus(e, host(16 * GiB, 2 * GiB), false)).toBe("wsl_short");
     expect(memoryStatus(e, host(16 * GiB, 8 * GiB), false)).toBe("fits");
     expect(memoryStatus(e, host(16 * GiB, null), false)).toBe("unknown");
+  });
+});
+
+describe("folderStateKey (what the folder page says about a chosen folder)", () => {
+  it("an existing empty folder is said to become private at install", () => {
+    expect(folderStateKey({ exists: true, holds_files: false })).toBe("panel.wizard.folder.exists_empty");
+  });
+  it("a folder that holds files keeps the text that Konak uses it as it is", () => {
+    expect(folderStateKey({ exists: true, holds_files: true })).toBe("panel.wizard.folder.exists");
+  });
+  it("a missing folder is made at install", () => {
+    expect(folderStateKey({ exists: false, holds_files: false })).toBe("panel.wizard.folder.made");
+  });
+  it("every text is in both languages", () => {
+    for (const lang of ["en", "tr"] as const) {
+      setLanguage(lang);
+      for (const k of ["exists_empty", "exists", "made"]) expect(has(`panel.wizard.folder.${k}`)).toBe(true);
+    }
   });
 });
 
