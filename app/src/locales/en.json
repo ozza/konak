@@ -616,7 +616,8 @@
         "restart": "{app} restarts and is unavailable for a short time.",
         "rename": "{app} moves to the new address {name}.local. Bookmarks and phone apps that use the old address stop working.",
         "claim": "{app} becomes reachable from every device on your home network. Do this only after you have created its admin account.",
-        "update": "{app} is updated from revision {from} to {to}. Konak saves the app's state first and puts it back if any step fails. The app is unavailable while it updates."
+        "update": "{app} is updated from revision {from} to {to}. Konak saves the app's state first and puts it back if any step fails. The app is unavailable while it updates.",
+        "backup": "Konak copies what is listed below into one encrypted file in the backup folder. Each app stops only for the moment its snapshot is taken."
       },
       "update": {
         "unknown": "unknown",
@@ -628,6 +629,13 @@
         "disk_unknown": "The disk space it needs could not be measured now.",
         "accept": "I accept this breaking change",
         "tick_all": "Tick every breaking change to approve."
+      },
+      "backup": {
+        "files_of": "Files of {app}",
+        "estimate": "The chosen files add about {size}.",
+        "estimate_unknown": "The size of the chosen files could not be measured now.",
+        "from_settings": "These are the backup settings' choices.",
+        "this_run": "Chosen for this backup only; the backup settings stay as they are."
       },
       "check": "Approve only if you asked an AI agent for this.",
       "countdown": "Denied automatically in {time}.",

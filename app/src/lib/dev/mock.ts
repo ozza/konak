@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=update shows the step list), ?noport (Forgejo's port unknown). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
+// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Forgejo's port unknown). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped, and it stays stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
@@ -315,7 +315,14 @@ export function installMock() {
                   downtime_s: 420,
                 }
               : null;
-          return { id: "req-1", requester: "claude.exe", op, app: "jellyfin", name: op === "rename" ? "films" : null, delete_data: q.has("delete"), update, disk_bytes: null, expires_unix: Date.now() / 1000 + 300 };
+          // ?mcp=backup: the settings' choice; add &run for a choice made for this backup only.
+          const backup =
+            op === "backup"
+              ? q.has("run")
+                ? { apps: ["jellyfin"], libraries: [], content: [], estimate_bytes: null, from_settings: false }
+                : { apps: ["jellyfin", "immich"], libraries: ["photos", "media"], content: ["immich"], estimate_bytes: 5_400_000_000, from_settings: true }
+              : null;
+          return { id: "req-1", requester: "claude.exe", op, app: "jellyfin", name: op === "rename" ? "films" : null, delete_data: q.has("delete"), update, disk_bytes: null, backup,  expires_unix: Date.now() / 1000 + 300 };
         }
         case "pending_updates":
           await wait(300);

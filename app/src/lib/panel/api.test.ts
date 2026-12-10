@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, folderUsers, folderWriters, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -221,5 +221,31 @@ describe("oneAtATime", () => {
     load(false);
     load(true);
     expect(seen).toEqual([false]);
+  });
+});
+
+describe("backupLines", () => {
+  const settings = { apps: ["alpha", "beta"], libraries: ["photos", "media"], content: ["alpha"], estimate_bytes: 3 * 1_048_576, from_settings: true };
+
+  it("lists apps, shared folders and app files for the settings' choice", () => {
+    const r = backupLines(settings);
+    expect(r.items).toEqual([appName("alpha"), appName("beta"), t("panel.settings.include_photos"), t("panel.settings.include_media"), t("panel.mcp.backup.files_of", { app: appName("alpha") })]);
+    expect(r.estimate).toBe(t("panel.mcp.backup.estimate", { size: "3 MB" }));
+    expect(r.items[4]).toBe(`Files of ${appName("alpha")}`);
+    expect(r.estimate).toBe("The chosen files add about 3 MB.");
+    expect(r.source).toBe("These are the backup settings' choices.");
+  });
+  it("a per-run choice says it is for this backup only and lists only what it holds", () => {
+    const r = backupLines({ apps: ["beta"], libraries: [], content: [], estimate_bytes: null, from_settings: false });
+    expect(r.items).toEqual([appName("beta")]);
+    expect(r.estimate).toBeNull();
+    expect(r.source).toBe("Chosen for this backup only; the backup settings stay as they are.");
+  });
+  it("says when the size of the chosen files could not be measured", () => {
+    expect(backupLines({ ...settings, estimate_bytes: null }).estimate).toBe(t("panel.mcp.backup.estimate_unknown"));
+  });
+  it("has the new texts in Turkish too", () => {
+    for (const k of ["files_of", "estimate", "estimate_unknown", "from_settings", "this_run"]) expect((tr as any).panel.mcp.backup[k]).toBeTruthy();
+    expect((tr as any).panel.mcp.effect.backup).toBeTruthy();
   });
 });

@@ -291,9 +291,8 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         backup: action.backup.clone(),
         expires_unix: 0,
     };
-    // Sizes are measured only for a request the slot would open (a backup's walks its folders),
-    // and before the clock starts: it may take a while.
-    // The slot's lock is let go before measuring: the walk may take a while.
+    // Sizes are measured only for a request the slot would open (a backup's walks its folders), before
+    // the clock starts and with the slot's lock let go: the walk may take a while.
     let checked = host.slot().lock().unwrap().check(&payload, host.now());
     let opened = checked.and_then(|()| {
         payload.disk_bytes = action.update.as_ref().and_then(|_| host.disk_bytes(&action.id));

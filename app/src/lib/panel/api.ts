@@ -260,6 +260,22 @@ export function appName(id: string): string {
   return text === key ? id : text;
 }
 
+/** What a backup an AI agent asks for holds (`confirm::BackupChoice`). */
+export type BackupChoice = { apps: string[]; libraries: string[]; content: string[]; estimate_bytes: number | null; from_settings: boolean };
+
+/** The dialog's lines for such a backup: its apps, shared folders and app files, then the estimate and where the choice comes from. */
+export function backupLines(b: BackupChoice): { items: string[]; estimate: string | null; source: string } {
+  const items = [
+    ...b.apps.map(appName),
+    ...(b.libraries.includes("photos") ? [t("panel.settings.include_photos")] : []),
+    ...(b.libraries.includes("media") ? [t("panel.settings.include_media")] : []),
+    ...b.content.map((id) => t("panel.mcp.backup.files_of", { app: appName(id) })),
+  ];
+  const hasFiles = b.libraries.length > 0 || b.content.length > 0;
+  const estimate = !hasFiles ? null : b.estimate_bytes === null ? t("panel.mcp.backup.estimate_unknown") : t("panel.mcp.backup.estimate", { size: formatBytes(b.estimate_bytes) });
+  return { items, estimate, source: t(b.from_settings ? "panel.mcp.backup.from_settings" : "panel.mcp.backup.this_run") };
+}
+
 export function appDescription(id: string): string | null {
   const key = `apps.${id}.description`;
   const text = t(key);
