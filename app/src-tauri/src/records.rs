@@ -2,6 +2,7 @@
 //! catalog changes never silently change a running app. A record file is never overwritten by a
 //! Konak that does not understand its format, and never replaced when it cannot be read.
 
+use crate::catalog::{AppDefinition};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -65,7 +66,7 @@ pub struct Serve {
 
 impl From<&Manifest> for Serve {
     fn from(m: &Manifest) -> Self {
-        Serve { port: m.port, https: m.https, health_path: m.health_path.clone(), secrets: m.secrets.clone() }
+        Serve { port: m.port(), https: m.https(), health_path: m.health_path().to_string(), secrets: m.secrets().to_vec() }
     }
 }
 
@@ -102,7 +103,7 @@ fn prev_file(path: &std::path::Path) -> PathBuf {
 }
 
 pub fn from_catalog(m: &Manifest) -> InstallRecord {
-    InstallRecord { format: FORMAT, revision: Some(m.revision), definition: m.clone(), storage_paths: BTreeMap::new() }
+    InstallRecord { format: FORMAT, revision: Some(m.revision()), definition: m.clone(), storage_paths: BTreeMap::new() }
 }
 
 /// An absolute drive path (`C:\...`) without double quotes, `/`, control characters, characters

@@ -20,6 +20,7 @@
 //! closed (until the next start retries) when that fails.
 //! `update-inflight.json` records the phase at each change, so `recover` can finish or undo it.
 
+use crate::catalog::{AppDefinition, Moment};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -230,7 +231,7 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     }
     // `to` may stop part-way along the chain; every breaking step up to it is still checked.
     let steps = updates::chain(rec.revision, defs, req.to, &req.accepted_breaking).map_err(refuse)?;
-    let plan = steps.iter().map(|s| defs.iter().find(|d| d.revision == s.to).copied()).collect::<Option<Vec<_>>>().ok_or_else(|| refuse("update_target_unknown"))?;
+    let plan = steps.iter().map(|s| defs.iter().find(|d| d.revision() == s.to).copied()).collect::<Option<Vec<_>>>().ok_or_else(|| refuse("update_target_unknown"))?;
     Ok((plan, rec, app))
 }
 
@@ -271,7 +272,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     // now; while it stays, no update runs.
     if inflight_file(paths).is_file() {
         // The marker may be another app's: its definitions come from the catalog.
-        recover_with(paths, host, t, &|i, rev| defs.iter().find(|d| d.id == i && d.revision == rev).map(|d| (*d).clone()).or_else(|| crate::catalog::definition(i, rev).cloned()));
+        recover_with(paths, host, t, &|i, rev| defs.iter().find(|d| d.id() == i && d.revision() == rev).map(|d| (*d).clone()).or_else(|| crate::catalog::definition(i, rev).cloned()));
         if inflight_file(paths).is_file() {
             return Err(fail("check", "update_unfinished"));
         }
@@ -280,7 +281,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     let (plan, old, app) = check(paths, req, defs)?;
     // The catalog's definitions have no port: every step renders on the app's own, and the record
     // the update commits keeps it.
-    let plan: Vec<Manifest> = plan.iter().map(|d| d.with_port(old.definition.port)).collect();
+    let plan: Vec<Manifest> = plan.iter().map(|d| d.with_port(old.definition.port())).collect();
     host.step(id, "preflight");
     let state = t.state_bytes(id).map_err(|e| fail("preflight", e))?;
     preflight(paths, t, IMAGE_ALLOWANCE, state)?;
@@ -327,16 +328,16 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
     }
 
     for d in &plan {
-        host.step(id, &format!("render:{}", d.revision));
+        host.step(id, &format!("render:{}", d.revision()));
         if let Err(e) = t.render(d, &app.name, app.claimed) {
             return Err(roll_back(paths, host, t, &m, &app, fail(render_step(&e), e)));
         }
-        m.steps_done.push(d.revision);
+        m.steps_done.push(d.revision());
         m.phase = "rendered".into();
         if let Err(e) = mark(paths, &m) {
             return Err(roll_back(paths, host, t, &m, &app, fail("render", e)));
         }
-        crate::log(paths, &format!("update {id}: revision {} is up and healthy", d.revision));
+        crate::log(paths, &format!("update {id}: revision {} is up and healthy", d.revision()));
     }
 
     host.step(id, "commit");
@@ -379,7 +380,7 @@ fn back_to_old(paths: &Paths, t: &dyn UpdateTarget, id: &str, failed: Failed) ->
 
 /// The install record before the update, written back when the record file holds another.
 fn put_back_record(paths: &Paths, old: &InstallRecord) -> Result<(), String> {
-    if matches!(records::load(paths, &old.definition.id), Ok(Loaded::Known(r)) if r == *old) {
+    if matches!(records::load(paths, old.definition.id()), Ok(Loaded::Known(r)) if r == *old) {
         return Ok(());
     }
     records::save(paths, old).map_err(|e| format!("the old install record could not be written back: {e}"))
@@ -404,7 +405,7 @@ fn rewind_to(paths: &Paths, t: &dyn UpdateTarget, m: &Inflight, app: &InstalledA
     if let Some(n) = note {
         crate::log(paths, &format!("update {id}: rewound to {snapshot}, but its after_state_rewind failed ({n}); tried again at its next start"));
     }
-    let pending = note.is_some() || (app.stopped && old.definition.after_state_rewind.is_some());
+    let pending = note.is_some() || (app.stopped && old.definition.hook(Moment::AfterRewind).is_some());
     if pending {
         let listed = crate::apps::update_state(paths, |s| {
             if !s.rewind.iter().any(|r| r == id) {
@@ -761,7 +762,7 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
         return None;
     };
     let id = m.id.clone();
-    let old_port = records::decode(m.old_record.clone()).ok().map(|r| r.definition.port);
+    let old_port = records::decode(m.old_record.clone()).ok().map(|r| r.definition.port());
     let def_of = |i: &str, rev: u32| def_of(i, rev).map(|d| match old_port {
         Some(port) if i == id => d.with_port(port),
         _ => d,
@@ -941,7 +942,7 @@ echo present
 
 impl UpdateTarget for DistroUpdateTarget<'_> {
     fn pull(&self, def: &Manifest) -> Result<(), String> {
-        let mut refs = crate::catalog::compose_image_refs(&def.compose);
+        let mut refs = crate::catalog::compose_image_refs(def.compose());
         refs.sort();
         refs.dedup();
         if refs.is_empty() {
@@ -949,8 +950,8 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         }
         let args: Vec<&str> = refs.iter().map(String::as_str).collect();
         let out = shell::distro_script(&self.0.distro, PULL_SH, &args);
-        crate::log(self.0, &format!("update {}: pull of revision {}: {}", def.id, def.revision, shell::tail(&out.text, 2)));
-        out.ok.then_some(()).ok_or_else(|| format!("pull of {} revision {} failed: {}", def.id, def.revision, shell::tail(&out.text, 4)))
+        crate::log(self.0, &format!("update {}: pull of revision {}: {}", def.id(), def.revision(), shell::tail(&out.text, 2)));
+        out.ok.then_some(()).ok_or_else(|| format!("pull of {} revision {} failed: {}", def.id(), def.revision(), shell::tail(&out.text, 4)))
     }
     fn pause_route(&self, id: &str) {
         self.1.pause_route(id);
@@ -988,7 +989,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         // may hold the address from before a later rename, and the hook is safe to run again.
         crate::apps::render_restored(self.0, &old.definition, app_name, claimed, up, &std::collections::BTreeMap::new())?;
         // A stopped app's hook waits for its start (`rewind_to` lists it).
-        let Some(hook) = old.definition.after_state_rewind.as_deref().filter(|_| up) else { return Ok(None) };
+        let Some(hook) = old.definition.hook(Moment::AfterRewind).filter(|_| up) else { return Ok(None) };
         match crate::apps::run_hook(self.0, &old.definition, hook) {
             Ok(out) => {
                 crate::log(self.0, &format!("update {id}: after_state_rewind done: {}", shell::tail(&out, 3)));
@@ -1021,7 +1022,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         state_bytes(self.0, id)
     }
     fn images_present(&self, def: &Manifest) -> Result<bool, String> {
-        let mut refs = crate::catalog::compose_image_refs(&def.compose);
+        let mut refs = crate::catalog::compose_image_refs(def.compose());
         refs.sort();
         refs.dedup();
         let args: Vec<&str> = refs.iter().map(String::as_str).collect();

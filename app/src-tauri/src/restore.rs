@@ -40,6 +40,7 @@
 //! ends mid-turn (closed, crashed, a panic) finds it at its next start (`recover`): the turn is
 //! rolled back to the app's previous data, or, if it had reached the commit, the commit is redone.
 
+use crate::catalog::{AppDefinition, Moment};
 use crate::apps;
 use crate::backup::Guard;
 use crate::backup_format::{self as fmt, AppManifest, Entry, Manifest, VolumeManifest};
@@ -190,19 +191,19 @@ fn files_missing(paths: &Paths, def: &AppDef, record: &InstallRecord, summary: &
     let empty = |p: &Path| match holds_a_file(p) {
         Some(holds) => !holds,
         None => {
-            crate::log(paths, &format!("restore {}: could not read all of {}, so it is not named as empty", def.id, p.display()));
+            crate::log(paths, &format!("restore {}: could not read all of {}, so it is not named as empty", def.id(), p.display()));
             false
         }
     };
     let mut out = vec![];
-    for (var, s) in &def.storage {
+    for (var, s) in def.storage() {
         let folder = match s {
-            catalog::Storage::Content { .. } if !summary.content.contains_key(&def.id) => record.storage_paths.get(var).map(PathBuf::from),
+            catalog::Storage::Content { .. } if !summary.content.contains_key(def.id()) => record.storage_paths.get(var).map(PathBuf::from),
             catalog::Storage::Library { library, access: catalog::Access::Rw, .. } if !summary.libraries.contains_key(library) => paths.library(library).cloned(),
             _ => None,
         };
         if let Some(folder) = folder.filter(|f| empty(f)) {
-            out.push(FilesMissing { id: def.id.clone(), folder: folder.to_string_lossy().into_owned() });
+            out.push(FilesMissing { id: def.id().to_string(), folder: folder.to_string_lossy().into_owned() });
         }
     }
     out
@@ -1235,8 +1236,8 @@ fn new_here(paths: &Paths, id: &str) -> bool {
 /// still new here (`Request::content_folders`, checked by `chosen_folders`), else its record's or
 /// the defaults (`records::local_storage_paths`).
 fn local_folders(paths: &Paths, def: &AppDef, req: &Request) -> BTreeMap<String, String> {
-    match req.content_folders.get(&def.id) {
-        Some(chosen) if new_here(paths, &def.id) => records::content_folders(paths, def, chosen),
+    match req.content_folders.get(def.id()) {
+        Some(chosen) if new_here(paths, def.id()) => records::content_folders(paths, def, chosen),
         _ => records::local_storage_paths(paths, def),
     }
 }
@@ -1337,8 +1338,8 @@ pub(crate) fn suggested_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String,
 /// it writes to): whenever its state comes back, its database may describe files that changed
 /// meanwhile, whatever this restore brought back with it (a rescan is idempotent).
 fn rewind_hook(def: &AppDef) -> Option<&str> {
-    let user_files = def.storage.values().any(|s| matches!(s, catalog::Storage::Content { .. } | catalog::Storage::Library { access: catalog::Access::Rw, .. }));
-    def.after_state_rewind.as_deref().filter(|_| user_files)
+    let user_files = def.storage().values().any(|s| matches!(s, catalog::Storage::Content { .. } | catalog::Storage::Library { access: catalog::Access::Rw, .. }));
+    def.hook(Moment::AfterRewind).filter(|_| user_files)
 }
 
 /// The chosen apps the restore would refuse, told from the manifest, the app's definition (the
@@ -1846,7 +1847,7 @@ impl Walk<'_> {
         // The app's port on this PC: an installed or kept app's own, else the backup's when it is
         // still free here, else another (`apps::port_for`, probed through the target). None left
         // fails the app here, before anything of it changes.
-        let port = match apps::port_for_with(self.ctx.paths, id, Some(def.port).filter(|p| *p != 0), &|p| self.target.port_free(p)) {
+        let port = match apps::port_for_with(self.ctx.paths, id, Some(def.port()).filter(|p| *p != 0), &|p| self.target.port_free(p)) {
             Ok(p) => p,
             Err(e) => {
                 self.record_failure(id, e);
@@ -1891,7 +1892,7 @@ impl Walk<'_> {
             if had_old && !self.req.replace.iter().any(|r| r == id) {
                 return Err(if old.is_some() { "restore_app_exists" } else { "restore_app_data_left" }.to_string());
             }
-            let (name, reservation) = pick_name(self.ctx.paths, &state, &am, &def.default_name, old.as_ref().map(|a| a.name.as_str()), self.target)?;
+            let (name, reservation) = pick_name(self.ctx.paths, &state, &am, def.default_name(), old.as_ref().map(|a| a.name.as_str()), self.target)?;
             Ok((old, had_old, name, reservation))
         })();
         let (old, had_old, name, reservation) = match prepared {
@@ -1940,7 +1941,7 @@ impl Walk<'_> {
                 match s {
                     Stage::Folder => {
                         t.folder_done = true;
-                        load_redactor(self.target, &t.def.secrets);
+                        load_redactor(self.target, t.def.secrets());
                     }
                     Stage::Volume(v) => t.volumes_done.push(v),
                 }
@@ -2165,7 +2166,7 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     // the record's definition (a newer revision may use what this Konak's checks refuse). Read
     // before the record is decoded or validated.
     if let (Some(r), Some(n)) = (value.get("revision").and_then(|r| r.as_u64()), newest) {
-        if r > u64::from(n.revision) {
+        if r > u64::from(n.revision()) {
             return Err("restore_update_konak_first".into());
         }
     }
@@ -2175,7 +2176,7 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     }
     let rec: InstallRecord = records::decode(value.clone())
         .map_err(|e| if e.starts_with("unknown format") { damaged("has an unknown format") } else { damaged(&format!("cannot be read: {e}")) })?;
-    if rec.definition.id != am.id {
+    if rec.definition.id() != am.id {
         return Err(damaged("is of another app"));
     }
     // The record comes from a file: it must pass what a catalog entry passes.
@@ -2188,8 +2189,8 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     // backup's port, and a record made from it. A record without a revision (backfilled before
     // records had one) is matched the same way.
     newest.ok_or("unknown_app")?;
-    let d = defs.iter().copied().filter(|d| catalog::same_definition(d, &rec.definition)).max_by_key(|d| d.revision).ok_or("restore_record_not_trusted")?;
-    let d = d.with_port(rec.definition.port);
+    let d = defs.iter().copied().filter(|d| catalog::same_definition(d, &rec.definition)).max_by_key(|d| d.revision()).ok_or("restore_record_not_trusted")?;
+    let d = d.with_port(rec.definition.port());
     Ok((d.clone(), records::from_catalog(&d)))
 }
 
@@ -2264,7 +2265,7 @@ fn image_major(image: &str) -> (&str, Option<u64>) {
 /// The backup's image versions against the catalog's, per repository both have. A backup made
 /// before the manifest recorded images has none and passes.
 fn image_versions(cm: &catalog::Manifest, am: &AppManifest) -> ImageVersions {
-    let ours = fmt::compose_images(&cm.compose);
+    let ours = fmt::compose_images(cm.compose());
     let mut out = ImageVersions::default();
     for theirs in &am.images {
         let (repo, Some(was)) = image_major(theirs) else { continue };
@@ -2299,7 +2300,7 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
     t.up_tried = true;
     // The restored .env is in place: its secrets are masked in the log from here, those the
     // backup's definition names too (its record is not on disk yet).
-    load_redactor(target, &t.def.secrets);
+    load_redactor(target, t.def.secrets());
     // A missing Windows folder keeps its own code, so the panel names the folder to bring back.
     target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped, &t.chosen).map_err(|e| match () {
         _ if e.starts_with(apps::FOLDER_MISSING) => e,

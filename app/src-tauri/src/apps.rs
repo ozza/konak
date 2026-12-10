@@ -5,6 +5,7 @@
 //! Errors that the UI can explain are short codes (`invalid_name`, `name_in_use`, ...; see the
 //! `errors.*` locale keys). Other errors are technical text, already passed through the redactor.
 
+use crate::catalog::{AppDefinition, Moment};
 use crate::catalog::{self, Access, Manifest, Storage};
 use crate::installer::{now, InstalledApp, State};
 use crate::paths::Paths;
@@ -293,7 +294,7 @@ fn parse_skipped(text: &str) -> HashMap<String, String> {
 
 /// The app's `.local` URL on `ports`: with the port on a fallback pair, no port on 80/443.
 pub fn url(m: &Manifest, name: &str, ports: WebPorts) -> String {
-    ports.url(m.https, name)
+    ports.url(m.https(), name)
 }
 
 /// Reads which apps konak-boot skipped at the distro's boot (`note_boot_skipped`), so their routes
@@ -345,7 +346,7 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 name: a.name.clone(),
                 url: m.as_ref().map(|m| ports.url(m.https, &a.name)),
                 local_url: m.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port)),
-                https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https)).unwrap_or(false),
+                https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https())).unwrap_or(false),
                 port: m.as_ref().map(|m| m.port),
                 installed_unix: a.installed_unix,
                 claimed: a.claimed,
@@ -377,7 +378,7 @@ pub(crate) fn windows_folders(paths: &Paths, id: &str) -> Vec<AppFolder> {
         },
     };
     let content = records::content_folders(paths, &m, &saved).into_iter().map(|(var, path)| AppFolder { var, role: "content", library: None, access: None, path });
-    let libraries = m.storage.iter().filter_map(|(var, s)| match s {
+    let libraries = m.storage().iter().filter_map(|(var, s)| match s {
         Storage::Library { library, access, .. } => paths
             .library(library)
             .map(|p| AppFolder { var: var.clone(), role: "library", library: Some(library.clone()), access: Some(*access), path: p.to_string_lossy().into_owned() }),
@@ -504,7 +505,7 @@ pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: 
     let held = records::ports_in_use(paths);
     let other_holds = |p: u16| held.iter().any(|(i, q)| *q == p && i != id);
     let own = match records::load(paths, id) {
-        Ok(Loaded::Known(r)) => Some(r.definition.port),
+        Ok(Loaded::Known(r)) => Some(r.definition.port()),
         Ok(Loaded::Newer { serve, .. }) => Some(serve.port),
         _ => None,
     };
@@ -526,7 +527,7 @@ pub(crate) fn port_free(port: u16) -> bool {
 /// it never reaches a script or a `.env`. Any other port is the app's own (`records::own_port`),
 /// also one outside the block that an install made before 2026-11-27 holds.
 pub(crate) fn port_of(m: &Manifest) -> Result<u16, String> {
-    Some(m.port).filter(|p| records::own_port(*p)).ok_or_else(|| "install_no_port".into())
+    Some(m.port()).filter(|p| records::own_port(*p)).ok_or_else(|| "install_no_port".into())
 }
 
 pub(crate) fn b64(s: &str) -> String {
@@ -552,16 +553,16 @@ pub const PROXY_NET: &str = "10.234.0.0/16";
 /// `KONAK_HOST` is always the bare name (trusted domains, Forgejo's DOMAIN).
 pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts) -> String {
     let (host, url) = (format!("{name}.local"), url(m, name, ports));
-    let hostport = format!("{host}{}", ports.suffix(m.https));
+    let hostport = format!("{host}{}", ports.suffix(m.https()));
     let mut lines = vec![
         format!("KONAK_HOST={host}"),
         format!("KONAK_HOSTPORT={hostport}"),
         format!("KONAK_URL={url}"),
-        format!("KONAK_PORT={}", m.port),
+        format!("KONAK_PORT={}", m.port()),
         format!("KONAK_PROXY_NET={PROXY_NET}"),
     ];
-    let claimed_env = m.claimed_env.iter().filter(|_| claimed);
-    for (k, v) in m.env.iter().chain(claimed_env) {
+    let claimed_env = m.claimed_env().iter().filter(|_| claimed);
+    for (k, v) in m.env().iter().chain(claimed_env) {
         let v = v.replace("${KONAK_HOSTPORT}", &hostport).replace("${KONAK_HOST}", &host).replace("${KONAK_URL}", &url).replace("${KONAK_PROXY_NET}", PROXY_NET);
         lines.push(format!("{k}={v}"));
     }
@@ -572,8 +573,8 @@ pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts) -> St
 /// store folder, cache under its cache folder, content and libraries at their mount points
 /// (`storage.sh mounts-write`).
 pub(crate) fn storage_env(m: &Manifest) -> Vec<(&str, String)> {
-    let id = &m.id;
-    m.storage
+    let id = &m.id();
+    m.storage()
         .iter()
         .map(|(var, s)| {
             let path = match s {
@@ -591,7 +592,7 @@ pub(crate) fn storage_env(m: &Manifest) -> Vec<(&str, String)> {
 pub(crate) fn storage_lines(m: &Manifest) -> String {
     storage_env(m)
         .iter()
-        .map(|(var, path)| match &m.storage[*var] {
+        .map(|(var, path)| match &m.storage()[*var] {
             Storage::Cache { seed, .. } if !seed.is_empty() => format!("{var}\t{path}\t{}\n", seed.join(" ")),
             _ => format!("{var}\t{path}\n"),
         })
@@ -606,7 +607,7 @@ pub(crate) fn storage_lines(m: &Manifest) -> String {
 pub(crate) fn new_record(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>) -> Result<records::InstallRecord, String> {
     // Not a drive root, and not a file or a path below one (the nearest existing step is a folder).
     let no_folder = |f: &str| f.trim_end_matches('\\').len() == 2 || std::path::Path::new(f).ancestors().find(|a| a.exists()).is_some_and(|a| !a.is_dir());
-    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage.get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
+    if let Some((_, folder)) = chosen.iter().find(|(var, folder)| !matches!(m.storage().get(*var), Some(Storage::Content { .. })) || !windows_folder_ok(folder) || no_folder(folder) || records::leads_into_wsl(folder)) {
         return Err(format!("install_folder_invalid: {folder}"));
     }
     for folder in chosen.values() {
@@ -656,7 +657,7 @@ pub fn memory_allows(paths: &Paths, id: &str) -> Result<(), String> {
         return Ok(());
     }
     let Some(m) = catalog::get(id) else { return Ok(()) };
-    match memory_fit(m.min_ram_mb, crate::diag::host_ram().map(|(_, total)| total), None) {
+    match memory_fit(m.min_ram_mb(), crate::diag::host_ram().map(|(_, total)| total), None) {
         MemoryFit::Low => Err("install_memory_low".into()),
         _ => Ok(()),
     }
@@ -685,13 +686,13 @@ impl Drop for FolderClaim {
 /// installs still running and the restores' holds (of this app too): `install_folder_conflict:
 /// <folder>` when they share files.
 pub(crate) fn claim_folders(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
-    claim_as(paths, m, chosen, rec, m.id.clone())
+    claim_as(paths, m, chosen, rec, m.id().to_string())
 }
 
 /// `claim_folders` for a restore of app `m` new to this PC with `chosen` folders, held under
 /// `restore:<id>` from the restore's check to its end.
 pub(crate) fn hold_for_restore(paths: &Paths, m: &Manifest, chosen: &BTreeMap<String, String>, rec: &records::InstallRecord) -> Result<FolderClaim, String> {
-    claim_as(paths, m, chosen, rec, format!("restore:{}", m.id))
+    claim_as(paths, m, chosen, rec, format!("restore:{}", m.id()))
 }
 
 /// `claim_folders` under `key`: every other key's folders count.
@@ -738,7 +739,7 @@ fn checked_place(id: &str, folder: &str) -> Option<String> {
 pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<String, String>>, new: &BTreeMap<String, String>, start: bool) -> Result<String, String> {
     let content = records::content_folders(paths, m, saved.unwrap_or(new));
     let mut spec = String::new();
-    for (var, s) in &m.storage {
+    for (var, s) in m.storage() {
         let (folder, owner, mode, access, make) = match s {
             Storage::Content { owner, mode } => (content[var].clone(), owner, mode, "rw", saved.is_none_or(|p| !p.contains_key(var))),
             Storage::Library { library, access, owner, mode } => {
@@ -756,7 +757,7 @@ pub(crate) fn mount_spec(paths: &Paths, m: &Manifest, saved: Option<&BTreeMap<St
         }
         // A new install mounts the folder its checks saw, not one a junction swapped in since.
         if saved.is_none() && matches!(s, Storage::Content { .. }) && new.contains_key(var) {
-            if let Some(place) = checked_place(&m.id, &folder) {
+            if let Some(place) = checked_place(m.id(), &folder) {
                 if place != crate::settings::norm(std::path::Path::new(&folder)) {
                     return Err(format!("install_folder_moved: {folder}"));
                 }
@@ -831,20 +832,20 @@ pub(crate) fn mounts_result(out: &shell::Out) -> Result<(), String> {
 /// starts them. `new`: the content folders of a new install (no record yet), as `mount_spec`.
 fn write_mounts(paths: &Paths, m: &Manifest, start: bool, new: &BTreeMap<String, String>) -> Result<(), String> {
     // No record yet is a new install; any other record keeps the folders it has (none made again).
-    let saved = match records::load(paths, &m.id) {
+    let saved = match records::load(paths, m.id()) {
         Ok(Loaded::Missing) => None,
         Ok(Loaded::Known(r)) => Some(r.storage_paths),
         _ => Some(BTreeMap::new()),
     };
     let spec = b64(&mount_spec(paths, m, saved.as_ref(), new, start)?);
-    let mut args = vec!["mounts-write", m.id.as_str(), spec.as_str()];
+    let mut args = vec!["mounts-write", m.id(), spec.as_str()];
     if start {
         args.push("start");
     }
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
-    crate::log(paths, &format!("mounts of {}: {}", m.id, tail(&out.text, 2)));
+    crate::log(paths, &format!("mounts of {}: {}", m.id(), tail(&out.text, 2)));
     // Started mounts clear a boot skip, as `mounts_start` does (storage.sh drops its reason file).
-    mounts_result(&out).inspect(|()| if start { clear_boot_skipped(&m.id) })
+    mounts_result(&out).inspect(|()| if start { clear_boot_skipped(m.id()) })
 }
 
 /// Rewrites app `id`'s mount units from its install record on disk (its definition and saved
@@ -960,23 +961,23 @@ pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool
 fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     let port = port_of(m)?;
     let storage = storage_lines(m);
-    let secrets = if m.secrets.is_empty() { "-".to_string() } else { m.secrets.join(" ") };
+    let secrets = if m.secrets().is_empty() { "-".to_string() } else { m.secrets().join(" ") };
     let hook = if up { hook.unwrap_or("") } else { "" };
     let mode = if up { "up" } else { "render" };
     // The definition's own health timeout and migration probe, for every render (an update's
     // steps need them; an install, rename or claim of a definition without a probe gets 300 s).
-    let timeout = m.health_timeout_s.to_string();
-    let probe = m.migration_probe.as_deref().unwrap_or("");
+    let timeout = m.health_timeout_s().to_string();
+    let probe = m.hook(Moment::BeforeUpdate).unwrap_or("");
     let port_arg = port.to_string();
-    let args = [&m.id, port_arg.as_str(), &m.health_path, &b64(&m.compose), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
+    let args = [m.id(), port_arg.as_str(), m.health_path(), &b64(m.compose()), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
-    crate::log(paths, &format!("install {} as {name}: {}", m.id, redacted(paths, &tail(&out.text, 2))));
+    crate::log(paths, &format!("install {} as {name}: {}", m.id(), redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
-        return Err(redacted(paths, &format!("install of {} failed: {}", m.id, tail(&out.text, 6))));
+        return Err(redacted(paths, &format!("install of {} failed: {}", m.id(), tail(&out.text, 6))));
     }
     if up {
-        windows_side_check(&m.id, port, PORT_WINDOW)?;
-        crate::log(paths, &format!("install {}: 127.0.0.1:{port} answers from Windows", m.id));
+        windows_side_check(m.id(), port, PORT_WINDOW)?;
+        crate::log(paths, &format!("install {}: 127.0.0.1:{port} answers from Windows", m.id()));
     }
     Ok(())
 }
@@ -990,7 +991,7 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
 pub(crate) fn render_restored(paths: &Paths, m: &Manifest, name: &str, claimed: bool, up: bool, new: &BTreeMap<String, String>) -> Result<(), String> {
     let ports = render_ports(paths)?;
     write_mounts(paths, m, up, new)?;
-    render_app(paths, m, name, claimed, m.post_rename.as_deref(), ports, up)
+    render_app(paths, m, name, claimed, m.hook(Moment::AfterRename), ports, up)
 }
 
 /// Runs a definition hook (`after_state_rewind`) for an app that is up, the way app-install.sh runs
@@ -1021,8 +1022,8 @@ pub(crate) const HOOK_TIMEOUT: &str = "hook_timeout";
 /// `after_state_rewind_timeout_s`; its output, redacted, or why it failed (`hook_timeout: ...`
 /// when it ran out of time).
 pub(crate) fn run_hook(paths: &Paths, m: &Manifest, hook: &str) -> Result<String, String> {
-    let id = m.id.as_str();
-    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &m.after_state_rewind_timeout_s.to_string()]);
+    let id = m.id();
+    let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &m.after_state_rewind_timeout_s().to_string()]);
     let text = redacted(paths, &tail(&out.text, 6));
     match out.code {
         _ if out.ok => Ok(text),
@@ -1048,8 +1049,8 @@ fn start_with_pending_rewind(paths: &Paths, a: &InstalledApp, up: &dyn Fn(&Manif
 /// The listed `after_state_rewind` of app `m`, which is up: unlisted once it worked (or when the
 /// definition has none); a failure is logged and stays listed for the next start.
 fn run_pending_rewind(paths: &Paths, m: &Manifest, hook: &dyn Fn(&Manifest, &str) -> Result<String, String>) -> Result<(), String> {
-    let id = m.id.as_str();
-    let Some(h) = m.after_state_rewind.as_deref() else {
+    let id = m.id();
+    let Some(h) = m.hook(Moment::AfterRewind) else {
         return update_state(paths, |s| s.rewind.retain(|r| r != id));
     };
     match hook(m, h) {
@@ -1323,20 +1324,20 @@ echo writable
 /// new install's, else its record's or the default) when the app could not write in one, and
 /// `install_folder_no_case: <folder>` when it could but two names that differ only in case became one.
 fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>, run: &Run) -> Result<(), String> {
-    let vars: Vec<String> = m.storage.iter().filter(|(_, s)| matches!(s, Storage::Content { .. })).map(|(v, _)| v.to_lowercase()).collect();
-    let Some((uid, gid)) = m.runs_as.filter(|_| !vars.is_empty()) else { return Ok(()) };
+    let vars: Vec<String> = m.storage().iter().filter(|(_, s)| matches!(s, Storage::Content { .. })).map(|(v, _)| v.to_lowercase()).collect();
+    let Some((uid, gid)) = m.runs_as().filter(|_| !vars.is_empty()) else { return Ok(()) };
     let (uid, gid) = (uid.to_string(), gid.to_string());
-    let mut args = vec![m.id.as_str(), uid.as_str(), gid.as_str()];
+    let mut args = vec![m.id(), uid.as_str(), gid.as_str()];
     args.extend(vars.iter().map(String::as_str));
     let out = run(PROBE_SH, &args);
-    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id, tail(&out.text, 3)));
+    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id(), tail(&out.text, 3)));
     if out.ok {
         return Ok(());
     }
     let failed = out.text.lines().map(str::trim).find_map(|l| {
         l.strip_prefix("not writable: ").map(|v| ("install_folder_not_writable", v)).or_else(|| l.strip_prefix("no case: ").map(|v| ("install_folder_no_case", v)))
     });
-    let Some((code, var)) = failed.filter(|_| out.code == Some(7)) else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id, tail(&out.text, 4)))) };
+    let Some((code, var)) = failed.filter(|_| out.code == Some(7)) else { return Err(redacted(paths, &format!("install of {} failed: the write check of its folders failed: {}", m.id(), tail(&out.text, 4)))) };
     let mut shown = records::local_storage_paths(paths, m);
     shown.extend(folders.clone());
     let folder = shown.into_iter().find(|(v, _)| v.to_lowercase() == var).map(|(_, f)| f).unwrap_or_else(|| var.to_string());
@@ -1434,7 +1435,7 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
                     validate_name(&state, id, chosen)?;
                     pick(&state, chosen, true)?
                 }
-                None => pick(&state, &m.default_name, false)?,
+                None => pick(&state, m.default_name(), false)?,
             };
             (name, false, Some(r))
         }
@@ -1542,7 +1543,7 @@ fn install_with(paths: &Paths, id: &str, choices: &InstallChoices, pick: &PickNa
             }
         }
     }
-    if !repair && m.claim_at_install {
+    if !repair && m.claim_at_install() {
         // The same claim as the panel's, with its LAN name check; when it fails the app stays
         // unclaimed and the panel offers the claim again.
         match claim(paths, id) {
@@ -1767,8 +1768,8 @@ pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
         return Err("name_taken_on_lan".into());
     }
     let ports = render_ports(paths)?;
-    if let Err(e) = run_install(paths, m, new_name, app.claimed, m.post_rename.as_deref(), ports, true) {
-        if let Err(back) = run_install(paths, m, &app.name, app.claimed, m.post_rename.as_deref(), ports, true) {
+    if let Err(e) = run_install(paths, m, new_name, app.claimed, m.hook(Moment::AfterRename), ports, true) {
+        if let Err(back) = run_install(paths, m, &app.name, app.claimed, m.hook(Moment::AfterRename), ports, true) {
             // The containers may still carry the new name: render the saved one again at next start.
             crate::log(paths, &format!("rename of {id}: restoring {} failed: {back}", app.name));
             let _ = update_state(paths, |s| {
@@ -1802,7 +1803,7 @@ pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
     let m = &definition(paths, id)?;
     let app = installed(paths, id)?;
     // The first render runs no hook; a follow-up for new ports is a re-render like a port switch's.
-    claim_with(paths, id, &|ports, again| run_install(paths, m, &app.name, true, if again { m.post_rename.as_deref() } else { None }, ports, true))
+    claim_with(paths, id, &|ports, again| run_install(paths, m, &app.name, true, if again { m.hook(Moment::AfterRename) } else { None }, ports, true))
 }
 
 /// `claim` with the render passed in (`again` is false for the first render), so the port-switch
@@ -1852,7 +1853,7 @@ pub fn rerender_for_ports(paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, 
         ports,
         on_app,
         &|i| records::read_installed_compose(paths, i),
-        &|m, a, ports| run_install(paths, m, &a.name, true, m.post_rename.as_deref(), ports, !a.stopped),
+        &|m, a, ports| run_install(paths, m, &a.name, true, m.hook(Moment::AfterRename), ports, !a.stopped),
     )
 }
 
@@ -1916,7 +1917,7 @@ fn rerender_for_ports_with(
 /// while an update held it) for the ports of now; called when that update's route resumes. A
 /// failure is logged and the app stays listed, so the next start repairs it.
 pub fn rerender_postponed(paths: &Paths, id: &str) {
-    rerender_postponed_with(paths, id, &|m, a| run_install(paths, m, &a.name, a.claimed, m.post_rename.as_deref(), render_ports(paths)?, !a.stopped))
+    rerender_postponed_with(paths, id, &|m, a| run_install(paths, m, &a.name, a.claimed, m.hook(Moment::AfterRename), render_ports(paths)?, !a.stopped))
 }
 
 /// `rerender_postponed` with the render of the app passed in, so it is tested without a distro.

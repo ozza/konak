@@ -6,6 +6,7 @@
 //! restart, rename, claim, update, backup_now) never act here: they forward the request over the pipe to the running
 //! Konak window (`pipe`), where a person approves or denies each one, and the call waits for that.
 
+use crate::catalog::{AppDefinition};
 use crate::diag::{self, Distro};
 use crate::installer::{now, State, STEPS};
 use crate::paths::Paths;
@@ -327,7 +328,7 @@ fn status(paths: &Paths, d: &Distro) -> Value {
             .map(|a| json!({"id": a.id, "name": a.name, "url": apps::serve(paths, &a.id).map(|m| ports.url(m.https, &a.name)), "claimed": a.claimed, "status": "distro_not_running"}))
             .collect()
     };
-    let catalog: Vec<Value> = crate::catalog::all().iter().map(|m| json!({"id": m.id, "installed": s.apps.iter().any(|a| a.id == m.id)})).collect();
+    let catalog: Vec<Value> = crate::catalog::all().iter().map(|m| json!({"id": m.id(), "installed": s.apps.iter().any(|a| a.id == m.id())})).collect();
     json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "catalog": catalog, "heartbeat": heartbeat_json(paths)})
 }
 

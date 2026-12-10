@@ -22,6 +22,7 @@
 //! tokio runtime of its own to drive, the API takes raw security attributes directly, and one
 //! thread per instance is plenty for one request at a time.
 
+use crate::catalog::{AppDefinition};
 use crate::installer::State;
 use crate::updates::{self, Step};
 use crate::{apps, catalog, mcp};
@@ -296,7 +297,7 @@ fn plan_update(req: &Request, id: &str, revision: &dyn Fn(&str) -> Result<Option
     let steps = updates::chain(from, &defs, to, &accepted).map_err(|code| match code {
         // Ignoring the acceptance, the chain is valid: it names every breaking step to accept.
         "update_breaking_not_accepted" => {
-            let all: Vec<u32> = defs.iter().map(|d| d.revision).collect();
+            let all: Vec<u32> = defs.iter().map(|d| d.revision()).collect();
             let breaking: Vec<u32> = updates::chain(from, &defs, to, &all).unwrap_or_default().iter().filter(|s| s.breaking).map(|s| s.to).collect();
             format!("{code}: these breaking steps need the person's agreement, listed in accept_breaking: {breaking:?}")
         }
