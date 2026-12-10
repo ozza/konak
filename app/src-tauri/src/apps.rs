@@ -3709,20 +3709,22 @@ backup-2
         assert!(!after.apps[0].stopped && after.apps[1].stopped);
     }
 
+    /// The reservations are process-wide: the test's own ids and names, which no other test uses,
+    /// keep a concurrent install or restore (of a catalog app) from releasing or taking them.
     #[test]
     fn a_reserved_name_cannot_be_taken_by_another_app() {
         let home = std::env::temp_dir().join(format!("konak-reserve-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "reserve-test-c".into(), name: "reserve-test-saved".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
-        let r = reserve(&paths, "forgejo", "code").unwrap();
-        let clash = reserve(&paths, "immich", "code").err();
-        let saved_clash = reserve(&paths, "immich", "movies").err();
+        let r = reserve(&paths, "reserve-test-a", "reserve-test-name").unwrap();
+        let clash = reserve(&paths, "reserve-test-b", "reserve-test-name").err();
+        let saved_clash = reserve(&paths, "reserve-test-b", "reserve-test-saved").err();
         // The same app may reserve again (a retry); once released, the name is free for others.
-        let again = reserve(&paths, "forgejo", "code").map(std::mem::forget).is_ok();
+        let again = reserve(&paths, "reserve-test-a", "reserve-test-name").map(std::mem::forget).is_ok();
         drop(r);
-        let after = reserve(&paths, "immich", "code").is_ok();
+        let after = reserve(&paths, "reserve-test-b", "reserve-test-name").map(drop).is_ok();
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(clash.as_deref(), Some("name_in_use"));
         assert_eq!(saved_clash.as_deref(), Some("name_in_use"));
@@ -5022,9 +5024,18 @@ time="2026-11-24" level=warning msg="something""#;
     }
 
     /// A failed new install saves no record and holds no port afterwards.
+    /// The port leases are process-wide, and other tests' installs and restores lease from the bottom
+    /// of the block: this test's home holds 17100-17189 in records and it holds the port tests' lock
+    /// (`port_test`, whose tests use 17180 and up), so the port it frees is one no other test takes.
     #[test]
     fn a_failed_install_leaves_no_reservation() {
+        let _t = port_test();
         let paths = set_up("port-failed");
+        for (i, port) in (17100..=17189).enumerate() {
+            let mut m = catalog::get("forgejo").unwrap().with_port(port);
+            m.id = format!("other{i}");
+            records::save(&paths, &records::from_catalog(&m)).unwrap();
+        }
         let seen = std::cell::Cell::new(0);
         let r = install_with(&paths, "jellyfin", &InstallChoices::default(), &take(&paths, "jellyfin"), &|m, _, _, _, _| {
             seen.set(m.port);
@@ -5035,7 +5046,7 @@ time="2026-11-24" level=warning msg="something""#;
         let rec = records::load(&paths, "jellyfin");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_err());
-        assert!(catalog::PORT_RANGE.contains(&seen.get()));
+        assert!(catalog::PORT_RANGE.contains(&seen.get()) && seen.get() >= 17190, "{}", seen.get());
         assert!(!reserved, "the port is free again");
         assert_eq!(rec, Ok(Loaded::Missing));
     }
