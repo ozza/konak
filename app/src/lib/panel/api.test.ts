@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, type AppInfo, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, type AppInfo, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -351,4 +351,16 @@ describe("setup text", () => {
   it("it shows next to a first login too", () => withSetup(() => expect(setupText(app({ first_login_user: "admin" }))).toContain("default account")));
   it("a claimed app shows none", () => withSetup(() => expect(setupText(app({ claimed: true }))).toBeNull()));
   it("an app without a setup text shows none", () => expect(setupText(app({}))).toBeNull());
+  describe("the banner's opening lines: the generic first-visit sentence only without either", () => {
+    const generic = () => t("panel.claim.notice");
+    it("setup only: the app's text instead", () => withSetup(() => expect(claimLines(app({}))).toEqual([setupText(app({}))])));
+    it("first_login only: the first-login text instead", () => expect(claimLines(app({ first_login_user: "admin" }))).toEqual([t("panel.first_login.notice")]));
+    it("both: the first-login text, then the app's text", () =>
+      withSetup(() => expect(claimLines(app({ first_login_user: "admin" }))).toEqual([t("panel.first_login.notice"), setupText(app({}))])));
+    it("neither: the generic sentence", () => expect(claimLines(app({}))).toEqual([generic()]));
+    it("never the generic sentence once either exists", () =>
+      withSetup(() => {
+        for (const a of [app({}), app({ first_login_user: "admin" })]) expect(claimLines(a)).not.toContain(generic());
+      }));
+  });
 });

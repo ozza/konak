@@ -278,6 +278,15 @@ export function setupText(app: AppInfo): string | null {
   return text === key ? null : text;
 }
 
+/** The claim banner's opening lines, before "only this PC can open it": the generic first-visitor
+ *  sentence only for an app with neither a first login (its account exists already) nor its own
+ *  setup text, which each replace it. */
+export function claimLines(app: AppInfo): string[] {
+  const setup = setupText(app);
+  const lines = [firstLoginUser(app) ? t("panel.first_login.notice") : null, setup].filter((l): l is string => l !== null);
+  return lines.length ? lines : [t("panel.claim.notice")];
+}
+
 /** A value fetched only when first asked for, then kept by its holder (a component instance) until
  *  `forget`; a failed fetch keeps nothing. */
 export function onRequest(fetch: () => Promise<string>): { get: () => Promise<string>; forget: () => void } {
