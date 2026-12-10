@@ -245,7 +245,7 @@ pub trait AppDefinition {
     fn storage(&self) -> &BTreeMap<String, Storage>;
     /// The uid and gid the app's processes run as, when it keeps content or writes a library.
     fn runs_as(&self) -> Option<(u32, u32)>;
-    /// The memory the app needs, in MB, before Konak lets it install.
+    /// The memory the app needs, in MB: a PC with less memory than this cannot install it; a smaller WSL share only gets a warning.
     fn min_ram_mb(&self) -> u32;
     /// Env variables written to the app's `.env` at install, with Konak's placeholders filled in.
     fn env(&self) -> &BTreeMap<String, String>;
@@ -261,20 +261,23 @@ pub trait AppDefinition {
     fn security(&self) -> bool;
     /// Image reference without digest to its authored version, so Konak can show what an update changes.
     fn images(&self) -> &BTreeMap<String, String>;
-    /// How long, in seconds, the app's `AfterRewind` script may run.
+    /// How long, in seconds, the app's `AfterRewind` script may run (default 1800, 30 min).
     fn after_state_rewind_timeout_s(&self) -> u32;
     /// The app's bash script for a moment, or `None` when it ships none (then Konak does nothing). Each runs
     /// as root in the app's directory with its `.env` exported:
-    /// - `AfterRewind` (`after_state_rewind.sh`): when its state went back in time but its content did not
-    ///   (Undo, a failed update, a restore of state only); gets the `.env`; limited by
-    ///   `after_state_rewind_timeout_s` (default 30 min); a failure is shown and the script runs again at
-    ///   the app's next start.
-    /// - `AfterRename` (`post_rename.sh`): after a rename (or a claim or restore render) recreated the
-    ///   containers; gets the `.env` with the new name; no time limit of its own; a failure fails that
-    ///   operation, and a rename is rendered back to the old name.
-    /// - `BeforeUpdate` (`migration_probe.sh`): when an update's new revision starts, to tell the data
-    ///   migration is done; gets the `.env`; retried every 5 s until it exits 0, within
-    ///   `health_timeout_s`; if it never passes, the update fails and is rolled back.
+    /// - `AfterRewind` (`after_state_rewind.sh`): when the app's state went back in time but its files did
+    ///   not (Undo, a failed update, a restore); only for an app with content or a writable library, and only
+    ///   while the app is up (a stopped app runs it at its next start); limited by
+    ///   `after_state_rewind_timeout_s`; a failure in an Undo, update or restore is shown as a note, at a start
+    ///   it is only logged and the script runs again at the next start, so it must be safe to run again.
+    /// - `AfterRename` (`post_rename.sh`): after the containers were recreated by a rename, a re-render after
+    ///   a claim, a postponed re-render, a restore, or an update's rewind (even with the name unchanged); gets
+    ///   the `.env` with the current name; no time limit of its own; a failure fails that operation (a rename
+    ///   is rendered back to the old name); it must be safe to run again.
+    /// - `BeforeUpdate` (`migration_probe.sh`): on every render that starts the app (install, rename, claim,
+    ///   restore, update), after the health check and before `AfterRename`, to tell a data migration is done;
+    ///   retried every 5 s until it exits 0, sharing one deadline of `health_timeout_s` with the health wait;
+    ///   if it never passes, the render fails (an update is rolled back).
     fn hook(&self, moment: Moment) -> Option<&str>;
 }
 
@@ -1341,30 +1344,52 @@ mod tests {
 
     #[test]
     fn the_trait_returns_every_field_of_a_definition() {
-        let m = get("nextcloud").expect("nextcloud is in the catalog");
-        let d: &dyn AppDefinition = m;
-        assert_eq!(d.id(), m.id);
-        assert_eq!(d.default_name(), m.default_name);
-        assert_eq!(d.revision(), m.revision);
-        assert_eq!(d.format(), m.format);
-        assert_eq!(d.port(), m.port);
-        assert_eq!(d.https(), m.https);
-        assert_eq!(d.claim_at_install(), m.claim_at_install);
-        assert_eq!(d.health_path(), m.health_path);
-        assert_eq!(d.health_timeout_s(), m.health_timeout_s);
-        assert_eq!(d.secrets(), m.secrets.as_slice());
-        assert_eq!(d.storage(), &m.storage);
-        assert_eq!(d.runs_as(), m.runs_as);
-        assert_eq!(d.min_ram_mb(), m.min_ram_mb);
-        assert_eq!(d.env(), &m.env);
-        assert_eq!(d.claimed_env(), &m.claimed_env);
-        assert_eq!(d.compose(), m.compose);
-        assert_eq!(AppDefinition::from(d), m.from);
-        assert_eq!(d.breaking(), m.breaking);
-        assert_eq!(d.security(), m.security);
-        assert_eq!(d.images(), &m.images);
-        assert_eq!(d.after_state_rewind_timeout_s(), m.after_state_rewind_timeout_s);
-        assert!(!d.id().is_empty() && !d.storage().is_empty() && !d.env().is_empty() && !d.compose().is_empty());
+        // A definition that sets every field to a value of its own, so no method is checked only
+        // against an empty value.
+        let mut m = get("nextcloud").expect("nextcloud is in the catalog").clone();
+        m.id = "demo".into();
+        m.default_name = "demo-name".into();
+        m.revision = 7;
+        m.format = 2;
+        m.port = 17123;
+        m.https = true;
+        m.claim_at_install = true;
+        m.health_path = "/up".into();
+        m.health_timeout_s = 123;
+        m.secrets = vec!["S1".into(), "S2".into()];
+        m.storage = BTreeMap::from([("DATA".to_string(), Storage::State { path: "d".into() })]);
+        m.runs_as = Some((33, 44));
+        m.min_ram_mb = 777;
+        m.env = BTreeMap::from([("E".to_string(), "e".to_string())]);
+        m.claimed_env = BTreeMap::from([("C".to_string(), "c".to_string())]);
+        m.compose = "services: {}".into();
+        m.from = Some(5);
+        m.breaking = true;
+        m.security = true;
+        m.images = BTreeMap::from([("x/y".to_string(), "1.2".to_string())]);
+        m.after_state_rewind_timeout_s = 99;
+        let d: &dyn AppDefinition = &m;
+        assert_eq!(d.id(), "demo");
+        assert_eq!(d.default_name(), "demo-name");
+        assert_eq!(d.revision(), 7);
+        assert_eq!(d.format(), 2);
+        assert_eq!(d.port(), 17123);
+        assert!(d.https());
+        assert!(d.claim_at_install());
+        assert_eq!(d.health_path(), "/up");
+        assert_eq!(d.health_timeout_s(), 123);
+        assert_eq!(d.secrets(), ["S1".to_string(), "S2".to_string()]);
+        assert_eq!(d.storage().get("DATA"), Some(&Storage::State { path: "d".into() }));
+        assert_eq!(d.runs_as(), Some((33, 44)));
+        assert_eq!(d.min_ram_mb(), 777);
+        assert_eq!(d.env().get("E").map(String::as_str), Some("e"));
+        assert_eq!(d.claimed_env().get("C").map(String::as_str), Some("c"));
+        assert_eq!(d.compose(), "services: {}");
+        assert_eq!(AppDefinition::from(d), Some(5));
+        assert!(d.breaking());
+        assert!(d.security());
+        assert_eq!(d.images().get("x/y").map(String::as_str), Some("1.2"));
+        assert_eq!(d.after_state_rewind_timeout_s(), 99);
     }
 
     #[test]
