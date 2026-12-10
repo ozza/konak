@@ -4,8 +4,8 @@
   import { errorText, onRequest } from "./api";
 
   // The first account of an unclaimed app: its user, and its generated password, fetched from the
-  // backend only when Show or Copy is pressed. The password lives in this component instance only:
-  // Hide forgets it, a copy that was not shown forgets it, and closing the page drops it.
+  // backend only when Show is pressed. It lives in this component instance only: Hide forgets it, and
+  // closing the page drops it. Copy never brings it here: Konak puts it on the clipboard itself.
   let { id, user }: { id: string; user: string } = $props();
   const secret = onRequest(() => invoke<string>("first_login_password", { id }));
 
@@ -14,14 +14,13 @@
   let note = $state("");
   let error = $state<string | null>(null);
 
-  async function withPassword(f: (value: string) => void | Promise<void>) {
+  async function attempt(f: () => Promise<void>) {
     pending = true;
     error = null;
     note = "";
     try {
-      await f(await secret.get());
+      await f();
     } catch (e) {
-      secret.forget();
       const text = errorText(e);
       error = text.message ?? text.details;
     } finally {
@@ -34,19 +33,22 @@
       shown = null;
       secret.forget();
     } else {
-      withPassword((value) => {
-        shown = value;
+      attempt(async () => {
+        try {
+          shown = await secret.get();
+        } catch (e) {
+          secret.forget();
+          throw e;
+        }
       });
     }
   }
 
-  function copy() {
-    withPassword(async (value) => {
-      await navigator.clipboard.writeText(value);
+  const copy = () =>
+    attempt(async () => {
+      await invoke("copy_first_login_password", { id });
       note = t("panel.first_login.copied");
-      if (!shown) secret.forget();
     });
-  }
 </script>
 
 <div class="flex flex-col gap-2">

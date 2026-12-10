@@ -139,8 +139,9 @@ catalog. Three cases also touch code outside the folder; the tests name the firs
   not exist yet needs one `panel.category.<name>` key in each of those two files, the only shared touch-point.
 - `locales/en.json` and `locales/tr.json`: the app's texts, with the same keys in both. `name` and
   `description` are required; `wizard.folder.<VAR>` and `wizard.library.<name>` only for a content folder or
-  library the definition has; `wizard.address` optional; `notes.<rev>` from revision 2 on, only for a revision
-  the app has. Any other key is refused (the panel would never read it).
+  library the definition has; `wizard.address` optional; `setup` optional (see "When an app needs something
+  special"); `notes.<rev>` from revision 2 on, only for a revision the app has. Any other key is refused (the
+  panel would never read it).
 - `hooks/<name>.sh` (optional): only `after_state_rewind.sh`, `post_rename.sh` and `migration_probe.sh`. The
   file's bytes are the hook and are fed to bash, so by convention it has no shebang (it would only be a
   comment; the existing hooks are byte-identical to the JSON strings they replaced), and it is never empty. Any other file name in `hooks/` fails the build.
@@ -198,7 +199,9 @@ after a restore) is written in its folder with the building blocks every app has
   (`${NAME}` in `compose.yml`).
 - `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
-  filled in at render.
+  filled in at render. They are the only variables an `env` or `claimed_env` value may name (refused
+  otherwise): `.env` resolves a name only against the lines above it, and `env` comes before the secrets
+  and storage paths, so any other name would reach the app empty. Name a secret in `compose.yml` instead.
 - `app.json` `lan_access`: the app can also be served by the PC's LAN IP, `http://<LAN IP>:<IP port>` (the IP port is the
   app port + 100, 17200-17299), for devices that cannot resolve `.local` names (once claimed, HTTP apps only; left out, it is false). An app that pins its
   own address (allowed hosts, trusted origins, a public URL) adds `${KONAK_LAN_URL}` to that setting in `env` or
@@ -210,11 +213,17 @@ after a restore) is written in its folder with the building blocks every app has
   `AppDefinition` trait (see "The app interface").
 - `app.json` `first_login`: `{ "user": "admin", "password": "<VAR>" }` for an app whose first account comes
   from env values instead of a first-visitor admin page. `password` names an entry of `secrets` (generated at
-  install, kept only in the app's `.env` in the distro); the app's `env` passes both to its own variables
-  (`"<APP>_ADMIN_PASSWORD": "${<VAR>}"`). While the app is not claimed, the app page shows the user and, on
-  Show or Copy, the password, read from the `.env` at that moment; it is never written to a Windows file or a
-  log, and MCP never returns it. It needs `claim_at_install: false`, and `user` is 1-64 characters of
+  install, kept only in the app's `.env` in the distro). The app's `compose.yml` hands both to its own
+  variables, the password by name (`<APP>_ADMIN_PASSWORD: ${<VAR>}` under `environment:`; an `env` entry
+  cannot, see above), the user as written. While the app is not claimed, the app page shows the user and,
+  on Show, the password, read from the `.env` at that moment; Copy puts it on the Windows clipboard from
+  Konak itself, out of clipboard history and cloud sync, and clears it after a minute. It is never written
+  to a Windows file or a log, and MCP never returns it. It needs `claim_at_install: false`, and `user` is 1-64 characters of
   A-Z a-z 0-9 . _ @ + -. After the claim the block is gone; the app owns its password.
+- `locales/*.json` `setup`: a short plain text, in both languages, that the app page shows while the app is
+  not claimed, where the first sign-in is finished (next to `first_login` when the app has both). For what
+  only the app's own words can say, such as a fixed default account that cannot be set through env: which
+  details to sign in with, and to change the password before "Done, make it available".
 - The other `app.json` fields: memory, health path, HTTPS, claim at install, secrets to redact.
 
 When no block fits, the answer is a new block every app can use (a new hook moment, storage role or field),
@@ -236,6 +245,8 @@ answer goes into the folder (or, when no block fits, into a proposal for a new b
    (`claim_at_install: false`).
    Does its first account come only from env values (no admin page for the first visitor)? Generate the
    password as a `secrets` entry and name it in `first_login`; never a fixed default password.
+   Does it ship a known default password that env cannot change? Write a `setup` text that gives those
+   details and says to change the password before "Done, make it available".
 7. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
    `migration_probe` hook from revision 2 on.)
 8. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?

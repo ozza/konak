@@ -17,7 +17,9 @@ Konak has no published release yet. Until the first one, every change goes under
   devices that cannot open `.local` names. The app page and AI agents show the address while it works.
 - **First sign-in shown in the panel.** Apps whose first account is set up at install show its user and
   password on the app page (Show and Copy) until the app is made available on the network; the password
-  is generated for each install, never a known default.
+  is generated for each install, never a known default. Copy keeps it out of clipboard history and cloud
+  sync and clears it after a minute. Apps that come with a default account say on the same page how to
+  sign in and that its password must be changed first.
 - **Files and backups on the app page.** Each app's page shows its folders (with "Show in File
   Explorer"), whether its files are backed up, and where each choice can be changed.
 - **Backups for AI agents.** AI agents can show what a backup would hold and, after you approve it in the

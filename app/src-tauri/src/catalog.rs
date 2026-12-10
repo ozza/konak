@@ -615,6 +615,13 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if m.0.env.values().chain(m.0.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
+    // docker-compose resolves a `.env` line's `$NAME` against the lines above it only, and Konak
+    // writes `env` and `claimed_env` before `secrets` and storage: another name would reach the app as "".
+    for (key, vars) in [("env", &m.0.env), ("claimed_env", &m.0.claimed_env)] {
+        if let Some(name) = vars.iter().find(|(_, v)| names_a_non_konak_variable(v)).map(|(n, _)| n) {
+            return err(&format!("{key} {name}: only ${{KONAK_...}} placeholders resolve in env values; reference other variables (such as a secret) in compose.yml"));
+        }
+    }
     match (m.0.revision, m.0.from) {
         (1, Some(_)) => return err("from must be empty for revision 1"),
         (r, Some(f)) if f == 0 || f >= r => return err("from must be a revision below this one"),
@@ -665,6 +672,24 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     }
     check_images_and_ports(&m.0.compose)?;
     check_contract(m)
+}
+
+/// Whether an env value holds a `$NAME` or `${NAME...}` other than a `KONAK_` one (`$$` is a literal `$`).
+fn names_a_non_konak_variable(value: &str) -> bool {
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'$' {
+            match b.get(i + 1) {
+                Some(b'$') => i += 1,
+                Some(b'{') if !value[i + 2..].starts_with("KONAK_") => return true,
+                Some(c) if (c.is_ascii_alphabetic() || *c == b'_') && !value[i + 1..].starts_with("KONAK_") => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// A `first_login` user the panel can show as it is: no space, markup, placeholder or control character.
@@ -1696,6 +1721,20 @@ mod tests {
         assert!(!serde_json::to_string(&plain).unwrap().contains("first_login"));
     }
 
+    /// `.env` resolves a `${NAME}` only against the lines above it, and Konak writes `env` (and
+    /// `claimed_env`) before `secrets`: any placeholder but Konak's own would reach the app as "".
+    #[test]
+    fn env_values_use_only_konaks_placeholders() {
+        let with = |key: &str, value: &str| GOOD.replace(r#""env":{"URL":"${KONAK_URL}"}"#, &format!(r#""{key}":{{"URL":"${{KONAK_URL}}","ADMIN":{}}}"#, serde_json::Value::from(value)));
+        for (key, value) in [("env", "${DB_PASSWORD}"), ("env", "pre-$DB_PASSWORD"), ("env", "${KONAK_URL}/${HOME_DIR:-x}"), ("claimed_env", "${DB_PASSWORD}")] {
+            let e = parse("demo", &with(key, value), COMPOSE).unwrap_err();
+            assert_eq!(e, format!("demo: {key} ADMIN: only ${{KONAK_...}} placeholders resolve in env values; reference other variables (such as a secret) in compose.yml"), "{value}");
+        }
+        for value in ["${KONAK_URL}/admin", "$KONAK_HOST", "price $$5", "100$", "a $ b"] {
+            assert!(parse("demo", &with("env", value), COMPOSE).is_ok(), "{value}");
+        }
+    }
+
     /// A record's definition with format 0 (local or from a backup) fails `validate`.
     #[test]
     fn validate_refuses_format_0() {
@@ -2050,13 +2089,13 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     }
 
     /// The keys of an app's locale file the panel never reads (a typo such as `wizard.folders.X`, or
-    /// release notes of a revision the app does not have): `name`, `description`,
+    /// release notes of a revision the app does not have): `name`, `description`, `setup`,
     /// `wizard.folder.<content entry>`, `wizard.library.<used library>`, `wizard.address` and
     /// `notes.<revision>` are read.
     fn unread_app_keys(m: &Manifest, locale: &serde_json::Value) -> Vec<String> {
         let revisions: Vec<String> = definitions(&m.0.id).iter().map(|d| d.0.revision.to_string()).collect();
         let read = |key: &str| match key.split_once('.') {
-            None => ["name", "description"].contains(&key),
+            None => ["name", "description", "setup"].contains(&key),
             Some(("wizard", "address")) => true,
             Some(("wizard", rest)) => match rest.split_once('.') {
                 Some(("folder", var)) => matches!(m.0.storage.get(var), Some(Storage::Content { .. })),
@@ -2069,6 +2108,20 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         keys(locale, "").into_iter().filter(|k| !read(k)).collect()
     }
 
+    /// `setup` (optional): the plain text the app page shows until the claim, never empty.
+    fn setup_text_ok(locale: &serde_json::Value) -> bool {
+        locale.get("setup").is_none_or(|s| s.as_str().is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    #[test]
+    fn a_setup_text_is_a_non_empty_text() {
+        assert!(setup_text_ok(&serde_json::json!({"name": "N"})));
+        assert!(setup_text_ok(&serde_json::json!({"setup": "Sign in with the default account, then change its password."})));
+        for bad in [serde_json::json!({"setup": ""}), serde_json::json!({"setup": "  "}), serde_json::json!({"setup": {"a": "b"}})] {
+            assert!(!setup_text_ok(&bad), "{bad}");
+        }
+    }
+
     #[test]
     fn app_text_keys_the_panel_does_not_read_are_found() {
         let m = get("nextcloud").unwrap();
@@ -2076,6 +2129,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             "name": "N", "description": "D",
             "wizard": {"folder": {"NC_FILES": "x", "NOPE": "x"}, "folders": {"NC_FILES": "x"}, "library": {"photos": "x"}, "address": "x"},
             "notes": {"1": "x", "99": "x"},
+            "setup": "x",
             "extra": "x"
         });
         let mut unread = unread_app_keys(m, &locale);
@@ -2097,6 +2151,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
                 for k in ["name", "description"] {
                     assert!(l[k].as_str().is_some_and(|s| !s.trim().is_empty()), "{}: no {k}", m.0.id);
                 }
+                assert!(setup_text_ok(l), "{}: setup must be a non-empty text", m.0.id);
                 for var in l["wizard"]["folder"].as_object().into_iter().flat_map(|o| o.keys()) {
                     assert!(matches!(m.0.storage.get(var), Some(Storage::Content { .. })), "{}: wizard.folder.{var} is no content entry", m.0.id);
                 }

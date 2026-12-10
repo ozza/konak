@@ -5792,6 +5792,56 @@ time="2026-11-24" level=warning msg="something""#;
         }
     }
 
+    /// `.env` as docker-compose reads it: each line's `${NAME}` and `$NAME` resolve against the lines
+    /// above it only (unknown: ""), then `compose`'s `${NAME}` against the result. Enough of compose's
+    /// rules for one `NAME: ${VAR}` line; no defaults or escapes.
+    fn compose_value(dotenv: &str, compose: &str, name: &str) -> Option<String> {
+        let resolve = |text: &str, vars: &BTreeMap<String, String>| {
+            let re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+            re.replace_all(text, |c: &regex::Captures| vars.get(c.get(1).or(c.get(2)).unwrap().as_str()).cloned().unwrap_or_default()).into_owned()
+        };
+        let mut vars = BTreeMap::new();
+        for (k, v) in dotenv.lines().filter_map(|l| l.split_once('=')) {
+            let v = resolve(v, &vars);
+            vars.insert(k.to_string(), v);
+        }
+        let line = compose.lines().map(str::trim).find_map(|l| l.strip_prefix(&format!("{name}:")))?;
+        Some(resolve(line.trim().trim_matches('"'), &vars))
+    }
+
+    /// The README's recipe end to end: app-install.sh renders a fixture whose compose.yml hands the
+    /// `first_login` secret to the app's own variable, and that variable resolves to exactly the value
+    /// `FIRST_LOGIN_SH` gives the panel. The old recipe (the secret through `env`) would resolve to ""
+    /// because `env` is written before `secrets`; `validate` refuses it now.
+    #[test]
+    fn the_app_gets_the_password_the_panel_shows() {
+        use crate::restore::script_tests::{git_bash, install_fakes, run, slash, temp};
+        let Some(bash) = git_bash() else { return };
+        let base = temp("first-login-render");
+        let apps_dir = base.join("apps");
+        std::fs::create_dir_all(apps_dir.join("memos")).unwrap();
+        let mut m = catalog::get("memos").unwrap().with_port(17105);
+        m.definition_mut().secrets.push("FIRST_PASSWORD".into());
+        m.definition_mut().first_login = Some(catalog::FirstLogin { user: "admin".into(), password: "FIRST_PASSWORD".into() });
+        m.definition_mut().compose = "services:\n  app:\n    environment:\n      APP_ADMIN_PASSWORD: ${FIRST_PASSWORD}\n".into();
+        // The refused recipe, written by hand to show what it would give.
+        let old = format!("{}APP_ADMIN_PASSWORD_VIA_ENV=${{FIRST_PASSWORD}}\n", env_lines(&m, "notes", false, WebPorts::STANDARD, None));
+        let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_CACHE_DIR", slash(&base.join("cache"))), install_fakes(&base)];
+        let args = ["memos", "17105", "/", &b64(m.compose()), &b64(&old), "FIRST_PASSWORD", "-", "-", "render"];
+        let (code, text) = run(&bash, &base, INSTALL_SH, &args, &env, &[]);
+        let dir = apps_dir.join("memos");
+        let (dotenv, compose) = (std::fs::read_to_string(dir.join(".env")).unwrap_or_default(), std::fs::read_to_string(dir.join("compose.yml")).unwrap_or_default());
+        let script = FIRST_LOGIN_SH.replace("/var/lib/konak/apps", &slash(&apps_dir));
+        let (shown_code, shown) = run(&bash, &base, &script, &["memos", "FIRST_PASSWORD"], &[], b"");
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(shown_code, 0, "{shown}");
+        let shown = shown.trim_end().strip_prefix(FIRST_LOGIN_LINE).expect("the panel's line").to_string();
+        assert_eq!(shown.len(), 64, "{shown}");
+        assert_eq!(compose_value(&dotenv, &compose, "APP_ADMIN_PASSWORD"), Some(shown));
+        assert_eq!(compose_value(&dotenv, "APP_ADMIN_PASSWORD_VIA_ENV: ${APP_ADMIN_PASSWORD_VIA_ENV}", "APP_ADMIN_PASSWORD_VIA_ENV").as_deref(), Some(""));
+    }
+
     #[test]
     fn env_carries_the_record_port() {
         let env = env_lines(&catalog::get("nextcloud").unwrap().with_port(17142), "git", false, WebPorts::STANDARD, None);

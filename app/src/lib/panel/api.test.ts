@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, type AppInfo, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, type AppInfo, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -325,6 +325,30 @@ describe("first login", () => {
     setLanguage("tr");
     expect(t("panel.first_login.notice")).toContain(tr.panel.claim.done);
     for (const k of ["notice", "user", "password", "show", "hide", "copy", "copied", "hidden"]) expect((tr as any).panel.first_login[k]).toBeTruthy();
-    for (const k of ["first_login_claimed", "first_login_none", "first_login_unreadable"]) expect((tr as any).errors[k]).toBeTruthy();
+    for (const k of ["first_login_claimed", "first_login_none", "first_login_unreadable", "clipboard_busy", "clipboard_failed"]) expect((tr as any).errors[k]).toBeTruthy();
   });
+});
+
+describe("setup text", () => {
+  const app = (over: Partial<AppInfo>) =>
+    ({ id: "setupdemo", name: "x", url: "http://x.local", local_url: "http://127.0.0.1:17101", https: false, lan_access: false, lan_url: null, port: 17101, installed_unix: 0, claimed: false, stopped: false, status: "running", containers: [], folders: [], blocked: null, rewind_pending: false, first_login_user: null, ...over }) as AppInfo;
+  const withSetup = (f: () => void) => {
+    appTexts.en.setupdemo = { name: "Demo", setup: "Sign in with the default account, then change its password." };
+    appTexts.tr.setupdemo = { name: "Demo", setup: "Varsayılan hesapla giriş yapın, sonra parolasını değiştirin." };
+    try {
+      f();
+    } finally {
+      delete appTexts.en.setupdemo;
+      delete appTexts.tr.setupdemo;
+    }
+  };
+  it("an unclaimed app with a setup text shows it, in the panel's language", () =>
+    withSetup(() => {
+      expect(setupText(app({}))).toBe("Sign in with the default account, then change its password.");
+      setLanguage("tr");
+      expect(setupText(app({}))).toBe("Varsayılan hesapla giriş yapın, sonra parolasını değiştirin.");
+    }));
+  it("it shows next to a first login too", () => withSetup(() => expect(setupText(app({ first_login_user: "admin" }))).toContain("default account")));
+  it("a claimed app shows none", () => withSetup(() => expect(setupText(app({ claimed: true }))).toBeNull()));
+  it("an app without a setup text shows none", () => expect(setupText(app({}))).toBeNull());
 });

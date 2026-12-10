@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail) until it is claimed. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error.
+// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error.
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped, and it stays stopped) can undo theirs, Vaultwarden has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
@@ -20,7 +20,7 @@
 // ?keptlistfail: the list of kept apps cannot be read). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { appMeta } from "$lib/catalog";
+import { appMeta, appTexts } from "$lib/catalog";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
 
 const q = new URLSearchParams(location.search);
@@ -223,6 +223,9 @@ function op(id: string, name: Op, work: () => string | null, ms = 1500) {
 }
 
 export function installMock() {
+  // An app's `setup` text comes from its catalog folder; this one exists only in the mock.
+  appTexts.en.vaultwarden = { ...appTexts.en.vaultwarden, setup: "Sign in with the default account admin@example.com and the password changeme, then change the password before \"Done, make it available\"." };
+  appTexts.tr.vaultwarden = { ...appTexts.tr.vaultwarden, setup: "admin@example.com varsayılan hesabı ve changeme parolasıyla giriş yapın, sonra \"Tamam, ağda erişime aç\" düğmesinden önce parolayı değiştirin." };
   mockIPC(
     async (cmd, args) => {
       const a = (args ?? {}) as Record<string, any>;
@@ -447,6 +450,16 @@ export function installMock() {
           if (!firstLogin[a.id]) throw "first_login_none";
           if (q.has("firstloginfail")) throw "first_login_unreadable";
           return "4f9c2a7e1b3d5f6a8c0e2b4d6f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d2f4a";
+        }
+        case "copy_first_login_password": {
+          await wait(300);
+          const app = apps.find((x) => x.id === a.id);
+          if (!app) throw "not_installed";
+          if (app.claimed) throw "first_login_claimed";
+          if (!firstLogin[a.id]) throw "first_login_none";
+          if (q.has("clipboardbusy")) throw "clipboard_busy";
+          console.info("[mock] copied the first-login password of", a.id);
+          return null;
         }
         case "kept_apps":
           if (q.has("keptlistfail")) throw "kept_apps failed";

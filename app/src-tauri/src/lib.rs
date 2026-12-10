@@ -3,6 +3,7 @@ pub mod backup;
 pub mod backup_format;
 pub mod ca;
 pub mod catalog;
+pub mod clipboard;
 pub mod confirm;
 pub mod diag;
 pub mod folder_check;
@@ -608,14 +609,25 @@ fn claim_app(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 /// The generated password of an unclaimed app's first account (`apps::first_login_password`), read
-/// from the distro when the panel's Show or Copy asks for it. Refused (`busy`) while an operation
-/// runs on the app, such as its claim. The value is returned only to the panel: never logged.
+/// from the distro when the panel's Show asks for it. Refused (`busy`) while an operation runs on the
+/// app, such as its claim. The value is returned only to the panel: never logged.
 #[tauri::command]
 async fn first_login_password(app: AppHandle, id: String) -> Result<String, String> {
     if app.state::<Konak>().busy.lock().unwrap().contains(&id) {
         return Err("busy".into());
     }
     blocking(app, move |p| apps::first_login_password(p, &id)).await?
+}
+
+/// The panel's Copy of that password: read as `first_login_password` reads it, under the same
+/// refusals, and put on the Windows clipboard here (`clipboard::copy_secret`: out of clipboard
+/// history and cloud sync, cleared after 60 s), so the value never goes to the webview.
+#[tauri::command]
+async fn copy_first_login_password(app: AppHandle, id: String) -> Result<(), String> {
+    if app.state::<Konak>().busy.lock().unwrap().contains(&id) {
+        return Err("busy".into());
+    }
+    blocking(app, move |p| clipboard::copy_secret(&apps::first_login_password(p, &id)?)).await?
 }
 
 #[tauri::command]
@@ -1726,6 +1738,7 @@ pub fn run() {
             rename_app,
             claim_app,
             first_login_password,
+            copy_first_login_password,
             restart_app,
             stop_app,
             start_app,

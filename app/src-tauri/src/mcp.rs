@@ -885,8 +885,10 @@ mod tests {
     }
 
     /// The password an unclaimed app's first account got (`first_login`, a `secrets` value in its
-    /// `.env`) never reaches an MCP client: `konak_status` does not carry it, and the app's logs are
-    /// redacted even when the app prints it. No tool reads it (`first_login_password` is the panel's).
+    /// `.env`) never reaches an MCP client. The read tools run as `Konak::run` runs them, over a fake
+    /// distro whose `.env` holds the value and whose app prints it: `konak_status` (raw and as sent),
+    /// `app_logs` with the default and a short tail, and a log read that fails with the value in its
+    /// last lines. None of the replies carries it.
     #[test]
     fn the_first_login_password_never_reaches_mcp() {
         const VALUE: &str = "5e3c1a9f7b2d4e6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f";
@@ -898,7 +900,12 @@ mod tests {
         m.definition_mut().secrets.push("FIRST_PASSWORD".into());
         m.definition_mut().first_login = Some(crate::catalog::FirstLogin { user: "admin".into(), password: "FIRST_PASSWORD".into() });
         crate::records::save(&paths, &crate::records::from_catalog(&m)).unwrap();
-        let _fake = shell::fake::distro(|script, _| {
+        let fail_logs = std::rc::Rc::new(std::cell::Cell::new(false));
+        let fail = fail_logs.clone();
+        let _fake = shell::fake::distro(move |script, _| {
+            if script.contains("logs --no-color") && fail.get() {
+                return shell::Out { ok: false, code: Some(1), text: format!("memos-1 exited: admin password {VALUE}\n") };
+            }
             let text = if script.contains("/.env") {
                 format!("KONAK_PORT=17105\nFIRST_PASSWORD={VALUE}\n")
             } else if script.contains("podman ps -a") {
@@ -916,13 +923,19 @@ mod tests {
         let d = Distro { name: paths.distro.clone(), exists: true, running: true, ..Default::default() };
         let raw = status(&paths, &d);
         let reply = redacted_reply(&paths, &d, Ok(raw.clone()), shell::STATUS_LIMIT).unwrap();
-        let log = redacted_reply(&paths, &d, logs(&paths, &d, LogsArgs { app: "memos".into(), lines: None }), shell::STATUS_LIMIT).unwrap();
+        let tool_logs = |lines: Option<u32>| redacted_reply(&paths, &d, logs(&paths, &d, LogsArgs { app: "memos".into(), lines }), shell::STATUS_LIMIT);
+        let (log, tail) = (tool_logs(None).unwrap(), tool_logs(Some(1)).unwrap());
+        fail_logs.set(true);
+        let failed = tool_logs(None).unwrap_err();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(raw["apps"][0]["id"], "memos", "{raw}");
+        assert_eq!(raw["apps"][0]["first_login_user"], "admin", "{raw}");
         assert!(!raw.to_string().contains(VALUE), "{raw}");
         assert!(!reply.contains(VALUE), "{reply}");
-        assert!(!log.contains(VALUE) && log.contains(crate::redact::MASK), "{log}");
-        assert!(!include_str!("mcp.rs").contains(&["first_login", "_password("].concat()), "an MCP tool reads the password");
+        for text in [&log, &tail] {
+            assert!(!text.contains(VALUE) && text.contains(crate::redact::MASK), "{text}");
+        }
+        assert!(failed.starts_with("logs of memos failed") && !failed.contains(VALUE) && failed.contains(crate::redact::MASK), "{failed}");
     }
 
     /// An installed app whose record is missing (no known port) is still in the status, without an

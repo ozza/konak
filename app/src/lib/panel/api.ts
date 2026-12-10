@@ -269,6 +269,15 @@ export function ipAccess(app: AppInfo): IpAccess {
 /** The first account's user to show on the app page: only while the app is not claimed. */
 export const firstLoginUser = (app: AppInfo): string | null => (app.claimed ? null : (app.first_login_user ?? null));
 
+/** The app's own setup text (`setup` in its locale files: how to finish its first sign-in, such as a
+ *  default account to change), shown only while the app is not claimed. */
+export function setupText(app: AppInfo): string | null {
+  if (app.claimed) return null;
+  const key = `apps.${app.id}.setup`;
+  const text = t(key);
+  return text === key ? null : text;
+}
+
 /** A value fetched only when first asked for, then kept by its holder (a component instance) until
  *  `forget`; a failed fetch keeps nothing. */
 export function onRequest(fetch: () => Promise<string>): { get: () => Promise<string>; forget: () => void } {
