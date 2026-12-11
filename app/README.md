@@ -9,7 +9,10 @@ What it does today:
   - its own Debian WSL distro with systemd, Podman, pinned docker-compose and Konak's boot unit;
   - Caddy and the mDNS responder on the LAN IP, serving Konak's home page at `http://konak.local`.
 - **Installs apps from the embedded catalog** (`src-tauri/catalog/<id>/`: `app.json` + upstream `compose.yml`, images pinned by digest; beside them, outside the definition, `meta.json` (category, tile colour, panel order) and `locales/en.json` + `tr.json` (the app's texts); earlier revisions of an app in `<id>/old/<rev>/`, every published definition hashed in `catalog/revisions.lock`). Each app gets a host port in 17100–17199, assigned at install and kept in its install record (never in `app.json`), bound to 127.0.0.1 in the distro and a `.local` name proxied by Caddy. Apps with `"https": true` are served with `tls internal` from Konak's own root CA, which is name-constrained to `.local`.
+- **Serves apps by the LAN IP too** (`lan_access`): an HTTP app that allows it also answers at `http://<LAN IP>:<app port + 100>` (17200–17299), for devices that cannot open `.local` names.
+- **Shows an app's first account** (`first_login`) when the app makes it from env values: the user and the generated password stay on the app page, with a Copy that clears the clipboard after 60 s, until the app is claimed.
 - **Updates apps along their revisions,** after a confirmation that lists every step: a copy of the app first, a rollback from it when a step fails, and Undo for 7 days.
+- **Backs up and restores** apps, their data, the Photos and Media folders and Konak's CA into one encrypted file per run, on a schedule with retention or on demand.
 - **Then stays in the tray** and supervises the distro keepalive, Caddy and mDNS every 10 s, including when the LAN IP or the app list changes.
 
 ## Build
@@ -54,6 +57,12 @@ These environment variables keep a dev run away from a real install:
 
 Port 80 and 443 on the LAN IP must be free. Stop any other web server that holds them first.
 
+### The panel in a browser
+`npm run dev` and a plain browser show the panel with a mocked backend (`src/lib/dev/mock.ts`, left out of
+production builds). URL flags give other states, listed at the top of that file: for example `?empty` (no apps),
+`?setup` (the first-run flow), `?lang=tr`. `?showcase` is the household the README's screenshots show; take them
+at 1280x800, in the light and the dark theme.
+
 ### Script tests
 The tests of the distro scripts run under Git for Windows' bash (`KONAK_TEST_BASH` names another one)
 and skip when it is missing. Set `KONAK_REQUIRE_SCRIPT_TESTS=1` to make a missing bash fail them instead.
@@ -79,7 +88,7 @@ The dev environment variables above (`KONAK_HOME`, `KONAK_DISTRO`) apply to it t
 
 | Tool | Returns |
 |---|---|
-| `konak_status` | Setup steps, distro state, installed apps with status, URL and containers, supervisor heartbeat age (stale after 60 s) |
+| `konak_status` | Setup steps, distro state, installed apps with status, URL, IP address (when the app has one) and containers, supervisor heartbeat age (stale after 60 s) |
 | `app_logs {app, lines?}` | Last log lines of an app, by id or name (default 200, at most 1000) |
 | `network_check` | LAN IP, its adapter and network category, Konak's firewall rules for `caddy.exe` and `mdns-responder.exe`, the owner of port 80 on the LAN IP |
 | `mdns_check {name}` | Name syntax, use by Konak, and whether another LAN device answers to `<name>.local` |
@@ -106,7 +115,8 @@ How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/pane
   operation or a request that would change nothing is refused without a dialog.
 - The dialog names the requesting program (as it reports itself, unverified), the action and its
   consequence. Deny has the focus, Approve arms after 1.5 s, and Escape, closing the window or no answer
-  in 5 minutes deny. An identical request denied in the last 2 minutes is refused without a dialog.
+  in 5 minutes deny. An identical request denied in the last 2 minutes is refused without a dialog, and
+  after 3 denials within 10 minutes every request is refused for 10 minutes.
 - An update's dialog also lists each step, the downtime and the disk space, and Approve stays off until
   the person ticks every breaking step. After the click Konak validates the request again and runs only
   the plan it showed.

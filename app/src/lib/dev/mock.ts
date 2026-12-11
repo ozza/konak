@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error.
+// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error. ?showcase: eight apps set up and running (the README's screenshots).
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped, and it stays stopped) can undo theirs, Vaultwarden has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
@@ -30,10 +30,17 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // In panel order, as `list_catalog` gives it: (`order` in the app's meta.json, id).
 const catalog: Manifest[] = [
   { id: "jellyfin", default_name: "jellyfin", https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
-  { id: "immich", default_name: "photos", https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
+  { id: "immich", default_name: "photos", https: false, min_ram_mb: 6144, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
   { id: "vaultwarden", default_name: "vault", https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
   { id: "memos", default_name: "memos", https: false, min_ram_mb: 256, claim_at_install: false, storage: [] },
-  { id: "nextcloud", default_name: "cloud", https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
+  { id: "nextcloud", default_name: "cloud", https: false, min_ram_mb: 1024, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
+  { id: "paperless-ngx", default_name: "paperless", https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "PAPERLESS_CONSUME", role: "content" }] },
+  { id: "mealie", default_name: "mealie", https: false, min_ram_mb: 512, claim_at_install: false, storage: [] },
+  { id: "actual-budget", default_name: "actual", https: true, min_ram_mb: 512, claim_at_install: false, storage: [] },
+  { id: "audiobookshelf", default_name: "audiobooks", https: false, min_ram_mb: 512, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
+  { id: "vikunja", default_name: "vikunja", https: false, min_ram_mb: 256, claim_at_install: false, storage: [] },
+  { id: "linkding", default_name: "linkding", https: false, min_ram_mb: 256, claim_at_install: false, storage: [] },
+  { id: "uptime-kuma", default_name: "uptime-kuma", https: false, min_ram_mb: 384, claim_at_install: false, storage: [] },
 ];
 catalog.sort((a, b) => appMeta[a.id].order - appMeta[b.id].order || a.id.localeCompare(b.id));
 
@@ -54,6 +61,13 @@ const containers: Record<string, AppInfo["containers"]> = {
   ],
   vaultwarden: [{ name: "vaultwarden-1", state: "running", health: "healthy" }],
   memos: [{ name: "memos-1", state: "running", health: null }],
+  "paperless-ngx": [
+    { name: "paperless-ngx", state: "running", health: "healthy" },
+    { name: "broker-1", state: "running", health: null },
+  ],
+  mealie: [{ name: "mealie", state: "running", health: null }],
+  "actual-budget": [{ name: "actual-budget", state: "running", health: null }],
+  audiobookshelf: [{ name: "audiobookshelf", state: "running", health: null }],
 };
 /** The apps with a first account set up at install (`first_login`): their user. */
 const firstLogin: Record<string, string> = { memos: "admin" };
@@ -103,12 +117,15 @@ function info(id: string, name: string, status: AppInfo["status"], claimed = tru
   const local_url = known ? `http://127.0.0.1:${appPort}` : null;
   // Stands in for the backend's `apps::live_lan_url`: one HTTP app is served by the LAN IP while it runs.
   const lan_access = id === "jellyfin";
-  const lan_url = lan_access && known && claimed && status !== "stopped" ? `http://192.168.1.5:${(appPort ?? 0) + 100}` : null;
+  const lan_url = lan_access && known && claimed && status !== "stopped" ? `http://192.168.1.20:${(appPort ?? 0) + 100}` : null;
   return { id, name, url: known ? url : null, local_url, https: m.https, lan_access, lan_url, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud", first_login_user: claimed ? null : (firstLogin[id] ?? null) };
 }
 
+// ?showcase: a household's apps, all set up and running, for the README's screenshots.
 let apps: AppInfo[] = q.has("empty")
   ? []
+  : q.has("showcase")
+  ? [info("jellyfin", "movies", "running"), info("immich", "photos", "running"), info("nextcloud", "cloud", "running"), info("vaultwarden", "vault", "running"), info("paperless-ngx", "documents", "running"), info("mealie", "recipes", "running"), info("actual-budget", "budget", "running"), info("audiobookshelf", "audiobooks", "running")]
   : [info("jellyfin", "movies", "running"), info("nextcloud", "cloud", "starting"), info("vaultwarden", "vault", "running", false), info("immich", "photos", "stopped"), info("memos", "notes", "running", false)];
 
 const logs = [
@@ -197,15 +214,18 @@ let settings = {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",
     schedule: { kind: "daily", time: "03:00", weekday: 1 },
     keep: 7,
-    include: { apps: q.has("someapps") ? ["jellyfin"] : ([] as string[]), libraries: [] as string[], content: q.has("contentbackup") ? ["nextcloud"] : ([] as string[]) },
+    include: { apps: q.has("someapps") ? ["jellyfin"] : ([] as string[]), libraries: q.has("showcase") ? ["photos"] : ([] as string[]), content: q.has("contentbackup") ? ["nextcloud"] : q.has("showcase") ? ["nextcloud", "paperless-ngx"] : ([] as string[]) },
     password_set: !q.has("nobackup"),
   },
 };
 const day = 86400;
-let backups = [
+const household = ["jellyfin", "immich", "nextcloud", "vaultwarden", "paperless-ngx", "mealie", "actual-budget", "audiobookshelf"];
+let backups = q.has("showcase")
+  ? [0, 1, 2].map((n) => ({ file: `konak-2026112${5 - n}-030000.konakbackup`, created_unix: new Date(2026, 10, 25 - n, 3, 0).getTime() / 1000, size_bytes: (14.2 - n * 0.3) * GB, apps: household, status: "ok", error: null }))
+  : [
   { file: "konak-20261125-030000.konakbackup", created_unix: 1795575600, size_bytes: 3.2 * GB, apps: ["jellyfin", "nextcloud", "vaultwarden"], status: "ok", error: null },
   { file: "", created_unix: 1795575600 - day, size_bytes: 0, apps: ["jellyfin", "nextcloud"], status: "failed", error: "backup_no_space" },
-];
+  ];
 
 function progress(event: string, steps: [string, string | null][], ms = 600) {
   steps.forEach(([step, app], i) =>
