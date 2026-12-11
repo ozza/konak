@@ -1,0 +1,36 @@
+# Audiobookshelf 2.38.0: upstream's example compose (container port 80, /config, /metadata, the media
+# folders), with the image pinned by digest (the multi-platform index of 2.38.0) and the port bound to
+# 127.0.0.1:${KONAK_PORT} so the LAN reaches it only through Caddy. The image runs as root (upstream's
+# default; the Dockerfile has no USER), so the folders need no owner. Storage:
+# - /config holds the database (users, progress, library settings): state.
+# - /metadata holds the covers and author pictures, including ones the user picked by hand, and the
+#   server log: state, kept in backups like Jellyfin's artwork. Three folders inside it are rebuildable and
+#   get a cache entry mounted over them: /metadata/cache (resized cover and author images), /metadata/streams
+#   (transcode segments of running playbacks) and /metadata/backups (the app's own nightly backup zips;
+#   Konak's backups already hold /config, so keeping the zips would only store the database twice).
+# - The Media library is mounted read-only at /media; the app is told to add its library folder there
+#   (the audiobooks folder inside Media). Upstream's own /audiobooks and /podcasts mounts are not used: a
+#   podcast library needs a writable folder for downloads, which this app does not get in this version.
+# Time zone: TZ is this PC's (Konak's KONAK_TZ); the image ships tzdata, and the app uses it for its
+# scheduled scans and backups. Upstream's docs say the container port must stay 80 (only the host side
+# changes), so PORT is left alone. The first visitor creates the root account, so the app stays reachable
+# from this PC only until it is claimed.
+services:
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:2.38.0@sha256:60064c23f32fd9099fd39e82c5132c51701d1221135bbca04cd099b589e1edc3
+    container_name: audiobookshelf
+    restart: unless-stopped
+    environment:
+      TZ: ${KONAK_TZ}
+    ports:
+      - 127.0.0.1:${KONAK_PORT}:80
+    volumes:
+      - ${ABS_CONFIG}:/config
+      - ${ABS_METADATA}:/metadata
+      - ${ABS_CACHE}:/metadata/cache
+      - ${ABS_STREAMS}:/metadata/streams
+      - ${ABS_BACKUPS}:/metadata/backups
+      - type: bind
+        source: ${MEDIA_DIR}
+        target: /media
+        read_only: true

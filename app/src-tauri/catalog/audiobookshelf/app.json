@@ -1,0 +1,22 @@
+{
+  "id": "audiobookshelf",
+  "default_name": "audiobooks",
+  "revision": 1,
+  "lan_access": true,
+  "https": false,
+  "claim_at_install": false,
+  "health_path": "/healthcheck",
+  "secrets": [],
+  "storage": {
+    "ABS_BACKUPS": { "role": "cache", "path": "backups" },
+    "ABS_CACHE": { "role": "cache", "path": "cache" },
+    "ABS_CONFIG": { "role": "state", "path": "config" },
+    "ABS_METADATA": { "role": "state", "path": "metadata" },
+    "ABS_STREAMS": { "role": "cache", "path": "streams" },
+    "MEDIA_DIR": { "role": "library", "library": "media", "access": "ro", "owner": 0, "mode": "0750" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 512,
+  "env": {},
+  "images": { "ghcr.io/advplyr/audiobookshelf": "2.38.0" }
+}

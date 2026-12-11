@@ -1,0 +1,9 @@
+{
+  "name": "Audiobookshelf",
+  "description": "Sesli kitaplarınızı her cihazda dinleyin, kaldığınız yerden devam edin.",
+  "wizard": {
+    "library": {
+      "media": "Audiobookshelf sesli kitaplarınızı Konak'ın {folder} klasöründen okur. Kitapları bunun içindeki Audiobooks adlı bir klasöre, her kitap için ayrı bir klasör olacak şekilde Dosya Gezgini ile kopyalayın; Audiobookshelf onları değiştirmez ya da silmez. Hesabınızı oluşturduktan sonra Audiobookshelf'te bir kitaplık ekleyin ve /media/Audiobooks klasörünü seçin. Yeni kitaplar bir sonraki kitaplık taramasından sonra görünür. Podcast'ler henüz desteklenmiyor."
+    }
+  }
+}

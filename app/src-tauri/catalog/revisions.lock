@@ -1,6 +1,7 @@
 # <id> <revision> <sha256 of the definition's canonical JSON, see catalog::definition_hash>
 # A published definition never changes: add a revision instead. Regenerate lines with
 #   cargo test --lib print_lock_lines -- --ignored --nocapture
+audiobookshelf 1 1280631c2a47819299c2f00b4ad2764b7729d23f411408ba68c3dfa346b7a1a5
 immich 1 1ae14998a8354ce01bd7ffdb2aaf8073cf54673096ee0757c86294f740397e2b
 jellyfin 1 572bcbf39fa9b86f3a7c0b9d906de6949cc0de3634ffc754a011ff1c6e73d949
 jellyfin 2 1c1fcc3533f04a4025e47095e249feb146fb3e5f0586c090e07faf9e8fbc51d0

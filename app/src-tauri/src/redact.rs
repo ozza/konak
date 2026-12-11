@@ -4,7 +4,8 @@
 //! `scheme://user:password@host`, `Authorization: <scheme> <credentials>`, `?key=...`, `?code=...`,
 //! `?state=...`, a `Cookie:`/`Set-Cookie:` value, a Nextcloud share link `/s/<token>`, an Immich
 //! shared link `/share/<key>`, an Uptime Kuma push URL `/api/push/<token>`, a Mealie recipe share link or a Linkding feed
-//! link `/feeds/<key>/...`.
+//! link `/feeds/<key>/...`, an Audiobookshelf share link `/share/<slug>`, RSS feed link `/feed/<slug>` or
+//! public session link `/public/session/<id>`.
 
 use crate::catalog::AppDefinition;
 use crate::paths::Paths;
@@ -22,8 +23,8 @@ pub struct Redactor {
 
 /// Each pattern captures (1) the text kept before the secret, (2) the secret, and optionally (3) the
 /// text kept after it.
-fn patterns() -> &'static [Regex; 11] {
-    static P: OnceLock<[Regex; 11]> = OnceLock::new();
+fn patterns() -> &'static [Regex; 14] {
+    static P: OnceLock<[Regex; 14]> = OnceLock::new();
     P.get_or_init(|| {
         [
             // key=value / key: value / "key": "value", where the key mentions a secret-ish word.
@@ -46,6 +47,12 @@ fn patterns() -> &'static [Regex; 11] {
             Regex::new(r"(/shared/(?:r/|recipes/)?)([0-9a-fA-F-]{36})").unwrap(),
             // Linkding RSS feed links, `/feeds/<key>/all|unread|shared`; the public `/feeds/shared` has no key.
             Regex::new(r"(/feeds/)([^/\s?#]+)(/(?:all|unread|shared)\b)").unwrap(),
+            // Audiobookshelf share and RSS feed links (`/share/<slug>`, `/feed/<slug>`; the slug is 10 random
+            // characters by default, shorter than the Immich key above) and its log line for a feed request.
+            Regex::new(r"(/(?:share|feed)/)([A-Za-z0-9_-]{8,})").unwrap(),
+            Regex::new(r"(?i)(\brss feed (?:episode )?)([^\s/]+)").unwrap(),
+            // Audiobookshelf playback sessions that need no sign-in, `/public/session/<id>`.
+            Regex::new(r"(/public/session/)([0-9a-fA-F-]{36})").unwrap(),
             // Session cookies: the whole header value.
             Regex::new(r#"(?i)(\b(?:set-)?cookie["']?\s*[:=]\s*["']?)([^\r\n"]+)"#).unwrap(),
         ]
@@ -264,6 +271,15 @@ mod tests {
             ("GET /feeds/3f9a1c0d7b2e4a58c6d1e9f0a7b3c2d4e5f60718/unread HTTP/1.1", "GET /feeds/[redacted]/unread HTTP/1.1"),
             ("/feeds/3f9a1c0d7b2e4a58/all?limit=10", "/feeds/[redacted]/all?limit=10"),
             ("/feeds/shared", "/feeds/shared"),
+            // Audiobookshelf share, feed and public session links; short paths stay. A token in a stream URL
+            // is masked by the generic key rule.
+            ("GET /share/k3Jx9Qa7Zp/track/0 HTTP/1.1", "GET /share/[redacted]/track/0 HTTP/1.1"),
+            ("/feed/Ab12Cd34Ef56", "/feed/[redacted]"),
+            ("/share/albums", "/share/albums"),
+            ("[Server] Requesting rss feed my-books", "[Server] Requesting rss feed [redacted]"),
+            ("Requesting rss feed episode my-books/ep1/file.mp3", "Requesting rss feed episode [redacted]/ep1/file.mp3"),
+            ("GET /public/session/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b/track/1 HTTP/1.1", "GET /public/session/[redacted]/track/1 HTTP/1.1"),
+            ("GET /api/items/x/file/12?token=eyJhbGciOi.abc HTTP/1.1", "GET /api/items/x/file/12?token=[redacted] HTTP/1.1"),
             // Session cookies.
             ("Cookie: i_like_gitea=0a1b2c3d; lang=en-US", "Cookie: [redacted]"),
             ("set-cookie: oc_sessionPassphrase=Zx9; path=/; HttpOnly", "set-cookie: [redacted]"),
