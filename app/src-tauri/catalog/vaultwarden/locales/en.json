@@ -1,4 +1,4 @@
 {
   "name": "Vaultwarden",
-  "description": "A password manager that works with the Bitwarden apps and browser extensions."
+  "description": "A password manager that works with the Bitwarden apps and browser extensions. It works only over a secure connection, so each device you use it on needs Konak's certificate installed once. It has not been tested on Android phones in this version, so it may not work there."
 }
