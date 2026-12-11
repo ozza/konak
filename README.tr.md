@@ -96,17 +96,11 @@ Güvenli bağlantı isteyen Vaultwarden ile Actual Budget'ın Android uygulamala
 
 Uygulama ekleme: katalog, her uygulamanın bellek ihtiyacı ve kurulum paneli.
 
-<a href="docs/screenshots/add-app-light.png"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-app-dark.png">
-  <img alt="Kategorileri, her uygulamanın bellek ihtiyacı ve kurulum paneliyle uygulama kataloğu" src="docs/screenshots/add-app-light.png" width="900">
-</picture></a>
+<a href="docs/screenshots/add-app-dark.png"><img alt="Kategorileri, her uygulamanın bellek ihtiyacı ve kurulum paneliyle uygulama kataloğu" src="docs/screenshots/add-app-dark.png" width="900"></a>
 
 Yedekler: günlük zamanlama, yedeğe girenler ve şimdiye kadarki yedekler.
 
-<a href="docs/screenshots/backup-light.png"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/backup-dark.png">
-  <img alt="Yedek ayarları: günlük zamanlama, neyin yedekleneceği ve yedeklerin listesi" src="docs/screenshots/backup-light.png" width="900">
-</picture></a>
+<a href="docs/screenshots/backup-dark.png"><img alt="Yedek ayarları: günlük zamanlama, neyin yedekleneceği ve yedeklerin listesi" src="docs/screenshots/backup-dark.png" width="900"></a>
 
 ## Nasıl çalışır
 
