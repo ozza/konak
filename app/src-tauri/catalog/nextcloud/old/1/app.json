@@ -1,0 +1,35 @@
+{
+  "id": "nextcloud",
+  "default_name": "nextcloud",
+  "revision": 1,
+  "https": false,
+  "health_path": "/status.php",
+  "secrets": ["POSTGRES_PASSWORD"],
+  "storage": {
+    "NC_DB": { "role": "state", "path": "postgres" },
+    "NC_FILES": { "role": "content", "owner": 33, "mode": "0770" },
+    "NC_HTML": { "role": "state", "path": "html" },
+    "NC_REDIS": { "role": "state", "path": "redis" }
+  },
+  "runs_as": [33, 33],
+  "after_state_rewind_timeout_s": 21600,
+  "min_ram_mb": 1024,
+  "env": {
+    "NEXTCLOUD_DATA_DIR": "/srv/nextcloud/data",
+    "POSTGRES_DB": "nextcloud",
+    "POSTGRES_USER": "nextcloud",
+    "NEXTCLOUD_TRUSTED_DOMAINS": "${KONAK_HOST}",
+    "OVERWRITEPROTOCOL": "http",
+    "TRUSTED_PROXIES": "${KONAK_PROXY_NET}",
+    "FORWARDED_FOR_HEADERS": "HTTP_X_FORWARDED_FOR"
+  },
+  "claimed_env": {
+    "OVERWRITEHOST": "${KONAK_HOSTPORT}",
+    "OVERWRITECLIURL": "${KONAK_URL}"
+  },
+  "images": {
+    "docker.io/library/postgres": "18.7",
+    "docker.io/library/redis": "8.10.3",
+    "docker.io/library/nextcloud": "35.0.3"
+  }
+}
