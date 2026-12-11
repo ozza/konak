@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 320" role="img" aria-label="A Windows PC running Konak in the middle. A TV, a phone, a laptop and a tablet at home open its apps by name: movies.local, photos.local, cloud.local and recipes.local.">
+  <rect width="880" height="320" rx="12" fill="#161a20"/>
+  <g fill="none" stroke="#2b88d8" stroke-width="2" stroke-dasharray="6 7" stroke-linecap="round" opacity="0.7">
+    <path d="M336 112 C 290 104, 260 92, 222 86"/>
+    <path d="M336 176 C 280 186, 230 212, 176 226"/>
+    <path d="M544 112 C 590 104, 630 96, 668 94"/>
+    <path d="M544 176 C 600 186, 650 208, 694 222"/>
+  </g>
+  <g fill="#2b88d8">
+    <circle cx="222" cy="86" r="4"/>
+    <circle cx="176" cy="226" r="4"/>
+    <circle cx="668" cy="94" r="4"/>
+    <circle cx="694" cy="222" r="4"/>
+  </g>
+  <!-- the PC running Konak -->
+  <rect x="340" y="62" width="200" height="136" rx="8" fill="#232a33" stroke="#2b6fe0" stroke-width="3"/>
+  <rect x="420" y="198" width="40" height="16" fill="#4a5563"/>
+  <rect x="392" y="212" width="96" height="6" rx="3" fill="#4a5563"/>
+  <rect x="406" y="96" width="68" height="68" rx="16" fill="#2563eb"/>
+  <path d="M440 110 L462 129 H455 V151 H425 V129 H418 Z" fill="#fff"/>
+  <rect x="435" y="137" width="10" height="14" rx="1" fill="#2563eb"/>
+  <rect x="385" y="232" width="110" height="26" rx="13" fill="#1d2a3d"/>
+  <text x="440" y="250" text-anchor="middle" font-family="Consolas, Menlo, monospace" font-size="13" fill="#9cc3ff">konak.local</text>
+  <!-- TV -->
+  <rect x="60" y="34" width="160" height="96" rx="6" fill="#232a33" stroke="#4a5563" stroke-width="3"/>
+  <rect x="120" y="130" width="40" height="8" fill="#4a5563"/>
+  <rect x="72" y="46" width="136" height="72" rx="3" fill="#3a2b22"/>
+  <path d="M130 66 L156 82 L130 98 Z" fill="#e8833a"/>
+  <rect x="85" y="146" width="110" height="26" rx="13" fill="#1d2a3d"/>
+  <text x="140" y="164" text-anchor="middle" font-family="Consolas, Menlo, monospace" font-size="13" fill="#9cc3ff">movies.local</text>
+  <!-- phone -->
+  <rect x="118" y="186" width="56" height="104" rx="10" fill="#232a33" stroke="#4a5563" stroke-width="3"/>
+  <g fill="#7c4dde">
+    <rect x="126" y="200" width="18" height="18" rx="2"/>
+    <rect x="148" y="200" width="18" height="18" rx="2" fill="#4caf7a"/>
+    <rect x="126" y="222" width="18" height="18" rx="2" fill="#e8833a"/>
+    <rect x="148" y="222" width="18" height="18" rx="2" fill="#5b8def"/>
+    <rect x="126" y="244" width="18" height="18" rx="2" fill="#d9a03a"/>
+    <rect x="148" y="244" width="18" height="18" rx="2"/>
+  </g>
+  <rect x="136" y="276" width="20" height="4" rx="2" fill="#4a5563"/>
+  <rect x="190" y="250" width="110" height="26" rx="13" fill="#1d2a3d"/>
+  <text x="245" y="268" text-anchor="middle" font-family="Consolas, Menlo, monospace" font-size="13" fill="#9cc3ff">photos.local</text>
+  <!-- laptop -->
+  <rect x="672" y="40" width="148" height="92" rx="6" fill="#232a33" stroke="#4a5563" stroke-width="3"/>
+  <path d="M656 134 H836 L826 146 H666 Z" fill="#4a5563"/>
+  <g fill="#3a4654">
+    <rect x="686" y="54" width="30" height="24" rx="3" fill="#2b6fe0"/>
+    <rect x="724" y="54" width="30" height="24" rx="3"/>
+    <rect x="762" y="54" width="30" height="24" rx="3"/>
+    <rect x="686" y="86" width="30" height="24" rx="3"/>
+    <rect x="724" y="86" width="30" height="24" rx="3"/>
+  </g>
+  <rect x="691" y="160" width="110" height="26" rx="13" fill="#1d2a3d"/>
+  <text x="746" y="178" text-anchor="middle" font-family="Consolas, Menlo, monospace" font-size="13" fill="#9cc3ff">cloud.local</text>
+  <!-- tablet -->
+  <rect x="698" y="198" width="124" height="88" rx="9" fill="#232a33" stroke="#4a5563" stroke-width="3"/>
+  <rect x="710" y="210" width="40" height="64" rx="3" fill="#c2552d"/>
+  <g fill="#e6e6e6">
+    <rect x="758" y="214" width="52" height="5" rx="2"/>
+    <rect x="758" y="228" width="40" height="4" rx="2" fill="#8b96a5"/>
+    <rect x="758" y="240" width="46" height="4" rx="2" fill="#8b96a5"/>
+    <rect x="758" y="252" width="34" height="4" rx="2" fill="#8b96a5"/>
+  </g>
+  <rect x="574" y="250" width="112" height="26" rx="13" fill="#1d2a3d"/>
+  <text x="630" y="268" text-anchor="middle" font-family="Consolas, Menlo, monospace" font-size="13" fill="#9cc3ff">recipes.local</text>
+</svg>
