@@ -1,0 +1,26 @@
+{
+  "id": "paperless-ngx",
+  "default_name": "paperless",
+  "revision": 1,
+  "lan_access": true,
+  "https": false,
+  "claim_at_install": false,
+  "health_path": "/accounts/login/",
+  "health_timeout_s": 600,
+  "first_login": { "user": "admin", "password": "PAPERLESS_ADMIN_PASSWORD" },
+  "secrets": ["PAPERLESS_ADMIN_PASSWORD", "PAPERLESS_SECRET_KEY"],
+  "storage": {
+    "PAPERLESS_BROKER": { "role": "cache", "path": "broker" },
+    "PAPERLESS_CONSUME": { "role": "content", "owner": 1000, "mode": "0770" },
+    "PAPERLESS_DATA": { "role": "state", "path": "data" },
+    "PAPERLESS_EXPORT": { "role": "cache", "path": "export" },
+    "PAPERLESS_MEDIA": { "role": "state", "path": "media" }
+  },
+  "runs_as": [1000, 1000],
+  "min_ram_mb": 2048,
+  "env": {},
+  "images": {
+    "ghcr.io/paperless-ngx/paperless-ngx": "3.6.0",
+    "docker.io/valkey/valkey": "9.1.2"
+  }
+}

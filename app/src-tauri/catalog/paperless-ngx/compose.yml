@@ -1,0 +1,49 @@
+# Paperless-ngx 3.6.0: upstream's docker-compose.sqlite.yml (Valkey broker, one web container on port 8000,
+# SQLite in the data volume), with the images pinned by digest (the multi-platform index of 3.6.0, and the
+# valkey 9.1.2 index Immich also uses), the port bound to 127.0.0.1:${KONAK_PORT} so the LAN reaches
+# Paperless only through Caddy, and Konak's storage instead of named volumes: data (SQLite database,
+# search index, classifier) and media (the documents) are state, so a snapshot or an Undo takes both
+# together; consume is the user's Windows folder; export (only the document_exporter command writes
+# it) and the broker's folder are cache. The image starts as root, makes the folders and drops to
+# paperless (1000). Its first account comes from PAPERLESS_ADMIN_USER/PASSWORD, which Konak generates and
+# shows until the claim (`first_login`); Paperless creates it only when no such user and no superuser exist,
+# so the variables do not reset a password the person changes later. SECRET_KEY is required since v3.
+# The consume folder is on a Windows drive, which sends no inotify events to Linux, so the consumer polls
+# every 10 seconds. PAPERLESS_URL is the .local name; ALLOWED_HOSTS "*" lets the LAN IP site work too (only
+# Caddy reaches the port); Django accepts a POST whose Origin equals the Host Caddy passes on. tur is
+# installed by the image at each container creation (install, rename, claim, update), so those need the
+# internet then, and with none the container does not start. No Tika or Gotenberg here, so Office files
+# and e-mails cannot be consumed.
+services:
+  broker:
+    image: docker.io/valkey/valkey:9.1.2@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd
+    restart: unless-stopped
+    volumes:
+      - ${PAPERLESS_BROKER}:/data
+
+  paperless:
+    image: ghcr.io/paperless-ngx/paperless-ngx:3.6.0@sha256:1b19c2776eac9188d3ce2dde9795ef97260c190ba8ad5abf77a3f8a74e2125d0
+    container_name: paperless-ngx
+    restart: unless-stopped
+    depends_on:
+      - broker
+    environment:
+      PAPERLESS_REDIS: redis://broker:6379
+      PAPERLESS_DBENGINE: sqlite
+      PAPERLESS_SECRET_KEY: ${PAPERLESS_SECRET_KEY}
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD}
+      PAPERLESS_ACCOUNT_ALLOW_SIGNUPS: "false"
+      PAPERLESS_URL: ${KONAK_URL}
+      PAPERLESS_ALLOWED_HOSTS: "*"
+      PAPERLESS_TIME_ZONE: ${KONAK_TZ}
+      PAPERLESS_CONSUMER_POLLING_INTERVAL: "10"
+      PAPERLESS_OCR_LANGUAGES: tur
+      PAPERLESS_OCR_LANGUAGE: tur+eng
+    volumes:
+      - ${PAPERLESS_DATA}:/usr/src/paperless/data
+      - ${PAPERLESS_MEDIA}:/usr/src/paperless/media
+      - ${PAPERLESS_CONSUME}:/usr/src/paperless/consume
+      - ${PAPERLESS_EXPORT}:/usr/src/paperless/export
+    ports:
+      - 127.0.0.1:${KONAK_PORT}:8000
