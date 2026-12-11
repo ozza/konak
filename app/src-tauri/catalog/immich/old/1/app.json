@@ -1,0 +1,32 @@
+{
+  "id": "immich",
+  "default_name": "immich",
+  "revision": 1,
+  "https": false,
+  "health_path": "/api/server/ping",
+  "secrets": ["DB_PASSWORD"],
+  "storage": {
+    "BACKUP_LOCATION": { "role": "state", "path": "backups" },
+    "DB_DATA_LOCATION": { "role": "state", "path": "postgres" },
+    "ENCODED_VIDEO_LOCATION": { "role": "cache", "path": "encoded-video", "seed": [".immich"] },
+    "MODEL_CACHE": { "role": "cache", "path": "model-cache" },
+    "PROFILE_LOCATION": { "role": "state", "path": "profile" },
+    "THUMB_LOCATION": { "role": "cache", "path": "thumbs", "seed": [".immich"] },
+    "UPLOAD_LOCATION": { "role": "library", "library": "photos", "access": "rw", "owner": 0, "mode": "0770" },
+    "VALKEY_DATA": { "role": "state", "path": "valkey" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 6144,
+  "env": {
+    "IMMICH_VERSION": "v3.4.2",
+    "DB_USERNAME": "postgres",
+    "DB_DATABASE_NAME": "immich",
+    "IMMICH_TRUSTED_PROXIES": "${KONAK_PROXY_NET}"
+  },
+  "images": {
+    "ghcr.io/immich-app/immich-server": "3.4.2",
+    "ghcr.io/immich-app/immich-machine-learning": "3.4.2",
+    "docker.io/valkey/valkey": "9.1.2",
+    "ghcr.io/immich-app/postgres": "14"
+  }
+}
