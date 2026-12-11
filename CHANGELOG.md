@@ -9,6 +9,10 @@ Konak has no published release yet. Until the first one, every change goes under
 ## [Unreleased]
 
 ### Added
+- **Twelve apps in the catalog.** The app catalog now holds twelve apps for a family: films and music, photo
+  backup, files and calendars, passwords, documents, recipes, budget, audiobooks, notes, to-do lists,
+  bookmarks and app monitoring. Each was tested on a clean PC through install, backup, restore, update and
+  Undo.
 - **Install wizard.** Every install from the panel goes through a short, explanatory wizard built from
   the app's catalog entry: what the app does and the memory it needs, where its files live (any folder on
   any drive, checked before Install), which shared folders it uses (Photos, Media), its `.local` address,

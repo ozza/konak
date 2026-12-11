@@ -149,6 +149,8 @@ catalog. Three cases also touch code outside the folder; the tests name the firs
 Then:
 1. Add the app's line to `src-tauri/catalog/revisions.lock`, from
    `cargo test --lib print_lock_lines -- --ignored --nocapture` (run in `src-tauri`), keeping the file sorted.
+   The hash is taken from the files on disk, and the repository stores them with LF line endings: save them
+   with LF (a script that writes CRLF on Windows gives a line that fails in CI).
 2. `cargo test` (in `src-tauri`) checks the folder, the texts, the hash against the lock and the hooks.
 3. `npm run check` (in `app`) checks that `en.json` and `tr.json` match, centrally and in every app folder.
 CI runs both on every pull request. A published definition never changes: see the next section.
