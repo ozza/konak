@@ -34,6 +34,15 @@ seçersiniz, Kur'a tıklarsınız ve kurulumunu tarayıcıda bitirirsiniz.
 > **Bu proje "vibe coded".** Kodu bir yapay zekâ asistanıyla yazıldı. Verilerinizi emanet etmeden önce
 > koda göz atın.
 
+<div align="center">
+
+<a href="docs/screenshots/app-detail-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/app-detail-dark.png">
+  <img alt="Bir uygulamanın sayfası: ev ağındaki adresi, bekleyen bir güncelleme, durumu ve kaynakları" src="docs/screenshots/app-detail-light.png" width="900">
+</picture></a>
+
+</div>
+
 ## Uygulamalar
 
 Bir evin her gün kullanabileceği on iki uygulama:
@@ -83,33 +92,21 @@ Güvenli bağlantı isteyen Vaultwarden ile Actual Budget'ın Android uygulamala
   tıklamanızı bekler.
 - **Türkçe ve İngilizce,** açık ve koyu tema.
 
-<table>
-  <tr>
-    <th>Uygulama sayfası</th>
-    <th>Uygulama ekleme</th>
-    <th>Yedekler</th>
-  </tr>
-  <tr>
-    <td>
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/app-detail-dark.png">
-        <img alt="Bir uygulamanın sayfası: ev ağındaki adresi, bekleyen bir güncelleme, durumu ve kaynakları" src="docs/screenshots/app-detail-light.png">
-      </picture>
-    </td>
-    <td>
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-app-dark.png">
-        <img alt="Kategorileri, her uygulamanın bellek ihtiyacı ve kurulum paneliyle uygulama kataloğu" src="docs/screenshots/add-app-light.png">
-      </picture>
-    </td>
-    <td>
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/backup-dark.png">
-        <img alt="Yedek ayarları: günlük zamanlama, neyin yedekleneceği ve yedeklerin listesi" src="docs/screenshots/backup-light.png">
-      </picture>
-    </td>
-  </tr>
-</table>
+## Ekran görüntüleri
+
+Uygulama ekleme: katalog, her uygulamanın bellek ihtiyacı ve kurulum paneli.
+
+<a href="docs/screenshots/add-app-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-app-dark.png">
+  <img alt="Kategorileri, her uygulamanın bellek ihtiyacı ve kurulum paneliyle uygulama kataloğu" src="docs/screenshots/add-app-light.png" width="900">
+</picture></a>
+
+Yedekler: günlük zamanlama, yedeğe girenler ve şimdiye kadarki yedekler.
+
+<a href="docs/screenshots/backup-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/backup-dark.png">
+  <img alt="Yedek ayarları: günlük zamanlama, neyin yedekleneceği ve yedeklerin listesi" src="docs/screenshots/backup-light.png" width="900">
+</picture></a>
 
 ## Nasıl çalışır
 

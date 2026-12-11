@@ -34,6 +34,15 @@ finish its setup in the browser.
 > **This project is vibe coded.** The code was written with an AI assistant. Look through it before you
 > trust it with your data.
 
+<div align="center">
+
+<a href="docs/screenshots/app-detail-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/app-detail-dark.png">
+  <img alt="An app's page in Konak: its address on the home network, an update waiting, status and resources" src="docs/screenshots/app-detail-light.png" width="900">
+</picture></a>
+
+</div>
+
 ## Apps
 
 Twelve apps a household can use every day:
@@ -80,33 +89,21 @@ The Android apps of Vaultwarden and Actual Budget, which need a secure connectio
   and take a backup. Every change it asks for waits for your click.
 - **English and Turkish,** light and dark.
 
-<table>
-  <tr>
-    <th>Each app's page</th>
-    <th>Add an app</th>
-    <th>Backups</th>
-  </tr>
-  <tr>
-    <td>
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/app-detail-dark.png">
-        <img alt="An app's page: its address on the home network, an update waiting, status and resources" src="docs/screenshots/app-detail-light.png">
-      </picture>
-    </td>
-    <td>
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-app-dark.png">
-        <img alt="The app catalog with categories, each app's memory need and the install panel" src="docs/screenshots/add-app-light.png">
-      </picture>
-    </td>
-    <td>
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/backup-dark.png">
-        <img alt="Backup settings: a daily schedule, what to back up and the list of backups" src="docs/screenshots/backup-light.png">
-      </picture>
-    </td>
-  </tr>
-</table>
+## Screenshots
+
+Add an app: the catalog, each app's memory need and the install panel.
+
+<a href="docs/screenshots/add-app-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-app-dark.png">
+  <img alt="The app catalog with categories, each app's memory need and the install panel" src="docs/screenshots/add-app-light.png" width="900">
+</picture></a>
+
+Backups: a daily schedule, what goes into them and the backups so far.
+
+<a href="docs/screenshots/backup-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/backup-dark.png">
+  <img alt="Backup settings: a daily schedule, what to back up and the list of backups" src="docs/screenshots/backup-light.png" width="900">
+</picture></a>
 
 ## How it works
 
