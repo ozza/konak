@@ -13,7 +13,7 @@ containers, the network names, the firewall and the certificates, and it can bac
 
 ![An app's page in Konak, with its address, containers and recent logs](docs/screenshots/app-detail.png)
 
-*The apps in the screenshots are only for testing. The app catalog is not decided yet.*
+*The apps in the screenshots are only for testing.*
 
 ## What it does
 
@@ -21,8 +21,8 @@ containers, the network names, the firewall and the certificates, and it can bac
   missing, along with its own hidden Linux environment (Debian with Podman), the firewall rules and
   a local certificate authority. It does not need Docker Desktop, and it runs side by side with it
   and with your other WSL distributions.
-- **An app catalog.** The catalog is not decided yet; the apps in it today are there for testing. Each
-  app is one folder: its definition, a compose file with images pinned by digest, its texts in both
+- **An app catalog.** Twelve apps for a family, each tested on a clean PC through install, backup and
+  restore. Each app is one folder: its definition, a compose file with images pinned by digest, its texts in both
   languages and, when it needs them, scripts for moments of its life. Konak reads every app through
   one interface and never names an app in its own code, so adding an app means adding a folder. Konak checks memory and network before an
   install. You finish most apps' own setup on this PC before other devices can reach them.
@@ -30,7 +30,8 @@ containers, the network names, the firewall and the certificates, and it can bac
   each step and asks before any step that needs your agreement. It keeps a copy of the app first, puts
   it back if a step fails, and lets you undo the update for 7 days.
 - **Names instead of ports.** Every app gets a `.local` name announced over mDNS (`movies.local`,
-  `photos.local`, …), and you can rename it. `http://konak.local` is a home page that lists your apps.
+  `photos.local`, …), and you can rename it. `http://konak.local` is a home page that lists your apps. A device that cannot open `.local` names
+  can reach most apps by the PC's IP address and a port instead.
 - **HTTPS where it matters.** Apps that need a secure connection get certificates from Konak's own
   certificate authority. That authority can only issue certificates for `.local` names. Each device installs its root certificate once, with guides for iPhone, Android, Windows and macOS.
 - **Home network only.** Apps are reachable on private networks and blocked on public ones. During
@@ -100,7 +101,6 @@ adding an app to the catalog (the app interface, its lifecycle, a checklist and 
 - Linux and macOS versions
 - Remote access from outside the home through a guided Tailscale setup
 - Your own domain (for example `home.arpa`) as an alternative to `.local` names
-- Deciding the app catalog
 
 ## Status of this repository
 

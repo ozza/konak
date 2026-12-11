@@ -1,7 +1,7 @@
 {
   "name": "Paperless-ngx",
   "description": "Kâğıt belgelerinizi tarayın ya da yükleyin; her faturayı, sözleşmeyi veya mektubu metnini arayarak yeniden bulun.",
-  "setup": "Yukarıda gösterilen kullanıcı adı ve parolayla giriş yapın, sonra \"Tamam, ağda erişime aç\" düğmesine basmadan önce kendi hesabınızı açın ya da parolayı değiştirin (Ayarlar, Kullanıcılar ve Gruplar). Aile üyelerini de oradan ekleyin ve her birine belgeleri görme izni verin. Klasörden gelen belgelerin sahibi yoktur, bu yüzden eklediğiniz herkes onları görür; web sayfasından yüklediğiniz belgeler siz paylaşana kadar yalnızca sizindir.",
+  "setup": "\"Tamam, ağda erişime aç\" düğmesine basmadan önce Ayarlar, Kullanıcılar ve Gruplar bölümünde kendi hesabınızı açın ya da parolayı değiştirin. Aile üyelerini de oradan ekleyin ve her birine belgeleri görme izni verin. Klasörden gelen belgelerin sahibi yoktur, bu yüzden eklediğiniz herkes onları görür; web sayfasından yüklediğiniz belgeler siz paylaşana kadar yalnızca sizindir.",
   "wizard": {
     "folder": {
       "PAPERLESS_CONSUME": "Paperless, bu klasöre koyduğunuz her PDF'yi ya da resmi okur, metnini aranabilir hale getirir, arşivler ve sonra klasörden kaldırır; bu yüzden taramalarınızı buraya kopyalayın, asıllarını başka bir yerde saklayın. Word, Excel ve e-posta dosyaları okunmaz. Okuyamadığı dosyalar klasörde kalır. Arşivlenen belgeleri Paperless kendi depolama alanında tutar, bu klasörde değil."

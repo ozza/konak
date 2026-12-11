@@ -9,7 +9,7 @@
 # Linkding creates that user only when no user of that name exists, so the variables do not reset a
 # password the person changes later. ALLOWED_HOSTS is "*" unless HOST_NAME is set, and Django accepts a
 # POST whose Origin equals the Host Caddy passes on, so the .local name and the LAN IP both work with
-# no host or origin setting.
+# no host or origin setting. It needs no time zone: bookmark dates are shown relative ("3 days ago").
 services:
   linkding:
     image: docker.io/sissbruecker/linkding:1.47.0@sha256:e35cb50e0581178f245125ffaa909c565416c94c9f22ace305a7d234a4345522

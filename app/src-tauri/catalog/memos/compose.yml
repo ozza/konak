@@ -4,6 +4,7 @@
 # Konak's storage instead of ~/.memos. The entrypoint starts as root, fixes the folder's owner and drops to
 # its own user (uid 10001). Memos pins no address of its own (--instance-url is optional and only used for
 # links in e-mails and sign-in redirects), so it needs no ${KONAK_URL}; the first visitor becomes its admin.
+# It needs no time zone: the browser shows every time in its own zone.
 services:
   memos:
     image: docker.io/neosmemo/memos:26.11.3@sha256:544d36b5f2a0747addb16e320bd601fddf626e29d71ddcbd371c3443c2636274

@@ -5,6 +5,8 @@
 # the first page a visitor sees is the admin account form; no other database is used. Uptime Kuma pins no
 # address of its own: its websocket check compares the browser's Origin with the Host header, and Caddy passes
 # the Host through unchanged, so the .local name and the IP address both work. The Docker socket is not mounted.
+# TZ is this PC's time zone (Konak's KONAK_TZ): Uptime Kuma takes its server time zone from it, and that zone
+# drives maintenance windows and the times in notifications (upstream's default is UTC).
 services:
   uptime-kuma:
     image: docker.io/louislam/uptime-kuma:2.5.13@sha256:d4cc60d8f4f2b103425ae4206ddbb2f2cc8f01b3280c7b9f9b4f1a5dc9eb279e
@@ -12,6 +14,7 @@ services:
     restart: unless-stopped
     environment:
       UPTIME_KUMA_DB_TYPE: sqlite
+      TZ: ${KONAK_TZ}
     volumes:
       - ${KUMA_DATA}:/app/data
     ports:

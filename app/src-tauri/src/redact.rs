@@ -23,8 +23,8 @@ pub struct Redactor {
 
 /// Each pattern captures (1) the text kept before the secret, (2) the secret, and optionally (3) the
 /// text kept after it.
-fn patterns() -> &'static [Regex; 15] {
-    static P: OnceLock<[Regex; 15]> = OnceLock::new();
+fn patterns() -> &'static [Regex; 14] {
+    static P: OnceLock<[Regex; 14]> = OnceLock::new();
     P.get_or_init(|| {
         [
             // key=value / key: value / "key": "value", where the key mentions a secret-ish word.
@@ -37,8 +37,6 @@ fn patterns() -> &'static [Regex; 15] {
             Regex::new(r#"(?i)([?&]key=)([^\s&#"']+)"#).unwrap(),
             // Nextcloud public share links, `/s/<token>`.
             Regex::new(r"(/s/)([A-Za-z0-9]{10,})").unwrap(),
-            // Immich shared links, `/share/<key>`.
-            Regex::new(r"(/share/)([A-Za-z0-9_-]{16,})").unwrap(),
             // Uptime Kuma push monitors, `/api/push/<token>`.
             Regex::new(r"(/api/push/)([A-Za-z0-9_-]{8,})").unwrap(),
             // Reset, activation and OAuth codes in query strings (Forgejo `/user/recover_account?code=`).
@@ -47,10 +45,12 @@ fn patterns() -> &'static [Regex; 15] {
             Regex::new(r"(/shared/(?:r/|recipes/)?)([0-9a-fA-F-]{36})").unwrap(),
             // Linkding RSS feed links, `/feeds/<key>/all|unread|shared`; the public `/feeds/shared` has no key.
             Regex::new(r"(/feeds/)([^/\s?#]+)(/(?:all|unread|shared)\b)").unwrap(),
-            // Audiobookshelf share and RSS feed links (`/share/<slug>`, `/feed/<slug>`; the slug is 10 random
-            // characters by default, shorter than the Immich key above) and its log line for a feed request.
-            Regex::new(r"(/(?:share|feed)/)([A-Za-z0-9_-]{8,})").unwrap(),
-            Regex::new(r"(?i)(\brss feed (?:episode )?)([^\s/]+)").unwrap(),
+            // Share and feed links at the root of a web path: Immich `/share/<key>`, Audiobookshelf `/share/<slug>`,
+            // `/public/share/<slug>` and `/feed/<slug>` (its slug is 10 random characters by default). Anchored to
+            // the path's start, so file paths such as `/usr/share/zoneinfo/...` stay readable.
+            Regex::new(r#"((?:^|[\s"'=(]|://[^/\s]+)(?:/public)?/(?:share|feed)/)([A-Za-z0-9_-]{8,})"#).unwrap(),
+            // Audiobookshelf's log line for a feed request.
+            Regex::new(r"(?i)(\brequesting rss feed (?:episode )?)([^\s/]+)").unwrap(),
             // Audiobookshelf playback sessions that need no sign-in, `/public/session/<id>`.
             Regex::new(r"(/public/session/)([0-9a-fA-F-]{36})").unwrap(),
             // Its HLS streams, `/hls/<session id>/...`, also served without sign-in.
@@ -278,6 +278,13 @@ mod tests {
             ("GET /share/k3Jx9Qa7Zp/track/0 HTTP/1.1", "GET /share/[redacted]/track/0 HTTP/1.1"),
             ("/feed/Ab12Cd34Ef56", "/feed/[redacted]"),
             ("/share/albums", "/share/albums"),
+            ("https://audiobooks.local/public/share/k3Jx9Qa7Zp/cover", "https://audiobooks.local/public/share/[redacted]/cover"),
+            ("url=/feed/Ab12Cd34Ef56/item/1", "url=/feed/[redacted]/item/1"),
+            // File paths that contain share or feed stay readable.
+            ("Error opening data file /usr/share/tesseract-ocr/5/tessdata/tur.traineddata", "Error opening data file /usr/share/tesseract-ocr/5/tessdata/tur.traineddata"),
+            ("/usr/share/zoneinfo/Europe/Istanbul", "/usr/share/zoneinfo/Europe/Istanbul"),
+            ("cp /usr/local/share/ca-certificates/konak.crt", "cp /usr/local/share/ca-certificates/konak.crt"),
+            ("Failed to update RSS feed settings", "Failed to update RSS feed settings"),
             ("[Server] Requesting rss feed my-books", "[Server] Requesting rss feed [redacted]"),
             ("Requesting rss feed episode my-books/ep1/file.mp3", "Requesting rss feed episode [redacted]/ep1/file.mp3"),
             ("GET /public/session/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b/track/1 HTTP/1.1", "GET /public/session/[redacted]/track/1 HTTP/1.1"),

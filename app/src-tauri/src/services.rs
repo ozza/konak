@@ -236,9 +236,11 @@ pub fn routes_checked(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> (
 }
 
 /// Whether app `a` gets a site by the LAN IP (`Route.lan`): claimed and not stopped, like its name
-/// site, and an HTTP app with `lan_access` (Konak's CA covers `.local` names only).
+/// site, and an HTTP app with `lan_access` (Konak's CA covers `.local` names only). A port of the
+/// old block (`catalog::OLD_PORT_RANGE`) gets none: its IP port would lie in the range mirrored WSL
+/// reserves, and one site Caddy cannot bind drops every app's IP site.
 pub fn served_by_ip(a: &InstalledApp, m: &Serve) -> bool {
-    a.claimed && !a.stopped && m.lan_access && !m.https
+    a.claimed && !a.stopped && m.lan_access && !m.https && crate::catalog::PORT_RANGE.contains(&m.port)
 }
 
 /// Files the generated Caddyfile points at.
@@ -1386,17 +1388,19 @@ mod tests {
     fn routes_are_served_by_ip_only_with_lan_access_over_http() {
         use crate::installer::InstalledApp;
         let app = |id: &str, claimed, stopped| InstalledApp { id: id.into(), name: id.into(), installed_unix: 0, claimed, stopped, last_update: None, skipped_revision: None };
-        let s = State { apps: vec![app("lan", true, false), app("plain", true, false), app("tls", true, false), app("unclaimed", false, false), app("stopped", true, true)], ..State::default() };
+        let s = State { apps: vec![app("lan", true, false), app("plain", true, false), app("tls", true, false), app("unclaimed", false, false), app("stopped", true, true), app("old-port", true, false)], ..State::default() };
         let serve = |id: &str| {
             let (https, lan_access) = match id {
                 "plain" => (false, false),
                 "tls" => (true, true),
                 _ => (false, true),
             };
-            Some(crate::records::Serve { port: 17150, https, health_path: "/".into(), secrets: vec![], lan_access })
+            // A record from before the port block moved keeps its old port, and gets no IP site.
+            let port = if id == "old-port" { 47150 } else { 17150 };
+            Some(crate::records::Serve { port, https, health_path: "/".into(), secrets: vec![], lan_access })
         };
         let r = routes(&s, &serve);
-        assert_eq!(r.iter().map(|r| (r.id.as_str(), r.lan)).collect::<Vec<_>>(), [("lan", true), ("plain", false), ("tls", false)]);
+        assert_eq!(r.iter().map(|r| (r.id.as_str(), r.lan)).collect::<Vec<_>>(), [("lan", true), ("plain", false), ("tls", false), ("old-port", false)]);
         // The definition's `lan_access` reaches the route through `Serve`.
         use crate::catalog::AppDefinition;
         let mut m = catalog::all().iter().find(|m| !m.https()).unwrap().clone();
