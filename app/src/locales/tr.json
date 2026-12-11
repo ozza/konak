@@ -511,7 +511,8 @@
       "developer": "Geliştirici",
       "monitoring": "İzleme",
       "recipes": "Tarifler",
-      "tasks": "Görevler"
+      "tasks": "Görevler",
+      "money": "Para"
     },
     "port80": {
       "title": "80 numaralı port başka bir programda",

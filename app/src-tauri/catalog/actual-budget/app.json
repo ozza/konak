@@ -1,0 +1,16 @@
+{
+  "id": "actual-budget",
+  "default_name": "actual",
+  "revision": 1,
+  "https": true,
+  "claim_at_install": false,
+  "health_path": "/health",
+  "secrets": [],
+  "storage": {
+    "ACTUAL_DATA": { "role": "state", "path": "data" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 256,
+  "env": {},
+  "images": { "docker.io/actualbudget/actual-server": "26.12.0" }
+}

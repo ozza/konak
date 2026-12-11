@@ -511,7 +511,8 @@
       "developer": "Developer",
       "monitoring": "Monitoring",
       "recipes": "Recipes",
-      "tasks": "Tasks"
+      "tasks": "Tasks",
+      "money": "Money"
     },
     "port80": {
       "title": "Port 80 is used by another program",

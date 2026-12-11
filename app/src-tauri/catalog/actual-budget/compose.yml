@@ -1,0 +1,17 @@
+# Actual Budget 26.12.0: upstream's packages/sync-server/docker-compose.yml (port 5006, one folder at
+# /data), with the image pinned by digest (the multi-platform index of 26.12.0), the port bound to
+# 127.0.0.1:${KONAK_PORT} so only Caddy reaches the server, and upstream's healthcheck left out (Konak
+# polls /health itself). Caddy terminates HTTPS with Konak's local CA: Actual's pages need a secure
+# context (the server sends COOP/COEP headers for SharedArrayBuffer). /data (server-files/account.sqlite
+# with the server password, and user-files/ with every budget) is state, in Konak's storage instead of
+# ./actual-data. The image has no USER line, so it runs as root; /data needs no owner. The first visitor
+# chooses the server password (no env variable can set it), so the app stays on this PC until claimed.
+services:
+  actual:
+    image: docker.io/actualbudget/actual-server:26.12.0@sha256:8d54b6672b0f006b24280899baa16feb84f68b4e79b14040aaaed4227ebe3316
+    container_name: actual-budget
+    restart: unless-stopped
+    volumes:
+      - ${ACTUAL_DATA}:/data
+    ports:
+      - 127.0.0.1:${KONAK_PORT}:5006
