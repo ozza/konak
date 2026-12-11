@@ -5,7 +5,7 @@
 //! `?state=...`, a `Cookie:`/`Set-Cookie:` value, a Nextcloud share link `/s/<token>`, an Immich
 //! shared link `/share/<key>`, an Uptime Kuma push URL `/api/push/<token>`, a Mealie recipe share link or a Linkding feed
 //! link `/feeds/<key>/...`, an Audiobookshelf share link `/share/<slug>`, RSS feed link `/feed/<slug>` or
-//! public session link `/public/session/<id>`.
+//! public session link `/public/session/<id>` or stream link `/hls/<id>/...`.
 
 use crate::catalog::AppDefinition;
 use crate::paths::Paths;
@@ -23,8 +23,8 @@ pub struct Redactor {
 
 /// Each pattern captures (1) the text kept before the secret, (2) the secret, and optionally (3) the
 /// text kept after it.
-fn patterns() -> &'static [Regex; 14] {
-    static P: OnceLock<[Regex; 14]> = OnceLock::new();
+fn patterns() -> &'static [Regex; 15] {
+    static P: OnceLock<[Regex; 15]> = OnceLock::new();
     P.get_or_init(|| {
         [
             // key=value / key: value / "key": "value", where the key mentions a secret-ish word.
@@ -53,6 +53,8 @@ fn patterns() -> &'static [Regex; 14] {
             Regex::new(r"(?i)(\brss feed (?:episode )?)([^\s/]+)").unwrap(),
             // Audiobookshelf playback sessions that need no sign-in, `/public/session/<id>`.
             Regex::new(r"(/public/session/)([0-9a-fA-F-]{36})").unwrap(),
+            // Its HLS streams, `/hls/<session id>/...`, also served without sign-in.
+            Regex::new(r"(/hls/)([0-9a-fA-F-]{36})").unwrap(),
             // Session cookies: the whole header value.
             Regex::new(r#"(?i)(\b(?:set-)?cookie["']?\s*[:=]\s*["']?)([^\r\n"]+)"#).unwrap(),
         ]
@@ -279,6 +281,7 @@ mod tests {
             ("[Server] Requesting rss feed my-books", "[Server] Requesting rss feed [redacted]"),
             ("Requesting rss feed episode my-books/ep1/file.mp3", "Requesting rss feed episode [redacted]/ep1/file.mp3"),
             ("GET /public/session/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b/track/1 HTTP/1.1", "GET /public/session/[redacted]/track/1 HTTP/1.1"),
+            ("GET /hls/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b/output.m3u8 HTTP/1.1", "GET /hls/[redacted]/output.m3u8 HTTP/1.1"),
             ("GET /api/items/x/file/12?token=eyJhbGciOi.abc HTTP/1.1", "GET /api/items/x/file/12?token=[redacted] HTTP/1.1"),
             // Session cookies.
             ("Cookie: i_like_gitea=0a1b2c3d; lang=en-US", "Cookie: [redacted]"),

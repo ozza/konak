@@ -7,7 +7,8 @@
 #   server log: state, kept in backups like Jellyfin's artwork. Three folders inside it are rebuildable and
 #   get a cache entry mounted over them: /metadata/cache (resized cover and author images), /metadata/streams
 #   (transcode segments of running playbacks) and /metadata/backups (the app's own nightly backup zips;
-#   Konak's backups already hold /config, so keeping the zips would only store the database twice).
+#   Konak's backups already hold /config, so keeping the zips would only store the database twice; a zip made by hand in the app
+#   is therefore gone after a restore or an Undo).
 # - The Media library is mounted read-only at /media; the app is told to add its library folder there
 #   (the audiobooks folder inside Media). Upstream's own /audiobooks and /podcasts mounts are not used: a
 #   podcast library needs a writable folder for downloads, which this app does not get in this version.

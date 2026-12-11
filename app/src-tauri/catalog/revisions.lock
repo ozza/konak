@@ -1,7 +1,7 @@
 # <id> <revision> <sha256 of the definition's canonical JSON, see catalog::definition_hash>
 # A published definition never changes: add a revision instead. Regenerate lines with
 #   cargo test --lib print_lock_lines -- --ignored --nocapture
-audiobookshelf 1 1280631c2a47819299c2f00b4ad2764b7729d23f411408ba68c3dfa346b7a1a5
+audiobookshelf 1 797bc7aea2bbac44b4bb92b62357c0424d9465302a0947232a32b1edbf691b11
 immich 1 1ae14998a8354ce01bd7ffdb2aaf8073cf54673096ee0757c86294f740397e2b
 jellyfin 1 572bcbf39fa9b86f3a7c0b9d906de6949cc0de3634ffc754a011ff1c6e73d949
 jellyfin 2 1c1fcc3533f04a4025e47095e249feb146fb3e5f0586c090e07faf9e8fbc51d0
@@ -11,4 +11,4 @@ memos 1 86f299a9169ce0fdf4bc2f3e98c7e8a7037dac3c9d4f8829471d9a66f58271e3
 nextcloud 1 1729b758a70057337ceaca3c437e5c3ae9aaf6c42ab183ebce86132703dca6eb
 uptime-kuma 1 a344c7e2b7bb324ff1ef313fde7f2b20675364bc969b2665e7d62e1a22526fb3
 vaultwarden 1 726c21605b0c38dd0b03681de893921e9269b28b4cde49f85808c7cb90e407a2
-vikunja 1 7957bad239af76c77d3f23c7db9bf83b80b12b00772dc6dd03ba67c380afd6c7
+vikunja 1 62653bb9b3964c9ce8724d877301abf88e874217e81a503cf4f8b304b89cd2c8
