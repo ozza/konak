@@ -1,10 +1,10 @@
 {
   "name": "Paperless-ngx",
   "description": "Scan or upload your paper documents, and find any bill, contract or letter again by searching its text.",
-  "setup": "Sign in with the user name and password shown above, then make your own account or change the password (Settings, Users & Groups) before you click \"Done, make it available\". Add family members there too: they see only the documents shared with them. Put scans and PDFs into the folder you chose: Paperless reads them within about ten seconds, files them and removes them from the folder, so keep your originals until Paperless has them. Word, Excel and e-mail files are not accepted; export them to PDF first.",
+  "setup": "Sign in with the user name and password shown above, then make your own account or change the password (Settings, Users & Groups) before you click \"Done, make it available\". Add family members there too and give each one permission to view documents. Documents from the folder have no owner, so everyone you add sees them; documents you upload in the web page stay yours until you share them.",
   "wizard": {
     "folder": {
-      "PAPERLESS_CONSUME": "Paperless reads every PDF or picture you put in this folder, turns its text into something you can search, files it, and then removes it from the folder, so copy your scans here and keep the originals somewhere else. Word, Excel and e-mail files are not read. Paperless keeps the filed documents in its own storage, not in this folder."
+      "PAPERLESS_CONSUME": "Paperless reads every PDF or picture you put in this folder, turns its text into something you can search, files it, and then removes it from the folder, so copy your scans here and keep the originals somewhere else. Word, Excel and e-mail files are not read. Files it cannot read stay in the folder. Paperless keeps the filed documents in its own storage, not in this folder."
     }
   }
 }
