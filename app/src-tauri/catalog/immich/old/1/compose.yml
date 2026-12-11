@@ -1,0 +1,86 @@
+# Immich v3.4.2: the release docker-compose.yml, with images pinned by digest (immich-server and
+# immich-machine-learning v3.4.2; valkey and postgres digests are upstream's own) and the port bound
+# to 127.0.0.1:${KONAK_PORT}. Konak writes the example.env values to .env and owns the storage:
+# UPLOAD_LOCATION (/data: the originals in upload/ and library/) is the Photos library; on top of it,
+# as Immich's custom-locations guide documents, THUMB_LOCATION (/data/thumbs) and
+# ENCODED_VIDEO_LOCATION (/data/encoded-video) are cache, PROFILE_LOCATION (/data/profile, profile
+# pictures) and BACKUP_LOCATION (/data/backups, Immich's own database dumps) are state, so nothing
+# generated lands in the Photos folder. Immich's mount check refuses to start when a `.immich` marker
+# it wrote is gone, which an emptied cache folder lacks: app.json seeds it (made empty when
+# missing). DB_DATA_LOCATION and VALKEY_DATA are state, MODEL_CACHE (the downloaded ML models,
+# upstream's model-cache volume) is cache. The time zone comes from Konak's KONAK_TZ instead of a
+# bind of /etc/localtime.
+name: immich
+
+services:
+  immich-server:
+    container_name: immich_server
+    image: ghcr.io/immich-app/immich-server:v3.4.2@sha256:fc880c1bf665b4aab1e74c15e56ab871225989cd546536e6b77e771869af06bd
+    # extends:
+    #   file: hwaccel.transcoding.yml
+    #   service: cpu # set to one of [nvenc, quicksync, rkmpp, vaapi, vaapi-wsl] for accelerated transcoding
+    volumes:
+      # Do not edit the next line. If you want to change the media storage location on your system, edit the value of UPLOAD_LOCATION in the .env file
+      - ${UPLOAD_LOCATION}:/data
+      # Konak: the separate locations of docs.immich.app/guides/custom-locations.
+      - ${THUMB_LOCATION}:/data/thumbs
+      - ${ENCODED_VIDEO_LOCATION}:/data/encoded-video
+      - ${PROFILE_LOCATION}:/data/profile
+      - ${BACKUP_LOCATION}:/data/backups
+    env_file:
+      - .env
+    environment:
+      TZ: ${KONAK_TZ}
+    ports:
+      - '127.0.0.1:${KONAK_PORT}:2283'
+    depends_on:
+      - redis
+      - database
+    restart: always
+    healthcheck:
+      disable: false
+
+  immich-machine-learning:
+    container_name: immich_machine_learning
+    # For hardware acceleration, add one of -[armnn, cuda, rocm, openvino, rknn] to the image tag.
+    # Example tag: ${IMMICH_VERSION:-release}-cuda
+    image: ghcr.io/immich-app/immich-machine-learning:v3.4.2@sha256:739405742a79bd7447227c553bb62ed5491aa36acf00bc667af7f9c93b6fae91
+    # extends: # uncomment this section for hardware acceleration - see https://docs.immich.app/features/ml-hardware-acceleration
+    #   file: hwaccel.ml.yml
+    #   service: cpu # set to one of [armnn, cuda, rocm, openvino, openvino-wsl, rknn] for accelerated inference - use the `-wsl` version for WSL2 where applicable
+    volumes:
+      - ${MODEL_CACHE}:/cache
+    env_file:
+      - .env
+    environment:
+      MACHINE_LEARNING_MODEL_REVISION: v2
+    restart: always
+    healthcheck:
+      disable: false
+
+  redis:
+    container_name: immich_redis
+    image: docker.io/valkey/valkey:9@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd
+    volumes:
+      - ${VALKEY_DATA}:/data
+    healthcheck:
+      test: redis-cli ping | grep -q PONG || exit 1
+    restart: always
+
+  database:
+    container_name: immich_postgres
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_DB: ${DB_DATABASE_NAME}
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+      # Uncomment the DB_STORAGE_TYPE: 'HDD' var if your database isn't stored on SSDs
+      # DB_STORAGE_TYPE: 'HDD'
+    volumes:
+      # Do not edit the next line. If you want to change the database storage location on your system, edit the value of DB_DATA_LOCATION in the .env file
+      - ${DB_DATA_LOCATION}:/var/lib/postgresql/data
+    shm_size: 128mb
+    restart: always
+    healthcheck:
+      disable: false

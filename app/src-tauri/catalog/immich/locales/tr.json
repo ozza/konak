@@ -1,6 +1,9 @@
 {
   "name": "Immich",
   "description": "Telefonunuzdaki fotoğraf ve videoları yedekleyin, hepsine tek yerden göz atın.",
+  "notes": {
+    "2": "Uygulama artık, adıyla açılamadığı cihazlarda (birçok Android telefon gibi) bu bilgisayarın IP adresiyle de açılabilir."
+  },
   "wizard": {
     "library": {
       "photos": "Immich, telefonunuzdan yedeklediğiniz ya da web sayfasından yüklediğiniz fotoğraf ve videoları, kendi oluşturduğu alt klasörlerde Konak'ın {folder} klasörüne kaydeder. Onları orada değiştirebilir ve silebilir de; örneğin Immich'te bir fotoğrafı sildiğinizde."

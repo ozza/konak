@@ -1,7 +1,7 @@
 <script lang="ts">
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { t, locale } from "$lib/i18n";
-  import { appName, errorText, formatBytes, hostOf, type AppInfo, type AppStats, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
+  import { appName, errorText, formatBytes, hostOf, ipAccess, type AppInfo, type AppStats, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import AppFiles from "./AppFiles.svelte";
   import AppTile from "./AppTile.svelte";
   import FailureNote from "./FailureNote.svelte";
@@ -52,6 +52,7 @@
   let renameButton = $state<HTMLButtonElement>();
   let label = $derived(appName(app.id));
   let host = $derived(app.url ? hostOf(app.url) : null);
+  let ip = $derived(ipAccess(app));
   let stopped = $derived(app.stopped || app.status === "stopped");
   let installed = $derived(new Date(app.installed_unix * 1000).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" }));
 
@@ -84,6 +85,16 @@
         <button type="button" class="self-start rounded font-mono text-[13px] text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl(url)}
           >{url}</button
         >
+        <!-- The address by the PC's IP, for a device that cannot open `.local` names; or why there is none. -->
+        {#if ip && "url" in ip}
+          {@const lanUrl = ip.url}
+          <p class="flex flex-wrap items-baseline gap-x-1.5 text-[13px] text-muted">
+            <span>{t("panel.detail.ip_hint")}</span>
+            <button type="button" class="rounded font-mono text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl(lanUrl)}>{lanUrl}</button>
+          </p>
+        {:else if ip}
+          <p class="text-[13px] text-muted">{t(`panel.detail.ip_${ip.reason}`)}</p>
+        {/if}
       {:else}
         <p class="text-[13px] text-muted">{t("panel.claim.future_name", { name: host ?? "" })}</p>
       {/if}

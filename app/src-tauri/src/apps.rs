@@ -67,6 +67,13 @@ pub struct AppInfo {
     /// first-run setup (a browser secure context, so Vaultwarden's web vault works there too).
     pub local_url: Option<String>,
     pub https: bool,
+    /// The app can be served by the LAN IP (its definition's `lan_access`). With `https` false it
+    /// gets `lan_url` while its site is live; without it the panel says it works only by its name.
+    pub lan_access: bool,
+    /// `http://<LAN IP>:<IP port>` (the app port + 100, `lan_url`) while Caddy serves the app by the
+    /// LAN IP (`live_lan_url`), for a device that cannot resolve `.local` names. The panel and MCP
+    /// show only this value.
+    pub lan_url: Option<String>,
     pub port: Option<u16>,
     pub installed_unix: u64,
     pub claimed: bool,
@@ -83,6 +90,9 @@ pub struct AppInfo {
     /// Its `after_state_rewind` (the app's own check after its state was put back) has not passed
     /// yet: it failed, or the app was stopped. It runs again when the app is started (`start`).
     pub rewind_pending: bool,
+    /// The user of the app's first account (`first_login` in its install record) while the app is
+    /// not claimed; the panel fetches the password only on request (`first_login_password`).
+    pub first_login_user: Option<String>,
 }
 
 /// The fields of `podman ps -a --format json` that Konak reads.
@@ -309,6 +319,7 @@ pub fn note_skips(paths: &Paths) {
 pub fn list(paths: &Paths) -> Vec<AppInfo> {
     let state = State::load(paths);
     let ports = active_ports(paths);
+    let beat = crate::diag::heartbeat(paths);
     let ps = podman_ps(paths);
     // The panel polls every few seconds: a failing listing is logged once per streak.
     match (&ps, ps_streak(paths, ps.is_err())) {
@@ -346,6 +357,8 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 url: m.as_ref().map(|m| ports.url(m.https, &a.name)),
                 local_url: m.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port)),
                 https: m.as_ref().map(|m| m.https).or_else(|| catalog::get(&a.id).map(|c| c.https())).unwrap_or(false),
+                lan_access: m.as_ref().map(|m| m.lan_access).or_else(|| catalog::get(&a.id).map(|c| c.lan_access())).unwrap_or(false),
+                lan_url: m.as_ref().and_then(|m| live_lan_url(a, m, beat.as_ref())),
                 port: m.as_ref().map(|m| m.port),
                 installed_unix: a.installed_unix,
                 claimed: a.claimed,
@@ -355,9 +368,64 @@ pub fn list(paths: &Paths) -> Vec<AppInfo> {
                 folders: windows_folders(paths, &a.id),
                 blocked: blocked(a, status, &skipped),
                 rewind_pending: state.rewind.contains(&a.id),
+                first_login_user: if a.claimed { None } else { first_login(paths, &a.id).map(|f| f.user) },
             })
         })
         .collect()
+}
+
+/// The first account of installed app `id` (`AppDefinition::first_login`), from its install record;
+/// `None` without one or without a record Konak can read.
+fn first_login(paths: &Paths, id: &str) -> Option<catalog::FirstLogin> {
+    match records::load(paths, id) {
+        Ok(Loaded::Known(r)) => r.definition.first_login().cloned(),
+        _ => None,
+    }
+}
+
+/// The line `FIRST_LOGIN_SH` prints the value on, so stray output (wsl.exe or shell warnings)
+/// cannot be taken for it.
+const FIRST_LOGIN_LINE: &str = "KONAK-FIRST-LOGIN=";
+
+/// Prints `FIRST_LOGIN_LINE` and the value of one variable of an app's `.env` (args: the app id and
+/// the variable's name, both checked again here), and nothing else of the file. A refused argument,
+/// a `.env` that is not a plain file and a missing variable fail without output.
+const FIRST_LOGIN_SH: &str = r#"set -eu
+id="$1" var="$2"
+[[ "$id" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && "$var" =~ ^[A-Z][A-Z0-9_]*$ ]] || exit 2
+f=/var/lib/konak/apps/$id/.env
+[ -f "$f" ] && [ ! -L "$f" ] || exit 3
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in "$var="*) printf 'KONAK-FIRST-LOGIN=%s\n' "${line#*=}"; exit 0 ;; esac
+done < "$f"
+exit 4
+"#;
+
+/// The generated password of app `id`'s first account (`first_login`), read from its `.env` in the
+/// distro now, within the status limit. Only for an installed app that is not claimed, whose install
+/// record has `first_login`; otherwise a code (`not_installed`, `first_login_claimed`,
+/// `first_login_none`) and the distro is not asked. A failed read is a code too
+/// (`first_login_unreadable`, `distro_not_responding`), never the distro's text. The value is not
+/// logged or written anywhere: it goes to the caller only.
+pub fn first_login_password(paths: &Paths, id: &str) -> Result<String, String> {
+    let app = installed(paths, id)?;
+    if app.claimed {
+        return Err("first_login_claimed".into());
+    }
+    let f = first_login(paths, id).ok_or("first_login_none")?;
+    // `validate` tied it to `secrets` already; the name goes to the distro only as an argument.
+    if !catalog::valid_env_name(&f.password) {
+        return Err("first_login_none".into());
+    }
+    let out = shell::distro_script_within(&paths.distro, FIRST_LOGIN_SH, &[&app.id, &f.password], shell::STATUS_LIMIT);
+    if !out.ok {
+        return Err(if out.text == "distro_not_responding" { "distro_not_responding" } else { "first_login_unreadable" }.into());
+    }
+    let mut values = out.text.lines().filter_map(|l| l.strip_prefix(FIRST_LOGIN_LINE));
+    match (values.next(), values.next()) {
+        (Some(v), None) if !v.is_empty() && !v.chars().any(char::is_control) => Ok(v.to_string()),
+        _ => Err("first_login_unreadable".into()),
+    }
 }
 
 /// konak-boot's reason for not starting app `a`, while it does not run and the user did not stop it.
@@ -517,9 +585,24 @@ pub(crate) fn port_for_with(paths: &Paths, id: &str, wanted: Option<u16>, free: 
     Ok(PortLease { port })
 }
 
-/// Whether nothing listens on 127.0.0.1:`port` on Windows (where Caddy reaches the apps).
+/// Whether `port` is free for an app on this PC (`port_free_on` with the LAN IP of now).
 pub(crate) fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    port_free_on(port, crate::services::lan_ip().as_deref())
+}
+
+/// Whether app `port` can be used on Windows: nothing holds it on 127.0.0.1 (where Caddy reaches the
+/// app), and nothing holds its IP port (`catalog::lan_port`) on the wildcard address or the LAN IP
+/// (where Caddy serves the app by IP). Windows lets a specific address be bound over a wildcard
+/// holder, and under mirrored WSL a distro listener holds a port without a Windows listener, so only
+/// a bind on each address shows it. Off loopback the probe binds and never listens
+/// (`services::can_bind`), so the firewall never asks.
+pub(crate) fn port_free_on(port: u16, lan_ip: Option<&str>) -> bool {
+    let ip_port = catalog::lan_port(port);
+    // Held, by name, for the whole probe.
+    let loopback = std::net::TcpListener::bind(("127.0.0.1", port));
+    let free = loopback.is_ok() && crate::services::can_bind("0.0.0.0", ip_port) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, ip_port));
+    drop(loopback);
+    free
 }
 
 /// The port a definition is rendered on: `install_no_port` for a published definition (port 0), so
@@ -549,23 +632,58 @@ pub const PROXY_NET: &str = "10.234.0.0/16";
 /// Values written to the app's `.env` by Konak (secrets and storage paths are added by the script).
 /// `claimed_env` is added only once the app is claimed. `ports` are the web ports Caddy serves on:
 /// `KONAK_URL` and `KONAK_HOSTPORT` carry the port on the fallback and drop it on 80/443, while
-/// `KONAK_HOST` is always the bare name (trusted domains, Forgejo's DOMAIN).
-pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts) -> String {
+/// `KONAK_HOST` is always the bare name (trusted domains, an app's own domain setting). `lan_ip` is
+/// the PC's LAN IP (`services::render_lan_ip`): `KONAK_LAN_URL` is `lan_url` of it, empty without one.
+/// The variables `env_lines` writes to an app's `.env` before its `env` and `claimed_env` lines, in
+/// that order: the only names those values may use (`catalog::validate`), because `.env` resolves a
+/// name only against the lines above it. `KONAK_TZ`, the secrets and the storage paths come later.
+pub const ENV_PLACEHOLDERS: [&str; 6] = ["KONAK_HOST", "KONAK_HOSTPORT", "KONAK_URL", "KONAK_PORT", "KONAK_PROXY_NET", "KONAK_LAN_URL"];
+
+pub fn env_lines(m: &Manifest, name: &str, claimed: bool, ports: WebPorts, lan_ip: Option<&str>) -> String {
     let (host, url) = (format!("{name}.local"), url(m, name, ports));
     let hostport = format!("{host}{}", ports.suffix(m.https()));
-    let mut lines = vec![
-        format!("KONAK_HOST={host}"),
-        format!("KONAK_HOSTPORT={hostport}"),
-        format!("KONAK_URL={url}"),
-        format!("KONAK_PORT={}", m.port()),
-        format!("KONAK_PROXY_NET={PROXY_NET}"),
-    ];
+    let lan = lan_ip.map(|ip| lan_url(ip, m.port())).unwrap_or_default();
+    // In the order of `ENV_PLACEHOLDERS`.
+    let values = [host.clone(), hostport.clone(), url.clone(), m.port().to_string(), PROXY_NET.to_string(), lan.clone()];
+    let mut lines: Vec<String> = ENV_PLACEHOLDERS.iter().zip(&values).map(|(n, v)| format!("{n}={v}")).collect();
     let claimed_env = m.claimed_env().iter().filter(|_| claimed);
     for (k, v) in m.env().iter().chain(claimed_env) {
-        let v = v.replace("${KONAK_HOSTPORT}", &hostport).replace("${KONAK_HOST}", &host).replace("${KONAK_URL}", &url).replace("${KONAK_PROXY_NET}", PROXY_NET);
+        let v = v.replace("${KONAK_HOSTPORT}", &hostport).replace("${KONAK_HOST}", &host).replace("${KONAK_URL}", &url).replace("${KONAK_LAN_URL}", &lan).replace("${KONAK_PROXY_NET}", PROXY_NET);
         lines.push(format!("{k}={v}"));
     }
     lines.join("\n")
+}
+
+/// An app's address by the PC's LAN IP, from its app `port`: the one rule for `${KONAK_LAN_URL}`,
+/// Caddy's IP site, the home page, the panel and MCP. Plain HTTP (Konak's certificates cover `.local`
+/// names only), on the app's IP port (`catalog::lan_port`).
+pub fn lan_url(ip: &str, port: u16) -> String {
+    format!("http://{ip}:{}", catalog::lan_port(port))
+}
+
+/// App `a`'s address by the LAN IP while its Caddy site is live: the app has one
+/// (`services::served_by_ip`), the supervisor's heartbeat holds a LAN IP, Caddy did not drop the
+/// site (`ip_sites_dropped`), and the LAN is not blocked. `None` otherwise, with no reason.
+pub fn live_lan_url(a: &InstalledApp, m: &Serve, beat: Option<&crate::diag::Heartbeat>) -> Option<String> {
+    let beat = beat.filter(|b| !b.lan_blocked && !b.ip_sites_dropped.contains(&a.id))?;
+    let ip = beat.lan_ip.as_deref()?;
+    crate::services::served_by_ip(a, m).then(|| lan_url(ip, m.port))
+}
+
+/// Whether the app's settings carry its LAN address (`${KONAK_LAN_URL}` in `env` or `claimed_env`;
+/// `catalog::validate` refuses it anywhere else), so a LAN IP change must re-render it.
+pub fn uses_lan_url(m: &Manifest) -> bool {
+    m.env().values().chain(m.claimed_env().values()).any(|v| v.contains("${KONAK_LAN_URL}"))
+}
+
+/// A render of a claimed app that uses `${KONAK_LAN_URL}` with another LAN IP than the recorded one
+/// (none included, while the PC is off the network) clears the record, so the supervisor renders the
+/// users again for the IP it has at a later tick. Other renders leave the record as it is.
+fn note_lan_ip_rendered(paths: &Paths, m: &Manifest, claimed: bool, lan_ip: Option<&str>) -> Result<(), String> {
+    if !claimed || !uses_lan_url(m) || State::try_load(paths)?.rendered_lan_ip.as_deref() == lan_ip {
+        return Ok(());
+    }
+    update_state(paths, |s| s.rendered_lan_ip = None)
 }
 
 /// Each storage variable and the path inside the distro it stands for: state under the app's state
@@ -968,7 +1086,10 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
     let timeout = m.health_timeout_s().to_string();
     let probe = m.hook(Moment::MigrationCheck).unwrap_or("");
     let port_arg = port.to_string();
-    let args = [m.id(), port_arg.as_str(), m.health_path(), &b64(m.compose()), &b64(&env_lines(m, name, claimed, ports)), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
+    let lan_ip = crate::services::render_lan_ip(paths)?;
+    note_lan_ip_rendered(paths, m, claimed, lan_ip.as_deref())?;
+    let env = env_lines(m, name, claimed, ports, lan_ip.as_deref());
+    let args = [m.id(), port_arg.as_str(), m.health_path(), &b64(m.compose()), &b64(&env), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
     crate::log(paths, &format!("install {} as {name}: {}", m.id(), redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
@@ -1796,7 +1917,8 @@ pub fn rename(paths: &Paths, id: &str, new_name: &str) -> Result<(), String> {
 /// with its pre-claim settings.
 ///
 /// A web-port switch during the render (which can take minutes) re-renders only claimed apps, so it
-/// skips this one; the claim then renders it again for the ports Caddy serves on by now.
+/// skips this one; the claim then renders it again for the ports Caddy serves on by now. The same for a
+/// LAN IP change.
 pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
     refuse_unfinished(paths, id)?;
     let m = &definition(paths, id)?;
@@ -1809,6 +1931,7 @@ pub fn claim(paths: &Paths, id: &str) -> Result<(), String> {
 /// handling can be tested without a distro.
 fn claim_with(paths: &Paths, id: &str, render: &dyn Fn(WebPorts, bool) -> Result<(), String>) -> Result<(), String> {
     let ports = render_ports(paths)?;
+    let lan_ip = crate::services::render_lan_ip(paths)?;
     render(ports, false)?;
     update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
@@ -1817,15 +1940,35 @@ fn claim_with(paths: &Paths, id: &str, render: &dyn Fn(WebPorts, bool) -> Result
             a.stopped = false;
         }
     })?;
-    let now = match render_ports(paths) {
-        Ok(now) if now == ports => return Ok(()),
-        Ok(now) => now,
-        Err(e) => return claim_follow_up_failed(paths, id, ports, &e),
+    // A port or LAN IP change during the render: the supervisor's re-render for it skipped this app,
+    // still unclaimed then, and may record the new value after this point. The claim renders it again
+    // itself, so the app ends with the values of now whatever that run records.
+    let (now, lan_now) = match (render_ports(paths), crate::services::render_lan_ip(paths)) {
+        (Ok(now), Ok(lan_now)) if now == ports && lan_now == lan_ip => return Ok(()),
+        (Ok(now), Ok(lan_now)) => (now, lan_now),
+        (Err(e), _) | (_, Err(e)) => return claim_follow_up_failed(paths, id, ports, &e),
     };
-    crate::log(paths, &format!("claim of {id}: the web ports changed to {}/{} during the render; rendering it again", now.http, now.https));
+    if now != ports {
+        crate::log(paths, &format!("claim of {id}: the web ports changed to {}/{} during the render; rendering it again", now.http, now.https));
+    }
+    if lan_now != lan_ip {
+        crate::log(paths, &format!("claim of {id}: the LAN IP changed during the render; rendering it again"));
+        if let Err(e) = update_state(paths, |s| s.rendered_lan_ip = None) {
+            crate::log(paths, &format!("claim of {id}: the LAN IP record was not cleared: {e}"));
+        }
+    }
     match render(now, true) {
         Ok(()) => Ok(()),
-        Err(e) => claim_follow_up_failed(paths, id, ports, &e),
+        Err(e) => {
+            // A run that left this app out may have recorded the new IP meanwhile: clear it again, so
+            // the supervisor renders the app at its next tick.
+            if lan_now != lan_ip {
+                if let Err(e) = update_state(paths, |s| s.rendered_lan_ip = None) {
+                    crate::log(paths, &format!("claim of {id}: the LAN IP record was not cleared: {e}"));
+                }
+            }
+            claim_follow_up_failed(paths, id, ports, &e)
+        }
     }
 }
 
@@ -1869,6 +2012,59 @@ fn rerender_for_ports_with(
     if state.rendered_ports == ports {
         return Ok(());
     }
+    rerender_claimed(paths, &state, on_app, read_compose, &|_| true, &|m, a| render(m, a, ports), &|s| s.rendered_ports = ports)
+}
+
+/// Re-renders for a new LAN IP the claimed apps whose settings carry their LAN address
+/// (`uses_lan_url`), the way `rerender_for_ports` re-renders for new web ports: the render reads the
+/// IP from the supervisor's heartbeat (`services::render_lan_ip`), which holds `ip` by then. Idempotent;
+/// `ip` is recorded only once every such app succeeded.
+pub fn rerender_for_lan_ip(paths: &Paths, ip: &str, on_app: &dyn Fn(&str, &Result<(), String>)) -> Result<(), String> {
+    rerender_for_lan_ip_with(paths, ip, on_app, &|i| records::read_installed_compose(paths, i), &|m, a| {
+        run_install(paths, m, &a.name, true, m.hook(Moment::AfterRename), render_ports(paths)?, !a.stopped)
+    })
+}
+
+/// `rerender_for_lan_ip` with the reader of an installed compose file and the render of one app
+/// passed in, so it is tested without a distro.
+fn rerender_for_lan_ip_with(
+    paths: &Paths,
+    ip: &str,
+    on_app: &dyn Fn(&str, &Result<(), String>),
+    read_compose: &records::ReadCompose,
+    render: &dyn Fn(&Manifest, &InstalledApp) -> Result<(), String>,
+) -> Result<(), String> {
+    let state = State::try_load(paths)?;
+    if state.rendered_lan_ip.as_deref() == Some(ip) {
+        return Ok(());
+    }
+    // Recorded only while the PC still has `ip`: a render after it dropped wrote another address (or
+    // none), and the record clears for the next run (`note_lan_ip_rendered`).
+    let record = |s: &mut State| match crate::services::render_lan_ip(paths) {
+        Ok(Some(now)) if now == ip => s.rendered_lan_ip = Some(ip.to_string()),
+        _ => crate::log(paths, &format!("re-render for LAN IP {ip}: the LAN IP changed meanwhile; not recorded")),
+    };
+    rerender_claimed(paths, &state, on_app, read_compose, &uses_lan_url, render, &record)
+}
+
+/// The claimed apps whose definition reads `${KONAK_LAN_URL}`: the ones a LAN IP re-render renders,
+/// marked busy meanwhile. An app whose definition cannot be read is listed, so it is held while the
+/// re-render tries it.
+pub fn lan_url_users(paths: &Paths, state: &State) -> Vec<String> {
+    state.apps.iter().filter(|a| a.claimed && definition(paths, &a.id).map_or(true, |m| uses_lan_url(&m))).map(|a| a.id.clone()).collect()
+}
+
+/// Renders the claimed apps `wanted` picks with `render` and, once every one succeeded, `record`s
+/// what they were rendered for; a failure leaves it unrecorded, so the supervisor retries the whole.
+fn rerender_claimed(
+    paths: &Paths,
+    state: &State,
+    on_app: &dyn Fn(&str, &Result<(), String>),
+    read_compose: &records::ReadCompose,
+    wanted: &dyn Fn(&Manifest) -> bool,
+    render: &dyn Fn(&Manifest, &InstalledApp) -> Result<(), String>,
+    record: &dyn Fn(&mut State),
+) -> Result<(), String> {
     let mut failed = vec![];
     // An app an update holds (or left half done) is not rendered from its record meanwhile: listed
     // in `rerender` instead, and rendered when the update's route resumes (`rerender_postponed`),
@@ -1877,6 +2073,10 @@ fn rerender_for_ports_with(
     let mut postponed = None;
     for a in state.apps.iter().filter(|a| a.claimed) {
         if updating.as_deref() == Some(a.id.as_str()) {
+            // An app the run does not render (one that does not use the LAN IP) needs no postponing.
+            if definition_with(paths, &a.id, read_compose).is_ok_and(|m| !wanted(&m)) {
+                continue;
+            }
             crate::log(paths, &format!("re-render of {} postponed: an update of it did not finish", a.id));
             postponed = Some(a.id.clone());
             continue;
@@ -1895,7 +2095,10 @@ fn rerender_for_ports_with(
                 continue;
             }
         };
-        let result = render(&m, a, ports);
+        if !wanted(&m) {
+            continue;
+        }
+        let result = render(&m, a);
         on_app(&a.id, &result);
         if let Err(e) = result {
             failed.push(e);
@@ -1905,7 +2108,7 @@ fn rerender_for_ports_with(
         return Err(failed.join("; "));
     }
     update_state(paths, |s| {
-        s.rendered_ports = ports;
+        record(s);
         if let Some(id) = postponed.filter(|id| !s.rerender.contains(id)) {
             s.rerender.push(id);
         }
@@ -2271,18 +2474,18 @@ pub(crate) mod tests {
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
         let p = &paths;
         let pick = |id: &'static str| move |_: &State, base: &str, _: bool| Ok((base.to_string(), reserve(p, id, base)?));
-        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Err("forgejo did not answer on / within 300 seconds".into()) };
+        let failing = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Err("nextcloud did not answer on / within 300 seconds".into()) };
         let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> { Ok(()) };
         // app-create says whether it made the subvolume now.
         let run_ok = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "created\n".into() } } else { ran_ok() };
         let existed = |_: &str, args: &[&str]| if args.first() == Some(&"app-create") { shell::Out { ok: true, code: Some(0), text: "existed\n".into() } } else { ran_ok() };
 
         let fresh = Calls::default();
-        let r_fresh = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &failing, &recorder(&fresh, &run_ok), &no_hook);
-        let fresh_record = crate::records::load(&paths, "forgejo");
+        let r_fresh = install_with(&paths, "nextcloud", &InstallChoices::default(), &pick("nextcloud"), &failing, &recorder(&fresh, &run_ok), &no_hook);
+        let fresh_record = crate::records::load(&paths, "nextcloud");
         // No record, but the subvolume was there before this install (a leftover): never deleted.
         let leftover = Calls::default();
-        let r_leftover = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &failing, &recorder(&leftover, &existed), &no_hook);
+        let r_leftover = install_with(&paths, "nextcloud", &InstallChoices::default(), &pick("nextcloud"), &failing, &recorder(&leftover, &existed), &no_hook);
         let kept = Calls::default();
         let r_kept = install_with(&paths, "jellyfin", &InstallChoices::default(), &pick("jellyfin"), &failing, &recorder(&kept, &run_ok), &no_hook);
         let kept_record = crate::records::load(&paths, "jellyfin");
@@ -2295,21 +2498,21 @@ pub(crate) mod tests {
         // The store not mounted (storage.sh's exit 5 with its line) is the gate's code, for the panel.
         let r_not_ready = install_with(&paths, "vaultwarden", &InstallChoices::default(), &pick("vaultwarden"), &|_, _, _, _, _| Ok(()), &|_, _| shell::Out { ok: false, code: Some(5), text: "storage_not_ready: the state store is not mounted at /var/lib/konak/apps".into() }, &no_hook);
         let good = Calls::default();
-        let r_good = install_with(&paths, "forgejo", &InstallChoices::default(), &pick("forgejo"), &ok, &recorder(&good, &run_ok), &no_hook);
+        let r_good = install_with(&paths, "nextcloud", &InstallChoices::default(), &pick("nextcloud"), &ok, &recorder(&good, &run_ok), &no_hook);
         let listed: Vec<String> = State::try_load(&paths).unwrap().apps.iter().map(|a| a.id.clone()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
 
         assert!(r_fresh.is_err());
         assert_eq!(
             *fresh.borrow(),
-            [call("storage", &["app-create", "forgejo"]), call("remove", &["forgejo", "--delete-data"]), call("storage", &["mounts-remove", "forgejo"]), call("storage", &["app-delete", "forgejo"])]
+            [call("storage", &["app-create", "nextcloud"]), call("remove", &["nextcloud", "--delete-data"]), call("storage", &["mounts-remove", "nextcloud"]), call("storage", &["app-delete", "nextcloud"])]
         );
         assert_eq!(fresh_record, Ok(Loaded::Missing));
         assert!(r_leftover.is_err());
         assert!(!leftover.borrow().iter().any(|(_, a)| a[0] == "app-delete"), "{:?}", leftover.borrow());
         assert_eq!(
             *leftover.borrow(),
-            [call("storage", &["app-create", "forgejo"]), call("remove", &["forgejo", "keep"]), call("storage", &["mounts-disable", "forgejo"]), call("storage", &["cache-delete", "forgejo"])]
+            [call("storage", &["app-create", "nextcloud"]), call("remove", &["nextcloud", "keep"]), call("storage", &["mounts-disable", "nextcloud"]), call("storage", &["cache-delete", "nextcloud"])]
         );
         assert!(r_kept.is_err());
         assert_eq!(
@@ -2325,8 +2528,8 @@ pub(crate) mod tests {
         assert_eq!(*refused.borrow(), [call("storage", &["app-create", "vaultwarden"])]);
         assert_eq!(r_not_ready.map(|_| ()), Err("storage_not_ready".to_string()));
         assert!(r_good.is_ok(), "{r_good:?}");
-        assert_eq!(*good.borrow(), [call("storage", &["app-create", "forgejo"])]);
-        assert_eq!(listed, ["immich", "forgejo"]);
+        assert_eq!(*good.borrow(), [call("storage", &["app-create", "nextcloud"])]);
+        assert_eq!(listed, ["immich", "nextcloud"]);
     }
 
     /// The Windows folders an app uses, which a removal (any mode) keeps: its content folders from
@@ -2396,7 +2599,7 @@ pub(crate) mod tests {
         };
         let install = |id: &str| install_with(&paths, id, &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
         let repaired = install("jellyfin");
-        let other = install("forgejo");
+        let other = install("nextcloud");
         let ran_other = ran.get();
         let refused = [start(&paths, "jellyfin"), restart(&paths, "jellyfin"), rename(&paths, "jellyfin", "films"), claim(&paths, "jellyfin")];
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -2454,7 +2657,7 @@ pub(crate) mod tests {
         };
         let install = |id: &str| install_with(&paths, id, &InstallChoices::default(), &|_, base, _| Ok((base.to_string(), reserve(&paths, id, base)?)), &render, &|_, _| ran_ok(), &no_hook);
         let repaired = install("jellyfin");
-        let other = install("forgejo");
+        let other = install("nextcloud");
         let ran_before_remove = ran.get();
         // "Keep data" would keep the half-migrated state (or none, when Konak ended inside the
         // revert) under the old record, and the prune would later delete the only good copy.
@@ -2491,16 +2694,16 @@ pub(crate) mod tests {
         kept.definition.definition_mut().compose.push_str("\n# kept\n");
         crate::records::save(&paths, &kept).unwrap();
         let reinstall = install_definition(&paths, &state, "jellyfin", &BTreeMap::new());
-        let fresh = install_definition(&paths, &state, "forgejo", &BTreeMap::new());
+        let fresh = install_definition(&paths, &state, "vaultwarden", &BTreeMap::new());
         write_newer_record(&paths, "immich");
-        write_record(&paths, "vaultwarden", "{oops");
-        let (newer, unreadable) = (install_definition(&paths, &state, "immich", &BTreeMap::new()), install_definition(&paths, &state, "vaultwarden", &BTreeMap::new()));
+        write_record(&paths, "nextcloud", "{oops");
+        let (newer, unreadable) = (install_definition(&paths, &state, "immich", &BTreeMap::new()), install_definition(&paths, &state, "nextcloud", &BTreeMap::new()));
         let _ = std::fs::remove_dir_all(&paths.home);
         let (reinstall, fresh) = (reinstall.map(|(m, r, l)| (m, r, l.is_some())), fresh.map(|(m, r, l)| (m, r, l.map(|l| l.port))));
         assert_eq!(reinstall, Ok((kept.definition.clone(), None, false)), "rendered from the kept record, which is kept as it is");
         let Ok((_, _, Some(port))) = fresh else { panic!("no port: {fresh:?}") };
         // A new install renders and saves the catalog's definition with the port it was given.
-        let cat = catalog::get("forgejo").unwrap().with_port(port);
+        let cat = catalog::get("vaultwarden").unwrap().with_port(port);
         assert_eq!(fresh, Ok((cat.clone(), Some(crate::records::from_catalog(&cat)), Some(port))));
         assert_eq!(newer.map(|_| ()), Err("record_newer".to_string()));
         assert_eq!(unreadable.map(|_| ()), Err("record_unreadable".to_string()));
@@ -2648,7 +2851,7 @@ pub(crate) mod tests {
         let paths = set_up("install-during-restore");
         let calls = std::cell::RefCell::new(0);
         let try_install = || {
-            install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &|_, _, _, _, _| {
+            install_with(&paths, "nextcloud", &InstallChoices::default(), &take(&paths, "nextcloud"), &|_, _, _, _, _| {
                 *calls.borrow_mut() += 1;
                 Ok(())
             }, &|s, a| {
@@ -2657,7 +2860,7 @@ pub(crate) mod tests {
             }, &no_hook)
             .map(|_| ())
         };
-        let restoring = crate::restore::Restoring::new(&paths, &["forgejo".to_string()]);
+        let restoring = crate::restore::Restoring::new(&paths, &["nextcloud".to_string()]);
         let refused = try_install();
         let ran_during = *calls.borrow();
         drop(restoring);
@@ -2748,8 +2951,8 @@ pub(crate) mod tests {
         let base = outside("chosen-overlap");
         paths.media = base.join("Media");
         // Another installed app keeps its files in `<base>\Other`.
-        state_with(&[("forgejo", "git")]).save(&paths);
-        let mut other = records::from_catalog(catalog::get("forgejo").unwrap());
+        state_with(&[("vaultwarden", "git")]).save(&paths);
+        let mut other = records::from_catalog(catalog::get("vaultwarden").unwrap());
         other.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
         other.storage_paths = [("FILES".to_string(), base.join("Other").to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &other).unwrap();
@@ -2804,7 +3007,7 @@ pub(crate) mod tests {
         let base = outside("chosen-root");
         paths.data = base.join("Data");
         let m = with_all_roles();
-        let other = paths.data.join(catalog::get("forgejo").unwrap().default_name());
+        let other = paths.data.join(catalog::get("vaultwarden").unwrap().default_name());
         let try_folder = |p: &std::path::Path| new_record(&paths, &m, &content_choice("NC_FILES", p).content).map(|_| ());
         let conflict = |p: &std::path::Path| Err(format!("install_folder_conflict: {}", p.display()));
         let cases = [(paths.data.clone(), "the content root"), (base.clone(), "above the content root"), (other.clone(), "another app's default folder"), (other.join("sub"), "inside another app's default folder")];
@@ -2826,7 +3029,7 @@ pub(crate) mod tests {
         crate::records::tests::no_sensitive_folders();
         let paths = crate::settings::tests::temp_paths("chosen-kept");
         let base = outside("chosen-kept");
-        let mut kept = records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut kept = records::from_catalog(catalog::get("vaultwarden").unwrap());
         kept.definition.definition_mut().storage.insert("FILES".into(), catalog::Storage::Content { owner: 1000, mode: "0750".into() });
         kept.storage_paths = [("FILES".to_string(), base.join("Kept").to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &kept).unwrap();
@@ -3016,13 +3219,13 @@ pub(crate) mod tests {
         let asked = std::cell::RefCell::new(vec![]);
         let pick = |_: &State, name: &str, exact: bool| {
             asked.borrow_mut().push((name.to_string(), exact));
-            Ok((name.to_string(), reserve(&paths, "forgejo", name)?))
+            Ok((name.to_string(), reserve(&paths, "nextcloud", name)?))
         };
         let named = |name: &str| InstallChoices { name: Some(name.into()), ..Default::default() };
         let ok = |_: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| Ok(());
-        let bad = install_with(&paths, "forgejo", &named("Media-Box"), &pick, &ok, &created, &no_hook);
-        let reserved = install_with(&paths, "forgejo", &named("konak"), &pick, &ok, &created, &no_hook);
-        let kept = install_with(&paths, "forgejo", &named("media-box"), &pick, &ok, &created, &no_hook);
+        let bad = install_with(&paths, "nextcloud", &named("Media-Box"), &pick, &ok, &created, &no_hook);
+        let reserved = install_with(&paths, "nextcloud", &named("konak"), &pick, &ok, &created, &no_hook);
+        let kept = install_with(&paths, "nextcloud", &named("media-box"), &pick, &ok, &created, &no_hook);
         let listed = State::try_load(&paths).unwrap().apps;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(bad.map(|a| a.app.name), Err("invalid_name".to_string()));
@@ -3271,7 +3474,7 @@ pub(crate) mod tests {
         let _t = port_test();
         let paths = crate::settings::tests::temp_paths("def-backfill-held");
         state_with(&[("jellyfin", "media")]).save(&paths);
-        save_with_port(&paths, "forgejo", 17181);
+        save_with_port(&paths, "nextcloud", 17181);
         let read = |port: u16| move |_: &str| -> Result<(String, Option<u16>), String> { Ok(("services: {installed: {}}
 ".to_string(), Some(port))) };
         let by_record = definition_with(&paths, "jellyfin", &read(17181));
@@ -3285,7 +3488,7 @@ pub(crate) mod tests {
         assert_eq!(by_record.map(|m| m.port()), Ok(0));
         assert_eq!(by_lease.map(|m| m.port()), Ok(0));
         assert_eq!(rec, Ok(Loaded::Missing));
-        assert!(log.contains("read failed: port 17181 held by forgejo") && log.contains("port 17182 held by an install or restore that runs"), "{log}");
+        assert!(log.contains("read failed: port 17181 held by nextcloud") && log.contains("port 17182 held by an install or restore that runs"), "{log}");
     }
 
     /// Without the port its `.env` holds there is no record: the catalog's entry, which has no port,
@@ -3317,19 +3520,19 @@ pub(crate) mod tests {
     fn definition_refuses_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("def-refuse");
         write_newer_record(&paths, "jellyfin");
-        write_record(&paths, "forgejo", "{oops");
+        write_record(&paths, "nextcloud", "{oops");
         assert_eq!(definition(&paths, "jellyfin"), Err("record_newer".to_string()));
-        assert_eq!(definition(&paths, "forgejo"), Err("record_unreadable".to_string()));
+        assert_eq!(definition(&paths, "nextcloud"), Err("record_unreadable".to_string()));
     }
 
     #[test]
     fn serve_survives_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("serve-survive");
         write_newer_record(&paths, "jellyfin");
-        write_record(&paths, "forgejo", "{oops");
+        write_record(&paths, "nextcloud", "{oops");
         assert_eq!(serve(&paths, "jellyfin").unwrap().port, 17150);
         // Its port cannot be read: nothing to route to (the catalog's entry has no port).
-        assert_eq!(serve(&paths, "forgejo"), None);
+        assert_eq!(serve(&paths, "nextcloud"), None);
         assert_eq!(serve(&paths, "no-such-app"), None);
     }
 
@@ -3339,8 +3542,8 @@ pub(crate) mod tests {
     fn serve_needs_a_port() {
         let paths = crate::settings::tests::temp_paths("serve-port");
         crate::records::save(&paths, &crate::records::from_catalog(catalog::get("jellyfin").unwrap())).unwrap();
-        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("forgejo").unwrap().with_port(17123))).unwrap();
-        let got = (serve(&paths, "jellyfin"), serve(&paths, "immich"), serve(&paths, "forgejo").map(|s| s.port));
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("nextcloud").unwrap().with_port(17123))).unwrap();
+        let got = (serve(&paths, "jellyfin"), serve(&paths, "immich"), serve(&paths, "nextcloud").map(|s| s.port));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(got, (None, None, Some(17123)));
     }
@@ -3397,11 +3600,11 @@ pub(crate) mod tests {
         let home = std::env::temp_dir().join(format!("konak-claim-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = claim(&paths, "immich").unwrap_err();
         // The distro does not exist, so the re-render with claimed_env fails.
-        let failed = claim(&paths, "forgejo");
+        let failed = claim(&paths, "nextcloud");
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
@@ -3412,6 +3615,70 @@ pub(crate) mod tests {
     fn heartbeat_on(paths: &Paths, ports: WebPorts) {
         let hb = serde_json::json!({"last_tick_unix": now(), "lan_ip": null, "web_ports": ports});
         std::fs::write(paths.supervisor_file(), hb.to_string()).unwrap();
+    }
+
+    /// A LAN IP change while a claim renders: an IP run that started before the claim (the app still
+    /// unclaimed, so left out) may record the new IP after it. The claim renders the app again for the
+    /// new IP itself, so the app ends with it whatever that run records. Without a change, one render.
+    #[test]
+    fn a_claimed_app_ends_with_the_new_lan_ip_when_an_ip_run_overlaps_the_claim() {
+        let paths = crate::settings::tests::temp_paths("claim-lan-ip");
+        let mut s = State { rendered_lan_ip: Some("192.168.1.5".into()), ..State::default() };
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        // Each render reads the LAN IP of its moment from the heartbeat, as `render_app` does.
+        let renders = std::cell::RefCell::new(vec![]);
+        let steady = claim_with(&paths, "nextcloud", &|_, again| {
+            renders.borrow_mut().push((crate::services::render_lan_ip(&paths).unwrap(), again));
+            Ok(())
+        });
+        let steady_renders = renders.take();
+        let moving = |_: WebPorts, again: bool| {
+            renders.borrow_mut().push((crate::services::render_lan_ip(&paths).unwrap(), again));
+            if !again {
+                // The supervisor sees the new IP and starts its run, with the app still unclaimed.
+                heartbeat_ip(&paths, Some("10.0.0.7"));
+            }
+            Ok(())
+        };
+        let moved = claim_with(&paths, "nextcloud", &moving);
+        // That run ends after the claim and records the new IP.
+        update_state(&paths, |s| s.rendered_lan_ip = Some("10.0.0.7".into())).unwrap();
+        let after = State::load(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((steady, moved), (Ok(()), Ok(())));
+        assert_eq!(steady_renders, [(Some("192.168.1.5".to_string()), false)]);
+        assert!(after.apps[0].claimed);
+        let last = renders.borrow().last().cloned();
+        assert_eq!(last, Some((Some("10.0.0.7".to_string()), true)), "{:?}", renders.borrow());
+        assert_eq!(after.rendered_lan_ip.as_deref(), Some("10.0.0.7"));
+    }
+
+    /// The claim's second render for a new LAN IP fails while an IP run records the new IP: the claim
+    /// clears the record again, so the supervisor renders the app at its next tick.
+    #[test]
+    fn a_failed_claim_render_for_a_new_lan_ip_leaves_the_record_stale() {
+        let paths = crate::settings::tests::temp_paths("claim-lan-ip-fail");
+        let mut s = State { rendered_lan_ip: Some("192.168.1.5".into()), ..State::default() };
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "cloud".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let failing = |_: WebPorts, again: bool| {
+            if !again {
+                heartbeat_ip(&paths, Some("10.0.0.7"));
+                return Ok(());
+            }
+            // The supervisor's run, without this app, ends meanwhile and records the new IP.
+            update_state(&paths, |s| s.rendered_lan_ip = Some("10.0.0.7".into())).unwrap();
+            Err("busy".to_string())
+        };
+        let r = claim_with(&paths, "nextcloud", &failing);
+        let after = State::load(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r, Ok(()), "the claim stands");
+        assert!(after.apps[0].claimed);
+        assert_eq!(after.rendered_lan_ip, None);
     }
 
     #[test]
@@ -3544,6 +3811,65 @@ pub(crate) mod tests {
             ran_ok()
         });
         (calls, guard)
+    }
+
+    /// A socket bound (never listening: no firewall prompt) on `ip` at a port of its own, 100 or
+    /// more from either end, whose partner port (`partner(port)`: the app port of an IP port, or the
+    /// other way round) is free on `partner_ip` now; another port is tried while it is not, so a port
+    /// some other program holds never decides the test. The port is returned with it.
+    fn hold_port(ip: &str, partner: fn(u16) -> u16, partner_ip: &str) -> (socket2::Socket, u16) {
+        use socket2::{Domain, Socket, Type};
+        for _ in 0..200 {
+            let held = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            held.bind(&format!("{ip}:0").parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+            let port = held.local_addr().unwrap().as_socket().unwrap().port();
+            if port > 1024 + catalog::LAN_PORT_OFFSET && port <= u16::MAX - catalog::LAN_PORT_OFFSET && crate::services::can_bind(partner_ip, partner(port)) {
+                return (held, port);
+            }
+        }
+        panic!("no port on {ip} with a free partner port on {partner_ip}");
+    }
+
+    /// An IP port held on `ip` whose app port is free on 127.0.0.1.
+    fn hold_ip_port(ip: &str) -> (socket2::Socket, u16) {
+        hold_port(ip, |p| p - catalog::LAN_PORT_OFFSET, "127.0.0.1")
+    }
+
+    /// The app port must be free on 127.0.0.1, where Caddy reaches the app; its IP port (app port +
+    /// 100) must be free on the wildcard address, where another program or (in mirrored WSL) a
+    /// distro listener holds it. A holder of the app port on the wildcard alone does not matter:
+    /// Caddy never binds the app port off loopback. The test holds ports of its own.
+    #[test]
+    fn the_ip_port_must_be_free_on_the_wildcard_address() {
+        let (held, ip_port) = hold_ip_port("0.0.0.0");
+        let app_port = ip_port - catalog::LAN_PORT_OFFSET;
+        assert_eq!(catalog::lan_port(app_port), ip_port);
+        assert!(!port_free_on(app_port, None), "its IP port {ip_port} is held on 0.0.0.0");
+        drop(held);
+        assert!(port_free_on(app_port, None));
+        let (held, port) = hold_port("0.0.0.0", catalog::lan_port, "0.0.0.0");
+        assert!(port_free_on(port, None), "the app port {port} held on 0.0.0.0 only");
+        drop(held);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(!port_free_on(port, None), "the app port {port} held on 127.0.0.1");
+    }
+
+    /// An IP port held on the LAN IP alone is not free: only the LAN IP leg of the probe sees it.
+    /// The test holds a port of its own on this PC's non-loopback IPv4; without one it skips.
+    #[test]
+    fn the_ip_port_must_be_free_on_the_lan_ip() {
+        let Some(ip) = crate::services::lan_ip() else {
+            eprintln!("skipped: this PC has no non-loopback IPv4 address");
+            return;
+        };
+        let (held, ip_port) = hold_ip_port(&ip);
+        let app_port = ip_port - catalog::LAN_PORT_OFFSET;
+        let without_lan_leg = port_free_on(app_port, None);
+        let with_lan_leg = port_free_on(app_port, Some(&ip));
+        drop(held);
+        assert!(without_lan_leg, "only the LAN IP leg may see {ip}:{ip_port}");
+        assert!(!with_lan_leg, "IP port held on {ip}:{ip_port}");
     }
 
     /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
@@ -3729,12 +4055,12 @@ backup-2
         let home = std::env::temp_dir().join(format!("konak-stop-test-{}", std::process::id()));
         let paths = Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = stop(&paths, "immich").unwrap_err();
         // The distro does not exist, so `down` and `up -d` fail.
-        let stop_failed = stop(&paths, "forgejo").is_err();
+        let stop_failed = stop(&paths, "nextcloud").is_err();
         let start_failed = start(&paths, "jellyfin").is_err();
         let restart_failed = restart(&paths, "jellyfin").unwrap_err();
         let after = State::load(&paths);
@@ -3780,11 +4106,11 @@ backup-2
         let home = std::env::temp_dir().join(format!("konak-live-{distro}"));
         let res = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
         let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let app = install(&paths, "forgejo", &InstallChoices::default()).unwrap();
+        let app = install(&paths, "nextcloud", &InstallChoices::default()).unwrap();
         println!("installed as {}", app.app.name);
-        let script = "for n in $(podman inspect forgejo --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
+        let script = "for n in $(podman inspect nextcloud --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
         let net = shell::distro_script(&distro, script, &[]);
-        println!("forgejo networks: {}", net.text.trim());
+        println!("nextcloud networks: {}", net.text.trim());
         assert!(net.ok && net.text.trim().starts_with("10.234."), "{}", net.text);
         let mut s = std::net::TcpStream::connect("127.0.0.1:17105").unwrap();
         s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
@@ -3975,7 +4301,7 @@ c");
           {"Names":["immich_server"],"State":"running","Status":"Up 1 minute (unhealthy)","Labels":{"com.docker.compose.project":"immich"}},
           {"Names":["immich_db"],"State":"running","Status":"Up 1 minute","Labels":{"com.docker.compose.project":"immich"}},
           {"Names":["vw"],"State":"exited","Status":"Exited (0) 1 minute ago","Labels":{"com.docker.compose.project":"vault"}},
-          {"Names":["fj"],"State":"running","Status":"Up 3 seconds (starting)","Labels":{"com.docker.compose.project":"forgejo"}},
+          {"Names":["fj"],"State":"running","Status":"Up 3 seconds (starting)","Labels":{"com.docker.compose.project":"nextcloud"}},
           {"Names":["other"],"State":"running","Status":"Up","Labels":null}
         ]"#;
         let p = parse_ps(json).unwrap();
@@ -3983,7 +4309,7 @@ c");
         assert_eq!(status_of(&p["jellyfin"]), "running");
         assert_eq!(status_of(&p["immich"]), "unhealthy");
         assert_eq!(status_of(&p["vault"]), "stopped");
-        assert_eq!(status_of(&p["forgejo"]), "starting");
+        assert_eq!(status_of(&p["nextcloud"]), "starting");
         assert_eq!(status_of(&[]), "missing");
         assert_eq!(p["jellyfin"][0].health.as_deref(), Some("healthy"));
         assert!(parse_ps("[]").unwrap().is_empty());
@@ -4032,7 +4358,7 @@ time="2026-11-24" level=warning msg="something""#;
         let mut m = catalog::get("jellyfin").unwrap().with_port(17101);
         m.definition_mut().env.insert("PUBLIC_URL".into(), "${KONAK_URL}/x".into());
         m.definition_mut().env.insert("HOST".into(), "${KONAK_HOST}".into());
-        let env = env_lines(&m, "movies", true, WebPorts::STANDARD);
+        let env = env_lines(&m, "movies", true, WebPorts::STANDARD, None);
         assert!(env.contains("KONAK_HOST=movies.local\nKONAK_HOSTPORT=movies.local\nKONAK_URL=http://movies.local\nKONAK_PORT=17101\nKONAK_PROXY_NET=10.234.0.0/16"));
         assert!(env.contains("PUBLIC_URL=http://movies.local/x"));
         assert!(env.contains("HOST=movies.local"));
@@ -4041,21 +4367,20 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn env_carries_the_fallback_port() {
         let line = |id: &str, ports: WebPorts, key: &str| {
-            let env = env_lines(catalog::get(id).unwrap(), "x", true, ports);
+            let env = env_lines(catalog::get(id).unwrap(), "x", true, ports, None);
             env.lines().find_map(|l| l.strip_prefix(&format!("{key}="))).map(String::from)
         };
         let fb = WebPorts::FALLBACKS[0];
         assert_eq!(line("nextcloud", fb, "OVERWRITEHOST").as_deref(), Some("x.local:18080"));
         assert_eq!(line("nextcloud", fb, "OVERWRITECLIURL").as_deref(), Some("http://x.local:18080"));
-        // Nextcloud checks trusted domains without the port; Forgejo's DOMAIN is a bare host too.
+        // Nextcloud checks trusted domains without the port.
         assert_eq!(line("nextcloud", fb, "NEXTCLOUD_TRUSTED_DOMAINS").as_deref(), Some("x.local"));
-        assert_eq!(line("forgejo", fb, "KONAK_HOST").as_deref(), Some("x.local"));
-        assert_eq!(line("forgejo", fb, "KONAK_URL").as_deref(), Some("http://x.local:18080"));
+        assert_eq!(line("nextcloud", fb, "KONAK_HOST").as_deref(), Some("x.local"));
+        assert_eq!(line("nextcloud", fb, "KONAK_URL").as_deref(), Some("http://x.local:18080"));
         // Vaultwarden is HTTPS: its DOMAIN (KONAK_URL in compose.yml) gets the HTTPS port.
         assert_eq!(line("vaultwarden", fb, "KONAK_URL").as_deref(), Some("https://x.local:18443"));
         assert_eq!(line("vaultwarden", fb, "KONAK_HOSTPORT").as_deref(), Some("x.local:18443"));
         assert!(catalog::get("vaultwarden").unwrap().compose().contains("DOMAIN: ${KONAK_URL}"));
-        assert!(catalog::get("forgejo").unwrap().compose().contains("ROOT_URL=${KONAK_URL}/"));
         // Back on 80/443 the port is dropped again.
         let std = WebPorts::STANDARD;
         assert_eq!(line("nextcloud", std, "OVERWRITEHOST").as_deref(), Some("x.local"));
@@ -4063,9 +4388,210 @@ time="2026-11-24" level=warning msg="something""#;
         assert_eq!(url(catalog::get("jellyfin").unwrap(), "movies", fb), "http://movies.local:18080");
         assert_eq!(url(catalog::get("jellyfin").unwrap(), "movies", std), "http://movies.local");
         for m in catalog::all() {
-            let env = env_lines(m, "x", true, fb);
+            let env = env_lines(m, "x", true, fb, None);
             assert!(!env.contains(".local:80") && !env.contains(".local:443") && !env.contains("${"), "{}: {env}", m.id());
         }
+    }
+
+    /// `${KONAK_LAN_URL}` is the app's address by the PC's LAN IP (`lan_url`), and empty without one.
+    #[test]
+    fn env_carries_the_lan_url() {
+        assert_eq!(lan_url("192.168.1.5", 17103), "http://192.168.1.5:17203", "the IP port: the app port + 100");
+        let mut m = catalog::get("jellyfin").unwrap().with_port(17103);
+        m.definition_mut().env.insert("ALLOWED".into(), "${KONAK_URL},${KONAK_LAN_URL}".into());
+        let env = env_lines(&m, "movies", true, WebPorts::STANDARD, Some("192.168.1.5"));
+        assert!(env.lines().any(|l| l == "KONAK_LAN_URL=http://192.168.1.5:17203"), "{env}");
+        assert!(env.lines().any(|l| l == "ALLOWED=http://movies.local,http://192.168.1.5:17203"), "{env}");
+        let env = env_lines(&m, "movies", true, WebPorts::STANDARD, None);
+        assert!(env.lines().any(|l| l == "KONAK_LAN_URL="), "{env}");
+        assert!(env.lines().any(|l| l == "ALLOWED=http://movies.local,"), "{env}");
+        assert!(uses_lan_url(&m));
+        assert!(!uses_lan_url(catalog::get("jellyfin").unwrap()));
+        m.definition_mut().env.remove("ALLOWED");
+        m.definition_mut().claimed_env.insert("ALLOWED".into(), "${KONAK_LAN_URL}".into());
+        assert!(uses_lan_url(&m));
+    }
+
+    /// A LAN IP change re-renders exactly the claimed apps whose env or claimed_env uses
+    /// `${KONAK_LAN_URL}`, records the IP only once every one of them succeeded, and does nothing
+    /// for an IP they were already rendered for.
+    #[test]
+    fn a_lan_ip_change_rerenders_only_the_claimed_apps_that_use_the_lan_url() {
+        let paths = crate::settings::tests::temp_paths("rerender-lan-ip");
+        let mut s = state_with(&[("nextcloud", "cloud"), ("jellyfin", "films"), ("immich", "photos"), ("vaultwarden", "vault")]);
+        s.apps[3].claimed = false;
+        s.save(&paths);
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        lan_user(&paths, "nextcloud", false);
+        lan_user(&paths, "immich", true);
+        // Unclaimed: left alone, as `claim` renders it for the IP of that moment.
+        lan_user(&paths, "vaultwarden", false);
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17102))).unwrap();
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
+        let fail = std::cell::Cell::new(true);
+        let rendered = std::cell::RefCell::new(vec![]);
+        let render = |m: &Manifest, a: &InstalledApp| -> Result<(), String> {
+            rendered.borrow_mut().push(a.id.clone());
+            assert_eq!(m.id(), a.id);
+            if fail.get() { Err("render failed".into()) } else { Ok(()) }
+        };
+        let seen = std::cell::RefCell::new(vec![]);
+        let on_app = |id: &str, _: &Result<(), String>| seen.borrow_mut().push(id.to_string());
+        let run = |ip: &str| rerender_for_lan_ip_with(&paths, ip, &on_app, &read, &render);
+        let failed = run("192.168.1.5");
+        let after_failure = State::load(&paths).rendered_lan_ip;
+        fail.set(false);
+        let first = rendered.take();
+        let ok = run("192.168.1.5");
+        let recorded = State::load(&paths).rendered_lan_ip;
+        let second = rendered.take();
+        let same = run("192.168.1.5");
+        let third = rendered.take();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(failed.is_err());
+        assert_eq!(after_failure, None, "retried as a whole later");
+        assert_eq!(first, ["nextcloud", "immich"]);
+        assert!(ok.is_ok() && same.is_ok());
+        assert_eq!(recorded.as_deref(), Some("192.168.1.5"));
+        assert_eq!(second, ["nextcloud", "immich"]);
+        assert!(third.is_empty(), "already rendered for this IP");
+        assert_eq!(*seen.borrow(), ["nextcloud", "immich", "nextcloud", "immich"]);
+    }
+
+    /// An app's IP address is given only while its Caddy site is live: claimed, not stopped, an
+    /// HTTP app with `lan_access`, a LAN IP in the heartbeat, the site not dropped, the LAN not blocked.
+    #[test]
+    fn the_lan_url_is_given_only_while_its_site_is_live() {
+        let app = |claimed: bool, stopped: bool| InstalledApp { id: "movies".into(), name: "movies".into(), installed_unix: 1, claimed, stopped, last_update: None, skipped_revision: None };
+        let serve = |lan_access: bool, https: bool| Serve { port: 17101, https, health_path: "/".into(), secrets: vec![], lan_access };
+        let beat = |v: serde_json::Value| -> crate::diag::Heartbeat { serde_json::from_value(v).unwrap() };
+        let live = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": "192.168.1.5"}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&live)).as_deref(), Some("http://192.168.1.5:17201"));
+        assert_eq!(live_lan_url(&app(false, false), &serve(true, false), Some(&live)), None, "unclaimed");
+        assert_eq!(live_lan_url(&app(true, true), &serve(true, false), Some(&live)), None, "stopped");
+        assert_eq!(live_lan_url(&app(true, false), &serve(false, false), Some(&live)), None, "no lan_access");
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, true), Some(&live)), None, "HTTPS");
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), None), None, "no heartbeat");
+        let no_ip = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": null}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&no_ip)), None, "no LAN IP");
+        let dropped = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": "192.168.1.5", "ip_sites_dropped": ["movies"]}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&dropped)), None, "dropped by Caddy");
+        let blocked = beat(serde_json::json!({"last_tick_unix": 1, "lan_ip": "192.168.1.5", "lan_blocked": true}));
+        assert_eq!(live_lan_url(&app(true, false), &serve(true, false), Some(&blocked)), None, "LAN blocked");
+    }
+
+    /// The supervisor heartbeat with `ip` as the LAN IP, on 80/443.
+    fn heartbeat_ip(paths: &Paths, ip: Option<&str>) {
+        let hb = serde_json::json!({"last_tick_unix": now(), "lan_ip": ip, "web_ports": WebPorts::STANDARD});
+        std::fs::write(paths.supervisor_file(), hb.to_string()).unwrap();
+    }
+
+    /// Saves a record of the catalog app `id` that reads `${KONAK_LAN_URL}` (in `claimed_env` with
+    /// `claimed`, else in `env`), with `lan_access`.
+    fn lan_user(paths: &Paths, id: &str, claimed: bool) -> Manifest {
+        let mut m = catalog::get(id).unwrap().with_port(17101);
+        m.definition_mut().lan_access = true;
+        let env = if claimed { &mut m.definition_mut().claimed_env } else { &mut m.definition_mut().env };
+        env.insert("ALLOWED".into(), "${KONAK_LAN_URL}".into());
+        crate::records::save(paths, &crate::records::from_catalog(&m)).unwrap();
+        m
+    }
+
+    /// The LAN IP drops while a LAN IP run renders: the run does not record the IP, so the apps it
+    /// rendered without it are rendered again when it returns.
+    #[test]
+    fn a_lan_ip_run_records_the_ip_only_while_the_pc_still_has_it() {
+        let paths = crate::settings::tests::temp_paths("rerender-lan-ip-drop");
+        state_with(&[("nextcloud", "cloud")]).save(&paths);
+        lan_user(&paths, "nextcloud", false);
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
+        let dropping = |_: &Manifest, _: &InstalledApp| -> Result<(), String> {
+            heartbeat_ip(&paths, None);
+            Ok(())
+        };
+        let dropped = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &dropping);
+        let after_drop = State::load(&paths).rendered_lan_ip;
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let renders = std::cell::Cell::new(0);
+        let back = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &|_, _| {
+            renders.set(renders.get() + 1);
+            Ok(())
+        });
+        let after_return = State::load(&paths).rendered_lan_ip;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(dropped.is_ok() && back.is_ok());
+        assert_eq!(after_drop, None);
+        assert_eq!(renders.get(), 1, "rendered again once the IP is back");
+        assert_eq!(after_return.as_deref(), Some("192.168.1.5"));
+    }
+
+    /// Any render of a claimed app that uses `${KONAK_LAN_URL}` without the recorded LAN IP (none, while
+    /// the PC is off the network) clears the record, so the app is rendered again when the IP returns.
+    /// Other renders leave it: a short drop restarts nothing.
+    #[test]
+    fn a_render_without_the_recorded_lan_ip_has_the_users_rendered_again() {
+        let paths = crate::settings::tests::temp_paths("render-no-lan-ip");
+        let s = State { rendered_lan_ip: Some("192.168.1.5".into()), ..state_with(&[("nextcloud", "cloud")]) };
+        s.save(&paths);
+        let user = lan_user(&paths, "nextcloud", false);
+        let other = catalog::get("jellyfin").unwrap().with_port(17102);
+        let recorded = || State::load(&paths).rendered_lan_ip;
+        note_lan_ip_rendered(&paths, &other, true, None).unwrap();
+        let after_other = recorded();
+        note_lan_ip_rendered(&paths, &user, false, None).unwrap();
+        let after_unclaimed = recorded();
+        note_lan_ip_rendered(&paths, &user, true, Some("192.168.1.5")).unwrap();
+        let after_same = recorded();
+        note_lan_ip_rendered(&paths, &user, true, None).unwrap();
+        let after_none = recorded();
+        // The IP returns: the supervisor's run renders the user again.
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
+        let rendered = std::cell::RefCell::new(vec![]);
+        let back = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &|_, a| {
+            rendered.borrow_mut().push(a.id.clone());
+            Ok(())
+        });
+        let after_return = recorded();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for r in [after_other, after_unclaimed, after_same] {
+            assert_eq!(r.as_deref(), Some("192.168.1.5"));
+        }
+        assert_eq!(after_none, None);
+        assert!(back.is_ok());
+        assert_eq!(*rendered.borrow(), ["nextcloud"]);
+        assert_eq!(after_return.as_deref(), Some("192.168.1.5"));
+    }
+
+    /// A LAN IP run postpones an app held by an unfinished update only when it uses the variable.
+    #[test]
+    fn a_lan_ip_run_postpones_only_an_updating_app_that_uses_the_lan_url() {
+        let paths = crate::settings::tests::temp_paths("rerender-lan-ip-update");
+        state_with(&[("nextcloud", "cloud"), ("jellyfin", "films")]).save(&paths);
+        lan_user(&paths, "nextcloud", false);
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17102))).unwrap();
+        heartbeat_ip(&paths, Some("192.168.1.5"));
+        let read = |_: &str| -> Result<(String, Option<u16>), String> { Err("no distro in a unit test".into()) };
+        let rendered = std::cell::RefCell::new(vec![]);
+        let render = |_: &Manifest, a: &InstalledApp| -> Result<(), String> {
+            rendered.borrow_mut().push(a.id.clone());
+            Ok(())
+        };
+        let inflight = paths.home.join("update-inflight.json");
+        std::fs::write(&inflight, r#"{"id":"jellyfin"}"#).unwrap();
+        let other = rerender_for_lan_ip_with(&paths, "192.168.1.5", &|_, _| {}, &read, &render);
+        let after_other = State::load(&paths).rerender;
+        let first = rendered.take();
+        std::fs::write(&inflight, r#"{"id":"nextcloud"}"#).unwrap();
+        let user = rerender_for_lan_ip_with(&paths, "10.0.0.7", &|_, _| {}, &read, &render);
+        let after_user = State::load(&paths).rerender;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(other.is_ok() && user.is_ok());
+        assert!(after_other.is_empty(), "{after_other:?}");
+        assert_eq!(first, ["nextcloud"]);
+        assert_eq!(after_user, ["nextcloud"]);
+        assert!(rendered.borrow().is_empty());
     }
 
     #[test]
@@ -4076,7 +4602,7 @@ time="2026-11-24" level=warning msg="something""#;
         let render = |_: &Manifest, _: &InstalledApp, _: WebPorts| -> Result<(), String> { Err("render failed".into()) };
         let rerender_for_ports = |paths: &Paths, ports: WebPorts, on_app: &dyn Fn(&str, &Result<(), String>)| rerender_for_ports_with(paths, ports, on_app, &read, &render);
         let mut s = State::default();
-        s.apps.push(InstalledApp { id: "forgejo".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
+        s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let seen = std::cell::RefCell::new(vec![]);
         let on_app = |id: &str, _: &Result<(), String>| seen.borrow_mut().push(id.to_string());
@@ -4098,7 +4624,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(failed.is_err());
         assert_eq!(after.rendered_ports, WebPorts::FALLBACKS[0], "retried as a whole later");
         assert!(after.apps[0].stopped, "a stopped app stays stopped");
-        assert_eq!(*seen.borrow(), ["forgejo"]);
+        assert_eq!(*seen.borrow(), ["nextcloud"]);
     }
 
     /// An app a port re-render postponed is rendered when its update's route resumes, and unlisted
@@ -4106,10 +4632,10 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_postponed_rerender_runs_once_listed_and_stays_listed_on_failure() {
         let paths = crate::settings::tests::temp_paths("rerender-postponed");
-        let mut s = state_with(&[("forgejo", "git"), ("jellyfin", "films")]);
-        s.rerender = vec!["forgejo".into()];
+        let mut s = state_with(&[("nextcloud", "git"), ("jellyfin", "films")]);
+        s.rerender = vec!["nextcloud".into()];
         s.save(&paths);
-        for id in ["forgejo", "jellyfin"] {
+        for id in ["nextcloud", "jellyfin"] {
             crate::records::save(&paths, &crate::records::from_catalog(catalog::get(id).unwrap())).unwrap();
         }
         let rendered = std::cell::RefCell::new(vec![]);
@@ -4121,13 +4647,13 @@ time="2026-11-24" level=warning msg="something""#;
             }
         };
         rerender_postponed_with(&paths, "jellyfin", &render(true));
-        rerender_postponed_with(&paths, "forgejo", &render(false));
+        rerender_postponed_with(&paths, "nextcloud", &render(false));
         let failed = State::load(&paths).rerender;
-        rerender_postponed_with(&paths, "forgejo", &render(true));
+        rerender_postponed_with(&paths, "nextcloud", &render(true));
         let done = State::load(&paths).rerender;
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(*rendered.borrow(), ["forgejo", "forgejo"]);
-        assert_eq!(failed, ["forgejo"]);
+        assert_eq!(*rendered.borrow(), ["nextcloud", "nextcloud"]);
+        assert_eq!(failed, ["nextcloud"]);
         assert!(done.is_empty());
     }
 
@@ -4140,11 +4666,11 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_repair_runs_a_pending_rewind() {
         let paths = crate::settings::tests::temp_paths("repair-rewind");
-        let mut s = state_with(&[("forgejo", "git")]);
+        let mut s = state_with(&[("nextcloud", "git")]);
         s.done = true;
-        s.rewind = vec!["forgejo".into()];
+        s.rewind = vec!["nextcloud".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
@@ -4156,11 +4682,11 @@ time="2026-11-24" level=warning msg="something""#;
             calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
-        let r = install_with(&paths, "forgejo", &InstallChoices::default(), &|_, _, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
+        let r = install_with(&paths, "nextcloud", &InstallChoices::default(), &|_, _, _| Err("no pick for a repair".into()), &render, &|_, _| ran_ok(), &hook);
         let left = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{:?}", r.err());
-        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert_eq!(*calls.borrow(), ["up nextcloud", "hook nextcloud rescan"]);
         assert!(left.is_empty());
     }
 
@@ -4169,11 +4695,11 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_restart_runs_a_pending_rewind() {
         let paths = crate::settings::tests::temp_paths("restart-rewind");
-        let mut s = state_with(&[("forgejo", "git")]);
+        let mut s = state_with(&[("nextcloud", "git")]);
         s.done = true;
-        s.rewind = vec!["forgejo".into()];
+        s.rewind = vec!["nextcloud".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
         let calls = std::cell::RefCell::new(vec![]);
@@ -4185,12 +4711,12 @@ time="2026-11-24" level=warning msg="something""#;
             calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
-        let r = restart_with(&paths, "forgejo", &restarted, &hook);
+        let r = restart_with(&paths, "nextcloud", &restarted, &hook);
         let left = State::load(&paths).rewind;
-        let again = restart_with(&paths, "forgejo", &restarted, &hook);
+        let again = restart_with(&paths, "nextcloud", &restarted, &hook);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok() && again.is_ok(), "{r:?} {again:?}");
-        assert_eq!(*calls.borrow(), ["restart", "hook forgejo rescan", "restart"], "the hook runs once, after the restart");
+        assert_eq!(*calls.borrow(), ["restart", "hook nextcloud rescan", "restart"], "the hook runs once, after the restart");
         assert!(left.is_empty());
     }
 
@@ -4199,14 +4725,14 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_kept_data_reinstall_runs_a_pending_rewind() {
         let paths = crate::settings::tests::temp_paths("reinstall-rewind");
-        let mut s = state_with(&[("forgejo", "git")]);
+        let mut s = state_with(&[("vaultwarden", "git")]);
         s.done = true;
-        s.rewind = vec!["forgejo".into()];
+        s.rewind = vec!["vaultwarden".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("vaultwarden").unwrap());
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
-        remove_with(&paths, "forgejo", false, &|_, _| ran_ok()).unwrap();
+        remove_with(&paths, "vaultwarden", false, &|_, _| ran_ok()).unwrap();
         let kept = State::load(&paths).rewind;
         let calls = std::cell::RefCell::new(vec![]);
         let render = |m: &Manifest, _: &str, _: bool, _: WebPorts, _: &BTreeMap<String, String>| -> Result<(), String> {
@@ -4217,15 +4743,15 @@ time="2026-11-24" level=warning msg="something""#;
             calls.borrow_mut().push(format!("hook {} {h}", m.id()));
             Ok("done".into())
         };
-        let r = install_with(&paths, "forgejo", &InstallChoices::default(), &take(&paths, "forgejo"), &render, &|_, _| ran_ok(), &hook);
+        let r = install_with(&paths, "vaultwarden", &InstallChoices::default(), &take(&paths, "vaultwarden"), &render, &|_, _| ran_ok(), &hook);
         let left = State::load(&paths).rewind;
-        update_state(&paths, |s| s.rewind = vec!["forgejo".into()]).unwrap();
-        remove_with(&paths, "forgejo", true, &|_, _| ran_ok()).unwrap();
+        update_state(&paths, |s| s.rewind = vec!["vaultwarden".into()]).unwrap();
+        remove_with(&paths, "vaultwarden", true, &|_, _| ran_ok()).unwrap();
         let deleted = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(kept, ["forgejo"], "kept with the data");
+        assert_eq!(kept, ["vaultwarden"], "kept with the data");
         assert!(r.is_ok(), "{:?}", r.err());
-        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan"]);
+        assert_eq!(*calls.borrow(), ["up vaultwarden", "hook vaultwarden rescan"]);
         assert!(left.is_empty());
         assert!(deleted.is_empty(), "dropped with the data");
     }
@@ -4236,10 +4762,10 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn a_pending_rewind_runs_at_the_next_start() {
         let paths = crate::settings::tests::temp_paths("rewind-pending");
-        let mut s = state_with(&[("forgejo", "git"), ("jellyfin", "films")]);
-        s.rewind = vec!["forgejo".into()];
+        let mut s = state_with(&[("nextcloud", "git"), ("jellyfin", "films")]);
+        s.rewind = vec!["nextcloud".into()];
         s.save(&paths);
-        let mut rec = crate::records::from_catalog(catalog::get("forgejo").unwrap());
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
         rec.definition.definition_mut().storage.insert("FILES".into(), Storage::Content { owner: 1000, mode: "0770".into() });
         rec.definition.definition_mut().after_state_rewind = Some("rescan".into());
         crate::records::save(&paths, &rec).unwrap();
@@ -4257,14 +4783,14 @@ time="2026-11-24" level=warning msg="something""#;
         };
         let app = |id: &str| State::load(&paths).apps.into_iter().find(|a| a.id == id).unwrap();
         let not_listed = start_with_pending_rewind(&paths, &app("jellyfin"), &up, &hook(true));
-        let failed = start_with_pending_rewind(&paths, &app("forgejo"), &up, &hook(false));
+        let failed = start_with_pending_rewind(&paths, &app("nextcloud"), &up, &hook(false));
         let still = State::load(&paths).rewind;
-        let done = start_with_pending_rewind(&paths, &app("forgejo"), &up, &hook(true));
+        let done = start_with_pending_rewind(&paths, &app("nextcloud"), &up, &hook(true));
         let after = State::load(&paths).rewind;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((not_listed, failed, done), (Ok(false), Ok(true), Ok(true)));
-        assert_eq!(*calls.borrow(), ["up forgejo", "hook forgejo rescan", "up forgejo", "hook forgejo rescan"]);
-        assert_eq!(still, ["forgejo"], "a failed hook is tried again");
+        assert_eq!(*calls.borrow(), ["up nextcloud", "hook nextcloud rescan", "up nextcloud", "hook nextcloud rescan"]);
+        assert_eq!(still, ["nextcloud"], "a failed hook is tried again");
         assert!(after.is_empty());
     }
 
@@ -4275,10 +4801,10 @@ time="2026-11-24" level=warning msg="something""#;
         let none = |_: &str, _: &Result<(), String>| {};
         let setup = |name: &str, record: Option<&str>| {
             let paths = crate::settings::tests::temp_paths(name);
-            state_with(&[("forgejo", "git")]).save(&paths);
+            state_with(&[("nextcloud", "git")]).save(&paths);
             match record {
-                Some("newer") => write_newer_record(&paths, "forgejo"),
-                Some(raw) => write_record(&paths, "forgejo", raw),
+                Some("newer") => write_newer_record(&paths, "nextcloud"),
+                Some(raw) => write_record(&paths, "nextcloud", raw),
                 None => {}
             }
             paths
@@ -4289,13 +4815,13 @@ time="2026-11-24" level=warning msg="something""#;
         let res = rerender_for_ports_with(&paths, target, &none, &read, &ok);
         assert!(res.as_ref().is_err_and(|e| e.contains("record_unreadable")), "{res:?}");
         assert_eq!(State::load(&paths).rendered_ports, before, "retried by the supervisor");
-        assert_eq!(crate::records::load(&paths, "forgejo"), Err("record_unreadable".to_string()));
+        assert_eq!(crate::records::load(&paths, "nextcloud"), Err("record_unreadable".to_string()));
 
         // An app an unfinished update names is not rendered meanwhile, and fails nothing: the
         // others are rendered and the ports recorded; it is listed for `rerender_postponed`.
         let paths = crate::settings::tests::temp_paths("rerender-updating");
-        state_with(&[("forgejo", "git"), ("jellyfin", "films")]).save(&paths);
-        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"forgejo"}"#).unwrap();
+        state_with(&[("nextcloud", "git"), ("jellyfin", "films")]).save(&paths);
+        std::fs::write(paths.home.join("update-inflight.json"), br#"{"id":"nextcloud"}"#).unwrap();
         let before = State::load(&paths).rendered_ports;
         let target = if before == WebPorts::STANDARD { WebPorts::FALLBACKS[0] } else { WebPorts::STANDARD };
         let rendered = std::cell::RefCell::new(vec![]);
@@ -4306,7 +4832,7 @@ time="2026-11-24" level=warning msg="something""#;
         let after = State::load(&paths);
         assert_eq!(res, Ok(()));
         assert_eq!(*rendered.borrow(), ["jellyfin"]);
-        assert_eq!((after.rendered_ports, after.rerender), (target, vec!["forgejo".to_string()]));
+        assert_eq!((after.rendered_ports, after.rerender), (target, vec!["nextcloud".to_string()]));
 
         let paths = setup("rerender-newer", Some("newer"));
         let before = State::load(&paths).rendered_ports;
@@ -4342,15 +4868,13 @@ time="2026-11-24" level=warning msg="something""#;
 
     #[test]
     fn apps_trust_only_the_proxy_net() {
-        let env = |id: &str| env_lines(catalog::get(id).unwrap(), id, true, WebPorts::STANDARD);
+        let env = |id: &str| env_lines(catalog::get(id).unwrap(), id, true, WebPorts::STANDARD, None);
         assert!(env("nextcloud").lines().any(|l| l == "TRUSTED_PROXIES=10.234.0.0/16"));
         assert!(env("nextcloud").lines().any(|l| l == "FORWARDED_FOR_HEADERS=HTTP_X_FORWARDED_FOR"));
         assert!(env("immich").lines().any(|l| l == "IMMICH_TRUSTED_PROXIES=10.234.0.0/16"));
         // The trusted range is the subnet pool engine.sh gives Konak's Podman.
         assert!(include_str!("../scripts/engine.sh").contains(&format!("{{\"base\" = \"{PROXY_NET}\", \"size\" = 24}}")));
         let compose = |id: &str| catalog::get(id).unwrap().compose();
-        assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=${KONAK_PROXY_NET}"));
-        assert!(compose("forgejo").contains("FORGEJO__security__REVERSE_PROXY_LIMIT=1"));
         assert!(compose("vaultwarden").contains("IP_HEADER: X-Forwarded-For"));
         for m in catalog::all() {
             assert!(!m.compose().contains("0.0.0.0/0") && !m.env().values().any(|v| v.contains("0.0.0.0/0")), "{}", m.id());
@@ -4359,12 +4883,10 @@ time="2026-11-24" level=warning msg="something""#;
 
     #[test]
     fn claimed_env_only_after_claim() {
-        let m = catalog::get("forgejo").unwrap();
-        assert_eq!(m.claimed_env()["FORGEJO_DISABLE_REGISTRATION"], "true");
-        assert!(!env_lines(m, "git", false, WebPorts::STANDARD).contains("FORGEJO_DISABLE_REGISTRATION"));
-        assert!(env_lines(m, "git", true, WebPorts::STANDARD).lines().any(|l| l == "FORGEJO_DISABLE_REGISTRATION=true"));
-        // The compose file falls back to open registration while the app is unclaimed.
-        assert!(m.compose().contains("FORGEJO__service__DISABLE_REGISTRATION=${FORGEJO_DISABLE_REGISTRATION:-false}"));
+        let m = catalog::get("nextcloud").unwrap();
+        assert_eq!(m.claimed_env()["OVERWRITEHOST"], "${KONAK_HOSTPORT}");
+        assert!(!env_lines(m, "git", false, WebPorts::STANDARD, None).contains("OVERWRITEHOST"));
+        assert!(env_lines(m, "git", true, WebPorts::STANDARD, None).lines().any(|l| l == "OVERWRITEHOST=git.local"));
     }
 
     #[test]
@@ -4373,9 +4895,9 @@ time="2026-11-24" level=warning msg="something""#;
         // which nothing announces yet. The image applies OVERWRITEHOST per request, and Nextcloud
         // trusts every host once overwritehost is set, so the claimed .local name is trusted.
         let m = catalog::get("nextcloud").unwrap();
-        let before = env_lines(m, "cloud", false, WebPorts::STANDARD);
+        let before = env_lines(m, "cloud", false, WebPorts::STANDARD, None);
         assert!(!before.contains("OVERWRITEHOST") && !before.contains("OVERWRITECLIURL"));
-        let after = env_lines(m, "cloud", true, WebPorts::STANDARD);
+        let after = env_lines(m, "cloud", true, WebPorts::STANDARD, None);
         assert!(after.lines().any(|l| l == "OVERWRITEHOST=cloud.local"));
         assert!(after.lines().any(|l| l == "OVERWRITECLIURL=http://cloud.local"));
     }
@@ -4565,18 +5087,18 @@ time="2026-11-24" level=warning msg="something""#;
     fn the_list_names_an_app_whose_rewind_hook_is_pending() {
         let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths = crate::settings::tests::temp_paths("list-rewind-pending");
-        let mut s = state_with(&[("jellyfin", "films"), ("forgejo", "git")]);
+        let mut s = state_with(&[("jellyfin", "films"), ("nextcloud", "git")]);
         s.rewind = vec!["jellyfin".into()];
         s.save(&paths);
         // Listed from their records, which know their ports.
-        for (id, port) in [("jellyfin", 17101), ("forgejo", 17102)] {
+        for (id, port) in [("jellyfin", 17101), ("nextcloud", 17102)] {
             records::save(&paths, &records::from_catalog(&catalog::get(id).unwrap().with_port(port))).unwrap();
         }
         let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]\n## skipped\n".into() });
         let listed: Vec<(String, bool)> = list(&paths).into_iter().map(|a| (a.id, a.rewind_pending)).collect();
         drop(fake);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(listed, [("jellyfin".to_string(), true), ("forgejo".to_string(), false)]);
+        assert_eq!(listed, [("jellyfin".to_string(), true), ("nextcloud".to_string(), false)]);
     }
 
     /// Repeated polls of a distro that does not answer write one line to install.log, not one per
@@ -4615,9 +5137,9 @@ time="2026-11-24" level=warning msg="something""#;
     fn the_list_shows_an_app_without_a_known_port_without_an_address() {
         let _one = BOOT_SKIP_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths = crate::settings::tests::temp_paths("list-no-port");
-        state_with(&[("jellyfin", "films"), ("forgejo", "git"), ("immich", "pics")]).save(&paths);
+        state_with(&[("jellyfin", "films"), ("nextcloud", "git"), ("immich", "pics")]).save(&paths);
         records::save(&paths, &records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17101))).unwrap();
-        write_record(&paths, "forgejo", "{oops");
+        write_record(&paths, "nextcloud", "{oops");
         let fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "[]
 ## skipped
 ".into() });
@@ -4628,7 +5150,7 @@ time="2026-11-24" level=warning msg="something""#;
             listed,
             [
                 ("jellyfin".to_string(), Some("http://films.local".to_string()), Some("http://127.0.0.1:17101".to_string()), Some(17101)),
-                ("forgejo".to_string(), None, None, None),
+                ("nextcloud".to_string(), None, None, None),
                 ("immich".to_string(), None, None, None),
             ]
         );
@@ -4639,9 +5161,9 @@ time="2026-11-24" level=warning msg="something""#;
     fn an_app_without_a_known_port_can_be_removed() {
         for delete_data in [false, true] {
             let paths = crate::settings::tests::temp_paths(&format!("remove-no-port-{delete_data}"));
-            state_with(&[("forgejo", "git"), ("immich", "pics")]).save(&paths);
-            write_record(&paths, "forgejo", "{oops");
-            let removed = [remove_with(&paths, "forgejo", delete_data, &|_, _| ran_ok()), remove_with(&paths, "immich", delete_data, &|_, _| ran_ok())];
+            state_with(&[("nextcloud", "git"), ("immich", "pics")]).save(&paths);
+            write_record(&paths, "nextcloud", "{oops");
+            let removed = [remove_with(&paths, "nextcloud", delete_data, &|_, _| ran_ok()), remove_with(&paths, "immich", delete_data, &|_, _| ran_ok())];
             let left = State::load(&paths).apps.len();
             let _ = std::fs::remove_dir_all(&paths.home);
             assert_eq!(removed, [Ok(()), Ok(())], "delete data {delete_data}");
@@ -4751,19 +5273,19 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn forget_pending() {
         for (file, body, refused) in [
-            ("update-inflight.json", r#"{"id":"forgejo"}"#, true),
-            ("restore-inflight.json", r#"{"app":"forgejo","had_old":false,"old":null,"phase":"restore"}"#, true),
+            ("update-inflight.json", r#"{"id":"vaultwarden"}"#, true),
+            ("restore-inflight.json", r#"{"app":"vaultwarden","had_old":false,"old":null,"phase":"restore"}"#, true),
             ("restore-inflight.json", r#"{"app":"nextcloud","had_old":false,"old":null,"phase":"restore"}"#, false),
             // A marker that cannot be read may name this app: refused, fail closed.
             ("update-inflight.json", "not json", true),
             ("restore-inflight.json", "", true),
         ] {
             let paths = set_up("forget-pending");
-            crate::records::save(&paths, &crate::records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+            crate::records::save(&paths, &crate::records::from_catalog(catalog::get("vaultwarden").unwrap())).unwrap();
             std::fs::write(paths.home.join(file), body).unwrap();
             let calls = Calls::default();
-            let r = forget_kept_with(&paths, "forgejo", &recorder(&calls, &|_, _| ran_ok()));
-            let record = crate::records::load(&paths, "forgejo");
+            let r = forget_kept_with(&paths, "vaultwarden", &recorder(&calls, &|_, _| ran_ok()));
+            let record = crate::records::load(&paths, "vaultwarden");
             let _ = std::fs::remove_dir_all(&paths.home);
             if refused {
                 assert_eq!(r, Err("forget_pending".to_string()), "{file}");
@@ -4792,7 +5314,7 @@ time="2026-11-24" level=warning msg="something""#;
         kept.storage_paths = [("NC_FILES".to_string(), folder.to_string_lossy().into_owned())].into_iter().collect();
         records::save(&paths, &kept).unwrap();
         records::save(&paths, &kept).unwrap();
-        update_state(&paths, |s| s.rewind = vec!["nextcloud".into(), "forgejo".into()]).unwrap();
+        update_state(&paths, |s| s.rewind = vec!["nextcloud".into(), "vaultwarden".into()]).unwrap();
         crate::settings::update(&paths, |s| {
             s.backup.include.content = vec!["nextcloud".into(), "jellyfin".into()];
             s.backup.include.apps = vec!["nextcloud".into(), "jellyfin".into()];
@@ -4825,7 +5347,7 @@ time="2026-11-24" level=warning msg="something""#;
         assert!(calls.borrow().iter().flat_map(|(_, a)| a).all(|a| !a.contains('\\') && !a.contains(':')), "no Windows path: {:?}", calls.borrow());
         assert_eq!(record, Ok(Loaded::Missing));
         assert!(!prev_left);
-        assert_eq!(rewind, ["forgejo"]);
+        assert_eq!(rewind, ["vaultwarden"]);
         assert_eq!(include.content, ["jellyfin"]);
         assert_eq!(include.apps, ["jellyfin"]);
         assert_eq!(files_left.as_deref(), Some(&b"mine"[..]), "the Windows folder and its files stay");
@@ -4842,18 +5364,18 @@ time="2026-11-24" level=warning msg="something""#;
         for id in ["jellyfin", "nextcloud"] {
             records::save(&paths, &records::from_catalog(catalog::get(id).unwrap())).unwrap();
         }
-        write_record(&paths, "forgejo", "not json");
+        write_record(&paths, "vaultwarden", "not json");
         let got = kept_apps(&paths);
         let nextcloud: Vec<String> = records::content_folders(&paths, catalog::get("nextcloud").unwrap(), &BTreeMap::new()).into_values().collect();
         let mut moved = records::from_catalog(catalog::get("nextcloud").unwrap());
         moved.storage_paths = [("NC_FILES".to_string(), r"D:\Cloud".to_string())].into_iter().collect();
         records::save(&paths, &moved).unwrap();
-        let elsewhere = kept_apps(&paths).pop();
+        let elsewhere = kept_apps(&paths).into_iter().find(|k| k.id == "nextcloud");
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(elsewhere, Some(KeptApp { id: "nextcloud".into(), folders: vec![r"D:\Cloud".into()], default_folders: vec![] }));
         assert_eq!(
             got,
-            [KeptApp { id: "forgejo".into(), folders: vec![], default_folders: vec![] }, KeptApp { id: "nextcloud".into(), folders: nextcloud.clone(), default_folders: nextcloud }],
+            [KeptApp { id: "nextcloud".into(), folders: nextcloud.clone(), default_folders: nextcloud }, KeptApp { id: "vaultwarden".into(), folders: vec![], default_folders: vec![] }],
             "a kept folder that is the default is suggested again by a new install"
         );
     }
@@ -4863,14 +5385,14 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn forget_kept_with_unreadable_settings_is_refused_and_retryable() {
         let paths = set_up("forget-settings");
-        records::save(&paths, &records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+        records::save(&paths, &records::from_catalog(catalog::get("nextcloud").unwrap())).unwrap();
         let settings = paths.home.join("settings.json");
         std::fs::write(&settings, "not json").unwrap();
         let calls = Calls::default();
-        let refused = forget_kept_with(&paths, "forgejo", &recorder(&calls, &|_, _| ran_ok()));
-        let record = records::load(&paths, "forgejo");
+        let refused = forget_kept_with(&paths, "nextcloud", &recorder(&calls, &|_, _| ran_ok()));
+        let record = records::load(&paths, "nextcloud");
         std::fs::remove_file(&settings).unwrap();
-        let retried = forget_kept_with(&paths, "forgejo", &|_, _| ran_ok());
+        let retried = forget_kept_with(&paths, "nextcloud", &|_, _| ran_ok());
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(refused.as_ref().is_err_and(|e| e.starts_with("forget_settings_failed: ")), "{refused:?}");
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
@@ -4883,17 +5405,17 @@ time="2026-11-24" level=warning msg="something""#;
     #[test]
     fn forget_kept_never_turns_an_app_selection_into_all_apps() {
         let paths = set_up("forget-selection");
-        records::save(&paths, &records::from_catalog(catalog::get("forgejo").unwrap())).unwrap();
+        records::save(&paths, &records::from_catalog(catalog::get("nextcloud").unwrap())).unwrap();
         crate::settings::update(&paths, |s| {
-            s.backup.include.apps = vec!["forgejo".into()];
-            s.backup.include.content = vec!["forgejo".into()];
+            s.backup.include.apps = vec!["nextcloud".into()];
+            s.backup.include.content = vec!["nextcloud".into()];
         })
         .unwrap();
-        let r = forget_kept_with(&paths, "forgejo", &|_, _| ran_ok());
+        let r = forget_kept_with(&paths, "nextcloud", &|_, _| ran_ok());
         let include = crate::settings::load(&paths).backup.include;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r, Ok(()));
-        assert_eq!(include.apps, ["forgejo"]);
+        assert_eq!(include.apps, ["nextcloud"]);
         assert!(include.content.is_empty());
     }
 
@@ -4924,8 +5446,8 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = set_up("port-own");
         save_with_port(&paths, "jellyfin", 17101);
         let own = port_for_with(&paths, "jellyfin", Some(17190), &|_| false).map(|l| l.port);
-        write_record(&paths, "forgejo", &format!(r#"{{"format":{},"definition":{{"port":17102,"health_path":"/h"}}}}"#, records::FORMAT + 1));
-        let newer = port_for_with(&paths, "forgejo", None, &|_| false).map(|l| l.port);
+        write_record(&paths, "nextcloud", &format!(r#"{{"format":{},"definition":{{"port":17102,"health_path":"/h"}}}}"#, records::FORMAT + 1));
+        let newer = port_for_with(&paths, "nextcloud", None, &|_| false).map(|l| l.port);
         save_with_port(&paths, "immich", 17101);
         let shared = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4940,7 +5462,7 @@ time="2026-11-24" level=warning msg="something""#;
     fn port_for_gives_the_wanted_port_when_it_is_free() {
         let _t = port_test();
         let paths = set_up("port-wanted");
-        save_with_port(&paths, "forgejo", 17185);
+        save_with_port(&paths, "nextcloud", 17185);
         let got = |wanted: u16| port_for_with(&paths, "jellyfin", Some(wanted), &high).map(|l| l.port);
         let (free, held, busy, outside) = (got(17190), got(17185), got(17150), got(8080));
         let held_by_a_lease = {
@@ -4961,7 +5483,7 @@ time="2026-11-24" level=warning msg="something""#;
         let _t = port_test();
         let paths = set_up("port-lowest");
         // Removed with its data kept: not installed, its port still taken.
-        save_with_port(&paths, "forgejo", 17180);
+        save_with_port(&paths, "nextcloud", 17180);
         let got = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
         let kept_wanted = port_for_with(&paths, "jellyfin", Some(17180), &high).map(|l| l.port);
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4990,7 +5512,7 @@ time="2026-11-24" level=warning msg="something""#;
         let _t = port_test();
         let paths = set_up("port-leases");
         let a = port_for_with(&paths, "jellyfin", None, &high).unwrap();
-        let b = port_for_with(&paths, "forgejo", None, &high).unwrap();
+        let b = port_for_with(&paths, "nextcloud", None, &high).unwrap();
         let (pa, pb) = (a.port, b.port);
         drop(a);
         let c = port_for_with(&paths, "immich", None, &high).map(|l| l.port);
@@ -5017,23 +5539,23 @@ time="2026-11-24" level=warning msg="something""#;
             other => panic!("{id}: {other:?}"),
         };
         let mut in_use = vec![];
-        let mut steps = vec![install("jellyfin"), install("forgejo")];
+        let mut steps = vec![install("jellyfin"), install("vaultwarden")];
         in_use.push(records::ports_in_use(&paths));
-        let (jellyfin, forgejo) = (port("jellyfin"), port("forgejo"));
-        steps.push(remove_with(&paths, "forgejo", false, &|_, _| ran_ok()));
+        let (jellyfin, vaultwarden) = (port("jellyfin"), port("vaultwarden"));
+        steps.push(remove_with(&paths, "vaultwarden", false, &|_, _| ran_ok()));
         steps.push(install("immich"));
         in_use.push(records::ports_in_use(&paths));
-        steps.push(install("forgejo"));
+        steps.push(install("vaultwarden"));
         in_use.push(records::ports_in_use(&paths));
-        let (immich, forgejo_again) = (port("immich"), port("forgejo"));
+        let (immich, vaultwarden_again) = (port("immich"), port("vaultwarden"));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(steps.iter().all(Result::is_ok), "{steps:?}");
-        assert_eq!(*seen.borrow(), [("jellyfin".to_string(), jellyfin), ("forgejo".to_string(), forgejo), ("immich".to_string(), immich), ("forgejo".to_string(), forgejo)]);
-        for p in [jellyfin, forgejo, immich] {
+        assert_eq!(*seen.borrow(), [("jellyfin".to_string(), jellyfin), ("vaultwarden".to_string(), vaultwarden), ("immich".to_string(), immich), ("vaultwarden".to_string(), vaultwarden)]);
+        for p in [jellyfin, vaultwarden, immich] {
             assert!(catalog::PORT_RANGE.contains(&p), "{p}");
         }
-        assert!(jellyfin != forgejo && immich != jellyfin && immich != forgejo);
-        assert_eq!(forgejo_again, forgejo, "the reinstall over kept data keeps its port");
+        assert!(jellyfin != vaultwarden && immich != jellyfin && immich != vaultwarden);
+        assert_eq!(vaultwarden_again, vaultwarden, "the reinstall over kept data keeps its port");
         for ports in in_use {
             let mut only: Vec<u16> = ports.iter().map(|(_, p)| *p).collect();
             only.sort();
@@ -5068,7 +5590,7 @@ time="2026-11-24" level=warning msg="something""#;
         let _t = port_test();
         let paths = set_up("port-failed");
         for (i, port) in (17100..=17189).enumerate() {
-            let mut m = catalog::get("forgejo").unwrap().with_port(port);
+            let mut m = catalog::get("nextcloud").unwrap().with_port(port);
             m.definition_mut().id = format!("other{i}");
             records::save(&paths, &records::from_catalog(&m)).unwrap();
         }
@@ -5148,16 +5670,192 @@ time="2026-11-24" level=warning msg="something""#;
         let paths = set_up("port-own-old-block");
         save_with_port(&paths, "jellyfin", 47101);
         let own = port_for_with(&paths, "jellyfin", None, &high).map(|l| l.port);
-        let wanted = port_for_with(&paths, "forgejo", Some(47102), &high).map(|l| l.port);
+        let wanted = port_for_with(&paths, "nextcloud", Some(47102), &high).map(|l| l.port);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(own, Ok(47101));
         assert_eq!(wanted, Ok(17180));
     }
 
     /// `.env` carries the port of the record the app is rendered from.
+    /// An unclaimed app whose definition has `first_login` (its password one of its `secrets`),
+    /// installed with a record on port 17105; `claimed` as given.
+    fn first_login_app(tag: &str, claimed: bool, first_login: bool) -> Paths {
+        let paths = crate::settings::tests::temp_paths(tag);
+        let mut s = State::default();
+        s.apps.push(InstalledApp { id: "memos".into(), name: "notes".into(), installed_unix: 1, claimed, stopped: false, last_update: None, skipped_revision: None });
+        s.save(&paths);
+        let mut m = catalog::get("memos").unwrap().with_port(17105);
+        m.definition_mut().secrets.push("FIRST_PASSWORD".into());
+        if first_login {
+            m.definition_mut().first_login = Some(catalog::FirstLogin { user: "admin".into(), password: "FIRST_PASSWORD".into() });
+        }
+        records::save(&paths, &records::from_catalog(&m)).unwrap();
+        paths
+    }
+
+    const FIRST_VALUE: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+    /// The password is read from the app's `.env` in the distro, by `FIRST_LOGIN_SH` with the app id
+    /// and the variable as arguments (never inside the script), and only that one value comes back.
+    #[test]
+    fn the_first_login_password_is_read_on_request_for_an_unclaimed_app() {
+        let paths = first_login_app("first-login-ok", false, true);
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let c = calls.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            c.borrow_mut().push((script.to_string(), args.iter().map(|a| a.to_string()).collect()));
+            shell::Out { ok: true, code: Some(0), text: format!("wsl: a warning on stderr\n{FIRST_LOGIN_LINE}{FIRST_VALUE}\n") }
+        });
+        let got = first_login_password(&paths, "memos");
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got.as_deref(), Ok(FIRST_VALUE));
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, FIRST_LOGIN_SH);
+        assert_eq!(calls[0].1, ["memos", "FIRST_PASSWORD"]);
+        assert!(!FIRST_LOGIN_SH.contains("FIRST_PASSWORD"));
+    }
+
+    /// Every other case is refused with a code, without asking the distro: not installed, claimed,
+    /// no `first_login`, no readable record.
+    #[test]
+    fn the_first_login_password_is_refused_without_reading_it() {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let a = asked.clone();
+        let _fake = shell::fake::distro(move |_, _| {
+            a.set(a.get() + 1);
+            shell::Out { ok: true, code: Some(0), text: format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\n") }
+        });
+        let claimed = first_login_app("first-login-claimed", true, true);
+        let none = first_login_app("first-login-none", false, false);
+        let no_record = first_login_app("first-login-no-record", false, true);
+        std::fs::remove_file(records::path(&no_record, "memos").unwrap()).unwrap();
+        let got = [
+            first_login_password(&claimed, "jellyfin"),
+            first_login_password(&claimed, "memos"),
+            first_login_password(&none, "memos"),
+            first_login_password(&no_record, "memos"),
+        ];
+        for p in [&claimed, &none, &no_record] {
+            let _ = std::fs::remove_dir_all(&p.home);
+        }
+        assert_eq!(got, [Err("not_installed".to_string()), Err("first_login_claimed".into()), Err("first_login_none".into()), Err("first_login_none".into())]);
+        assert_eq!(asked.get(), 0, "the distro was asked");
+    }
+
+    /// A failed or odd read is an error code only: nothing the distro said, so never the value.
+    #[test]
+    fn a_failed_first_login_read_carries_no_value() {
+        let paths = first_login_app("first-login-fail", false, true);
+        let read = |ok: bool, code: i32, text: String| {
+            let _fake = shell::fake::distro(move |_, _| shell::Out { ok, code: Some(code), text: text.clone() });
+            first_login_password(&paths, "memos")
+        };
+        let got = [
+            read(false, 3, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\nthen it failed")),
+            read(false, 124, "distro_not_responding".into()),
+            read(true, 0, format!("{FIRST_VALUE}\n")),
+            read(true, 0, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\n{FIRST_LOGIN_LINE}{FIRST_VALUE}\n")),
+            read(true, 0, format!("{FIRST_LOGIN_LINE}\n")),
+            read(true, 0, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\u{1b}[0m\n")),
+        ];
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let want = ["first_login_unreadable", "distro_not_responding", "first_login_unreadable", "first_login_unreadable", "first_login_unreadable", "first_login_unreadable"];
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.as_ref().unwrap_err(), w);
+        }
+    }
+
+    /// `FIRST_LOGIN_SH` in Git's bash, over a folder laid out like the distro's: the one variable's
+    /// value on its marked line and nothing else of `.env`; a refused id or name, a missing `.env` or
+    /// variable, and a `.env` that is not a plain file each fail without output.
+    #[test]
+    fn the_first_login_script_prints_one_value_and_nothing_else() {
+        use crate::restore::script_tests::{git_bash, run, slash};
+        let Some(bash) = git_bash() else { return };
+        let paths = crate::settings::tests::temp_paths("first-login-script");
+        let app = paths.home.join("apps").join("demo");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(".env"), format!("DB_PASSWORD=other-secret-value\nFIRST_PASSWORD_OLD=not-this-one\nFIRST_PASSWORD={FIRST_VALUE}\nKONAK_URL=http://x.local\n")).unwrap();
+        let script = FIRST_LOGIN_SH.replace("/var/lib/konak/apps", &slash(&paths.home.join("apps")));
+        let go = |args: &[&str]| run(&bash, &paths.home, &script, args, &[], b"");
+        let (code, text) = go(&["demo", "FIRST_PASSWORD"]);
+        let refused = [go(&["../demo", "FIRST_PASSWORD"]), go(&["demo", "FIRST_PASSWORD=x"]), go(&["demo", "first"]), go(&["demo", "MISSING"]), go(&["other", "FIRST_PASSWORD"])];
+        std::fs::remove_file(app.join(".env")).unwrap();
+        std::fs::create_dir(app.join(".env")).unwrap();
+        let not_a_file = go(&["demo", "FIRST_PASSWORD"]);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((code, text.as_str()), (0, format!("{FIRST_LOGIN_LINE}{FIRST_VALUE}\n").as_str()));
+        for (code, text) in refused.iter().chain([&not_a_file]) {
+            assert!(*code != 0 && text.is_empty(), "{code} {text}");
+        }
+    }
+
+    /// `.env` as docker-compose reads it: each line's `${NAME}` and `$NAME` resolve against the lines
+    /// above it only (unknown: ""), then `compose`'s `${NAME}` against the result. Enough of compose's
+    /// rules for one `NAME: ${VAR}` line; no defaults or escapes.
+    fn compose_value(dotenv: &str, compose: &str, name: &str) -> Option<String> {
+        let resolve = |text: &str, vars: &BTreeMap<String, String>| {
+            let re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+            re.replace_all(text, |c: &regex::Captures| vars.get(c.get(1).or(c.get(2)).unwrap().as_str()).cloned().unwrap_or_default()).into_owned()
+        };
+        let mut vars = BTreeMap::new();
+        for (k, v) in dotenv.lines().filter_map(|l| l.split_once('=')) {
+            let v = resolve(v, &vars);
+            vars.insert(k.to_string(), v);
+        }
+        let line = compose.lines().map(str::trim).find_map(|l| l.strip_prefix(&format!("{name}:")))?;
+        Some(resolve(line.trim().trim_matches('"'), &vars))
+    }
+
+    /// The README's recipe end to end: app-install.sh renders a fixture whose compose.yml hands the
+    /// `first_login` secret to the app's own variable, and that variable resolves to exactly the value
+    /// `FIRST_LOGIN_SH` gives the panel. The old recipe (the secret through `env`) would resolve to ""
+    /// because `env` is written before `secrets`; `validate` refuses it now.
+    #[test]
+    fn the_app_gets_the_password_the_panel_shows() {
+        use crate::restore::script_tests::{git_bash, install_fakes, run, slash, temp};
+        let Some(bash) = git_bash() else { return };
+        let base = temp("first-login-render");
+        let apps_dir = base.join("apps");
+        std::fs::create_dir_all(apps_dir.join("memos")).unwrap();
+        let mut m = catalog::get("memos").unwrap().with_port(17105);
+        m.definition_mut().secrets.push("FIRST_PASSWORD".into());
+        m.definition_mut().first_login = Some(catalog::FirstLogin { user: "admin".into(), password: "FIRST_PASSWORD".into() });
+        m.definition_mut().compose = "services:\n  app:\n    environment:\n      APP_ADMIN_PASSWORD: ${FIRST_PASSWORD}\n".into();
+        // The refused recipe, written by hand to show what it would give.
+        let old = format!("{}APP_ADMIN_PASSWORD_VIA_ENV=${{FIRST_PASSWORD}}\n", env_lines(&m, "notes", false, WebPorts::STANDARD, None));
+        let env = [("KONAK_APPS_DIR", slash(&apps_dir)), ("KONAK_CACHE_DIR", slash(&base.join("cache"))), install_fakes(&base)];
+        let args = ["memos", "17105", "/", &b64(m.compose()), &b64(&old), "FIRST_PASSWORD", "-", "-", "render"];
+        let (code, text) = run(&bash, &base, INSTALL_SH, &args, &env, &[]);
+        let dir = apps_dir.join("memos");
+        let (dotenv, compose) = (std::fs::read_to_string(dir.join(".env")).unwrap_or_default(), std::fs::read_to_string(dir.join("compose.yml")).unwrap_or_default());
+        let script = FIRST_LOGIN_SH.replace("/var/lib/konak/apps", &slash(&apps_dir));
+        let (shown_code, shown) = run(&bash, &base, &script, &["memos", "FIRST_PASSWORD"], &[], b"");
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(shown_code, 0, "{shown}");
+        let shown = shown.trim_end().strip_prefix(FIRST_LOGIN_LINE).expect("the panel's line").to_string();
+        assert_eq!(shown.len(), 64, "{shown}");
+        assert_eq!(compose_value(&dotenv, &compose, "APP_ADMIN_PASSWORD"), Some(shown));
+        assert_eq!(compose_value(&dotenv, "APP_ADMIN_PASSWORD_VIA_ENV: ${APP_ADMIN_PASSWORD_VIA_ENV}", "APP_ADMIN_PASSWORD_VIA_ENV").as_deref(), Some(""));
+    }
+
+    /// The names `catalog::validate` lets an `env` value use are exactly the lines `env_lines` writes
+    /// before the `env` lines, in that order.
+    #[test]
+    fn the_env_placeholders_are_the_lines_written_before_env() {
+        let mut m = catalog::get("nextcloud").unwrap().with_port(17142);
+        m.definition_mut().env = BTreeMap::from([("ZZ_FIRST_OF_ENV".to_string(), "x".to_string())]);
+        let env = env_lines(&m, "cloud", false, WebPorts::STANDARD, None);
+        let before: Vec<&str> = env.lines().take_while(|l| !l.starts_with("ZZ_FIRST_OF_ENV=")).filter_map(|l| l.split_once('=')).map(|(k, _)| k).collect();
+        assert_eq!(before, ENV_PLACEHOLDERS);
+    }
+
     #[test]
     fn env_carries_the_record_port() {
-        let env = env_lines(&catalog::get("forgejo").unwrap().with_port(17142), "git", false, WebPorts::STANDARD);
+        let env = env_lines(&catalog::get("nextcloud").unwrap().with_port(17142), "git", false, WebPorts::STANDARD, None);
         assert!(env.lines().any(|l| l == "KONAK_PORT=17142"), "{env}");
     }
 }

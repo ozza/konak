@@ -1,7 +1,9 @@
 {
   "id": "immich",
   "default_name": "immich",
-  "revision": 1,
+  "revision": 2,
+  "from": 1,
+  "lan_access": true,
   "https": false,
   "health_path": "/api/server/ping",
   "secrets": ["DB_PASSWORD"],

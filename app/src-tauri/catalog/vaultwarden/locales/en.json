@@ -1,4 +1,4 @@
 {
   "name": "Vaultwarden",
-  "description": "A password manager that works with the Bitwarden apps and browser extensions."
+  "description": "A password manager that works with the Bitwarden apps and browser extensions. Not tested on Android phones in this version."
 }

@@ -180,7 +180,12 @@
     "install_no_port": "Konak bu uygulamanın hangi portu kullandığını bilmiyor, bu yüzden onu başlatamıyor. Uygulamayı bir yedekten geri yükleyin ya da kaldırıp yeniden kurun.",
     "forget_installed": "Bu uygulama kurulu. Sıfırdan başlatma yalnızca verileri saklanarak kaldırılmış bir uygulama için kullanılabilir.",
     "forget_pending": "Bu uygulamanın bir güncellemesi ya da geri yüklemesi henüz bitmedi. Konak'ın bunu tamamlayabilmesi için sistem tepsisi simgesinden Konak'tan çıkıp yeniden açın, sonra yeniden deneyin.",
-    "forget_settings_failed": "Konak ayar dosyasını okuyamadı ya da kaydedemedi, bu yüzden işi bitirmeden durdu. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz."
+    "forget_settings_failed": "Konak ayar dosyasını okuyamadı ya da kaydedemedi, bu yüzden işi bitirmeden durdu. Windows klasörlerinizdeki hiçbir şeye dokunulmadı. Yeniden deneyebilirsiniz.",
+    "first_login_claimed": "Bu uygulama artık ağınızda erişime açık, bu yüzden Konak ilk parolasını artık göstermiyor. Uygulamada belirlediğiniz parolayı kullanın.",
+    "first_login_none": "Bu uygulamanın Konak'tan gelen bir ilk parolası yok.",
+    "first_login_unreadable": "Konak parolayı şu anda okuyamadı. Biraz sonra yeniden deneyin.",
+    "clipboard_busy": "Panoyu başka bir program kullanıyor. Biraz sonra yeniden Kopyala'ya basın.",
+    "clipboard_failed": "Windows kopyalamayı kabul etmedi. Göster'e basıp parolayı elle yazın."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -193,6 +198,7 @@
   "home": {
     "apps": "Uygulamalar",
     "no_apps": "Henüz kurulu uygulama yok. Bilgisayardaki Konak penceresinden kurabilirsiniz.",
+    "by_ip": "Bir cihaz bu adı açamıyorsa:",
     "cert_title": "Güvenli bağlantılar",
     "cert_body": "Bazı uygulamalar Konak'ın kendi sertifikasıyla HTTPS kullanır. Onlara güvenmek için bu sertifikayı her cihaza bir kez kurun.",
     "cert_link": "Konak sertifikasını indir",
@@ -273,6 +279,16 @@
       "done": "Tamam, ağda erişime aç",
       "future_name": "Kurulumdan sonra ağdaki adı: {name}",
       "title": "Önce kurulumu bu bilgisayarda bitirin"
+    },
+    "first_login": {
+      "notice": "Konak ilk hesabı hazırladı. Bu kullanıcı adı ve parolayla giriş yapın, parolayı uygulamanın içinden değiştirin, sonra \"Tamam, ağda erişime aç\" düğmesine tıklayın.",
+      "user": "Kullanıcı adı",
+      "password": "Parola",
+      "hidden": "Parola gizli",
+      "show": "Göster",
+      "hide": "Gizle",
+      "copy": "Kopyala",
+      "copied": "Parola kopyalandı. Konak bir dakika sonra panodan siler; pano geçmişinde de tutulmaz."
     },
     "rename": {
       "label": "Ağdaki adı",
@@ -422,6 +438,9 @@
       "reachable": "Erişilebildiği yer",
       "reach_all": "Evdeki tüm cihazlar",
       "reach_pc": "Kurulum bitene kadar yalnızca bu bilgisayar",
+      "ip_hint": "Telefonunuz bu adı açamıyorsa şu adresi kullanın:",
+      "ip_https": "Bu uygulama güvenli bağlantı istiyor; bu da yalnızca adıyla çalışır.",
+      "ip_name_only": "Bu uygulama yalnızca adıyla çalışır.",
       "connection": "Bağlantı",
       "resources": "Kaynaklar",
       "cpu": "İşlemci",
@@ -488,7 +507,11 @@
       "media": "Medya",
       "files": "Dosyalar",
       "passwords": "Parolalar",
-      "developer": "Geliştirici"
+      "notes": "Notlar",
+      "monitoring": "İzleme",
+      "recipes": "Tarifler",
+      "tasks": "Görevler",
+      "money": "Para"
     },
     "port80": {
       "title": "80 numaralı port başka bir programda",

@@ -1,0 +1,17 @@
+{
+  "id": "uptime-kuma",
+  "default_name": "uptime-kuma",
+  "revision": 1,
+  "lan_access": true,
+  "https": false,
+  "claim_at_install": false,
+  "health_path": "/api/entry-page",
+  "secrets": [],
+  "storage": {
+    "KUMA_DATA": { "role": "state", "path": "data" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 384,
+  "env": {},
+  "images": { "docker.io/louislam/uptime-kuma": "2.5.13" }
+}

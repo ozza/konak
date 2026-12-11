@@ -9,10 +9,21 @@ Konak has no published release yet. Until the first one, every change goes under
 ## [Unreleased]
 
 ### Added
+- **Twelve apps in the catalog.** The app catalog now holds twelve apps for a family: films and music, photo
+  backup, files and calendars, passwords, documents, recipes, budget, audiobooks, notes, to-do lists,
+  bookmarks and app monitoring. Each was tested on a clean PC through install, backup and restore, and
+  through update and Undo where a newer version exists.
 - **Install wizard.** Every install from the panel goes through a short, explanatory wizard built from
   the app's catalog entry: what the app does and the memory it needs, where its files live (any folder on
   any drive, checked before Install), which shared folders it uses (Photos, Media), its `.local` address,
   and whether its files go into backups. A summary page lists every choice before anything is installed.
+- **Apps by IP address.** Apps that allow it can now be opened by the PC's IP address and port, from
+  devices that cannot open `.local` names. The app page and AI agents show the address while it works.
+- **First sign-in shown in the panel.** Apps whose first account is set up at install show its user and
+  password on the app page (Show and Copy) until the app is made available on the network; the password
+  is generated for each install, never a known default. Copy keeps it out of clipboard history and cloud
+  sync and clears it after a minute. Apps that come with a default account say on the same page how to
+  sign in and that its password must be changed first.
 - **Files and backups on the app page.** Each app's page shows its folders (with "Show in File
   Explorer"), whether its files are backed up, and where each choice can be changed.
 - **Backups for AI agents.** AI agents can show what a backup would hold and, after you approve it in the

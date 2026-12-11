@@ -180,7 +180,12 @@
     "install_no_port": "Konak does not know which port this app uses, so it cannot start it. Restore the app from a backup, or remove it and install it again.",
     "forget_installed": "This app is installed. Start afresh is only for an app that was removed with its data kept.",
     "forget_pending": "An update or a restore of this app has not finished yet. Quit Konak from the tray icon and open it again so Konak can finish it, then try again.",
-    "forget_settings_failed": "Konak could not read or save its settings file, so it stopped before finishing. Nothing in your Windows folders was touched. You can try again."
+    "forget_settings_failed": "Konak could not read or save its settings file, so it stopped before finishing. Nothing in your Windows folders was touched. You can try again.",
+    "first_login_claimed": "This app is already available on your network, so Konak no longer shows its first password. Use the password you set in the app.",
+    "first_login_none": "This app has no first password from Konak.",
+    "first_login_unreadable": "Konak could not read the password just now. Try again in a moment.",
+    "clipboard_busy": "Another program is using the clipboard. Try Copy again in a moment.",
+    "clipboard_failed": "Windows did not accept the copy. Use Show and type the password instead."
   },
   "tray": {
     "open": "Open Konak",
@@ -193,6 +198,7 @@
   "home": {
     "apps": "Apps",
     "no_apps": "No apps installed yet. Install them from the Konak window on the PC.",
+    "by_ip": "If a device cannot open the name:",
     "cert_title": "Secure connections",
     "cert_body": "Some apps use HTTPS with Konak's own certificate. Install this certificate once on each device to trust them.",
     "cert_link": "Download Konak's certificate",
@@ -273,6 +279,16 @@
       "done": "Done, make it available",
       "future_name": "Name on your network after setup: {name}",
       "title": "Finish setup on this PC first"
+    },
+    "first_login": {
+      "notice": "Konak set up the first account. Sign in with this user and password, change the password in the app, then click \"Done, make it available\".",
+      "user": "User",
+      "password": "Password",
+      "hidden": "Password hidden",
+      "show": "Show",
+      "hide": "Hide",
+      "copy": "Copy",
+      "copied": "Password copied. Konak clears it from the clipboard after a minute, and it is not kept in clipboard history."
     },
     "rename": {
       "label": "Name on your network",
@@ -422,6 +438,9 @@
       "reachable": "Reachable from",
       "reach_all": "All devices at home",
       "reach_pc": "This PC only, until setup is done",
+      "ip_hint": "If a phone cannot open the name, use this address:",
+      "ip_https": "This app needs a secure connection, which works only with its name.",
+      "ip_name_only": "This app works only with its name.",
       "connection": "Connection",
       "resources": "Resources",
       "cpu": "CPU",
@@ -488,7 +507,11 @@
       "media": "Media",
       "files": "Files",
       "passwords": "Passwords",
-      "developer": "Developer"
+      "notes": "Notes",
+      "monitoring": "Monitoring",
+      "recipes": "Recipes",
+      "tasks": "Tasks",
+      "money": "Money"
     },
     "port80": {
       "title": "Port 80 is used by another program",

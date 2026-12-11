@@ -1,9 +1,9 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Forgejo's port unknown). Forgejo starts unclaimed; newly installed apps are unclaimed too. Rename to "taken" to see the LAN conflict error.
+// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error.
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
-// Immich (stopped, and it stays stopped) can undo theirs, Forgejo has no path. ?upd=<kind> gives Jellyfin another state
+// Immich (stopped, and it stays stopped) can undo theirs, Vaultwarden has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
 // rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the restart of
 // the old app before a snapshot (offline, no snapshot), ?undofail fails an Undo there. ?offline starts with
@@ -16,11 +16,11 @@
 // ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. ?keptdata: Nextcloud was removed
 // with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone; ?keptsensitive: that folder is now
 // refused as one holding secrets). "Start afresh…" deletes the kept data (?forgetfail: refused, an update is pending;
-// ?keptdefault: the kept folder is the default one; ?keptgit: Forgejo, whose data is all inside Konak, kept too;
+// ?keptdefault: the kept folder is the default one; ?keptvault: Vaultwarden, whose data is all inside Konak, kept too;
 // ?keptlistfail: the list of kept apps cannot be read). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { appMeta } from "$lib/catalog";
+import { appMeta, appTexts } from "$lib/catalog";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
 
 const q = new URLSearchParams(location.search);
@@ -32,8 +32,8 @@ const catalog: Manifest[] = [
   { id: "jellyfin", default_name: "jellyfin", https: false, min_ram_mb: 2048, claim_at_install: false, storage: [{ var: "MEDIA_DIR", role: "library", library: "media", access: "ro" }] },
   { id: "immich", default_name: "photos", https: false, min_ram_mb: 4096, claim_at_install: false, storage: [{ var: "UPLOAD_LOCATION", role: "library", library: "photos", access: "rw" }] },
   { id: "vaultwarden", default_name: "vault", https: true, min_ram_mb: 256, claim_at_install: true, storage: [] },
+  { id: "memos", default_name: "memos", https: false, min_ram_mb: 256, claim_at_install: false, storage: [] },
   { id: "nextcloud", default_name: "cloud", https: false, min_ram_mb: 1536, claim_at_install: false, storage: [{ var: "NC_FILES", role: "content" }, ...(q.has("bothfolders") ? [{ var: "PHOTOS_DIR", role: "library" as const, library: "photos", access: "ro" as const }] : [])] },
-  { id: "forgejo", default_name: "git", https: false, min_ram_mb: 1024, claim_at_install: false, storage: [] },
 ];
 catalog.sort((a, b) => appMeta[a.id].order - appMeta[b.id].order || a.id.localeCompare(b.id));
 
@@ -52,8 +52,11 @@ const containers: Record<string, AppInfo["containers"]> = {
     { name: "redis-1", state: "running", health: null },
     { name: "cron-1", state: "running", health: null },
   ],
-  forgejo: [{ name: "server-1", state: "running", health: "healthy" }],
+  vaultwarden: [{ name: "vaultwarden-1", state: "running", health: "healthy" }],
+  memos: [{ name: "memos-1", state: "running", health: null }],
 };
+/** The apps with a first account set up at install (`first_login`): their user. */
+const firstLogin: Record<string, string> = { memos: "admin" };
 
 const GB = 1024 ** 3;
 /** The content root: an app's suggested content folder is `<DATA><default name>`. */
@@ -62,9 +65,9 @@ const DATA = "C:\\Users\\you\\Konak\\Data\\";
 const KEPT = "D:\\Cloud";
 /** Nextcloud was removed with its data kept, until "Start afresh" deletes it. */
 let keptData = q.has("keptdata") || q.has("keptmissing") || q.has("keptsensitive");
-/** ?keptdefault: Nextcloud's kept folder is its default one; ?keptgit: Forgejo (no Windows folder) was removed with its data kept. */
+/** ?keptdefault: Nextcloud's kept folder is its default one; ?keptvault: Vaultwarden (no Windows folder) was removed with its data kept. */
 let keptDefault = q.has("keptdefault");
-let keptGit = q.has("keptgit");
+let keptVault = q.has("keptvault");
 const hostInfo = () => ({
   ready: true,
   distro: { name: "konak-podman", running: true },
@@ -94,16 +97,19 @@ function info(id: string, name: string, status: AppInfo["status"], claimed = tru
   const m = catalog.find((c) => c.id === id)!;
   const url = m.https ? `https://${name}.local${port && ":18443"}` : `http://${name}.local${port}`;
   // The port Konak gave the app at install (the catalog has none).
-  // ?noport: Forgejo's install record is unreadable, so Konak does not know its port.
-  const known = !(q.has("noport") && id === "forgejo");
+  // ?noport: Vaultwarden's install record is unreadable, so Konak does not know its port.
+  const known = !(q.has("noport") && id === "vaultwarden");
   const appPort = known ? 17101 + catalog.indexOf(m) : null;
   const local_url = known ? `http://127.0.0.1:${appPort}` : null;
-  return { id, name, url: known ? url : null, local_url, https: m.https, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud" };
+  // Stands in for the backend's `apps::live_lan_url`: one HTTP app is served by the LAN IP while it runs.
+  const lan_access = id === "jellyfin";
+  const lan_url = lan_access && known && claimed && status !== "stopped" ? `http://192.168.1.5:${(appPort ?? 0) + 100}` : null;
+  return { id, name, url: known ? url : null, local_url, https: m.https, lan_access, lan_url, port: appPort, installed_unix: 1763800000, claimed, stopped: status === "stopped", status, containers: status === "stopped" ? [] : (containers[id] ?? []), folders: folderPaths(m, name), blocked: null, rewind_pending: q.has("rewindpending") && id === "nextcloud", first_login_user: claimed ? null : (firstLogin[id] ?? null) };
 }
 
 let apps: AppInfo[] = q.has("empty")
   ? []
-  : [info("jellyfin", "movies", "running"), info("nextcloud", "cloud", "starting"), info("forgejo", "git", "running", false), info("immich", "photos", "stopped")];
+  : [info("jellyfin", "movies", "running"), info("nextcloud", "cloud", "starting"), info("vaultwarden", "vault", "running", false), info("immich", "photos", "stopped"), info("memos", "notes", "running", false)];
 
 const logs = [
   "jellyfin  | [10:41:02] [INF] Jellyfin version: 10.11.2",
@@ -148,7 +154,7 @@ function jellyfinUpdate(): PendingApp {
 let updates: PendingApp[] = [
   jellyfinUpdate(),
   pend("nextcloud", { kind: "up_to_date" }, { last_update: { from: 1, to: 2, unix: nowUnix() - 2 * 86400 } }),
-  pend("forgejo", { kind: "no_path", installed: 4 }),
+  pend("vaultwarden", { kind: "no_path", installed: 4 }),
   pend("immich", { kind: "up_to_date" }, { last_update: { from: 1, to: 2, unix: nowUnix() - 86400 } }),
 ];
 const setUpdate = (id: string, patch: Partial<PendingApp>) => (updates = updates.map((u) => (u.id === id ? { ...u, ...patch } : u)));
@@ -197,7 +203,7 @@ let settings = {
 };
 const day = 86400;
 let backups = [
-  { file: "konak-20261125-030000.konakbackup", created_unix: 1795575600, size_bytes: 3.2 * GB, apps: ["jellyfin", "nextcloud", "forgejo"], status: "ok", error: null },
+  { file: "konak-20261125-030000.konakbackup", created_unix: 1795575600, size_bytes: 3.2 * GB, apps: ["jellyfin", "nextcloud", "vaultwarden"], status: "ok", error: null },
   { file: "", created_unix: 1795575600 - day, size_bytes: 0, apps: ["jellyfin", "nextcloud"], status: "failed", error: "backup_no_space" },
 ];
 
@@ -217,6 +223,9 @@ function op(id: string, name: Op, work: () => string | null, ms = 1500) {
 }
 
 export function installMock() {
+  // An app's `setup` text comes from its catalog folder; this one exists only in the mock.
+  appTexts.en.vaultwarden = { ...appTexts.en.vaultwarden, setup: "Sign in with the default account admin@example.com and the password changeme, then change the password before \"Done, make it available\"." };
+  appTexts.tr.vaultwarden = { ...appTexts.tr.vaultwarden, setup: "admin@example.com varsayılan hesabı ve changeme parolasıyla giriş yapın, sonra \"Tamam, ağda erişime aç\" düğmesinden önce parolayı değiştirin." };
   mockIPC(
     async (cmd, args) => {
       const a = (args ?? {}) as Record<string, any>;
@@ -432,18 +441,37 @@ export function installMock() {
         case "restart_app":
           return op(a.id, "restart", () => null);
         case "claim_app":
-          return op(a.id, "claim", () => ((apps = apps.map((x) => (x.id === a.id ? { ...x, claimed: true } : x))), null));
+          return op(a.id, "claim", () => ((apps = apps.map((x) => (x.id === a.id ? { ...x, claimed: true, first_login_user: null } : x))), null));
+        case "first_login_password": {
+          await wait(400);
+          const app = apps.find((x) => x.id === a.id);
+          if (!app) throw "not_installed";
+          if (app.claimed) throw "first_login_claimed";
+          if (!firstLogin[a.id]) throw "first_login_none";
+          if (q.has("firstloginfail")) throw "first_login_unreadable";
+          return "4f9c2a7e1b3d5f6a8c0e2b4d6f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d2f4a";
+        }
+        case "copy_first_login_password": {
+          await wait(300);
+          const app = apps.find((x) => x.id === a.id);
+          if (!app) throw "not_installed";
+          if (app.claimed) throw "first_login_claimed";
+          if (!firstLogin[a.id]) throw "first_login_none";
+          if (q.has("clipboardbusy")) throw "clipboard_busy";
+          console.info("[mock] copied the first-login password of", a.id);
+          return null;
+        }
         case "kept_apps":
           if (q.has("keptlistfail")) throw "kept_apps failed";
           return [
             ...(keptData && !apps.some((x) => x.id === "nextcloud") ? [{ id: "nextcloud", folders: [KEPT], default_folders: [] }] : []),
             ...(keptDefault && !apps.some((x) => x.id === "nextcloud") ? [{ id: "nextcloud", folders: [`${DATA}cloud`], default_folders: [`${DATA}cloud`] }] : []),
-            ...(keptGit && !apps.some((x) => x.id === "forgejo") ? [{ id: "forgejo", folders: [], default_folders: [] }] : []),
+            ...(keptVault && !apps.some((x) => x.id === "vaultwarden") ? [{ id: "vaultwarden", folders: [], default_folders: [] }] : []),
           ];
         case "forget_kept_app":
           return op(a.id, "forget_kept", () => {
             if (q.has("forgetfail")) return "forget_pending";
-            if (a.id === "forgejo") keptGit = false;
+            if (a.id === "vaultwarden") keptVault = false;
             else keptData = keptDefault = false;
             return null;
           });

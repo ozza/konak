@@ -1,0 +1,5 @@
+{
+  "name": "Mealie",
+  "description": "Ailenizin tariflerini tek yerde toplayın, haftalık yemekleri planlayın ve alışveriş listeleri hazırlayın.",
+  "setup": "Mealie, herkesin bildiği hazır bir hesapla başlar: e-posta changeme@example.com, parola MyPassword. Bunlarla giriş yapın, sonra parolayı değiştirin ya da kendi yönetici hesabınızı açıp hazır hesabı silin. Bunu \"Tamam, ağda erişime aç\" düğmesine basmadan önce yapın, çünkü ondan sonra ev ağınızdaki herkes giriş sayfasına ulaşabilir."
+}

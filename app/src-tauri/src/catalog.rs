@@ -91,6 +91,15 @@ pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 /// The app port block before 2026-11-27. Records made then hold one of its ports, and keep it: only a
 /// port Konak assigns comes from `PORT_RANGE`.
 pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
+/// An app served by the LAN IP (`lan_access`) is served there on its app port plus this, so
+/// `PORT_RANGE` maps to 17200-17299 (`lan_port`). Not on the app port itself: in mirrored WSL mode a
+/// distro listener on 127.0.0.1 (the app's own publish) holds its port on the Windows LAN IP too.
+pub const LAN_PORT_OFFSET: u16 = 100;
+
+/// The port an app is served on by the LAN IP: its app port plus `LAN_PORT_OFFSET`.
+pub const fn lan_port(app_port: u16) -> u16 {
+    app_port.saturating_add(LAN_PORT_OFFSET)
+}
 
 /// Collections the user owns and several apps may use: what a `library` storage entry names.
 pub const LIBRARIES: [&str; 2] = ["media", "photos"];
@@ -113,6 +122,18 @@ pub enum Storage {
     Content { owner: u32, mode: String },
     /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode.
     Library { library: String, access: Access, owner: u32, mode: String },
+}
+
+/// The first account of an app that has no first-visitor admin page: the app creates it at its first
+/// start from env values (the app's `env` passes both to its own variables), and the panel shows the
+/// user and the generated password until the app is claimed.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FirstLogin {
+    /// The user name, shown as plain text: 1-64 characters of A-Z a-z 0-9 . _ @ + -.
+    pub user: String,
+    /// The name of the entry of `secrets` that holds the password (Konak generates it at install).
+    pub password: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq)]
@@ -147,6 +168,12 @@ mod fields {
         /// Whether the app must be served over HTTPS (Konak's local certificate authority).
         #[serde(default)]
         pub https: bool,
+        /// Whether the app can also be served by the PC's LAN IP (`http://<LAN IP>:<port>`), for devices
+        /// that cannot resolve `.local` names, once claimed and only over HTTP. An app that pins its
+        /// allowed hosts or origins adds `${KONAK_LAN_URL}` to them in `env` or `claimed_env`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        #[schemars(extend("default" = false))]
+        pub lan_access: bool,
         /// Claimed right after the install, skipping the setup on this PC (`http://localhost:<port>`):
         /// for apps whose first visitor gets no special rights and whose web app works only over HTTPS
         /// (for example, one that refuses to create an account over plain http, even on localhost).
@@ -157,6 +184,11 @@ mod fields {
         /// The env variable names Konak generates random secrets for.
         #[serde(default)]
         pub secrets: Vec<String>,
+        /// For an app whose first account comes from env values (no first-visitor admin page): its user,
+        /// and the entry of `secrets` that holds its password. The panel shows both until the app is
+        /// claimed, so the app needs `claim_at_install` false. Leave it out otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub first_login: Option<FirstLogin>,
         /// Env var name -> what the app keeps at that path. The compose file may bind only these.
         #[serde(default)]
         pub storage: BTreeMap<String, Storage>,
@@ -175,7 +207,9 @@ mod fields {
         /// The memory the app needs, in MB: a PC with less memory than this cannot install it.
         pub min_ram_mb: u32,
         /// Env var name -> value; `${KONAK_HOST}` (`name.local`), `${KONAK_HOSTPORT}` (with the web port
-        /// when it is not the default), `${KONAK_URL}` and `${KONAK_PROXY_NET}` are filled in at install time.
+        /// when it is not the default), `${KONAK_URL}`, `${KONAK_LAN_URL}` (`http://<LAN IP>:<port>`, empty
+        /// without a LAN IP; read only here and in `claimed_env`) and `${KONAK_PROXY_NET}` are filled in at
+        /// install time.
         #[serde(default)]
         pub env: BTreeMap<String, String>,
         /// Like `env`, but written only once the app is claimed (its admin account exists), e.g. to
@@ -260,6 +294,8 @@ pub trait AppDefinition {
     fn port(&self) -> u16;
     /// Whether the app must be served over HTTPS (Konak's local certificate authority).
     fn https(&self) -> bool;
+    /// Whether the app can also be served by the PC's LAN IP once claimed (HTTP apps only).
+    fn lan_access(&self) -> bool;
     /// Whether Konak claims the app right after install, because its web app only works over HTTPS.
     fn claim_at_install(&self) -> bool;
     /// The web path Konak polls to know the app is healthy.
@@ -268,6 +304,11 @@ pub trait AppDefinition {
     fn health_timeout_s(&self) -> u32;
     /// The env variable names Konak generates random secrets for.
     fn secrets(&self) -> &[String];
+    /// The app's first account, when it comes from env values rather than a first-visitor admin page:
+    /// its user, and the entry of `secrets` holding its generated password. While the app is not
+    /// claimed, the panel shows the user and, on request, the password (read from the app's `.env` in
+    /// the distro, never kept on Windows, never sent to MCP); after the claim the app owns it.
+    fn first_login(&self) -> Option<&FirstLogin>;
     /// Env variable name to what the app keeps at that path (state, cache, content or a library).
     fn storage(&self) -> &BTreeMap<String, Storage>;
     /// The uid and gid the app's processes run as, when it keeps content or writes a library.
@@ -327,6 +368,9 @@ impl AppDefinition for Manifest {
     fn https(&self) -> bool {
         self.0.https
     }
+    fn lan_access(&self) -> bool {
+        self.0.lan_access
+    }
     fn claim_at_install(&self) -> bool {
         self.0.claim_at_install
     }
@@ -338,6 +382,9 @@ impl AppDefinition for Manifest {
     }
     fn secrets(&self) -> &[String] {
         &self.0.secrets
+    }
+    fn first_login(&self) -> Option<&FirstLogin> {
+        self.0.first_login.as_ref()
     }
     fn storage(&self) -> &BTreeMap<String, Storage> {
         &self.0.storage
@@ -383,6 +430,8 @@ impl AppDefinition for Manifest {
 
 /// The definition format this Konak understands. Raised when a definition may carry something an
 /// older Konak would misread or could not judge (a new field, storage role, library or compose key).
+/// Format 1 stays open until the first release is tagged: no older Konak exists before that, so fields
+/// added until then stay in format 1.
 pub const FORMAT: u32 = 1;
 
 fn format_1() -> u32 {
@@ -428,6 +477,10 @@ fn default_rewind_timeout_s() -> u32 {
 
 fn is_default_rewind_timeout_s(t: &u32) -> bool {
     *t == DEFAULT_REWIND_TIMEOUT_S
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A published definition's port: none yet.
@@ -562,6 +615,15 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     if m.0.env.values().chain(m.0.claimed_env.values()).any(|v| v.contains('\n') || v.contains('\r')) {
         return err("env values must be single-line");
     }
+    // docker-compose resolves a `.env` line's `$NAME` against the lines above it only, and Konak
+    // writes `env` and `claimed_env` right after its placeholders (`apps::ENV_PLACEHOLDERS`), before
+    // `KONAK_TZ`, the secrets and storage: any other name would reach the app as "".
+    for (key, vars) in [("env", &m.0.env), ("claimed_env", &m.0.claimed_env)] {
+        if let Some(name) = vars.iter().find(|(_, v)| names_an_unwritten_variable(v)).map(|(n, _)| n) {
+            let names = crate::apps::ENV_PLACEHOLDERS.join(", ");
+            return err(&format!("{key} {name}: env values may name only the variables Konak writes before them ({names}); reference other variables (such as a secret or KONAK_TZ) in compose.yml"));
+        }
+    }
     match (m.0.revision, m.0.from) {
         (1, Some(_)) => return err("from must be empty for revision 1"),
         (r, Some(f)) if f == 0 || f >= r => return err("from must be a revision below this one"),
@@ -587,8 +649,65 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
             return err("the app port must bind 127.0.0.1");
         }
     }
+    if m.0.env.values().chain(m.0.claimed_env.values()).any(|v| v.contains("KONAK_LAN_URL")) && !m.0.lan_access {
+        return err("env uses ${KONAK_LAN_URL} but lan_access is not true");
+    }
+    // Konak's certificates cover `.local` names only: an HTTPS app has no address by IP.
+    if m.0.lan_access && m.0.https {
+        return err("lan_access is for HTTP apps only (https is true)");
+    }
+    // A LAN IP change re-renders only the apps whose env uses it (`apps::uses_lan_url`).
+    if m.0.compose.contains("KONAK_LAN_URL") || Moment::ALL.iter().any(|&h| m.hook(h).is_some_and(|t| t.contains("KONAK_LAN_URL"))) {
+        return err("KONAK_LAN_URL is read only in env and claimed_env, not in compose.yml or a hook");
+    }
+    if let Some(f) = &m.0.first_login {
+        if !m.0.secrets.contains(&f.password) {
+            return err(&format!("first_login.password {:?} must name an entry of secrets", f.password));
+        }
+        // The password is shown until the claim: the app must not be on the LAN before it is changed.
+        if m.0.claim_at_install {
+            return err("first_login needs claim_at_install false (the app stays on this PC until its password is changed)");
+        }
+        if !valid_first_login_user(&f.user) {
+            return err("first_login.user must be 1-64 characters of A-Z a-z 0-9 . _ @ + - (it is shown as plain text)");
+        }
+    }
     check_images_and_ports(&m.0.compose)?;
     check_contract(m)
+}
+
+/// Whether an env value holds a `$NAME` or `${NAME...}` whose NAME is not one of
+/// `apps::ENV_PLACEHOLDERS` (`$$` is a literal `$`).
+fn names_an_unwritten_variable(value: &str) -> bool {
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'$' {
+            let start = match b.get(i + 1) {
+                Some(b'$') => {
+                    i += 2;
+                    continue;
+                }
+                Some(b'{') => i + 2,
+                Some(c) if c.is_ascii_alphabetic() || *c == b'_' => i + 1,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let len = b[start..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+            if !crate::apps::ENV_PLACEHOLDERS.contains(&&value[start..start + len]) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A `first_login` user the panel can show as it is: no space, markup, placeholder or control character.
+fn valid_first_login_user(user: &str) -> bool {
+    (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b))
 }
 
 /// The shape of each storage entry: relative paths without `.`/`..` steps, a known library, a mode
@@ -1203,6 +1322,22 @@ pub fn definitions(id: &str) -> Vec<&'static Manifest> {
     embedded().definitions(id)
 }
 
+/// Apps that left the catalog. Their frozen fixtures and pins stay, and the tests that compare them with a
+/// catalog definition skip them. Add the id here when an app's folder is removed (see `app/README.md`).
+#[cfg(test)]
+pub(crate) const DEPARTED: &[&str] = &["forgejo"];
+
+/// For the fixture and pin tests: whether `id` left the catalog on purpose. False for an app that is in
+/// the catalog; panics for an id that is neither, so a folder deleted or renamed by mistake is caught.
+#[cfg(test)]
+pub(crate) fn departed(id: &str) -> bool {
+    if !definitions(id).is_empty() {
+        return false;
+    }
+    assert!(DEPARTED.contains(&id), "{id} is not in the catalog and not in catalog::DEPARTED: was its folder deleted or renamed by mistake? (an app that left on purpose is added to DEPARTED)");
+    true
+}
+
 pub fn definition(id: &str, revision: u32) -> Option<&'static Manifest> {
     embedded().definition(id, revision)
 }
@@ -1414,10 +1549,12 @@ mod tests {
         m.0.format = 2;
         m.0.port = 17123;
         m.0.https = true;
+        m.0.lan_access = true;
         m.0.claim_at_install = true;
         m.0.health_path = "/up".into();
         m.0.health_timeout_s = 123;
         m.0.secrets = vec!["S1".into(), "S2".into()];
+        m.0.first_login = Some(FirstLogin { user: "admin".into(), password: "S2".into() });
         m.0.storage = BTreeMap::from([("DATA".to_string(), Storage::State { path: "d".into() })]);
         m.0.runs_as = Some((33, 44));
         m.0.min_ram_mb = 777;
@@ -1436,10 +1573,12 @@ mod tests {
         assert_eq!(d.format(), 2);
         assert_eq!(d.port(), 17123);
         assert!(d.https());
+        assert!(d.lan_access());
         assert!(d.claim_at_install());
         assert_eq!(d.health_path(), "/up");
         assert_eq!(d.health_timeout_s(), 123);
         assert_eq!(d.secrets(), ["S1".to_string(), "S2".to_string()]);
+        assert_eq!(d.first_login(), Some(&FirstLogin { user: "admin".into(), password: "S2".into() }));
         assert_eq!(d.storage().get("DATA"), Some(&Storage::State { path: "d".into() }));
         assert_eq!(d.runs_as(), Some((33, 44)));
         assert_eq!(d.min_ram_mb(), 777);
@@ -1475,7 +1614,7 @@ mod tests {
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
         let skipping: Vec<&str> = all().iter().filter(|m| m.0.claim_at_install).map(|m| m.0.id.as_str()).collect();
-        // Nextcloud, Forgejo, Jellyfin and Immich give the first visitor the admin account.
+        // Nextcloud, Jellyfin and Immich give the first visitor the admin account.
         assert_eq!(skipping, ["vaultwarden"]);
     }
 
@@ -1520,6 +1659,95 @@ mod tests {
         assert!(parse("demo", &zero, COMPOSE).unwrap_err().contains("format 0"));
         let entry = Entry { id: "demo", rev: None, app: &two, compose: COMPOSE, hooks: Hooks::default() };
         assert!(parse_entry(&entry).unwrap_err().contains("newer Konak (format 2)"));
+    }
+
+    /// `lan_access` is optional: left out it is false and stays out of the JSON (no published hash
+    /// moves); set, it is read back and serialised.
+    #[test]
+    fn lan_access_defaults_to_false_and_stays_out_of_the_json() {
+        let m = parse("demo", GOOD, COMPOSE).unwrap();
+        assert!(!m.lan_access());
+        assert!(serde_json::to_value(&m).unwrap().get("lan_access").is_none());
+        let on = parse("demo", &GOOD.replace(r#""revision""#, r#""lan_access":true,"revision""#), COMPOSE).unwrap();
+        assert!(on.lan_access());
+        assert_eq!(serde_json::to_value(&on).unwrap()["lan_access"], true);
+        for m in all() {
+            // Only an app that opts in carries the key, so no other definition's hash moved.
+            assert_eq!(serde_json::to_value(m).unwrap().get("lan_access").is_some(), m.lan_access(), "{}", m.id());
+        }
+    }
+
+    /// `${KONAK_LAN_URL}` is filled in only in `env` and `claimed_env`: a LAN IP change re-renders
+    /// only the apps whose env uses it, so a compose file or hook that reads it would go stale.
+    #[test]
+    fn the_lan_url_is_read_only_from_env() {
+        let in_env = GOOD.replace(r#""URL":"${KONAK_URL}""#, r#""URL":"${KONAK_URL}","ALLOWED":"${KONAK_LAN_URL}""#).replace(r#""revision""#, r#""lan_access":true,"revision""#);
+        assert!(parse("demo", &in_env, COMPOSE).is_ok());
+        let compose = format!("{COMPOSE}    environment:\n      ALLOWED: ${{KONAK_LAN_URL}}\n");
+        let e = parse("demo", GOOD, &compose).unwrap_err();
+        assert!(e.contains("KONAK_LAN_URL"), "{e}");
+        let entry = Entry { id: "demo", rev: None, app: GOOD, compose: COMPOSE, hooks: Hooks { post_rename: Some("echo \"$KONAK_LAN_URL\"\n"), ..Hooks::default() } };
+        let e = parse_entry(&entry).unwrap_err();
+        assert!(e.contains("KONAK_LAN_URL"), "{e}");
+    }
+
+    /// `${KONAK_LAN_URL}` is for an app served by its LAN IP (`lan_access`), and that is plain HTTP
+    /// only: Konak's certificates cover `.local` names, so an HTTPS app has no IP address.
+    #[test]
+    fn the_lan_url_needs_lan_access_and_lan_access_needs_http() {
+        let without = GOOD.replace(r#""URL":"${KONAK_URL}""#, r#""URL":"${KONAK_LAN_URL}""#);
+        let e = parse("demo", &without, COMPOSE).unwrap_err();
+        assert_eq!(e, "demo: env uses ${KONAK_LAN_URL} but lan_access is not true");
+        let claimed = GOOD.replace(r#""revision""#, r#""claimed_env":{"HOSTS":"${KONAK_LAN_URL}"},"revision""#);
+        assert_eq!(parse("demo", &claimed, COMPOSE).unwrap_err(), e);
+        let https = GOOD.replace(r#""revision""#, r#""lan_access":true,"https":true,"revision""#);
+        assert_eq!(parse("demo", &https, COMPOSE).unwrap_err(), "demo: lan_access is for HTTP apps only (https is true)");
+        assert!(parse("demo", &GOOD.replace(r#""revision""#, r#""lan_access":true,"revision""#), COMPOSE).is_ok());
+    }
+
+    /// `first_login` shows a generated password in the panel: it must name one of the app's
+    /// `secrets`, the app must stay on this PC until claimed, and the user is shown as plain text.
+    #[test]
+    fn first_login_names_a_secret_of_an_app_claimed_later() {
+        let with = |first_login: &str, extra: &str| GOOD.replace(r#""revision""#, &format!(r#""first_login":{first_login},{extra}"revision""#));
+        let ok = parse("demo", &with(r#"{"user":"admin","password":"DB_PASSWORD"}"#, ""), COMPOSE).unwrap();
+        let f = ok.first_login().expect("first_login is read");
+        assert_eq!((f.user.as_str(), f.password.as_str()), ("admin", "DB_PASSWORD"));
+        assert!(parse("demo", &with(r#"{"user":"me@home.lan","password":"DB_PASSWORD"}"#, ""), COMPOSE).is_ok());
+        assert_eq!(
+            parse("demo", &with(r#"{"user":"admin","password":"ADMIN_PASSWORD"}"#, ""), COMPOSE).unwrap_err(),
+            "demo: first_login.password \"ADMIN_PASSWORD\" must name an entry of secrets"
+        );
+        assert_eq!(
+            parse("demo", &with(r#"{"user":"admin","password":"DB_PASSWORD"}"#, r#""claim_at_install":true,"#), COMPOSE).unwrap_err(),
+            "demo: first_login needs claim_at_install false (the app stays on this PC until its password is changed)"
+        );
+        let user_err = "demo: first_login.user must be 1-64 characters of A-Z a-z 0-9 . _ @ + - (it is shown as plain text)";
+        for user in ["", "ad min", "<b>admin</b>", "admin\\n", "${KONAK_HOST}", "ädmin", &"a".repeat(65)] {
+            let json = with(&format!(r#"{{"user":{},"password":"DB_PASSWORD"}}"#, serde_json::Value::from(user)), "");
+            assert_eq!(parse("demo", &json, COMPOSE).unwrap_err(), user_err, "{user:?}");
+        }
+        assert!(parse("demo", &with(r#"{"user":"admin","password":"DB_PASSWORD","extra":1}"#, ""), COMPOSE).is_err(), "unknown keys are refused");
+        // Absent by default, and then not serialized: the hashes in revisions.lock and the pins stay.
+        let plain = parse("demo", GOOD, COMPOSE).unwrap();
+        assert!(plain.first_login().is_none());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("first_login"));
+    }
+
+    /// `.env` resolves a `${NAME}` only against the lines above it, and Konak writes `env` (and
+    /// `claimed_env`) after its own placeholder lines and before everything else (`KONAK_TZ`, secrets,
+    /// storage): any other name, a misspelt `KONAK_` one included, would reach the app as "".
+    #[test]
+    fn env_values_use_only_konaks_placeholders() {
+        let with = |key: &str, value: &str| GOOD.replace(r#""env":{"URL":"${KONAK_URL}"}"#, &format!(r#""{key}":{{"URL":"${{KONAK_URL}}","ADMIN":{}}}"#, serde_json::Value::from(value)));
+        let names = crate::apps::ENV_PLACEHOLDERS.join(", ");
+        for (key, value) in [("env", "${DB_PASSWORD}"), ("env", "pre-$DB_PASSWORD"), ("env", "${KONAK_URL}/${HOME_DIR:-x}"), ("claimed_env", "${DB_PASSWORD}"), ("env", "${KONAK_TZZ}"), ("env", "${KONAK_TZ}"), ("env", "$KONAK_URLL/x"), ("env", "${KONAK_URL:-${KONAK_X}}")] {
+            let e = parse("demo", &with(key, value), COMPOSE).unwrap_err();
+            assert_eq!(e, format!("demo: {key} ADMIN: env values may name only the variables Konak writes before them ({names}); reference other variables (such as a secret or KONAK_TZ) in compose.yml"), "{value}");
+        }
+        for value in ["${KONAK_URL}/admin", "$KONAK_HOST", "${KONAK_PORT}", "${KONAK_HOSTPORT}:${KONAK_PROXY_NET}", "price $$5", "100$", "a $ b"] {
+            assert!(parse("demo", &with("env", value), COMPOSE).is_ok(), "{value}");
+        }
     }
 
     /// A record's definition with format 0 (local or from a backup) fails `validate`.
@@ -1637,6 +1865,16 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(hi < 44620 || lo > 48715, "outside the range mirrored WSL reserves on Windows");
         for ports in crate::services::WebPorts::FALLBACKS {
             assert!(!PORT_RANGE.contains(&ports.http) && !PORT_RANGE.contains(&ports.https), "{ports:?}");
+        }
+        // The IP ports (`lan_port`): the same rules, and apart from the app ports.
+        let (lan_lo, lan_hi) = (lan_port(lo), lan_port(hi));
+        assert_eq!((lan_lo, lan_hi), (17200, 17299));
+        assert!(lan_hi < 32768, "IP ports below Linux's default ephemeral range (NAT mode)");
+        assert!(lan_hi < 49152, "IP ports below the Windows dynamic range");
+        assert!(lan_hi < 44620 || lan_lo > 48715, "IP ports outside the range mirrored WSL reserves on Windows");
+        assert!(lan_lo > hi, "IP ports apart from the app ports");
+        for ports in crate::services::WebPorts::FALLBACKS {
+            assert!(!(lan_lo..=lan_hi).contains(&ports.http) && !(lan_lo..=lan_hi).contains(&ports.https), "{ports:?}");
         }
     }
 
@@ -1866,13 +2104,13 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     }
 
     /// The keys of an app's locale file the panel never reads (a typo such as `wizard.folders.X`, or
-    /// release notes of a revision the app does not have): `name`, `description`,
+    /// release notes of a revision the app does not have): `name`, `description`, `setup`,
     /// `wizard.folder.<content entry>`, `wizard.library.<used library>`, `wizard.address` and
     /// `notes.<revision>` are read.
     fn unread_app_keys(m: &Manifest, locale: &serde_json::Value) -> Vec<String> {
         let revisions: Vec<String> = definitions(&m.0.id).iter().map(|d| d.0.revision.to_string()).collect();
         let read = |key: &str| match key.split_once('.') {
-            None => ["name", "description"].contains(&key),
+            None => ["name", "description", "setup"].contains(&key),
             Some(("wizard", "address")) => true,
             Some(("wizard", rest)) => match rest.split_once('.') {
                 Some(("folder", var)) => matches!(m.0.storage.get(var), Some(Storage::Content { .. })),
@@ -1885,6 +2123,20 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         keys(locale, "").into_iter().filter(|k| !read(k)).collect()
     }
 
+    /// `setup` (optional): the plain text the app page shows until the claim, never empty.
+    fn setup_text_ok(locale: &serde_json::Value) -> bool {
+        locale.get("setup").is_none_or(|s| s.as_str().is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    #[test]
+    fn a_setup_text_is_a_non_empty_text() {
+        assert!(setup_text_ok(&serde_json::json!({"name": "N"})));
+        assert!(setup_text_ok(&serde_json::json!({"setup": "Sign in with the default account, then change its password."})));
+        for bad in [serde_json::json!({"setup": ""}), serde_json::json!({"setup": "  "}), serde_json::json!({"setup": {"a": "b"}})] {
+            assert!(!setup_text_ok(&bad), "{bad}");
+        }
+    }
+
     #[test]
     fn app_text_keys_the_panel_does_not_read_are_found() {
         let m = get("nextcloud").unwrap();
@@ -1892,6 +2144,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             "name": "N", "description": "D",
             "wizard": {"folder": {"NC_FILES": "x", "NOPE": "x"}, "folders": {"NC_FILES": "x"}, "library": {"photos": "x"}, "address": "x"},
             "notes": {"1": "x", "99": "x"},
+            "setup": "x",
             "extra": "x"
         });
         let mut unread = unread_app_keys(m, &locale);
@@ -1913,6 +2166,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
                 for k in ["name", "description"] {
                     assert!(l[k].as_str().is_some_and(|s| !s.trim().is_empty()), "{}: no {k}", m.0.id);
                 }
+                assert!(setup_text_ok(l), "{}: setup must be a non-empty text", m.0.id);
                 for var in l["wizard"]["folder"].as_object().into_iter().flat_map(|o| o.keys()) {
                     assert!(matches!(m.0.storage.get(var), Some(Storage::Content { .. })), "{}: wizard.folder.{var} is no content entry", m.0.id);
                 }
@@ -2082,7 +2336,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     #[test]
     fn nextcloud_gets_six_hours_for_its_rescan() {
         assert_eq!(get("nextcloud").unwrap().0.after_state_rewind_timeout_s, 21600);
-        for id in ["immich", "jellyfin", "vaultwarden", "forgejo"] {
+        for id in ["immich", "jellyfin", "vaultwarden"] {
             assert_eq!(get(id).unwrap().0.after_state_rewind_timeout_s, DEFAULT_REWIND_TIMEOUT_S, "{id}");
         }
         let v = serde_json::to_value(get("immich").unwrap()).unwrap();
@@ -2109,7 +2363,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
     }
 
     /// The JSON of a definition, as records, backups and update copies hold it, is the JSON it had when
-    /// its pin was written (`testdata/manifest-json/catalog/<id>-<rev>.json`, never regenerated).
+    /// its pin was written (`testdata/manifest-json/catalog/<id>-<rev>.json`, never regenerated). The pin of
+    /// an app that left the catalog is kept, and only has to be read.
     #[test]
     fn definitions_serialize_as_their_pins() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/manifest-json/catalog");
@@ -2118,11 +2373,28 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             let file = entry.unwrap().path();
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap().to_string();
             let (id, rev) = stem.rsplit_once('-').unwrap_or_else(|| panic!("{stem}: not <id>-<rev>"));
+            let pin = std::fs::read_to_string(&file).unwrap();
+            // An app that left the catalog keeps its pin (never deleted); there is no definition to compare.
+            if departed(id) {
+                let m: Manifest = serde_json::from_str(&pin).unwrap_or_else(|e| panic!("{stem}: {e}"));
+                assert_eq!(m.id(), id, "{stem}");
+                validate(&m).unwrap_or_else(|e| panic!("{stem}: {e}"));
+                continue;
+            }
             let m = definition(id, rev.parse().unwrap()).unwrap_or_else(|| panic!("{stem}: no such definition"));
-            assert_eq!(serde_json::to_string(m).unwrap(), std::fs::read_to_string(&file).unwrap(), "{stem}");
+            assert_eq!(serde_json::to_string(m).unwrap(), pin, "{stem}");
             pinned += 1;
         }
         assert!(pinned > 0);
+    }
+
+    #[test]
+    fn a_fixture_of_an_app_that_is_neither_in_the_catalog_nor_departed_fails() {
+        assert!(!departed("jellyfin"));
+        assert!(departed("forgejo"));
+        let e = std::panic::catch_unwind(|| departed("renamed-by-mistake")).unwrap_err();
+        let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("renamed-by-mistake is not in the catalog and not in catalog::DEPARTED"), "{msg}");
     }
 
     /// `catalog/app.schema.json` is `app_json_schema()`, pretty-printed with a final newline.

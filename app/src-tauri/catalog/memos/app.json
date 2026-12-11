@@ -1,0 +1,17 @@
+{
+  "id": "memos",
+  "default_name": "memos",
+  "revision": 1,
+  "lan_access": true,
+  "https": false,
+  "claim_at_install": false,
+  "health_path": "/healthz",
+  "secrets": [],
+  "storage": {
+    "MEMOS_DATA": { "role": "state", "path": "data" }
+  },
+  "runs_as": [0, 0],
+  "min_ram_mb": 256,
+  "env": {},
+  "images": { "docker.io/neosmemo/memos": "26.11.3" }
+}

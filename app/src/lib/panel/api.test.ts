@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, type AppInfo, type Manifest } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -254,5 +254,113 @@ describe("backupLines", () => {
     for (const k of ["files_of", "estimate", "estimate_unknown", "from_settings", "this_run", "always"]) expect((tr as any).panel.mcp.backup[k]).toBeTruthy();
     expect((tr as any).panel.mcp.effect.backup).toBeTruthy();
     expect((tr as any).errors.backup_changed).toBeTruthy();
+  });
+});
+
+describe("ipAccess", () => {
+  const app = (over: Partial<AppInfo>) =>
+    ({ id: "x", name: "x", url: "http://x.local", local_url: "http://127.0.0.1:17101", https: false, lan_access: true, lan_url: null, port: 17101, installed_unix: 0, claimed: true, stopped: false, status: "running", containers: [], folders: [], blocked: null, rewind_pending: false, ...over }) as AppInfo;
+  it("a live IP site is its address, as the backend gave it", () => {
+    expect(ipAccess(app({ lan_url: "http://192.168.1.5:17201" }))).toEqual({ url: "http://192.168.1.5:17201" });
+  });
+  it("an HTTPS app says it needs its name", () => {
+    expect(ipAccess(app({ https: true, lan_access: false }))).toEqual({ reason: "https" });
+  });
+  it("an app without lan_access says it works only with its name", () => {
+    expect(ipAccess(app({ lan_access: false }))).toEqual({ reason: "name_only" });
+  });
+  it("an app that could have an address but has no live site shows nothing", () => {
+    // Stopped, no LAN IP, or its site dropped by Caddy: the backend gives no lan_url.
+    expect(ipAccess(app({}))).toBeNull();
+    expect(ipAccess(app({ stopped: true }))).toBeNull();
+  });
+  it("an unclaimed app, or one without a known port, shows no line", () => {
+    expect(ipAccess(app({ claimed: false, lan_access: false }))).toBeNull();
+    expect(ipAccess(app({ url: null, https: true }))).toBeNull();
+  });
+  it("the texts exist in both languages", () => {
+    expect(t("panel.detail.ip_hint")).toBe("If a phone cannot open the name, use this address:");
+    expect(t("panel.detail.ip_https")).toBe("This app needs a secure connection, which works only with its name.");
+    expect(t("panel.detail.ip_name_only")).toBe("This app works only with its name.");
+    for (const k of ["ip_hint", "ip_https", "ip_name_only"]) expect((tr as any).panel.detail[k]).toBeTruthy();
+  });
+});
+
+describe("first login", () => {
+  const app = (over: Partial<AppInfo>) =>
+    ({ id: "x", name: "x", url: "http://x.local", local_url: "http://127.0.0.1:17101", https: false, lan_access: false, lan_url: null, port: 17101, installed_unix: 0, claimed: false, stopped: false, status: "running", containers: [], folders: [], blocked: null, rewind_pending: false, first_login_user: null, ...over }) as AppInfo;
+  it("an unclaimed app with a first login shows its user", () => {
+    expect(firstLoginUser(app({ first_login_user: "admin" }))).toBe("admin");
+  });
+  it("a claimed app shows no first login, whatever the list says", () => {
+    expect(firstLoginUser(app({ claimed: true, first_login_user: "admin" }))).toBeNull();
+    expect(firstLoginUser(app({ claimed: true }))).toBeNull();
+  });
+  it("an app without a first login shows none", () => {
+    expect(firstLoginUser(app({}))).toBeNull();
+    expect(firstLoginUser(app({ first_login_user: undefined }))).toBeNull();
+  });
+  it("the password is fetched only when asked for, once, and forgotten on request", async () => {
+    let calls = 0;
+    const secret = onRequest(async () => `value-${++calls}`);
+    expect(calls).toBe(0);
+    expect(await secret.get()).toBe("value-1");
+    expect(await secret.get()).toBe("value-1");
+    expect(calls).toBe(1);
+    secret.forget();
+    expect(await secret.get()).toBe("value-2");
+  });
+  it("a failed fetch keeps nothing, so the next press asks again", async () => {
+    let fail = true;
+    const secret = onRequest(async () => {
+      if (fail) throw "first_login_unreadable";
+      return "v";
+    });
+    await expect(secret.get()).rejects.toBe("first_login_unreadable");
+    fail = false;
+    expect(await secret.get()).toBe("v");
+  });
+  it("the texts exist in both languages and say to change the password before making it available", () => {
+    expect(t("panel.first_login.notice")).toContain(t("panel.claim.done"));
+    setLanguage("tr");
+    expect(t("panel.first_login.notice")).toContain(tr.panel.claim.done);
+    for (const k of ["notice", "user", "password", "show", "hide", "copy", "copied", "hidden"]) expect((tr as any).panel.first_login[k]).toBeTruthy();
+    for (const k of ["first_login_claimed", "first_login_none", "first_login_unreadable", "clipboard_busy", "clipboard_failed"]) expect((tr as any).errors[k]).toBeTruthy();
+  });
+});
+
+describe("setup text", () => {
+  const app = (over: Partial<AppInfo>) =>
+    ({ id: "setupdemo", name: "x", url: "http://x.local", local_url: "http://127.0.0.1:17101", https: false, lan_access: false, lan_url: null, port: 17101, installed_unix: 0, claimed: false, stopped: false, status: "running", containers: [], folders: [], blocked: null, rewind_pending: false, first_login_user: null, ...over }) as AppInfo;
+  const withSetup = (f: () => void) => {
+    appTexts.en.setupdemo = { name: "Demo", setup: "Sign in with the default account, then change its password." };
+    appTexts.tr.setupdemo = { name: "Demo", setup: "Varsayılan hesapla giriş yapın, sonra parolasını değiştirin." };
+    try {
+      f();
+    } finally {
+      delete appTexts.en.setupdemo;
+      delete appTexts.tr.setupdemo;
+    }
+  };
+  it("an unclaimed app with a setup text shows it, in the panel's language", () =>
+    withSetup(() => {
+      expect(setupText(app({}))).toBe("Sign in with the default account, then change its password.");
+      setLanguage("tr");
+      expect(setupText(app({}))).toBe("Varsayılan hesapla giriş yapın, sonra parolasını değiştirin.");
+    }));
+  it("it shows next to a first login too", () => withSetup(() => expect(setupText(app({ first_login_user: "admin" }))).toContain("default account")));
+  it("a claimed app shows none", () => withSetup(() => expect(setupText(app({ claimed: true }))).toBeNull()));
+  it("an app without a setup text shows none", () => expect(setupText(app({}))).toBeNull());
+  describe("the banner's opening lines: the generic first-visit sentence only without either", () => {
+    const generic = () => t("panel.claim.notice");
+    it("setup only: the app's text instead", () => withSetup(() => expect(claimLines(app({}))).toEqual([setupText(app({}))])));
+    it("first_login only: the first-login text instead", () => expect(claimLines(app({ first_login_user: "admin" }))).toEqual([t("panel.first_login.notice")]));
+    it("both: the first-login text, then the app's text", () =>
+      withSetup(() => expect(claimLines(app({ first_login_user: "admin" }))).toEqual([t("panel.first_login.notice"), setupText(app({}))])));
+    it("neither: the generic sentence", () => expect(claimLines(app({}))).toEqual([generic()]));
+    it("never the generic sentence once either exists", () =>
+      withSetup(() => {
+        for (const a of [app({}), app({ first_login_user: "admin" })]) expect(claimLines(a)).not.toContain(generic());
+      }));
   });
 });

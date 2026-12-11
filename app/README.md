@@ -139,8 +139,9 @@ catalog. Three cases also touch code outside the folder; the tests name the firs
   not exist yet needs one `panel.category.<name>` key in each of those two files, the only shared touch-point.
 - `locales/en.json` and `locales/tr.json`: the app's texts, with the same keys in both. `name` and
   `description` are required; `wizard.folder.<VAR>` and `wizard.library.<name>` only for a content folder or
-  library the definition has; `wizard.address` optional; `notes.<rev>` from revision 2 on, only for a revision
-  the app has. Any other key is refused (the panel would never read it).
+  library the definition has; `wizard.address` optional; `setup` optional (see "When an app needs something
+  special"); `notes.<rev>` from revision 2 on, only for a revision the app has. Any other key is refused (the
+  panel would never read it).
 - `hooks/<name>.sh` (optional): only `after_state_rewind.sh`, `post_rename.sh` and `migration_probe.sh`. The
   file's bytes are the hook and are fed to bash, so by convention it has no shebang (it would only be a
   comment; the existing hooks are byte-identical to the JSON strings they replaced), and it is never empty. Any other file name in `hooks/` fails the build.
@@ -148,14 +149,16 @@ catalog. Three cases also touch code outside the folder; the tests name the firs
 Then:
 1. Add the app's line to `src-tauri/catalog/revisions.lock`, from
    `cargo test --lib print_lock_lines -- --ignored --nocapture` (run in `src-tauri`), keeping the file sorted.
+   The hash is taken from the files on disk, and the repository stores them with LF line endings: save them
+   with LF (a script that writes CRLF on Windows gives a line that fails in CI).
 2. `cargo test` (in `src-tauri`) checks the folder, the texts, the hash against the lock and the hooks.
 3. `npm run check` (in `app`) checks that `en.json` and `tr.json` match, centrally and in every app folder.
 CI runs both on every pull request. A published definition never changes: see the next section.
 
 ### The app interface
 The engine reads an app only through one trait, `AppDefinition` in `src-tauri/src/catalog.rs`: its name, port,
-storage, env, compose file, update facts, and a `hook(Moment)` for each point of its life where it may ship a
-script. The only implementation is the parsed definition folder, so an app stays data; Konak's logic names no app
+storage, env, compose file, update facts, its first account when Konak sets it up (`first_login`), and a
+`hook(Moment)` for each point of its life where it may ship a script. The only implementation is the parsed definition folder, so an app stays data; Konak's logic names no app
 (the few exceptions are listed under "Adding an app": the migration limits per database image, redaction
 patterns for secrets in URLs, and the claim-at-install test). The trait's doc comments are the contract.
 
@@ -198,10 +201,33 @@ after a restore) is written in its folder with the building blocks every app has
   (`${NAME}` in `compose.yml`).
 - `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
-  filled in at render.
+  filled in at render. An `env` or `claimed_env` value may name only the variables Konak writes above it
+  (`apps::ENV_PLACEHOLDERS`: `KONAK_HOST`, `KONAK_HOSTPORT`, `KONAK_URL`, `KONAK_PORT`, `KONAK_PROXY_NET`,
+  `KONAK_LAN_URL`; anything else is refused): `.env` resolves a name only against the lines above it, and
+  `KONAK_TZ`, the secrets and the storage paths come after `env`, so they would reach the app empty. Name
+  those in `compose.yml` instead.
+- `app.json` `lan_access`: the app can also be served by the PC's LAN IP, `http://<LAN IP>:<IP port>` (the IP port is the
+  app port + 100, 17200-17299), for devices that cannot resolve `.local` names (once claimed, HTTP apps only; left out, it is false). An app that pins its
+  own address (allowed hosts, trusted origins, a public URL) adds `${KONAK_LAN_URL}` to that setting in `env` or
+  `claimed_env`: Konak fills in that address (empty while the PC has no LAN IP) and re-renders the claimed apps
+  that use it when the LAN IP changes. It is read only there; `compose.yml` and the hooks may not name it, and
+  a definition that uses it needs `lan_access: true` (which an HTTPS app may not set).
 - `hooks/*.sh`: shell run in the distro at the moments Konak offers (after a state rewind, after a rename,
   and the migration check that runs on every start, after the health check); see "Lifecycle". Everything an app can tell Konak is one method of the
   `AppDefinition` trait (see "The app interface").
+- `app.json` `first_login`: `{ "user": "admin", "password": "<VAR>" }` for an app whose first account comes
+  from env values instead of a first-visitor admin page. `password` names an entry of `secrets` (generated at
+  install, kept only in the app's `.env` in the distro). The app's `compose.yml` hands both to its own
+  variables, the password by name (`<APP>_ADMIN_PASSWORD: ${<VAR>}` under `environment:`; an `env` entry
+  cannot, see above), the user as written. While the app is not claimed, the app page shows the user and,
+  on Show, the password, read from the `.env` at that moment; Copy puts it on the Windows clipboard from
+  Konak itself, out of clipboard history and cloud sync, and clears it after a minute. It is never written
+  to a Windows file or a log, and MCP never returns it. It needs `claim_at_install: false`, and `user` is 1-64 characters of
+  A-Z a-z 0-9 . _ @ + -. After the claim the block is gone; the app owns its password.
+- `locales/*.json` `setup`: a short plain text, in both languages, that the app page shows while the app is
+  not claimed, where the first sign-in is finished (next to `first_login` when the app has both). For what
+  only the app's own words can say, such as a fixed default account that cannot be set through env: which
+  details to sign in with, and to change the password before "Done, make it available".
 - The other `app.json` fields: memory, health path, HTTPS, claim at install, secrets to redact.
 
 When no block fits, the answer is a new block every app can use (a new hook moment, storage role or field),
@@ -217,21 +243,27 @@ answer goes into the folder (or, when no block fits, into a proposal for a new b
 3. Which settings come from the environment (`env`), and which need Konak's values (`${KONAK_HOST}`,
    `${KONAK_URL}`, `${KONAK_PROXY_NET}` for trusted proxies)?
 4. Its web port inside the container, its health path, its memory need, whether it needs HTTPS.
-5. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
+5. Can it be served by a second address, `http://<LAN IP>:<IP port>` (`lan_access`)? Which env lists its allowed
+   hosts or origins (add `${KONAK_LAN_URL}` there)?
+6. Does the first visitor become its admin? Then it stays reachable from this PC only until claimed
    (`claim_at_install: false`).
-6. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
+   Does its first account come only from env values (no admin page for the first visitor)? Generate the
+   password as a `secrets` entry and name it in `first_login`; never a fixed default password.
+   Does it ship a known default password that env cannot change? Write a `setup` text that gives those
+   details and says to change the password before "Done, make it available".
+7. Does it keep a database whose major version cannot be skipped? (`DB_IMAGES`, `MIGRATION_LIMITS`, a
    `migration_probe` hook from revision 2 on.)
-7. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?
-8. Does it put secrets in URLs (share links, reset codes)? (A pattern in `redact.rs`.)
-9. Images pinned by digest; no host network, no privileged container, no named volumes.
+8. Does it need a step after its state is rewound (a rescan) or after a rename (its own URL settings)?
+9. Does it put secrets in URLs (share links, reset codes)? (A pattern in `redact.rs`.)
+10. Images pinned by digest; no host network, no privileged container, no named volumes.
 Then try it on the VM: install, watch which folders grow, and run a backup, a restore, an update, an Undo and a
 rename. Rebuildable data that grows inside `state` is found here.
 
 ## Adding a catalog revision
 A published definition never changes; a change to an app is a new revision.
 1. Move the app's current `app.json`, `compose.yml` and `hooks/` folder to `src-tauri/catalog/<id>/old/<rev>/`.
-   Old definitions stay, hooks included: an install on any of them still needs its update path, so the lock
-   never drops a line.
+   Old definitions stay, hooks included: an install on any of them still needs its update path, so while the
+   app is in the catalog the lock never drops a line.
 2. Write the new files: `revision` one higher; `from`, the lowest revision that can update to it directly;
    `breaking` when the person must agree (a major version or database change, a new volume, port or
    secret; the tests check it against the diff); `security` for a security fix; `images`, the version of
@@ -244,6 +276,13 @@ A published definition never changes; a change to an app is a new revision.
    `src-tauri/catalog/revisions.lock`, keeping it sorted.
 5. Run `cargo test`, then `powershell -File scripts/release-check.ps1` (network) to check every image
    digest and authored version against its registry.
+
+An app that leaves the catalog drops its folder and, with it, its lock lines (the one exception to the rule
+above), and its id is added to `catalog::DEPARTED` (`src/catalog.rs`). Its frozen fixtures and pins under
+`src/testdata` stay: for an id in that list the tests only check that they still decode and validate, and skip
+the comparison with a catalog definition. An id that is neither in the catalog nor in the list fails those tests. An install of it keeps running from its record,
+and can be removed and backed up; it gets no updates, and a backup of it restores only on the Konak install
+that made it (another install refuses it with `unknown_app`, as no definition can vouch for the record).
 
 ## Uninstall
 Run the uninstaller from Windows Settings. Before it removes any file, it asks one question: also

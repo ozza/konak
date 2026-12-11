@@ -1,6 +1,9 @@
 {
   "name": "Nextcloud",
   "description": "Dosyalarınız, takviminiz ve kişileriniz için cihazlarınız arasında eşitlenen kendi bulutunuz.",
+  "notes": {
+    "2": "Nextcloud en son yama sürümüne güncellenir; paylaşım, takvim ve kişilerle ilgili olanlar dahil birçok hata düzeltmesi içerir. Dosyalarınız, hesaplarınız ve ayarlarınız olduğu gibi kalır."
+  },
   "wizard": {
     "folder": {
       "NC_FILES": "Nextcloud, telefonlarınızdan ve bilgisayarlarınızdan yüklediğiniz ya da eşitlediğiniz dosyaları bu klasörde tutar: bulutunuza koyduğunuz belgeler, fotoğraflar ve diğer her şey. Her Nextcloud hesabı burada kendi alt klasörünü alır. Dosyaları Nextcloud üzerinden ekleyin: Dosya Gezgini ile bu klasöre kopyaladığınız dosyalar Nextcloud'da kendiliğinden görünmez."

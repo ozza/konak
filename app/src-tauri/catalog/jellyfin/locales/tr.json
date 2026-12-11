@@ -1,6 +1,9 @@
 {
   "name": "Jellyfin",
   "description": "Filmlerinizi, dizilerinizi ve müziğinizi her cihazda izleyin.",
+  "notes": {
+    "2": "Uygulama artık, adıyla açılamadığı cihazlarda bu bilgisayarın IP adresiyle de açılabilir."
+  },
   "wizard": {
     "library": {
       "media": "Jellyfin filmlerinizi, dizilerinizi ve müziğinizi Konak'ın {folder} klasöründen okur ve kitaplığında listeler. Dosyalarınızı Dosya Gezgini ile bu klasöre kopyalayın; Jellyfin onları değiştirmez ya da silmez. Yeni dosyalar Jellyfin'in bir sonraki kitaplık taramasından sonra görünür."

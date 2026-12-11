@@ -2871,14 +2871,14 @@ mod tests {
             let (paths, file) = setup(&format!("record-{tag}"), &[]);
             let mut a = app("vaultwarden", "vault-f", false, &[]);
             a.record = Some(serde_json::to_value(foreign_record()).unwrap());
-            write_backup_from(&file, &[a, app("forgejo", "git-f", false, &[])], None, &[], false, install_id, None);
+            write_backup_from(&file, &[a, app("nextcloud", "git-f", false, &[])], None, &[], false, install_id, None);
             let (host, target) = (FakeHost::default(), FakeTarget::default());
-            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], false, false)).unwrap();
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "nextcloud"], false, false)).unwrap();
             let saved = crate::records::load(&paths, "vaultwarden");
             let _ = std::fs::remove_dir_all(&paths.home);
             let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
             assert_eq!(failed, [("vaultwarden", "restore_record_not_trusted")], "{tag}");
-            assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"], "{tag}");
+            assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["nextcloud"], "{tag}");
             assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden")), "{tag}: {:?}", target.calls.borrow());
             assert_eq!(saved, Ok(crate::records::Loaded::Missing), "{tag}: no record written");
         }
@@ -2901,6 +2901,15 @@ mod tests {
             seen += 1;
             let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             let rec = records::decode(value.clone()).unwrap();
+            // An app that left the catalog: this install's own backup still restores from the record, a
+            // backup of another install is refused (`unknown_app`), as no definition can vouch for it.
+            if catalog::departed(rec.definition.id()) {
+                let mut am = app(rec.definition.id(), rec.definition.default_name(), false, &[]);
+                am.record = Some(value);
+                assert_eq!(restore_definition_with(&am, true, &[]), Ok((rec.definition.clone(), rec.clone())), "{}", file.display());
+                assert_eq!(restore_definition_with(&am, false, &[]), Err("unknown_app".to_string()), "{}", file.display());
+                continue;
+            }
             let m = catalog::definition(rec.definition.id(), rec.definition.revision()).unwrap_or_else(|| panic!("{}: revision not in the catalog", file.display()));
             assert!(records::has_port(rec.definition.port()), "{}", m.id());
             let mut am = app(m.id(), m.default_name(), false, &[]);
@@ -2941,7 +2950,7 @@ mod tests {
         };
         // The probe is the fake's (`FakeTarget::port_free`): no test needs a real port to be free.
         assert_eq!(run("port-kept", &[], &[], &[]), 17166);
-        let moved = run("port-taken", &[], &[("forgejo", 17166)], &[]);
+        let moved = run("port-taken", &[], &[("nextcloud", 17166)], &[]);
         assert!(moved != 17166 && catalog::PORT_RANGE.contains(&moved), "{moved}");
         // Something else on this PC listens on it: another one, never probed for real.
         let busy = run("port-busy", &[], &[], &[17166]);
@@ -3192,18 +3201,18 @@ mod tests {
             ("newer-not-installed", newer.as_str(), "record_newer", false),
             ("unreadable-not-installed", "{oops", "record_unreadable", false),
         ] {
-            let on_pc: &[(&str, &str, bool)] = if installed { &[("vaultwarden", "vault-l", false), ("forgejo", "git-l", false)] } else { &[("forgejo", "git-l", false)] };
+            let on_pc: &[(&str, &str, bool)] = if installed { &[("vaultwarden", "vault-l", false), ("nextcloud", "git-l", false)] } else { &[("nextcloud", "git-l", false)] };
             let (paths, file) = setup(&format!("replace-local-{tag}"), on_pc);
-            write_backup(&file, &[app("vaultwarden", "vault-l", false, &[]), app("forgejo", "git-l", false, &[])], None, &[]);
+            write_backup(&file, &[app("vaultwarden", "vault-l", false, &[]), app("nextcloud", "git-l", false, &[])], None, &[]);
             std::fs::create_dir_all(paths.records_dir()).unwrap();
             std::fs::write(paths.records_dir().join("vaultwarden.json"), text).unwrap();
             let (host, target) = (FakeHost::default(), FakeTarget::default());
-            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], true, false)).unwrap();
+            let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "nextcloud"], true, false)).unwrap();
             let left = std::fs::read_to_string(paths.records_dir().join("vaultwarden.json")).unwrap();
             let _ = std::fs::remove_dir_all(&paths.home);
             let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
             assert_eq!(failed, [("vaultwarden", code)], "{tag}");
-            assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"], "{tag}");
+            assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["nextcloud"], "{tag}");
             assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden")), "{tag}: {:?}", target.calls.borrow());
             assert_eq!(left, text, "{tag}: the local record is left alone");
         }
@@ -3306,14 +3315,14 @@ mod tests {
         let (paths, file) = setup("record-newer", &[]);
         let mut newer = app("vaultwarden", "vault-new", false, &[]);
         newer.record = Some(serde_json::json!({ "format": records::FORMAT + 1, "anything": [1, 2] }));
-        write_backup(&file, &[newer, app("forgejo", "git-new", false, &[])], None, &[]);
+        write_backup(&file, &[newer, app("nextcloud", "git-new", false, &[])], None, &[]);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
-        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], false, false)).unwrap();
+        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "nextcloud"], false, false)).unwrap();
         let record_of_newer = crate::records::load(&paths, "vaultwarden");
         let _ = std::fs::remove_dir_all(&paths.home);
         let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
         assert_eq!(failed, [("vaultwarden", "restore_record_newer")]);
-        assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"]);
+        assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["nextcloud"]);
         assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden") || c.starts_with("probe")), "{:?}", target.calls.borrow());
         assert_eq!(record_of_newer, Ok(crate::records::Loaded::Missing));
     }
@@ -3337,16 +3346,16 @@ mod tests {
 
     #[test]
     fn the_record_is_written_only_once_the_turn_is_recorded_as_committed() {
-        let (paths, file) = setup("record-order", &[("vaultwarden", "vault-o", false), ("forgejo", "git-o", false)]);
-        write_backup(&file, &[app("vaultwarden", "vault-o", false, &[]), app("forgejo", "git-o", false, &[])], None, &[]);
+        let (paths, file) = setup("record-order", &[("vaultwarden", "vault-o", false), ("nextcloud", "git-o", false)]);
+        write_backup(&file, &[app("vaultwarden", "vault-o", false, &[]), app("nextcloud", "git-o", false, &[])], None, &[]);
         std::fs::remove_file(paths.home.join("state.json")).ok();
         let st = State { done: true, apps: vec![InstalledApp { id: "vaultwarden".into(), name: "vault-o".into(), installed_unix: 7, claimed: true, stopped: false, last_update: None, skipped_revision: None }], ..State::default() };
         st.save(&paths);
         let target = FakeTarget { commit_view: Some((inflight_file(&paths), paths.records_dir().join("vaultwarden.json"))), ..Default::default() };
         let host = FakeHost::default();
-        restore(&paths, &host, &target, &Request { replace: vec!["vaultwarden".into()], ..request(&file, &["vaultwarden", "forgejo"], false, false) }).unwrap();
+        restore(&paths, &host, &target, &Request { replace: vec!["vaultwarden".into()], ..request(&file, &["vaultwarden", "nextcloud"], false, false) }).unwrap();
         let marker_after = inflight_file(&paths).exists();
-        let (v, f) = (paths.records_dir().join("vaultwarden.json").is_file(), paths.records_dir().join("forgejo.json").is_file());
+        let (v, f) = (paths.records_dir().join("vaultwarden.json").is_file(), paths.records_dir().join("nextcloud.json").is_file());
         let _ = std::fs::remove_dir_all(&paths.home);
         let saw: Vec<String> = target.calls.borrow().iter().filter(|c| c.starts_with("commit-saw")).cloned().collect();
         assert_eq!(saw, ["commit-saw marker=Some(\"commit\") record=true"], "a replaced app: marked as committed before its record is written");
@@ -3387,7 +3396,7 @@ mod tests {
             restore_definition(&am, true, fmt::FORMAT)
         };
         assert!(own_record(&|_| {}).is_ok(), "the unedited record is fine");
-        let other = own_record(&|v| v["definition"]["id"] = "forgejo".into()).unwrap_err();
+        let other = own_record(&|v| v["definition"]["id"] = "nextcloud".into()).unwrap_err();
         assert!(other.starts_with("backup_damaged") && other.contains("another app"), "{other}");
         let low = own_record(&|v| v["format"] = 0.into()).unwrap_err();
         assert!(low.starts_with("backup_damaged") && low.contains("unknown format"), "{low}");
@@ -3623,7 +3632,7 @@ mod tests {
     #[test]
     fn a_choice_that_cannot_be_served_is_refused_before_the_long_read() {
         let (paths, file) = setup("noreplace", &[("vaultwarden", "vault-r", false)]);
-        let apps = [app("vaultwarden", "vault-r", false, &[]), app("forgejo", "git-r", false, &[]), app("jellyfin", "films-r", false, &[])];
+        let apps = [app("vaultwarden", "vault-r", false, &[]), app("nextcloud", "git-r", false, &[]), app("jellyfin", "films-r", false, &[])];
         write_backup(&file, &apps, None, &[("big.raw", &noise(200_000))]);
         // Damaged near the end: a refusal that read the file through would say backup_damaged.
         let mut raw = std::fs::read(&file).unwrap();
@@ -3633,7 +3642,7 @@ mod tests {
         let host = FakeHost::default();
         // Jellyfin is not in state.json, but its folder was kept by an earlier remove: existing data too.
         let target = FakeTarget { probes: HashMap::from([("jellyfin".to_string(), Probe { folder: true, ..Default::default() })]), ..Default::default() };
-        let refused = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo", "jellyfin", "immich"], false, false));
+        let refused = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "nextcloud", "jellyfin", "immich"], false, false));
         // Media chosen, but the backup has none: nothing left to restore.
         let nothing = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &Request { libraries: vec!["media".into()], ..request(&file, &[], false, false) });
         // Replace agreed for Vaultwarden only: Jellyfin's kept data is still refused.
@@ -3649,7 +3658,7 @@ mod tests {
         let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
         assert_eq!(failed, [("vaultwarden", "restore_app_exists"), ("jellyfin", "restore_app_data_left"), ("immich", "restore_app_not_in_backup")]);
         assert!(summary.restored.is_empty());
-        assert_eq!(*target.calls.borrow(), ["probe forgejo", "probe jellyfin"], "only looked at");
+        assert_eq!(*target.calls.borrow(), ["probe nextcloud", "probe jellyfin"], "only looked at");
         assert_eq!(state.apps.len(), 1);
         assert_eq!((last.state, last.step, last.error.as_deref()), ("failed", CHECK, Some("restore_app_exists")));
         assert!(!host.events.borrow().iter().any(|e| e.step == VERIFY), "no verify step");
@@ -3774,9 +3783,9 @@ mod tests {
         assert_eq!(catalog_volumes(&def, &mut short), (vec![], vec!["nextcloud".to_string()]));
 
         let (paths, file) = setup("volumes", &[]);
-        write_backup(&file, &[app("nextcloud", "cloud-v", false, &["db", "nextcloud"]), app("forgejo", "git-v", false, &["extra"])], None, &[]);
+        write_backup(&file, &[app("nextcloud", "cloud-v", false, &["db", "nextcloud"]), app("vaultwarden", "git-v", false, &["extra"])], None, &[]);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
-        let summary = restore(&paths, &host, &target, &request(&file, &["nextcloud", "forgejo"], false, false)).unwrap();
+        let summary = restore(&paths, &host, &target, &request(&file, &["nextcloud", "vaultwarden"], false, false)).unwrap();
         let calls = target.calls.borrow().clone();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(summary.failed.is_empty(), "{:?}", summary.failed);
@@ -3893,27 +3902,27 @@ mod tests {
 
     #[test]
     fn recovery_puts_the_state_entry_back_commits_a_recorded_commit_and_keeps_a_failed_rollback() {
-        let (paths, _) = setup("recover", &[("forgejo", "git-restored", true), ("nextcloud", "cloud-restored", false)]);
-        let old = InstalledApp { id: "forgejo".into(), name: "git-old".into(), installed_unix: 3, claimed: true, stopped: true, last_update: None, skipped_revision: None };
+        let (paths, _) = setup("recover", &[("vaultwarden", "git-restored", true), ("nextcloud", "cloud-restored", false)]);
+        let old = InstalledApp { id: "vaultwarden".into(), name: "git-old".into(), installed_unix: 3, claimed: true, stopped: true, last_update: None, skipped_revision: None };
         // A new app (no old data): its entry, which a crash left behind, is removed again.
         mark(&paths, &Inflight { app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into(), record: None }).unwrap();
         let t = FakeTarget::default();
         recover(&paths, &t);
         let after_new = State::load(&paths).apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         // A replaced, stopped app: its old entry comes back, it is not started.
-        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &t);
         let after_old = State::load(&paths).apps;
-        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
         recover(&paths, &t);
         let commit_marker_left = inflight_file(&paths).exists();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
-        mark(&paths, &Inflight { app: "forgejo".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &failing);
         let failed_marker_left = inflight_file(&paths).exists();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(*t.calls.borrow(), ["rollback nextcloud false", "rollback forgejo true", "commit forgejo"]);
-        assert_eq!(after_new, ["forgejo"]);
+        assert_eq!(*t.calls.borrow(), ["rollback nextcloud false", "rollback vaultwarden true", "commit vaultwarden"]);
+        assert_eq!(after_new, ["vaultwarden"]);
         assert_eq!(after_old, [old]);
         assert!(!commit_marker_left);
         assert!(failed_marker_left, "a failed rollback is tried again at the next start");
@@ -3922,14 +3931,14 @@ mod tests {
     #[test]
     fn a_leftover_turn_is_recovered_before_a_new_restore_and_blocks_it_while_it_stays() {
         let (paths, file) = setup("leftover", &[]);
-        write_backup(&file, &[app("forgejo", "git-l", false, &[])], None, &[]);
+        write_backup(&file, &[app("nextcloud", "git-l", false, &[])], None, &[]);
         let leftover = Inflight { app: "vaultwarden".into(), had_old: false, old: None, phase: "restore".into(), record: None };
         mark(&paths, &leftover).unwrap();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
-        let blocked = restore(&paths, &FakeHost::default(), &failing, &request(&file, &["forgejo"], false, false));
+        let blocked = restore(&paths, &FakeHost::default(), &failing, &request(&file, &["nextcloud"], false, false));
         let kept = inflight_file(&paths).exists();
         let target = FakeTarget::default();
-        let ok = restore(&paths, &FakeHost::default(), &target, &request(&file, &["forgejo"], false, false));
+        let ok = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(blocked.unwrap_err(), fail(CHECK, "restore_aside_exists"));
         assert_eq!(*failing.calls.borrow(), ["rollback vaultwarden false"], "nothing else touched");
@@ -3940,26 +3949,26 @@ mod tests {
 
     #[test]
     fn a_failed_rollback_stops_the_later_apps_and_keeps_its_marker() {
-        let (paths, file) = setup("rollback-stops", &[("forgejo", "git-s", false)]);
-        write_backup(&file, &[app("forgejo", "git-s", false, &[]), app("vaultwarden", "vault-s", false, &[])], None, &[]);
-        let target = FakeTarget { fail_up: vec!["forgejo".into()], fail_rollback: true, ..Default::default() };
-        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["forgejo", "vaultwarden"], true, false)).unwrap();
+        let (paths, file) = setup("rollback-stops", &[("nextcloud", "git-s", false)]);
+        write_backup(&file, &[app("nextcloud", "git-s", false, &[]), app("vaultwarden", "vault-s", false, &[])], None, &[]);
+        let target = FakeTarget { fail_up: vec!["nextcloud".into()], fail_rollback: true, ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud", "vaultwarden"], true, false)).unwrap();
         let marker = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok());
         let _ = std::fs::remove_dir_all(&paths.home);
-        // Forgejo's marker is what the next start's rollback needs: vaultwarden's turn would replace it.
-        assert_eq!(marker.map(|m| m.app), Some("forgejo".to_string()));
+        // Nextcloud's marker is what the next start's rollback needs: vaultwarden's turn would replace it.
+        assert_eq!(marker.map(|m| m.app), Some("nextcloud".to_string()));
         assert!(summary.restored.is_empty(), "{summary:?}");
         let errors: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
-        assert_eq!(errors, [("forgejo", "restore_app_unhealthy"), ("vaultwarden", "restore_rollback_pending")]);
+        assert_eq!(errors, [("nextcloud", "restore_app_unhealthy"), ("vaultwarden", "restore_rollback_pending")]);
         assert!(!target.calls.borrow().iter().any(|c| c.contains("vaultwarden")), "{:?}", target.calls.borrow());
     }
 
     #[test]
     fn a_turn_is_recorded_before_anything_changes_and_cleared_after() {
         let (paths, file) = setup("marker", &[("vaultwarden", "vault-m", false)]);
-        write_backup(&file, &[app("vaultwarden", "vault-m", false, &[]), app("forgejo", "git-m", false, &[])], None, &[]);
-        let target = FakeTarget { fail_up: vec!["forgejo".into()], ..Default::default() };
-        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden", "forgejo"], true, false)).unwrap();
+        write_backup(&file, &[app("vaultwarden", "vault-m", false, &[]), app("nextcloud", "git-m", false, &[])], None, &[]);
+        let target = FakeTarget { fail_up: vec!["nextcloud".into()], ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden", "nextcloud"], true, false)).unwrap();
         let marker_left = inflight_file(&paths).exists();
         // The record cannot be written: the app fails before its data is touched.
         std::fs::create_dir_all(inflight_file(&paths)).unwrap();
@@ -3977,19 +3986,19 @@ mod tests {
     #[test]
     fn a_busy_app_is_skipped() {
         let (paths, file) = setup("busy", &[]);
-        write_backup(&file, &[app("forgejo", "git-b", false, &[])], None, &[]);
-        let host = FakeHost { busy_refused: vec!["forgejo".into()], ..Default::default() };
+        write_backup(&file, &[app("nextcloud", "git-b", false, &[])], None, &[]);
+        let host = FakeHost { busy_refused: vec!["nextcloud".into()], ..Default::default() };
         let target = FakeTarget::default();
-        let summary = restore(&paths, &host, &target, &request(&file, &["forgejo"], false, false)).unwrap();
+        let summary = restore(&paths, &host, &target, &request(&file, &["nextcloud"], false, false)).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(summary.failed, [AppFailure { id: "forgejo".into(), error: "busy".into(), detail: None, log: None }]);
-        assert_eq!(*target.calls.borrow(), ["probe forgejo"]);
+        assert_eq!(summary.failed, [AppFailure { id: "nextcloud".into(), error: "busy".into(), detail: None, log: None }]);
+        assert_eq!(*target.calls.borrow(), ["probe nextcloud"]);
     }
 
     #[test]
     fn photos_are_in_place_before_an_app_that_mounts_them_starts() {
-        // Immich mounts Photos (and checks its folders at start); Forgejo mounts nothing.
-        let apps = [app("forgejo", "git-p", false, &[]), app("immich", "immich-p", false, &[])];
+        // Immich mounts Photos (and checks its folders at start); Nextcloud mounts nothing.
+        let apps = [app("nextcloud", "git-p", false, &[]), app("immich", "immich-p", false, &[])];
         let photo: &[(&str, &[u8])] = &[(".immich", b"marker"), ("library/a.jpg", b"jpeg")];
         let mut results = vec![];
         for photos_first in [false, true] {
@@ -3997,7 +4006,7 @@ mod tests {
             write_backup_ordered(&file, &apps, None, photo, photos_first);
             let host = FakeHost::default();
             let target = FakeTarget { watch: Some(paths.photos.join(".immich")), ..Default::default() };
-            let summary = restore(&paths, &host, &target, &request(&file, &["forgejo", "immich"], false, true)).unwrap();
+            let summary = restore(&paths, &host, &target, &request(&file, &["nextcloud", "immich"], false, true)).unwrap();
             let marker = std::fs::read(paths.photos.join(".immich")).unwrap();
             let last = host.events.borrow().last().cloned().unwrap();
             let steps: Vec<&str> = host.events.borrow().iter().map(|e| e.step).collect();
@@ -4006,7 +4015,7 @@ mod tests {
             assert!(summary.failed.is_empty(), "{:?}", summary.failed);
             assert_eq!(summary.libraries.get("photos").map(|p| p.written), Some(2));
             let ups: Vec<String> = target.calls.borrow().iter().filter(|c| c.starts_with("up ") || c.starts_with("seen ")).cloned().collect();
-            assert_eq!(ups, ["up forgejo git-p claimed=true up=true", "seen .immich true", "up immich immich-p claimed=true up=true", "seen .immich true"], "photos_first {photos_first}");
+            assert_eq!(ups, ["up nextcloud git-p claimed=true up=true", "seen .immich true", "up immich immich-p claimed=true up=true", "seen .immich true"], "photos_first {photos_first}");
             assert!(steps.contains(&library_step("photos")) && steps.contains(&APP) && *steps.last().unwrap() == DONE, "{steps:?}");
             results.push(last.total_bytes.unwrap());
         }
@@ -4077,11 +4086,11 @@ mod tests {
     #[test]
     fn a_leftover_turn_that_cannot_be_undone_says_which_app_and_why() {
         let (paths, file) = setup("leftover-why", &[]);
-        write_backup(&file, &[app("forgejo", "git-w", false, &[])], None, &[]);
+        write_backup(&file, &[app("nextcloud", "git-w", false, &[])], None, &[]);
         mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
         let host = FakeHost::default();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
-        let blocked = restore(&paths, &host, &failing, &request(&file, &["forgejo"], false, false));
+        let blocked = restore(&paths, &host, &failing, &request(&file, &["nextcloud"], false, false));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(blocked.unwrap_err(), fail(CHECK, "restore_aside_exists"));
         let last = host.events.borrow().last().cloned().unwrap();
@@ -4171,21 +4180,21 @@ mod tests {
                 other => break other,
             }
         };
-        let wsl = precheck(&paths, &req(r"\\wsl.localhost\konak\var\b.konakbackup", &["forgejo"]));
-        let wsl2 = precheck(&paths, &req("//wsl$/konak/b.konakbackup", &["forgejo"]));
+        let wsl = precheck(&paths, &req(r"\\wsl.localhost\konak\var\b.konakbackup", &["nextcloud"]));
+        let wsl2 = precheck(&paths, &req("//wsl$/konak/b.konakbackup", &["nextcloud"]));
         let nothing = precheck(&paths, &req(&file.to_string_lossy(), &[]));
-        let missing = precheck(&paths, &req(&file.to_string_lossy(), &["forgejo"]));
+        let missing = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
         std::fs::write(&file, b"not a backup").unwrap();
-        let not_konak = precheck(&paths, &req(&file.to_string_lossy(), &["forgejo"]));
+        let not_konak = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
         let inspect_wsl = crate::backup::inspect(&paths, r"\\wsl$\konak\b.konakbackup", "pw").err();
         let running = {
             let _guard = crate::backup::tests::test_guard();
-            super::precheck(&paths, &req(&file.to_string_lossy(), &["forgejo"]))
+            super::precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]))
         };
         let mut st = State::load(&paths);
         st.done = false;
         st.save(&paths);
-        let not_set_up = precheck(&paths, &req(&file.to_string_lossy(), &["forgejo"]));
+        let not_set_up = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(wsl.unwrap_err(), "backup_path_refused");
         assert_eq!(wsl2.unwrap_err(), "backup_path_refused");
@@ -4200,12 +4209,12 @@ mod tests {
     #[test]
     fn a_file_changed_after_the_verify_is_not_restored() {
         let (paths, file) = setup("swapped", &[]);
-        write_backup(&file, &[app("forgejo", "git-s", false, &[])], None, &[]);
+        write_backup(&file, &[app("nextcloud", "git-s", false, &[])], None, &[]);
         let target = FakeTarget { touch_on_space: Some(file.clone()), ..Default::default() };
-        let r = restore(&paths, &FakeHost::default(), &target, &request(&file, &["forgejo"], false, false));
+        let r = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail(VERIFY, "restore_file_changed"));
-        assert_eq!(*target.calls.borrow(), ["probe forgejo"], "nothing unpacked");
+        assert_eq!(*target.calls.borrow(), ["probe nextcloud"], "nothing unpacked");
     }
 
     #[test]
@@ -4224,49 +4233,49 @@ mod tests {
     #[test]
     fn data_set_aside_by_an_earlier_restore_blocks_the_app() {
         let (paths, file) = setup("aside-left", &[]);
-        write_backup(&file, &[app("forgejo", "git-a", false, &[]), app("vaultwarden", "vault-a2", false, &[])], None, &[]);
-        let probes = HashMap::from([("forgejo".to_string(), Probe { aside: true, ..Default::default() })]);
+        write_backup(&file, &[app("nextcloud", "git-a", false, &[]), app("vaultwarden", "vault-a2", false, &[])], None, &[]);
+        let probes = HashMap::from([("nextcloud".to_string(), Probe { aside: true, ..Default::default() })]);
         let target = FakeTarget { probes, ..Default::default() };
-        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["forgejo", "vaultwarden"], true, false)).unwrap();
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud", "vaultwarden"], true, false)).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = &summary.failed[0];
-        assert_eq!((f.id.as_str(), f.error.as_str()), ("forgejo", "restore_aside_exists"));
+        assert_eq!((f.id.as_str(), f.error.as_str()), ("nextcloud", "restore_aside_exists"));
         assert!(f.detail.as_deref().is_some_and(|d| d.contains("set aside")), "{f:?}");
         let calls = target.calls.borrow().clone();
-        assert!(!calls.iter().any(|c| c.contains("forgejo") && !c.starts_with("probe")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("nextcloud") && !c.starts_with("probe")), "{calls:?}");
         assert_eq!(summary.restored.len(), 1, "the other app goes on");
     }
 
     #[test]
     fn a_missing_chunk_fails_the_app() {
         let (paths, file) = setup("chunk", &[]);
-        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, own_proof: None, created_unix: 1, apps: vec![app("forgejo", "git-c", false, &[])], libraries: BTreeMap::new(), content: BTreeMap::new(), konak_files: vec![] };
+        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, own_proof: None, created_unix: 1, apps: vec![app("nextcloud", "git-c", false, &[])], libraries: BTreeMap::new(), content: BTreeMap::new(), konak_files: vec![] };
         let f = io::BufWriter::new(std::fs::File::create(&file).unwrap());
         let mut w = fmt::Writer::new(f, &pw("the backup password"), &m, TEST_LOG_N).unwrap();
-        w.add_bytes("apps/forgejo/folder/000000", b"first", 0o600, 1).unwrap();
-        w.add_bytes("apps/forgejo/folder/000002", b"third", 0o600, 1).unwrap();
+        w.add_bytes("apps/nextcloud/folder/000000", b"first", 0o600, 1).unwrap();
+        w.add_bytes("apps/nextcloud/folder/000002", b"third", 0o600, 1).unwrap();
         let (mut f, _) = w.finish(1).unwrap();
         f.flush().unwrap();
         let target = FakeTarget::default();
-        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["forgejo"], false, false)).unwrap();
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false)).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let f = &summary.failed[0];
         assert_eq!((f.error.as_str(), f.detail.as_deref()), ("backup_damaged", Some("a missing chunk")));
-        assert!(target.calls.borrow().contains(&"rollback forgejo false".to_string()));
+        assert!(target.calls.borrow().contains(&"rollback nextcloud false".to_string()));
         assert!(!target.calls.borrow().iter().any(|c| c.starts_with("up ")));
     }
 
     #[test]
     fn a_commit_that_fails_is_recorded_as_a_commit() {
-        let (paths, file) = setup("commit-phase", &[("forgejo", "git-p", false)]);
-        write_backup(&file, &[app("forgejo", "git-p", false, &[])], None, &[]);
+        let (paths, file) = setup("commit-phase", &[("nextcloud", "git-p", false)]);
+        write_backup(&file, &[app("nextcloud", "git-p", false, &[])], None, &[]);
         let target = FakeTarget { fail_commit: true, ..Default::default() };
-        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["forgejo"], true, false)).unwrap();
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], true, false)).unwrap();
         let marker = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok());
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1);
         let m = marker.expect("the marker stays for the next start");
-        assert_eq!((m.app.as_str(), m.phase.as_str()), ("forgejo", "commit"), "a crash now redoes the commit, never a rollback");
+        assert_eq!((m.app.as_str(), m.phase.as_str()), ("nextcloud", "commit"), "a crash now redoes the commit, never a rollback");
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -4391,11 +4400,11 @@ mod tests {
     #[test]
     fn photos_are_restored_only_when_asked_into_the_configured_folder() {
         let (paths, file) = setup("photos", &[]);
-        write_backup(&file, &[app("forgejo", "git-ph", false, &[])], None, &[("2026/a.jpg", b"aaa"), ("b.jpg", b"bbb")]);
+        write_backup(&file, &[app("nextcloud", "git-ph", false, &[])], None, &[("2026/a.jpg", b"aaa"), ("b.jpg", b"bbb")]);
         std::fs::create_dir_all(&paths.photos).unwrap();
         std::fs::write(paths.photos.join("b.jpg"), b"changed").unwrap();
         let (host, target) = (FakeHost::default(), FakeTarget::default());
-        let skipped = restore(&paths, &host, &target, &request(&file, &["forgejo"], false, false)).unwrap();
+        let skipped = restore(&paths, &host, &target, &request(&file, &["nextcloud"], false, false)).unwrap();
         let before = names_in(&paths.photos);
         let done = restore(&paths, &host, &target, &request(&file, &[], false, true)).unwrap();
         let a = std::fs::read(paths.photos.join("2026").join("a.jpg")).unwrap();
@@ -4852,7 +4861,7 @@ mod tests {
             ("ca-two-blocks", false, true, (&format!("{}{}", old.cert_pem, hostile.0), &old.key_pem), &["restore_ca_invalid"], false),
         ];
         for (tag, installed, chosen, ca, want_notes, swapped) in cases {
-            let apps: &[(&str, &str, bool)] = if installed { &[("forgejo", "git-c", false)] } else { &[] };
+            let apps: &[(&str, &str, bool)] = if installed { &[("nextcloud", "git-c", false)] } else { &[] };
             let (paths, file) = setup(tag, apps);
             std::fs::create_dir_all(paths.ca_dir()).unwrap();
             std::fs::write(paths.ca_cert(), &here.cert_pem).unwrap();
@@ -4881,7 +4890,7 @@ mod tests {
         let other = crate::ca::generate_root("Konak Test Other").unwrap();
         let (paths, file) = setup("inspect-ca", &[]);
         let pw = "the backup password";
-        write_backup(&file, &[app("forgejo", "git-i", false, &[])], Some((&root.cert_pem, &root.key_pem)), &[("p.jpg", b"p")]);
+        write_backup(&file, &[app("nextcloud", "git-i", false, &[])], Some((&root.cert_pem, &root.key_pem)), &[("p.jpg", b"p")]);
         let good = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
         write_backup(&file, &[], Some((&root.cert_pem, &other.key_pem)), &[]);
         let mismatched = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
@@ -4900,7 +4909,7 @@ mod tests {
 
     #[test]
     fn inspect_marks_older_revision_than_installed() {
-        let (paths, file) = setup("inspect-older", &[("vaultwarden", "vault-io", false), ("forgejo", "git-io", false)]);
+        let (paths, file) = setup("inspect-older", &[("vaultwarden", "vault-io", false), ("nextcloud", "git-io", false)]);
         let with_record = |id: &str, revision: Option<u32>| {
             let mut a = app(id, id, false, &[]);
             let mut rec = crate::records::from_catalog(catalog::get(id).unwrap());
@@ -4908,18 +4917,18 @@ mod tests {
             a.record = Some(serde_json::to_value(rec).unwrap());
             a
         };
-        // Installed here: vaultwarden at revision 2, forgejo at 1, jellyfin at 3 (its backup has no revision).
-        for (id, revision) in [("vaultwarden", 2), ("forgejo", 1), ("jellyfin", 3)] {
+        // Installed here: vaultwarden at revision 2, nextcloud at 1, jellyfin at 3 (its backup has no revision).
+        for (id, revision) in [("vaultwarden", 2), ("nextcloud", 1), ("jellyfin", 3)] {
             let mut rec = crate::records::from_catalog(catalog::get(id).unwrap());
             rec.revision = Some(revision);
             crate::records::save(&paths, &rec).unwrap();
         }
-        let apps = [with_record("vaultwarden", Some(1)), with_record("forgejo", Some(1)), with_record("jellyfin", None), app("immich", "photos-io", false, &[])];
+        let apps = [with_record("vaultwarden", Some(1)), with_record("nextcloud", Some(1)), with_record("jellyfin", None), app("immich", "photos-io", false, &[])];
         write_backup(&file, &apps, None, &[]);
         let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let older: Vec<(&str, bool)> = inspected.manifest.apps.iter().map(|a| (a.id.as_str(), a.older_than_installed)).collect();
-        assert_eq!(older, [("vaultwarden", true), ("forgejo", false), ("jellyfin", false), ("immich", false)]);
+        assert_eq!(older, [("vaultwarden", true), ("nextcloud", false), ("jellyfin", false), ("immich", false)]);
         let json = serde_json::to_value(&inspected).unwrap();
         assert_eq!(json["apps"][0]["older_than_installed"], true, "the dialog reads it: {json}");
     }
@@ -4939,7 +4948,7 @@ mod tests {
             install_id: Some(id.clone()),
             own_proof: None,
             created_unix: 42,
-            apps: vec![with_record("vaultwarden"), app("forgejo", "git", false, &[])],
+            apps: vec![with_record("vaultwarden"), app("nextcloud", "git", false, &[])],
             libraries: BTreeMap::new(),
             content: BTreeMap::new(),
             konak_files: vec![],
@@ -4953,7 +4962,7 @@ mod tests {
         let mut altered_record = mine.clone();
         altered_record.apps[0].record.as_mut().unwrap()["definition"]["post_rename"] = "touch /root/x".into();
         let mut record_added = mine.clone();
-        record_added.apps[1] = with_record("forgejo");
+        record_added.apps[1] = with_record("nextcloud");
         let mut record_removed = mine.clone();
         record_removed.apps[0].record = None;
         let mut app_added = mine.clone();
@@ -5010,7 +5019,7 @@ mod tests {
     #[test]
     fn inspect_leaves_the_proof_out() {
         let (paths, file) = setup("inspect-no-proof", &[]);
-        write_own_backup(&paths, &file, &[app("forgejo", "git-np", false, &[])]);
+        write_own_backup(&paths, &file, &[app("nextcloud", "git-np", false, &[])]);
         let proven = fmt::open(&file, &pw("the backup password")).unwrap().manifest.own_proof.is_some();
         let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -5089,14 +5098,14 @@ mod tests {
         above.revision = Some(catalog::get("vaultwarden").unwrap().revision() + 1);
         let mut a = app("vaultwarden", "vault-above", false, &[]);
         a.record = Some(serde_json::to_value(&above).unwrap());
-        write_backup(&file, &[a, app("forgejo", "git-above", false, &[])], None, &[]);
+        write_backup(&file, &[a, app("nextcloud", "git-above", false, &[])], None, &[]);
         let (host, target) = (FakeHost::default(), FakeTarget::default());
-        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "forgejo"], false, false)).unwrap();
+        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "nextcloud"], false, false)).unwrap();
         let record = crate::records::load(&paths, "vaultwarden");
         let _ = std::fs::remove_dir_all(&paths.home);
         let failed: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
         assert_eq!(failed, [("vaultwarden", "restore_update_konak_first")]);
-        assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["forgejo"]);
+        assert_eq!(summary.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["nextcloud"]);
         assert!(target.calls.borrow().iter().all(|c| !c.contains("vaultwarden") || c.starts_with("probe")), "{:?}", target.calls.borrow());
         assert_eq!(record, Ok(crate::records::Loaded::Missing));
     }

@@ -14,6 +14,10 @@ export type AppInfo = {
   /** http://127.0.0.1:<port>, reachable from this PC only; used to finish setup before claiming. */
   local_url: string | null;
   https: boolean;
+  /** The app can be served by the PC's LAN IP (its definition's `lan_access`). */
+  lan_access: boolean;
+  /** http://<LAN IP>:<IP port> (the app port + 100) while Konak serves the app by the LAN IP; the backend decides when, never the panel. */
+  lan_url: string | null;
   port: number | null;
   installed_unix: number;
   claimed: boolean;
@@ -27,6 +31,9 @@ export type AppInfo = {
   blocked: string | null;
   /** The app's own check after Konak put its saved state back has not passed yet (it failed, or the app was stopped); it runs again when the app is started (Stop, then Start). */
   rewind_pending: boolean;
+  /** The user of the app's first account while the app is not claimed (its definition's `first_login`);
+   *  the password is fetched only on request (`first_login_password`). */
+  first_login_user: string | null;
 };
 /** A content or library entry of a catalog app (`catalog::PanelStorage`): a Windows folder it uses. */
 export type Storage = { var: string; role: "content" | "library"; library?: string; access?: "ro" | "rw" };
@@ -248,6 +255,49 @@ export type WebPorts = { http: number; https: number; port80_owner: string | nul
 /** Used until the backend reports the home page URL, which carries the port on the fallback. */
 export const DEFAULT_HOME_URL = "http://konak.local";
 export const certUrl = (home: string) => `${home}/konak-root.crt`;
+/** What the app page shows under the `.local` address: the IP address while it is served, or why a
+ *  claimed app can never have one. Nothing for an app that could have one but has no live site now
+ *  (stopped, no LAN IP, its site dropped), nor before the app is claimed. */
+export type IpAccess = { url: string } | { reason: "https" | "name_only" } | null;
+export function ipAccess(app: AppInfo): IpAccess {
+  if (app.lan_url) return { url: app.lan_url };
+  if (!app.claimed || !app.url) return null;
+  if (app.https) return { reason: "https" };
+  if (!app.lan_access) return { reason: "name_only" };
+  return null;
+}
+/** The first account's user to show on the app page: only while the app is not claimed. */
+export const firstLoginUser = (app: AppInfo): string | null => (app.claimed ? null : (app.first_login_user ?? null));
+
+/** The app's own setup text (`setup` in its locale files: how to finish its first sign-in, such as a
+ *  default account to change), shown only while the app is not claimed. */
+export function setupText(app: AppInfo): string | null {
+  if (app.claimed) return null;
+  const key = `apps.${app.id}.setup`;
+  const text = t(key);
+  return text === key ? null : text;
+}
+
+/** The claim banner's opening lines, before "only this PC can open it": the generic first-visitor
+ *  sentence only for an app with neither a first login (its account exists already) nor its own
+ *  setup text, which each replace it. */
+export function claimLines(app: AppInfo): string[] {
+  const setup = setupText(app);
+  const lines = [firstLoginUser(app) ? t("panel.first_login.notice") : null, setup].filter((l): l is string => l !== null);
+  return lines.length ? lines : [t("panel.claim.notice")];
+}
+
+/** A value fetched only when first asked for, then kept by its holder (a component instance) until
+ *  `forget`; a failed fetch keeps nothing. */
+export function onRequest(fetch: () => Promise<string>): { get: () => Promise<string>; forget: () => void } {
+  let value: string | null = null;
+  return {
+    get: async () => (value ??= await fetch()),
+    forget: () => {
+      value = null;
+    },
+  };
+}
 export const hostOf = (url: string) => url.replace(/^https?:\/\//, "");
 /** ":18080" while Caddy is on its fallback port, "" on port 80. */
 export const portSuffix = (ports: WebPorts | null) => (ports && ports.http !== 80 ? `:${ports.http}` : "");

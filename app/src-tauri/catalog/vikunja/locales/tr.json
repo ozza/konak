@@ -1,0 +1,5 @@
+{
+  "name": "Vikunja",
+  "description": "Tüm hane için ortak yapılacaklar listeleri, ev işleri ve panolar.",
+  "setup": "Vikunja'yı ilk açan kişi, giriş sayfasındaki \"Kayıt ol\" bağlantısından kendi hesabını açar. Uygulamayı erişime açtıktan sonra aile üyeleri de aynı sayfadan, her biri kendi hesabıyla kayıt olur."
+}

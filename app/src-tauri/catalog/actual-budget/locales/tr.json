@@ -1,0 +1,5 @@
+{
+  "name": "Actual Budget",
+  "description": "Hane bütçenizi zarf yöntemiyle planlayın, her harcamayı takip edin ve cihazlarınız arasında eşitleyin. Bütün hane tek bir parolayı paylaşır. Bu sürümde Android telefonlarda denenmedi.",
+  "setup": "Actual Budget'ı ilk açan kişi parolasını belirler; bu parolayı bilen herkes tüm bütçelerinizi açabilir, bu yüzden güçlü bir parola seçin. Bunu \"Tamam, ağda erişime aç\" düğmesine basmadan önce yapın, bütçelerinizi de ondan sonra oluşturun. Actual Budget yalnızca güvenli bağlantıyla çalışır; bu yüzden kullandığınız her cihaza Konak'ın sertifikasının bir kez kurulması gerekir."
+}

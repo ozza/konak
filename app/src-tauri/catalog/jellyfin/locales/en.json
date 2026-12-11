@@ -1,6 +1,9 @@
 {
   "name": "Jellyfin",
   "description": "Watch your movies, shows and music on any device.",
+  "notes": {
+    "2": "The app can now also be opened by this PC's IP address from devices where its name does not open."
+  },
   "wizard": {
     "library": {
       "media": "Jellyfin reads your movies, shows and music from Konak's {folder} folder and lists them in its library. Copy your files into this folder in File Explorer; Jellyfin does not change or delete them. New files show up after Jellyfin's next library scan."

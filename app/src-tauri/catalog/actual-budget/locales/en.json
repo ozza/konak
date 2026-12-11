@@ -1,0 +1,5 @@
+{
+  "name": "Actual Budget",
+  "description": "Plan your household budget with envelopes, track every expense and keep it in sync across your devices. The whole household shares one password. Not tested on Android phones in this version.",
+  "setup": "The first person to open Actual Budget chooses its password, and everyone who knows that password can open all your budgets, so choose a strong one. Do this before you click \"Done, make it available\", and create your budgets after that. Actual Budget works only over a secure connection, so each device you use it on needs Konak's certificate installed once."
+}

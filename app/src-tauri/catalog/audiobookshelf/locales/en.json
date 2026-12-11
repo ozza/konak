@@ -1,0 +1,9 @@
+{
+  "name": "Audiobookshelf",
+  "description": "Listen to your audiobooks on any device and pick up where you left off.",
+  "wizard": {
+    "library": {
+      "media": "Audiobookshelf reads your audiobooks from Konak's {folder} folder. Create a folder named Audiobooks inside it (spelled exactly so) and copy your books into it in File Explorer, one folder per book; Audiobookshelf does not change or delete them. After you create your account, add a library in Audiobookshelf and choose /media/Audiobooks. New books show up after the next library scan. Podcasts are not supported yet."
+    }
+  }
+}

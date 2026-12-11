@@ -9,7 +9,8 @@
 # it wrote is gone, which an emptied cache folder lacks: app.json seeds it (made empty when
 # missing). DB_DATA_LOCATION and VALKEY_DATA are state, MODEL_CACHE (the downloaded ML models,
 # upstream's model-cache volume) is cache. The time zone comes from Konak's KONAK_TZ instead of a
-# bind of /etc/localtime.
+# bind of /etc/localtime. Immich pins no address of its own (its external domain setting only shapes share
+# links), and Caddy passes the Host through unchanged, so the .local name and the LAN IP both work.
 name: immich
 
 services:

@@ -1,6 +1,8 @@
 //! Keeps Konak's runtime pieces alive while the app runs (in the tray):
 //! - a keepalive session so WSL never idles the distro out;
-//! - Caddy on the LAN IP: `konak.local` (home page and root certificate) plus one name per app;
+//! - Caddy on the LAN IP: `konak.local` (home page and root certificate) plus one name per app, and by
+//!   the IP itself: the home page on the web port, and each claimed HTTP app with `lan_access` on its
+//!   IP port (the app port + 100);
 //! - the mDNS responder announcing all those names.
 //!
 //! Spike step 3 showed that checking only at logon is not enough (an external `wsl --terminate`
@@ -13,8 +15,11 @@
 //! `WebPorts::FALLBACKS` instead, and
 //! it returns to 80/443 by itself once port 80 is free again (`PortChoice`). App settings that embed
 //! the app's own address are then re-rendered for the new ports (`apps::rerender_for_ports`).
+//!
+//! LAN IP: the apps whose settings carry their address by the LAN IP (`${KONAK_LAN_URL}`) are
+//! re-rendered when it changes (`apps::rerender_for_lan_ip`), after any re-render for new ports.
 
-use crate::installer::State;
+use crate::installer::{InstalledApp, State};
 use crate::paths::Paths;
 use crate::records::Serve;
 use crate::shell;
@@ -86,6 +91,13 @@ pub fn active_ports(paths: &Paths) -> WebPorts {
 /// cannot be read is an error, so a torn or failed read never becomes 80/443 in an app's `.env`.
 pub fn render_ports(paths: &Paths) -> Result<WebPorts, String> {
     Ok(crate::diag::read_heartbeat(paths)?.map(|h| h.web_ports).unwrap_or_default())
+}
+
+/// The LAN IP to render app settings for (`${KONAK_LAN_URL}`): the supervisor's (`lan_ip`), from its
+/// heartbeat, so every process reads the same; `None` before the first heartbeat or without a LAN IP.
+/// A heartbeat that exists and cannot be read is an error, as in `render_ports`.
+pub fn render_lan_ip(paths: &Paths) -> Result<Option<String>, String> {
+    Ok(crate::diag::read_heartbeat(paths)?.and_then(|h| h.lan_ip))
 }
 
 /// Writes `text` to a temporary file next to `path` and renames it over `path`, so a reader sees the
@@ -187,6 +199,9 @@ pub struct Route {
     pub name: String,
     pub port: u16,
     pub https: bool,
+    /// Also served by the LAN IP on its IP port (`apps::lan_url`): the definition has `lan_access`
+    /// and the app is not HTTPS (Konak's CA covers `.local` names only).
+    pub lan: bool,
 }
 
 impl Route {
@@ -215,9 +230,17 @@ pub fn routes_checked(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> (
             continue;
         }
         seen.push(a.name.clone());
-        routes.push(Route { id: a.id.clone(), name: a.name.clone(), port: m.port, https: m.https });
+        routes.push(Route { id: a.id.clone(), name: a.name.clone(), port: m.port, https: m.https, lan: served_by_ip(a, &m) });
     }
     (routes, skipped)
+}
+
+/// Whether app `a` gets a site by the LAN IP (`Route.lan`): claimed and not stopped, like its name
+/// site, and an HTTP app with `lan_access` (Konak's CA covers `.local` names only). A port of the
+/// old block (`catalog::OLD_PORT_RANGE`) gets none: its IP port would lie in the range mirrored WSL
+/// reserves, and one site Caddy cannot bind drops every app's IP site.
+pub fn served_by_ip(a: &InstalledApp, m: &Serve) -> bool {
+    a.claimed && !a.stopped && m.lan_access && !m.https && crate::catalog::PORT_RANGE.contains(&m.port)
 }
 
 /// Files the generated Caddyfile points at.
@@ -243,7 +266,11 @@ pub fn caddyfile(ip: &str, routes: &[Route], f: &CaddyFiles, ports: WebPorts) ->
         s += &format!("\tpki {{\n\t\tca local {{\n\t\t\troot {{\n\t\t\t\tcert {}\n\t\t\t\tkey {}\n\t\t\t}}\n\t\t}}\n\t}}\n", q(cert), q(key));
     }
     s += "}\n";
-    s += &format!("http://{HOME_NAME}.local:{http} {{\n\tbind {ip}\n\troot * {}\n\tfile_server\n}}\n", q(f.site));
+    // The home page answers by its name and by the bare LAN IP (on the web port, the fallback one
+    // included), for a device that cannot resolve `.local` names.
+    for home in [format!("http://{HOME_NAME}.local:{http}"), format!("http://{ip}:{http}")] {
+        s += &format!("{home} {{\n\tbind {ip}\n\troot * {}\n\tfile_server\n}}\n", q(f.site));
+    }
     // Caddy already replaces X-Forwarded-For with the client address; X-Real-IP it would pass through
     // as the client sent it, and some apps (Nextcloud's Apache, Vaultwarden's default) trust it.
     let proxy = |port: u16| format!("reverse_proxy 127.0.0.1:{port} {{\n\t\theader_up X-Real-IP {{remote_host}}\n\t}}");
@@ -255,8 +282,13 @@ pub fn caddyfile(ip: &str, routes: &[Route], f: &CaddyFiles, ports: WebPorts) ->
             s += &format!("https://{host}:{https} {{\n\tbind {ip}\n\ttls internal\n\t{}\n}}\n", proxy(r.port));
             s += &format!("http://{host}:{http} {{\n\tbind {ip}\n\tredir https://{host}{}{{uri}} permanent\n}}\n", ports.suffix(true));
         }
+        // The app's IP port (`catalog::lan_port`) on the LAN IP; the app itself stays on 127.0.0.1.
+        // The proxy keeps the request's Host, which the app allows through `${KONAK_LAN_URL}`.
+        if r.lan && !r.https {
+            s += &format!("{} {{\n\tbind {ip}\n\t{}\n}}\n", crate::apps::lan_url(ip, r.port), proxy(r.port));
+        }
     }
-    // Any other name (or the bare IP) gets a 404 instead of Caddy's empty 200. Caddy matches the
+    // Any other name or address gets a 404 instead of Caddy's empty 200. Caddy matches the
     // named sites first. On 443 only when HTTPS sites exist, so the catch-all never brings up a
     // listener of its own; it issues no certificate, so an unknown SNI still fails the handshake
     // and only a request whose Host differs from its SNI reaches it.
@@ -271,10 +303,12 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// The static `konak.local` page: installed apps with links, and the root certificate download. It is
-/// served over plain HTTP, so it never shows the fingerprint (a LAN attacker could change both the
-/// file and the number); it points the user at the Konak window on the PC instead.
-pub fn home_page(routes: &[Route], ports: WebPorts, text: &dyn Fn(&str) -> String) -> String {
+/// The static `konak.local` page (also served by the bare LAN IP): installed apps with links, each
+/// with its IP address when it is served by one (`Route::lan`, with the LAN `ip`), and the root
+/// certificate download. It is served over plain HTTP, so it never shows the fingerprint (a LAN
+/// attacker could change both the file and the number); it points the user at the Konak window on
+/// the PC instead.
+pub fn home_page(routes: &[Route], ports: WebPorts, ip: Option<&str>, text: &dyn Fn(&str) -> String) -> String {
     let items: String = if routes.is_empty() {
         format!("<li>{}</li>", esc(&text("home.no_apps")))
     } else {
@@ -282,7 +316,11 @@ pub fn home_page(routes: &[Route], ports: WebPorts, text: &dyn Fn(&str) -> Strin
             .iter()
             .map(|r| {
                 let label = text(&format!("apps.{}.name", r.id));
-                format!("<li><a href=\"{0}\">{1}</a> <span>{0}</span></li>", esc(&r.url(ports)), esc(&label))
+                let by_ip = match ip.filter(|_| r.lan && !r.https) {
+                    Some(ip) => format!("<br><small>{} <a href=\"{1}\">{1}</a></small>", esc(&text("home.by_ip")), esc(&crate::apps::lan_url(ip, r.port))),
+                    None => String::new(),
+                };
+                format!("<li><a href=\"{0}\">{1}</a> <span>{0}</span>{2}</li>", esc(&r.url(ports)), esc(&label), by_ip)
             })
             .collect()
     };
@@ -324,6 +362,8 @@ struct Heartbeat<'a> {
     port80_owner: Option<String>,
     /// Caddy and mDNS are kept off the LAN: Konak's firewall rules are missing (`set_lan_blocked`).
     lan_blocked: bool,
+    /// The apps whose IP site Caddy runs without (`Procs::ip_sites_dropped`).
+    ip_sites_dropped: Vec<String>,
 }
 
 #[derive(Default)]
@@ -342,16 +382,54 @@ struct Procs {
     ca_retry_at: Option<Instant>,
     caddy_failures: u32,
     caddy_retry_at: Option<Instant>,
+    /// When the Caddy of now was started; `None` when none was.
+    caddy_started: Option<Instant>,
+    /// The running config leaves out the IP sites: Caddy exited at once with them.
+    ip_sites_off: bool,
     choice: PortChoice,
     last_port_test: Option<Instant>,
 }
 
+impl Procs {
+    /// The apps whose IP site the running config leaves out (`ip_sites_off`), for the heartbeat.
+    fn ip_sites_dropped(&self) -> Vec<String> {
+        match &self.config {
+            Some((_, routes, _, _)) if self.ip_sites_off => routes.iter().filter(|r| r.lan).map(|r| r.id.clone()).collect(),
+            _ => vec![],
+        }
+    }
+}
+
+/// A Caddy that exits within this long of its start did not get its listeners up. Two ticks apart,
+/// so the regular check (one tick after the start, plus the tick's own work) falls inside it, while
+/// ticks run back to back by app operations do not count as a run.
+const CADDY_EARLY: Duration = Duration::from_secs(2 * TICK.as_secs());
 const CA_RETRY: Duration = Duration::from_secs(60);
 /// Wait before re-rendering the apps again after a re-render failed or found an app busy.
 const RERENDER_RETRY: Duration = Duration::from_secs(60);
 
 /// Re-renders the claimed apps for new web ports; returns when it is done.
 pub type Rerender = Box<dyn Fn(&Paths, WebPorts) -> Result<(), String> + Send + Sync>;
+/// Re-renders the claimed apps that use `${KONAK_LAN_URL}` for a new LAN IP; returns when it is done.
+pub type LanRerender = Box<dyn Fn(&Paths, &str) -> Result<(), String> + Send + Sync>;
+
+/// What the claimed apps' settings must be rendered for again.
+#[derive(Clone, Debug, PartialEq)]
+enum RenderFor {
+    Ports(WebPorts),
+    LanIp(String),
+}
+
+/// The re-render a tick starts, if any: new web `ports` first (that render reads the IP of now too),
+/// then a LAN `ip` the apps were not rendered for. Without a LAN IP the last one stays rendered: there
+/// is no LAN to serve meanwhile, and a short drop does not restart the apps twice.
+fn rerender_due(s: &State, ports: Option<WebPorts>, ip: Option<&str>) -> Option<RenderFor> {
+    match (ports, ip) {
+        (Some(p), _) if s.rendered_ports != p => Some(RenderFor::Ports(p)),
+        (_, Some(ip)) if s.rendered_lan_ip.as_deref() != Some(ip) => Some(RenderFor::LanIp(ip.to_string())),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 struct RerenderJob {
@@ -416,6 +494,8 @@ pub struct Supervisor {
     notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Runs the re-render for new web ports; `apps::rerender_for_ports` when none is set.
     rerender: OnceLock<Rerender>,
+    /// Runs the re-render for a new LAN IP; `apps::rerender_for_lan_ip` when none is set.
+    lan_rerender: OnceLock<LanRerender>,
     /// Called at the end of every tick, off the process lock (the backup schedule).
     after_tick: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Konak's firewall rules are missing: Caddy and mDNS stay off the LAN until a repair adds
@@ -528,6 +608,7 @@ impl Supervisor {
             job: Mutex::new(RerenderJob::default()),
             notify: OnceLock::new(),
             rerender: OnceLock::new(),
+            lan_rerender: OnceLock::new(),
             after_tick: OnceLock::new(),
             lan_blocked: AtomicBool::new(false),
             paused: Mutex::new(HashSet::new()),
@@ -557,6 +638,12 @@ impl Supervisor {
     /// Set once, before `start`: how the claimed apps are re-rendered when the web ports change.
     pub fn set_rerender(&self, f: impl Fn(&Paths, WebPorts) -> Result<(), String> + Send + Sync + 'static) {
         let _ = self.rerender.set(Box::new(f));
+    }
+
+    /// Set once, before `start`: how the claimed apps that use `${KONAK_LAN_URL}` are re-rendered
+    /// when the LAN IP changes.
+    pub fn set_lan_rerender(&self, f: impl Fn(&Paths, &str) -> Result<(), String> + Send + Sync + 'static) {
+        let _ = self.lan_rerender.set(Box::new(f));
     }
 
     /// Leaves the app's route (its Caddy site and mDNS name) out from the next tick on, until
@@ -630,13 +717,45 @@ impl Supervisor {
         let site = p.site_dir();
         let _ = std::fs::create_dir_all(&site);
         let _ = std::fs::create_dir_all(p.caddy_storage());
-        let _ = std::fs::write(site.join("index.html"), home_page(routes, ports, &crate::ui_text));
+        let _ = std::fs::write(site.join("index.html"), home_page(routes, ports, Some(ip), &crate::ui_text));
         if https {
             let _ = std::fs::copy(p.ca_cert(), site.join("konak-root.crt"));
         }
         let (cert, key) = (p.ca_cert(), p.ca_key());
         let files = CaddyFiles { storage: &p.caddy_storage(), site: &site, ca: https.then_some((cert.as_path(), key.as_path())) };
         let _ = std::fs::write(p.caddyfile(), caddyfile(ip, routes, &files, ports));
+    }
+
+    /// Stops Caddy and mDNS and writes `config` for their next start, which comes at once, whatever
+    /// the old one's failures were.
+    fn take_config(&self, p: &mut Procs, config: (String, Vec<Route>, bool, WebPorts)) {
+        kill(&mut p.caddy);
+        kill(&mut p.mdns);
+        p.caddy_failures = 0;
+        p.caddy_retry_at = None;
+        p.mdns_restarts = Restarts::default();
+        p.ip_sites_off = false;
+        let (ip, routes, https, ports) = &config;
+        self.write_config(ip, routes, *https, *ports);
+        p.config = Some(config);
+    }
+
+    /// A Caddy that exited within `CADDY_EARLY` of its start, with IP sites in its config, most likely
+    /// could not bind one of their addresses (Caddy exits at once when a listener fails), which
+    /// would also keep every `.local` name and the home page down. Its config is written again
+    /// without the IP sites for an immediate start, until the next `take_config`. Returns the
+    /// dropped sites (`id (url)`), or `None` when this exit is an ordinary failure.
+    fn drop_ip_sites(&self, p: &mut Procs) -> Option<String> {
+        let (ip, routes, https, ports) = p.config.clone().filter(|_| p.caddy_started.is_some_and(|t| t.elapsed() < CADDY_EARLY) && !p.ip_sites_off)?;
+        let dropped: Vec<String> = routes.iter().filter(|r| r.lan).map(|r| format!("{} ({})", r.id, crate::apps::lan_url(&ip, r.port))).collect();
+        if dropped.is_empty() {
+            return None;
+        }
+        p.ip_sites_off = true;
+        p.caddy_retry_at = None;
+        let names_only: Vec<Route> = routes.into_iter().map(|r| Route { lan: false, ..r }).collect();
+        self.write_config(&ip, &names_only, https, ports);
+        Some(dropped.join(", "))
     }
 
     /// The web ports for this tick, and whether the program holding port 80 should be looked up.
@@ -731,9 +850,10 @@ impl Supervisor {
         });
     }
 
-    /// Re-renders the claimed apps for `ports` on its own thread, one run at a time, and again a
-    /// minute after a failure. The run itself is idempotent (`apps::rerender_for_ports`).
-    fn start_rerender(self: &Arc<Self>, ports: WebPorts) {
+    /// Re-renders the claimed apps for new web ports or a new LAN IP on its own thread, one run at
+    /// a time (of either kind), and again a minute after a failure. The runs themselves are
+    /// idempotent (`apps::rerender_for_ports`, `apps::rerender_for_lan_ip`).
+    fn start_rerender(self: &Arc<Self>, what: RenderFor) {
         {
             let mut job = self.job.lock().unwrap();
             if job.running || job.retry_at.is_some_and(|t| Instant::now() < t) {
@@ -741,20 +861,26 @@ impl Supervisor {
             }
             job.running = true;
         }
-        crate::log(&self.paths, &format!("supervisor: re-rendering the claimed apps for ports {}/{}", ports.http, ports.https));
+        let target = match &what {
+            RenderFor::Ports(p) => format!("ports {}/{}", p.http, p.https),
+            RenderFor::LanIp(ip) => format!("LAN IP {ip}"),
+        };
+        crate::log(&self.paths, &format!("supervisor: re-rendering the claimed apps for {target}"));
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            let result = match me.rerender.get() {
-                Some(f) => f(&me.paths, ports),
-                None => crate::apps::rerender_for_ports(&me.paths, ports, &|_, _| {}),
+            let result = match (&what, me.rerender.get(), me.lan_rerender.get()) {
+                (RenderFor::Ports(p), Some(f), _) => f(&me.paths, *p),
+                (RenderFor::Ports(p), None, _) => crate::apps::rerender_for_ports(&me.paths, *p, &|_, _| {}),
+                (RenderFor::LanIp(ip), _, Some(f)) => f(&me.paths, ip),
+                (RenderFor::LanIp(ip), _, None) => crate::apps::rerender_for_lan_ip(&me.paths, ip, &|_, _| {}),
             };
             let mut job = me.job.lock().unwrap();
             job.running = false;
             job.retry_at = result.is_err().then(|| Instant::now() + RERENDER_RETRY);
             drop(job);
             match result {
-                Ok(()) => crate::log(&me.paths, &format!("supervisor: apps re-rendered for ports {}/{}", ports.http, ports.https)),
-                Err(e) => crate::log(&me.paths, &format!("supervisor: re-render for ports {}/{} not finished, retry in {} s: {e}", ports.http, ports.https, RERENDER_RETRY.as_secs())),
+                Ok(()) => crate::log(&me.paths, &format!("supervisor: apps re-rendered for {target}")),
+                Err(e) => crate::log(&me.paths, &format!("supervisor: re-render for {target} not finished, retry in {} s: {e}", RERENDER_RETRY.as_secs())),
             }
         });
     }
@@ -770,10 +896,14 @@ impl Supervisor {
         }
         if let Some(mut old) = p.caddy.take() {
             let code = old.try_wait().ok().flatten().and_then(|s| s.code());
-            p.caddy_failures += 1;
-            let wait = caddy_backoff(p.caddy_failures);
-            p.caddy_retry_at = Some(Instant::now() + wait);
-            crate::log(&self.paths, &format!("supervisor: caddy exited ({code:?}), {} in a row, next start in {} s (see caddy.log)", p.caddy_failures, wait.as_secs()));
+            if let Some(dropped) = self.drop_ip_sites(p) {
+                crate::log(&self.paths, &format!("supervisor: caddy exited ({code:?}) right after its start with IP sites in its config, so one of their addresses is probably held by another program (see caddy.log); started again without the IP sites for {dropped}; they are tried again when the apps, the web ports or the LAN IP change"));
+            } else {
+                p.caddy_failures += 1;
+                let wait = caddy_backoff(p.caddy_failures);
+                p.caddy_retry_at = Some(Instant::now() + wait);
+                crate::log(&self.paths, &format!("supervisor: caddy exited ({code:?}), {} in a row, next start in {} s (see caddy.log)", p.caddy_failures, wait.as_secs()));
+            }
         }
         if p.caddy_retry_at.is_some_and(|t| Instant::now() < t) {
             return;
@@ -783,6 +913,7 @@ impl Supervisor {
         match shell::spawn_hidden(&self.paths.caddy().to_string_lossy(), &["run", "--config", &cf.to_string_lossy(), "--adapter", "caddyfile"], Some(&log)) {
             Ok(c) => {
                 p.caddy = Some(c);
+                p.caddy_started = Some(Instant::now());
                 crate::log(&self.paths, "supervisor: caddy started");
             }
             Err(e) => {
@@ -836,18 +967,11 @@ impl Supervisor {
             active = Some(ports);
             let config = Some((ip.clone(), routes.clone(), https, ports));
             if p.config != config {
-                kill(&mut p.caddy);
-                kill(&mut p.mdns);
-                // A new config gets an immediate start, whatever the old one's failures were.
-                p.caddy_failures = 0;
-                p.caddy_retry_at = None;
-                p.mdns_restarts = Restarts::default();
-                self.write_config(ip, &routes, https, ports);
+                self.take_config(&mut p, (ip.clone(), routes.clone(), https, ports));
                 crate::log(&self.paths, &format!("supervisor: LAN IP {ip}, names {}", names.join(",")));
                 if !skipped.is_empty() {
                     crate::log(&self.paths, &format!("supervisor: no route for {}: name already in use", skipped.join(",")));
                 }
-                p.config = config;
             }
             self.keep_caddy(&mut p);
             keep_mdns(&self.paths, &mut p, ip, &names, Instant::now());
@@ -864,6 +988,7 @@ impl Supervisor {
             web_ports: p.config.as_ref().map(|c| c.3).unwrap_or_default(),
             port80_owner: self.web.lock().unwrap().port80_owner.clone(),
             lan_blocked: blocked,
+            ip_sites_dropped: p.ip_sites_dropped(),
         };
         // Written before any re-render starts, so an app operation reads the new ports from it.
         if let Err(e) = write_atomic(&self.paths.supervisor_file(), &serde_json::to_string_pretty(&beat).unwrap()) {
@@ -874,11 +999,9 @@ impl Supervisor {
         if web_changed {
             self.changed();
         }
-        // Apps whose settings still carry the other ports: re-render them, off the lock.
-        if let (Some(ports), Ok(s)) = (active, &state) {
-            if s.rendered_ports != ports {
-                self.start_rerender(ports);
-            }
+        // Apps whose settings still carry the other ports or LAN IP: re-render them, off the lock.
+        if let Some(what) = state.as_ref().ok().and_then(|s| rerender_due(s, active, ip.as_deref())) {
+            self.start_rerender(what);
         }
         if let Some(f) = self.after_tick.get() {
             f();
@@ -911,7 +1034,41 @@ mod tests {
     use std::path::PathBuf;
 
     fn route(name: &str, port: u16, https: bool) -> Route {
-        Route { id: name.into(), name: name.into(), port, https }
+        Route { id: name.into(), name: name.into(), port, https, lan: false }
+    }
+
+    /// A tick re-renders for new web ports first; then, for a LAN IP the apps were not rendered for.
+    /// Without a LAN IP the last rendered one stays (nothing to serve meanwhile, no churn).
+    #[test]
+    fn a_new_lan_ip_is_due_for_a_rerender_after_the_ports() {
+        let ip = "192.168.1.5";
+        let s = State { rendered_lan_ip: Some(ip.into()), ..State::default() };
+        assert_eq!(rerender_due(&s, Some(WebPorts::STANDARD), Some(ip)), None);
+        assert_eq!(rerender_due(&s, Some(WebPorts::STANDARD), None), None);
+        assert_eq!(rerender_due(&s, None, Some(ip)), None);
+        assert_eq!(rerender_due(&s, Some(WebPorts::STANDARD), Some("10.0.0.7")), Some(RenderFor::LanIp("10.0.0.7".into())));
+        // Kept off the LAN (no active ports): the apps still follow the IP.
+        assert_eq!(rerender_due(&s, None, Some("10.0.0.7")), Some(RenderFor::LanIp("10.0.0.7".into())));
+        let fb = WebPorts::FALLBACKS[0];
+        assert_eq!(rerender_due(&s, Some(fb), Some("10.0.0.7")), Some(RenderFor::Ports(fb)));
+        // A state from before the LAN IP was recorded: the first IP is due (cheap when no app uses it).
+        assert_eq!(rerender_due(&State::default(), Some(WebPorts::STANDARD), Some(ip)), Some(RenderFor::LanIp(ip.into())));
+    }
+
+    /// The LAN IP an app's settings are rendered with is the supervisor's, from its heartbeat; none
+    /// before the first heartbeat, and an unreadable heartbeat is an error, never an empty address.
+    #[test]
+    fn the_render_lan_ip_comes_from_the_heartbeat() {
+        let paths = crate::settings::tests::temp_paths("render-lan-ip");
+        let none = render_lan_ip(&paths);
+        std::fs::write(paths.supervisor_file(), r#"{"last_tick_unix":5,"lan_ip":"192.168.1.5","names":["konak"],"pids":{},"https_available":true,"caddy_failures":0}"#).unwrap();
+        let some = render_lan_ip(&paths);
+        std::fs::write(paths.supervisor_file(), "{torn").unwrap();
+        let torn = render_lan_ip(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(none, Ok(None));
+        assert_eq!(some, Ok(Some("192.168.1.5".into())));
+        assert!(torn.is_err());
     }
 
     /// A keepalive that cannot start is logged as such, once per streak of failed ticks (not every
@@ -1058,7 +1215,7 @@ mod tests {
         assert_eq!(route("vault", 17104, true).url(fb), "https://vault.local:28443");
         assert!(!WebPorts::STANDARD.is_fallback() && WebPorts::FALLBACKS.iter().all(|p| p.is_fallback()));
         assert_eq!(WebPorts::default(), WebPorts::STANDARD);
-        let page = home_page(&[route("movies", 17101, false)], fb, &|k: &str| k.to_string());
+        let page = home_page(&[route("movies", 17101, false)], fb, None, &|k: &str| k.to_string());
         assert!(page.contains("<a href=\"http://movies.local:28080\">"));
     }
 
@@ -1114,7 +1271,7 @@ mod tests {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
         let s = State { apps: vec![app("gone-from-catalog", "old"), app("other", "other")], ..State::default() };
-        let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![] });
+        let serve = |id: &str| (id == "gone-from-catalog").then(|| crate::records::Serve { port: 17150, https: true, health_path: "/".into(), secrets: vec![], lan_access: false });
         let (r, skipped) = routes_checked(&s, &serve);
         assert!(skipped.is_empty());
         assert_eq!(r.len(), 1);
@@ -1141,7 +1298,7 @@ mod tests {
     fn stopped_and_boot_skipped_apps_get_no_route_until_they_start() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, stopped| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped, last_update: None, skipped_revision: None };
-        let s = State { apps: vec![app("jellyfin", "movies", false), app("forgejo", "git", true)], ..State::default() };
+        let s = State { apps: vec![app("jellyfin", "movies", false), app("nextcloud", "git", true)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin"]);
         let paths = crate::settings::tests::temp_paths("route-skipped");
@@ -1161,7 +1318,7 @@ mod tests {
     fn unclaimed_apps_get_no_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str, claimed| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed, stopped: false, last_update: None, skipped_revision: None };
-        let s = State { apps: vec![app("jellyfin", "movies", true), app("forgejo", "git", false)], ..State::default() };
+        let s = State { apps: vec![app("jellyfin", "movies", true), app("nextcloud", "git", false)], ..State::default() };
         let r = routes(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].name, "movies");
@@ -1171,10 +1328,10 @@ mod tests {
     fn a_duplicate_name_drops_only_the_later_route() {
         use crate::installer::InstalledApp;
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
-        let s = State { apps: vec![app("jellyfin", "media"), app("immich", "media"), app("forgejo", "konak"), app("nextcloud", "cloud")], ..State::default() };
+        let s = State { apps: vec![app("jellyfin", "media"), app("immich", "media"), app("vaultwarden", "konak"), app("nextcloud", "cloud")], ..State::default() };
         let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
         assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["jellyfin", "nextcloud"]);
-        assert_eq!(skipped, ["immich", "forgejo"]);
+        assert_eq!(skipped, ["immich", "vaultwarden"]);
         let files = CaddyFiles { storage: Path::new("s"), site: Path::new("w"), ca: None };
         assert_eq!(caddyfile("10.0.0.2", &r, &files, WebPorts::STANDARD).matches("http://media.local:80").count(), 1);
     }
@@ -1182,16 +1339,204 @@ mod tests {
     #[test]
     fn home_page_lists_apps_escaped() {
         let text = |k: &str| if k == "apps.jellyfin.name" { "Jelly<fin>".to_string() } else { k.to_string() };
-        let page = home_page(&[route("jellyfin", 17101, false)], WebPorts::STANDARD, &text);
+        let page = home_page(&[route("jellyfin", 17101, false)], WebPorts::STANDARD, None, &text);
         assert!(page.contains("<a href=\"http://jellyfin.local\">Jelly&lt;fin&gt;</a>"));
         assert!(page.contains("/konak-root.crt"));
-        assert!(home_page(&[], WebPorts::STANDARD, &text).contains("home.no_apps"));
+        assert!(home_page(&[], WebPorts::STANDARD, None, &text).contains("home.no_apps"));
+    }
+
+    fn lan_route(name: &str, port: u16) -> Route {
+        Route { lan: true, ..route(name, port, false) }
+    }
+
+    /// The heartbeat the supervisor writes carries the dropped IP sites in the form
+    /// `diag::read_heartbeat` reads.
+    #[test]
+    fn the_heartbeat_carries_the_dropped_ip_sites() {
+        let beat = Heartbeat { last_tick_unix: 1, lan_ip: Some("10.0.0.2"), names: vec![], pids: Pids::default(), https_available: false, caddy_failures: 0, web_ports: WebPorts::STANDARD, port80_owner: None, lan_blocked: false, ip_sites_dropped: vec!["movies".into()] };
+        let read: crate::diag::Heartbeat = serde_json::from_str(&serde_json::to_string(&beat).unwrap()).unwrap();
+        assert_eq!(read.ip_sites_dropped, ["movies"]);
+    }
+
+    /// A claimed, running HTTP app with `lan_access` gets a site on `<LAN IP>:<its IP port>` (the app
+    /// port + 100) that proxies to its app port on 127.0.0.1; an app without it, or an HTTPS app, gets none. The bare IP on the web
+    /// port serves the home page, on the fallback port while Konak uses one.
+    #[test]
+    fn caddyfile_serves_lan_apps_and_the_home_page_by_ip() {
+        let (storage, site, cert, key) = (PathBuf::from("s"), PathBuf::from(r"C:\K\site"), PathBuf::from("c"), PathBuf::from("k"));
+        let files = CaddyFiles { storage: &storage, site: &site, ca: Some((&cert, &key)) };
+        let routes = [lan_route("movies", 17101), route("cloud", 17102, false), Route { lan: true, ..route("vault", 17103, true) }];
+        let c = caddyfile("192.168.1.5", &routes, &files, WebPorts::STANDARD);
+        let proxy = |port: u16| format!("\treverse_proxy 127.0.0.1:{port} {{\n\t\theader_up X-Real-IP {{remote_host}}\n\t}}\n}}");
+        assert!(c.contains(&format!("{} {{\n\tbind 192.168.1.5\n{}", crate::apps::lan_url("192.168.1.5", 17101), proxy(17101))), "{c}");
+        assert!(c.contains("http://192.168.1.5:17201 {\n\tbind 192.168.1.5\n\treverse_proxy 127.0.0.1:17101 {"), "{c}");
+        assert!(!c.contains("192.168.1.5:17101") && !c.contains("192.168.1.5:17202") && !c.contains("192.168.1.5:17203"), "{c}");
+        assert!(c.contains("http://192.168.1.5:80 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{c}");
+        // Never on every address: each site binds the LAN IP.
+        assert_eq!(c.matches("\tbind 192.168.1.5\n").count(), c.matches(" {\n\tbind").count());
+        assert!(!c.contains("0.0.0.0"));
+        assert_eq!(c.matches('{').count(), c.matches('}').count());
+
+        let fb = caddyfile("192.168.1.5", &routes, &files, WebPorts::FALLBACKS[0]);
+        assert!(fb.contains("http://192.168.1.5:18080 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{fb}");
+        assert!(fb.contains("http://192.168.1.5:17201 {\n\tbind 192.168.1.5\n"), "{fb}");
+        assert!(!fb.contains("http://192.168.1.5:80 "), "{fb}");
+    }
+
+    /// Only a claimed, running app whose definition has `lan_access` and is not HTTPS is served by IP.
+    #[test]
+    fn routes_are_served_by_ip_only_with_lan_access_over_http() {
+        use crate::installer::InstalledApp;
+        let app = |id: &str, claimed, stopped| InstalledApp { id: id.into(), name: id.into(), installed_unix: 0, claimed, stopped, last_update: None, skipped_revision: None };
+        let s = State { apps: vec![app("lan", true, false), app("plain", true, false), app("tls", true, false), app("unclaimed", false, false), app("stopped", true, true), app("old-port", true, false)], ..State::default() };
+        let serve = |id: &str| {
+            let (https, lan_access) = match id {
+                "plain" => (false, false),
+                "tls" => (true, true),
+                _ => (false, true),
+            };
+            // A record from before the port block moved keeps its old port, and gets no IP site.
+            let port = if id == "old-port" { 47150 } else { 17150 };
+            Some(crate::records::Serve { port, https, health_path: "/".into(), secrets: vec![], lan_access })
+        };
+        let r = routes(&s, &serve);
+        assert_eq!(r.iter().map(|r| (r.id.as_str(), r.lan)).collect::<Vec<_>>(), [("lan", true), ("plain", false), ("tls", false), ("old-port", false)]);
+        // The definition's `lan_access` reaches the route through `Serve`.
+        use crate::catalog::AppDefinition;
+        let mut m = catalog::all().iter().find(|m| !m.https()).unwrap().clone();
+        m.definition_mut().lan_access = false;
+        assert!(!crate::records::Serve::from(&m).lan_access);
+        m.definition_mut().lan_access = true;
+        assert!(crate::records::Serve::from(&m).lan_access);
+    }
+
+    /// A child process that has already exited with an error, standing in for a Caddy that could not
+    /// bind one of its addresses.
+    fn exited_caddy() -> Option<Child> {
+        let mut c = std::process::Command::new("cmd").args(["/c", "exit", "1"]).spawn().unwrap();
+        let _ = c.wait();
+        Some(c)
+    }
+
+    fn lan_config() -> (String, Vec<Route>, bool, WebPorts) {
+        ("127.0.0.1".into(), vec![lan_route("movies", 17101), route("cloud", 17102, false)], false, WebPorts::STANDARD)
+    }
+
+    /// A Caddy that exits right after its start with IP sites in its config is started again at
+    /// once without them, so one busy IP address never takes down the `.local` names and the home
+    /// page; the drop is logged with the sites, and a new config tries them again.
+    #[test]
+    fn a_caddy_that_fails_with_ip_sites_starts_again_without_them() {
+        let paths = crate::settings::tests::temp_paths("caddy-ip-sites");
+        let sup = Supervisor::new(paths.clone());
+        let mut p = Procs::default();
+        sup.take_config(&mut p, lan_config());
+        let first = std::fs::read_to_string(paths.caddyfile()).unwrap();
+        let live_first = p.ip_sites_dropped();
+        p.caddy = exited_caddy();
+        p.caddy_started = Some(Instant::now());
+        sup.keep_caddy(&mut p);
+        let dropped_ids = p.ip_sites_dropped();
+        let dropped = std::fs::read_to_string(paths.caddyfile()).unwrap();
+        let page = std::fs::read_to_string(paths.site_dir().join("index.html")).unwrap();
+        let (off, failures) = (p.ip_sites_off, p.caddy_failures);
+        // It exits again without them: an ordinary failure, with the back-off; the sites stay off.
+        p.caddy = exited_caddy();
+        p.caddy_retry_at = None;
+        sup.keep_caddy(&mut p);
+        let (still_off, retry) = (p.ip_sites_off, p.caddy_retry_at.is_some());
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        // A new config (apps, ports or LAN IP changed) tries them again.
+        sup.take_config(&mut p, lan_config());
+        let again = std::fs::read_to_string(paths.caddyfile()).unwrap();
+        let live_again = p.ip_sites_dropped();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        // The heartbeat names the dropped sites, so the panel and MCP hide their addresses.
+        assert!(live_first.is_empty() && live_again.is_empty());
+        assert_eq!(dropped_ids, ["movies"]);
+        assert!(first.contains("http://127.0.0.1:17201 {"), "{first}");
+        assert!(off && !dropped.contains("http://127.0.0.1:17201 {"), "{dropped}");
+        assert!(dropped.contains("http://movies.local:80 {") && dropped.contains("http://cloud.local:80 {") && dropped.contains("http://127.0.0.1:80 {"), "{dropped}");
+        assert!(!page.contains("127.0.0.1:17201"), "{page}");
+        // Only the start that followed (no caddy.exe in a test home) counted as a failure.
+        assert_eq!(failures, 1, "{log}");
+        assert!(log.contains("without the IP sites") && log.contains("movies (http://127.0.0.1:17201)"), "{log}");
+        assert!(still_off && retry, "{log}");
+        assert_eq!(log.matches("without the IP sites").count(), 1, "{log}");
+        assert!(!p.ip_sites_off && again.contains("http://127.0.0.1:17201 {"), "{again}");
+    }
+
+    /// Two ticks back to back (an app operation ticks right after another tick) check a Caddy that
+    /// is still starting: when it then exits for a busy IP address, it still counts as an early exit
+    /// and starts again without the IP sites at once, with no back-off first.
+    #[test]
+    fn a_check_right_after_the_start_does_not_count_as_a_run() {
+        let paths = crate::settings::tests::temp_paths("caddy-back-to-back");
+        let sup = Supervisor::new(paths.clone());
+        let mut p = Procs::default();
+        sup.take_config(&mut p, lan_config());
+        p.caddy = Some(std::process::Command::new("cmd").args(["/c", "ping", "-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap());
+        p.caddy_started = Some(Instant::now());
+        sup.keep_caddy(&mut p);
+        if let Some(c) = p.caddy.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        sup.keep_caddy(&mut p);
+        let (off, failures) = (p.ip_sites_off, p.caddy_failures);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(off, "{log}");
+        assert!(log.contains("without the IP sites"), "{log}");
+        // Only the start that followed (no caddy.exe in a test home) counted as a failure.
+        assert_eq!(failures, 1, "{log}");
+    }
+
+    /// A Caddy that ran (exited after `CADDY_EARLY`) is an ordinary failure: its IP sites
+    /// stay, and it backs off as before. So does one without IP sites.
+    #[test]
+    fn a_caddy_that_ran_or_had_no_ip_sites_keeps_its_config() {
+        let paths = crate::settings::tests::temp_paths("caddy-ran");
+        let sup = Supervisor::new(paths.clone());
+        let mut p = Procs::default();
+        sup.take_config(&mut p, lan_config());
+        // Started long enough ago that a regular check would have seen it run.
+        p.caddy_started = Instant::now().checked_sub(CADDY_EARLY * 2);
+        p.caddy = exited_caddy();
+        sup.keep_caddy(&mut p);
+        let ran = (p.ip_sites_off, std::fs::read_to_string(paths.caddyfile()).unwrap());
+        let (ip, mut routes, https, ports) = lan_config();
+        routes.retain(|r| !r.lan);
+        sup.take_config(&mut p, (ip, routes, https, ports));
+        p.caddy = exited_caddy();
+        p.caddy_retry_at = None;
+        sup.keep_caddy(&mut p);
+        let no_sites = p.ip_sites_off;
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!ran.0 && ran.1.contains("http://127.0.0.1:17201 {"), "{}", ran.1);
+        assert!(!no_sites);
+        assert!(!log.contains("without the IP sites"), "{log}");
+    }
+
+    /// The home page lists each app with its `.local` address and, when it has one, its IP address.
+    #[test]
+    fn home_page_lists_the_ip_address_where_there_is_one() {
+        let routes = [lan_route("movies", 17101), route("cloud", 17102, false)];
+        let page = home_page(&routes, WebPorts::STANDARD, Some("192.168.1.5"), &|k: &str| k.to_string());
+        assert!(page.contains("<a href=\"http://movies.local\">"), "{page}");
+        assert!(page.contains("<a href=\"http://192.168.1.5:17201\">http://192.168.1.5:17201</a>"), "{page}");
+        assert!(page.contains("<a href=\"http://cloud.local\">"), "{page}");
+        assert!(!page.contains(":17102"), "{page}");
+        assert_eq!(page.matches("home.by_ip").count(), 1, "{page}");
+        let no_ip = home_page(&routes, WebPorts::STANDARD, None, &|k: &str| k.to_string());
+        assert!(!no_ip.contains("17101") && !no_ip.contains("home.by_ip"), "{no_ip}");
     }
 
     #[test]
     fn home_page_has_no_fingerprint_and_points_at_the_pc() {
         // Plain HTTP: a fingerprint here would come from the same attacker as the file.
-        let page = home_page(&[], WebPorts::STANDARD, &|k: &str| k.to_string());
+        let page = home_page(&[], WebPorts::STANDARD, None, &|k: &str| k.to_string());
         assert!(!page.contains("fingerprint") && !page.contains("<code>"));
         assert!(page.contains("<p>home.cert_check</p>"));
     }

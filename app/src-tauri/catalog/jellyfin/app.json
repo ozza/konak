@@ -1,7 +1,9 @@
 {
   "id": "jellyfin",
   "default_name": "jellyfin",
-  "revision": 1,
+  "revision": 2,
+  "from": 1,
+  "lan_access": true,
   "https": false,
   "health_path": "/health",
   "secrets": [],

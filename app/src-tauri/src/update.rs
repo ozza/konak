@@ -1942,16 +1942,16 @@ mod tests {
     #[test]
     fn another_apps_unfinished_commit_is_finished_from_the_catalog() {
         let paths = konak("other-commit");
-        let other = crate::catalog::get("forgejo").unwrap();
+        let other = crate::catalog::get("nextcloud").unwrap();
         let old = serde_json::to_value(records::from_catalog(other)).unwrap();
-        let m = Inflight { id: "forgejo".into(), from: None, to: other.revision(), steps_done: vec![other.revision()], phase: "commit".into(), snapshot: None, old_record: old };
+        let m = Inflight { id: "nextcloud".into(), from: None, to: other.revision(), steps_done: vec![other.revision()], phase: "commit".into(), snapshot: None, old_record: old };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         let t = Fake::new();
         let r = go(&paths, &t, &req(2, &[]));
-        let saved = records::load(&paths, "forgejo").unwrap();
+        let saved = records::load(&paths, "nextcloud").unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(r.is_ok(), "{r:?}");
-        assert_eq!(t.calls()[0], "resume forgejo");
+        assert_eq!(t.calls()[0], "resume nextcloud");
         assert!(matches!(saved, Loaded::Known(rec) if rec.revision == Some(other.revision())), "the other app's record is saved");
     }
 
@@ -2163,7 +2163,7 @@ mod tests {
         let (old, fresh, pending) = (format!("update-{old_t}"), format!("update-{}", now - 60), format!("update-{}", old_t - 5));
         crate::apps::update_state(&paths, |s| {
             s.apps[0].last_update = Some(last_update(Some(1), 2, old_t, &old));
-            s.apps.push(other_app("forgejo", Some(last_update(None, 2, now - 60, &fresh))));
+            s.apps.push(other_app("immich", Some(last_update(None, 2, now - 60, &fresh))));
             s.apps.push(other_app("nextcloud", Some(last_update(None, 2, old_t - 5, &pending))));
             // Its snapshot was taken before a long render: older by its name than the update it serves.
             s.apps.push(other_app("vaultwarden", Some(last_update(None, 2, now - UNDO_DAYS * DAY + 10, &format!("update-{}", now - UNDO_DAYS * DAY - 100)))));
@@ -2173,7 +2173,7 @@ mod tests {
         let m = Inflight { id: "nextcloud".into(), from: None, to: 2, steps_done: vec![], phase: "undoing".into(), snapshot: Some(pending.clone()), old_record: serde_json::Value::Null };
         settings::write_atomic(&inflight_file(&paths), &serde_json::to_vec(&m).unwrap()).unwrap();
         let slow = format!("update-{}", now - UNDO_DAYS * DAY - 100);
-        let listed = [(ID, old.as_str()), (ID, "backup-1"), ("forgejo", fresh.as_str()), ("nextcloud", pending.as_str()), ("vaultwarden", slow.as_str())];
+        let listed = [(ID, old.as_str()), (ID, "backup-1"), ("immich", fresh.as_str()), ("nextcloud", pending.as_str()), ("vaultwarden", slow.as_str())];
         let t = Fake { listed: listed.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect(), ..Fake::new() };
         let due = snapshots_to_prune(&paths, now);
         prune_snapshots(&paths, &t, now);
