@@ -93,17 +93,11 @@ The Android apps of Vaultwarden and Actual Budget, which need a secure connectio
 
 Add an app: the catalog, each app's memory need and the install panel.
 
-<a href="docs/screenshots/add-app-light.png"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-app-dark.png">
-  <img alt="The app catalog with categories, each app's memory need and the install panel" src="docs/screenshots/add-app-light.png" width="900">
-</picture></a>
+<a href="docs/screenshots/add-app-dark.png"><img alt="The app catalog with categories, each app's memory need and the install panel" src="docs/screenshots/add-app-dark.png" width="900"></a>
 
 Backups: a daily schedule, what goes into them and the backups so far.
 
-<a href="docs/screenshots/backup-light.png"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/backup-dark.png">
-  <img alt="Backup settings: a daily schedule, what to back up and the list of backups" src="docs/screenshots/backup-light.png" width="900">
-</picture></a>
+<a href="docs/screenshots/backup-dark.png"><img alt="Backup settings: a daily schedule, what to back up and the list of backups" src="docs/screenshots/backup-dark.png" width="900"></a>
 
 ## How it works
 
