@@ -351,6 +351,15 @@ fn root_trusted(paths: &Paths) -> Result<bool, String> {
 }
 
 fn remove_root(paths: &Paths) -> Result<String, String> {
+    // Earlier roots whose key was lost too: the uninstall is the last chance to name them.
+    let retired = crate::ca::untrust_retired(paths).map_err(|e| format!("an earlier root stays trusted: {e}"));
+    match (remove_current_root(paths), retired) {
+        (Ok(a), Ok(b)) => Ok(format!("{a}; {b}")),
+        (a, b) => Err([a.err(), b.err()].into_iter().flatten().collect::<Vec<_>>().join("; ")),
+    }
+}
+
+fn remove_current_root(paths: &Paths) -> Result<String, String> {
     if !paths.ca_cert().exists() {
         return Ok("no root certificate in the Konak home".into());
     }

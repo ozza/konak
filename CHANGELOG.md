@@ -95,6 +95,10 @@ Konak has no published release yet. Until the first one, every change goes under
   notice with Try again.
 - A WSL service that stops answering no longer hangs the panel's checks or AI agents' tools: Konak waits
   ten seconds for it and then reports WSL as not responding.
+- When Konak has to make a new root certificate because the old one's key is gone, the old one no longer
+  stays trusted on this PC: it is removed at the next "Trust on this PC" or at uninstall.
+- The uninstaller says when a cleanup step did not finish (for example a declined certificate or
+  administrator prompt) and where the details are, instead of finishing silently.
 - A restore cut off by Konak closing is rolled back at the next start as before, and the panel now says
   so, instead of leaving the user to think it finished.
 - Folder names that differ only in upper and lower case (`Report.pdf`, `report.pdf`) are kept as two files

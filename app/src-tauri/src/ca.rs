@@ -8,7 +8,7 @@ use crate::paths::Paths;
 use crate::shell::{self, tail};
 use rcgen::{BasicConstraints, CertificateParams, CidrSubnet, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints, SerialNumber};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use time::{Duration, OffsetDateTime};
 
@@ -90,6 +90,13 @@ pub fn ensure(paths: &Paths) -> Result<(), String> {
     let dir = paths.ca_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     restrict_to_user(&dir, true)?;
+    // A certificate whose key is gone: kept aside, so the next "trust" and the uninstall take it
+    // out of the trusted roots too (`untrust_retired`); the new root would overwrite it.
+    if paths.ca_cert().exists() {
+        let aside = dir.join(format!("{RETIRED_PREFIX}{}.crt", crate::installer::now()));
+        std::fs::rename(paths.ca_cert(), &aside).map_err(|e| e.to_string())?;
+        crate::log(paths, &format!("ca: the root's key is missing; its certificate is kept as {} and a new root is made", aside.display()));
+    }
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
     let root = generate_root(format!("Konak Local CA {host}").trim())?;
     let (key_tmp, cert_tmp) = (dir.join("root.key.tmp"), dir.join("root.crt.tmp"));
@@ -102,8 +109,8 @@ pub fn ensure(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-fn cert_der(paths: &Paths) -> Result<Vec<u8>, String> {
-    pem_der(&std::fs::read_to_string(paths.ca_cert()).map_err(|e| format!("no root certificate: {e}"))?)
+fn cert_der(cert: &Path) -> Result<Vec<u8>, String> {
+    pem_der(&std::fs::read_to_string(cert).map_err(|e| format!("no root certificate: {e}"))?)
 }
 
 fn pem_der(pem: &str) -> Result<Vec<u8>, String> {
@@ -236,11 +243,11 @@ pub fn install_root(paths: &Paths, root: &CheckedRoot) -> Result<(), String> {
 
 /// SHA-256 fingerprint as colon-separated upper-case hex, the form phones and browsers display.
 pub fn fingerprint(paths: &Paths) -> Result<String, String> {
-    Ok(fingerprint_of(&cert_der(paths)?))
+    Ok(fingerprint_of(&cert_der(&paths.ca_cert())?))
 }
 
-fn serial_hex(paths: &Paths) -> Result<String, String> {
-    let der = cert_der(paths)?;
+fn serial_hex(cert: &Path) -> Result<String, String> {
+    let der = cert_der(cert)?;
     let cert = x509_serial(&der).ok_or("cannot read the root's serial number")?;
     Ok(cert.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -287,7 +294,11 @@ pub fn trust_on_this_pc(paths: &Paths) -> Result<(), String> {
 
 /// Removes the root from the current user's trusted roots (uninstall). Windows may ask to confirm.
 pub fn untrust_on_this_pc(paths: &Paths) -> Result<(), String> {
-    let out = shell::run("certutil.exe", &["-user", "-delstore", "Root", &serial_hex(paths)?]);
+    untrust_cert(&paths.ca_cert())
+}
+
+fn untrust_cert(cert: &Path) -> Result<(), String> {
+    let out = shell::run("certutil.exe", &["-user", "-delstore", "Root", &serial_hex(cert)?]);
     if !out.ok {
         return Err(format!("certutil -delstore failed: {}", tail(&out.text, 3)));
     }
@@ -296,7 +307,11 @@ pub fn untrust_on_this_pc(paths: &Paths) -> Result<(), String> {
 
 /// Whether the root in the Konak home is in the current user's Root store (reading shows no dialog).
 fn trusted_here(paths: &Paths) -> Result<bool, String> {
-    let cert = paths.ca_cert().to_string_lossy().replace('\'', "''");
+    cert_trusted(&paths.ca_cert())
+}
+
+fn cert_trusted(cert: &Path) -> Result<bool, String> {
+    let cert = cert.to_string_lossy().replace('\'', "''");
     let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new('{cert}'); Test-Path ('Cert:\\CurrentUser\\Root\\' + $c.Thumbprint)");
     let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
     match out.text.trim() {
@@ -321,6 +336,51 @@ pub fn untrust_if_trusted(paths: &Paths) -> Result<String, String> {
         return Err("the current root is still trusted on this PC (removal declined?)".into());
     }
     Ok(UNTRUSTED.into())
+}
+
+/// The name start of a root certificate whose key was lost (`ensure`).
+const RETIRED_PREFIX: &str = "root-retired-";
+
+/// The certificates of earlier roots whose key was lost, oldest first.
+fn retired_roots(paths: &Paths) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(paths.ca_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(RETIRED_PREFIX) && n.ends_with(".crt")))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Takes earlier roots whose key was lost out of this user's trusted roots (Windows asks to
+/// confirm each), and forgets each one that is no longer trusted. An error names those that stay.
+pub fn untrust_retired(paths: &Paths) -> Result<String, String> {
+    let (mut removed, mut stayed) = (0, vec![]);
+    for cert in retired_roots(paths) {
+        let r = cert_trusted(&cert).and_then(|t| {
+            if t {
+                untrust_cert(&cert)?;
+                if cert_trusted(&cert)? {
+                    return Err("still trusted (removal declined?)".into());
+                }
+                removed += 1;
+            }
+            Ok(())
+        });
+        match r {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&cert);
+            }
+            Err(e) => stayed.push(format!("{}: {e}", cert.display())),
+        }
+    }
+    if stayed.is_empty() {
+        Ok(format!("{removed} earlier root(s) removed from the trusted roots"))
+    } else {
+        Err(stayed.join("; "))
+    }
 }
 
 /// `untrust_if_trusted`'s answer when it removed the root (the caller may have to trust it again).
@@ -437,12 +497,36 @@ mod tests {
             }
         });
         let key = KeyPair::from_pem(&std::fs::read_to_string(paths.ca_key()).unwrap()).unwrap();
-        let der = cert_der(&paths).unwrap();
+        let der = cert_der(&paths.ca_cert()).unwrap();
         let leftovers: Vec<_> = std::fs::read_dir(paths.ca_dir()).unwrap().flatten().map(|e| e.file_name()).collect();
         let _ = std::fs::remove_dir_all(&home);
         // The certificate carries the public half of the key on disk.
         assert!(der.windows(key.public_key_raw().len()).any(|w| w == key.public_key_raw()));
         assert_eq!(leftovers.len(), 2, "no temp files left: {leftovers:?}");
+    }
+
+    /// Ledger 04 Tier 1 #8: a root whose key is gone is replaced, and its certificate is kept aside
+    /// for `untrust_retired`, which forgets one that is not trusted here (reading needs no dialog).
+    #[test]
+    fn a_root_without_its_key_is_kept_aside_until_untrusted() {
+        let home = std::env::temp_dir().join(format!("konak-ca-retire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
+        ensure(&paths).unwrap();
+        let old = std::fs::read_to_string(paths.ca_cert()).unwrap();
+        std::fs::remove_file(paths.ca_key()).unwrap();
+        ensure(&paths).unwrap();
+        let new = std::fs::read_to_string(paths.ca_cert()).unwrap();
+        let retired = retired_roots(&paths);
+        let kept = retired.first().and_then(|p| std::fs::read_to_string(p).ok());
+        let untrusted = untrust_retired(&paths);
+        let left = retired_roots(&paths);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_ne!(old, new);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(kept.as_deref(), Some(old.as_str()));
+        assert_eq!(untrusted.as_deref(), Ok("0 earlier root(s) removed from the trusted roots"));
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
@@ -484,7 +568,7 @@ mod tests {
         let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
         ensure(&paths).unwrap();
         println!("fingerprint {}", fingerprint(&paths).unwrap());
-        println!("serial {}", serial_hex(&paths).unwrap());
+        println!("serial {}", serial_hex(&paths.ca_cert()).unwrap());
         let routes = [Route { id: "test".into(), name: "test".into(), port: 17199, https: true, lan: false }];
         let (cert, key, site) = (paths.ca_cert(), paths.ca_key(), paths.site_dir());
         let files = CaddyFiles { storage: &paths.caddy_storage(), site: &site, ca: Some((&cert, &key)) };

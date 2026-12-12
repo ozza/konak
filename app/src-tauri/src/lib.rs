@@ -1017,7 +1017,15 @@ async fn ca_info(app: AppHandle) -> Result<CaInfo, String> {
 /// Windows shows its own confirmation dialog for this; the call returns when the user answers.
 #[tauri::command]
 async fn trust_ca_on_this_pc(app: AppHandle) -> Result<(), String> {
-    blocking(app, |p| ca::ensure(p).and_then(|_| ca::trust_on_this_pc(p))).await?
+    blocking(app, |p| {
+        ca::ensure(p).and_then(|_| ca::trust_on_this_pc(p))?;
+        // A root whose key was lost leaves the trusted roots too (Windows asks for each).
+        if let Err(e) = ca::untrust_retired(p) {
+            log(p, &format!("ca: an earlier root stays trusted on this PC: {e}"));
+        }
+        Ok(())
+    })
+    .await?
 }
 
 // ---- Settings and backup -----------------------------------------------------------------------

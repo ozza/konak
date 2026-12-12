@@ -86,5 +86,15 @@
       ; Quit, not Abort: Abort leaves the window on its "aborted" page, which needs a second click.
       Quit
     ${EndIf}
+    ; 1: a cleanup step failed (a declined certificate or UAC prompt, a purge that stopped part-way).
+    ; The uninstall goes on; the user is told, with where the details are.
+    ${If} $R7 = 1
+      ${If} $LANGUAGE = 1055 ; Turkish
+        StrCpy $R8 "Konak'ın temizlik adımlarından bazıları tamamlanmadı; örneğin kök sertifika ya da güvenlik duvarı kuralları kaldırılmamış olabilir. Konak'ın program dosyaları yine de kaldırılacak.$\n$\nAyrıntılar $TEMP klasöründeki konak-uninstall-*.log dosyasında."
+      ${Else}
+        StrCpy $R8 "Some of Konak's cleanup steps did not finish; for example the root certificate or the firewall rules may still be there. Konak's program files are removed anyway.$\n$\nThe details are in konak-uninstall-*.log in $TEMP."
+      ${EndIf}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$R8" /SD IDOK
+    ${EndIf}
   ${EndIf}
 !macroend
