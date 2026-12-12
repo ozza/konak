@@ -133,6 +133,27 @@ pub struct Preflight {
     pub virtualization_fw: bool,
     pub hypervisor_present: bool,
     pub rx_bytes: i64,
+    /// Win32_Processor.Architecture: 9 x64, 12 ARM64; 0 when unknown (an older preflight).
+    #[serde(default)]
+    pub cpu_architecture: i64,
+    /// The Windows build; 0 when unknown.
+    #[serde(default)]
+    pub os_build: i64,
+}
+
+/// Windows 11's first build.
+const WINDOWS_11_BUILD: i64 = 22000;
+
+/// Why this PC cannot run Konak at all, before anything is installed: an ARM PC (the Linux side and
+/// every app image are x64) or a Windows older than 11. Unknown values pass.
+pub fn unsupported_pc(pre: &Preflight) -> Option<&'static str> {
+    if pre.cpu_architecture == 12 {
+        Some("pc_arm_unsupported")
+    } else if pre.os_build > 0 && pre.os_build < WINDOWS_11_BUILD {
+        Some("windows_too_old")
+    } else {
+        None
+    }
 }
 
 pub enum Flow {
@@ -609,7 +630,8 @@ fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
 /// The last `storage.sh ensure` result in this process; `None` until one ran.
 static STORAGE: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
 
-/// Set while Konak's startup sequence has an `ensure` still to finish.
+/// Set while Konak's startup sequence, or the re-check after a distro restart, has an `ensure`
+/// still to finish.
 static STARTUP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Konak's startup sequence will run `storage_ensure`: until it has, `storage_ready` answers
@@ -706,17 +728,34 @@ fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::syn
     cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Set when the store is to be checked again after a distro restart (`take_storage_recheck`).
+static RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The distro restarted (the supervisor saw its keepalive end): a "ready" result no longer says
-/// the store is mounted, so the gate's next check runs `ensure` again. A failure stays for Retry.
+/// the store is mounted. The re-check is Konak's own (`take_storage_recheck`, on a thread of its
+/// own); until it is in, the gate answers `storage_not_ready` instead of running `ensure` on the
+/// caller's thread, which may be the window's. A failure stays for Retry.
 pub fn storage_forget_ready() {
-    forget_ready_in(&STORAGE);
+    if forget_ready_in(&STORAGE) {
+        STARTUP_ENSURE.store(true, std::sync::atomic::Ordering::SeqCst);
+        RECHECK.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
-fn forget_ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>) {
+/// Whether the store is to be checked again now (once per distro restart): the caller runs
+/// `storage_ensure` under `storage_ensure_pending` and shows a failure as the storage notice.
+pub fn take_storage_recheck() -> bool {
+    RECHECK.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Forgets a "ready" result; true when it did.
+fn forget_ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> bool {
     let mut last = lock_storage(cell);
-    if matches!(*last, Some(Ok(()))) {
+    let ready = matches!(*last, Some(Ok(())));
+    if ready {
         *last = None;
     }
+    ready
 }
 
 /// Whether the last `ensure` succeeded; never runs one (the supervisor's daily prune asks).
@@ -771,6 +810,9 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
     let distro = paths.distro.as_str();
     match step {
         "preflight" => {
+            if let Some(code) = unsupported_pc(pre) {
+                return Err(code.into());
+            }
             if !pre.virtualization_fw && !pre.hypervisor_present {
                 return Err("virtualization_off".into());
             }
@@ -885,6 +927,18 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_arm_pc_or_windows_10_is_refused_before_setup() {
+        use super::{unsupported_pc, Preflight};
+        let pc = |cpu_architecture, os_build| Preflight { cpu_architecture, os_build, ..Preflight::default() };
+        assert_eq!(unsupported_pc(&pc(12, 26100)), Some("pc_arm_unsupported"));
+        assert_eq!(unsupported_pc(&pc(9, 19045)), Some("windows_too_old"));
+        assert_eq!(unsupported_pc(&pc(9, 22000)), None);
+        assert_eq!(unsupported_pc(&pc(0, 0)), None, "unknown values pass");
+        let old: Preflight = serde_json::from_str(r#"{"interface_index":1,"network_category":"Private","virtualization_fw":true,"hypervisor_present":true,"rx_bytes":0}"#).unwrap();
+        assert_eq!(unsupported_pc(&old), None);
+    }
+
     /// The distro mounts no Windows drive by itself: nothing in Konak needs `/mnt/<drive>` (the
     /// app folders are its own drvfs units, data goes through wsl.exe's pipes), so an escape into
     /// the distro does not get the whole C: drive. Interop stays off and systemd on.
@@ -919,13 +973,17 @@ mod tests {
         assert_eq!(order(None, true), ["ensure"]);
     }
 
-    /// After a distro restart the gate checks the store again: a "ready" result is forgotten, so
-    /// the next operation runs `ensure`; a failure is kept for the panel's Retry.
+    /// After a distro restart the gate checks the store again: a "ready" result is forgotten;
+    /// while Konak's own re-check is pending the gate runs no `ensure` (ledger 04 Tier 1 #6: not on
+    /// the window's thread); without one, the next operation runs it. A failure is kept for Retry.
     #[test]
     fn a_distro_restart_makes_the_gate_check_the_store_again() {
         let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
         let ready = cell(Some(Ok(())));
-        forget_ready_in(&ready);
+        assert!(forget_ready_in(&ready));
+        assert!(!forget_ready_in(&ready), "forgotten once");
+        let waiting = ready_in(&ready, true, || true, || panic!("no ensure while the re-check is pending"));
+        assert_eq!(waiting, Err("storage_not_ready".to_string()));
         let ensured = std::cell::Cell::new(0);
         let r = ready_in(&ready, false, || true, || {
             ensured.set(ensured.get() + 1);
@@ -933,7 +991,7 @@ mod tests {
         });
         assert_eq!((r, ensured.get()), (Err("storage_not_ready".to_string()), 1), "ensure ran again and its failure counts");
         let failed = cell(Some(Err("storage_read_only".into())));
-        forget_ready_in(&failed);
+        assert!(!forget_ready_in(&failed));
         assert_eq!(*lock_storage(&failed), Some(Err("storage_read_only".into())), "a failure waits for Retry");
     }
 

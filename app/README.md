@@ -22,6 +22,43 @@ What it does today:
    - Builds `mdns-responder` (Konak's own mDNS responder, in `app/mdns-responder/`).
    - Puts both into `src-tauri/resources/bin/`, which is git-ignored.
 3. `npm run tauri build`. The result is a per-user NSIS installer at `src-tauri/target/release/bundle/nsis/`.
+   Without the updater key (`TAURI_SIGNING_PRIVATE_KEY`) the installer is still made, but the command then ends
+   with an error about the missing private key: expected for a local test build, which has no update signature.
+
+## Release
+Releases are built by hand on the owner's PC and published on GitHub Releases. Konak's updater
+(`src/konak_update.rs`) reads `https://github.com/ozza/konak/releases/latest/download/latest.json` and installs
+only an installer signed with the release key (`RELEASE_KEY_ID` in `src/konak_update.rs`, whose public half is
+`plugins.updater.pubkey` in `tauri.conf.json`), whose signature names the version `latest.json` announces
+(`requireSignedVersion`), and never an older version. The installer is downloaded only from the endpoint's
+host. A test (`the_updater_config_is_the_release_config`) keeps these settings on every pull request; they are
+compiled into every shipped Konak and cannot be changed for it afterwards. Losing that key, or its password,
+means installed copies can never take an update.
+
+1. On main, equal to origin/main, move **Unreleased** in `CHANGELOG.md` to `## [<version>] - <date>`; the
+   version is the same in `tauri.conf.json`, `Cargo.toml` and `package.json`.
+2. `powershell -File scripts/release.ps1 -KeyFile <the updater key>`: builds without the key, then asks the
+   key's password and signs the installer in a separate step (connect the key's disk only for that step),
+   verifies the signature against the release key and checks that it names this installer and version, and
+   writes `latest.json` and `release-notes.md` (the CHANGELOG section and the installer's SHA-256) beside the
+   installer. It publishes nothing; it prints the tag and `gh release create` commands.
+3. Publish the installer and `latest.json` together in one release (not a draft or pre-release: the updater
+   follows `releases/latest`). GitHub's immutable releases must be on for the repository (Settings ›
+   General › Releases), so a published release's files and tag cannot be changed afterwards.
+
+The key stays outside the repo and the dev PC's disk (a password manager or an offline disk).
+
+During an update the updater stops Caddy, mDNS and the keepalive, starts the installer (`/P /UPDATE /R`) and
+exits; the installer starts Konak again (with `--autostart` when Konak had been started at sign-in; a click
+on "Install now" brings the window back through `show-after-update`). When the installer does not start,
+Konak starts its services again and keeps running. When the installer starts but fails (a locked file, or
+the user cancels it), Konak stays closed and the apps are offline until Konak is started again; the installer
+shows its own error. `plugins.updater.windows.installMode` stays `passive`: with `quiet` (`/S`) both the
+installer hook and the updater's `/R` would start Konak.
+
+## Icon
+`icon-src/konak.svg` is the source of every icon: `npx tauri icon icon-src/konak.svg -o <folder>`, then copy the
+files `src-tauri/icons/` already has, and the 64 px one to `static/favicon.png`.
 
 ## Where things live (installed)
 - `%LOCALAPPDATA%\Konak`:
@@ -32,10 +69,10 @@ What it does today:
   - the supervisor heartbeat (`supervisor.json`);
   - each app's install record, the definition it was rendered from (`records\<id>.json`, the previous one as `.prev`);
   - the run marker an uninstall waits on (`op-running.json`);
-  - the install key that proves a backup or update copy was made here (`install-key.dpapi`) and the key
-    that encrypts update copies (`update-key.dpapi`), both DPAPI-protected for this Windows user and never exported;
-  - update copies kept for Undo (`update-copies\`), and the record of an update or Undo that has not finished
-    (`update-inflight.json`; the next start finishes it or rolls it back);
+  - the install key that proves a backup was made here (`install-key.dpapi`), DPAPI-protected for this
+    Windows user and never exported;
+  - the record of an update or Undo that has not finished (`update-inflight.json`; the next start finishes it
+    or rolls it back); the snapshots kept for Undo are in the distro's app store;
   - the distro disk (`wsl\`).
 - App data lives in the distro under `/var/lib/konak/apps/<id>/` (generated secrets in `.env`, mode 600).
 - Media goes in `%USERPROFILE%\Konak\Media`, photos in `%USERPROFILE%\Konak\Photos`.
@@ -53,7 +90,7 @@ These environment variables keep a dev run away from a real install:
 | `KONAK_PHOTOS` | Photos folder |
 | `KONAK_DATA` | Content root (each app's content folder defaults to `<root>\<app name>`) instead of `%USERPROFILE%\Konak\Data` |
 | `KONAK_SKIP_ELEVATION=1` | Skips the UAC step and autostart registration. WSL must already be installed, and no firewall rules are added, so other LAN devices cannot reach the app. |
-| `KONAK_DEV_AUTO_INSTALL=1` | Starts the install at launch, without a click |
+| `KONAK_DEV_AUTO_INSTALL=1` | Starts the install at launch, without a click (debug builds only) |
 
 Port 80 and 443 on the LAN IP must be free. Stop any other web server that holds them first.
 
@@ -62,6 +99,7 @@ Port 80 and 443 on the LAN IP must be free. Stop any other web server that holds
 production builds). URL flags give other states, listed at the top of that file: for example `?empty` (no apps),
 `?setup` (the first-run flow), `?lang=tr`. `?showcase` is the household the README's screenshots show; take them
 at 1280x800, in the light and the dark theme.
+`?konakupd` offers a Konak update on the Updates page (`&konakfail` makes Install now fail).
 
 ### Script tests
 The tests of the distro scripts run under Git for Windows' bash (`KONAK_TEST_BASH` names another one)

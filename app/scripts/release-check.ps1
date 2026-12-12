@@ -1,8 +1,10 @@
 <#
 Developer tool, not part of the app: checks every image of every catalog definition against its registry.
  - the pinned digest still exists (HEAD /v2/<repo>/manifests/<digest>), and
- - when the definition authors a version for the image, the image config label
-   org.opencontainers.image.version starts with it (an image without that label is reported, not failed), and
+ - when the definition authors a version for the image, the image's version is that one or a more precise one
+   of it ("12.4" matches 12.4.1, not 12.40): the config label org.opencontainers.image.version, else the version
+   variable an official image sets (PG_VERSION, VALKEY_VERSION, ...); for an image with neither, the tag in
+   the reference must match (reported as not verified against the image), and
  - every VOLUME the image config declares is a bind target of a declared storage variable of that service
    (equal to one, or inside one). An uncovered VOLUME would become an anonymous volume and be lost.
    The image's User is printed for information.
@@ -75,7 +77,7 @@ function Invoke-Registry([string]$method, [string]$uri, [string]$acceptHeader, [
         $resp = Invoke-WebRequest -UseBasicParsing -Method $method -Uri $uri -Headers $headers -MaximumRedirection 0
         # The raw bytes too: a body is checked against its digest byte for byte.
         $bytes = if ($resp.RawContentStream) { $resp.RawContentStream.ToArray() } else { $null }
-        return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content; Bytes = $bytes; Challenge = $challenge; Location = $resp.Headers['Location'] }
+        return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = $resp.Content; Bytes = $bytes; Challenge = $challenge; Location = @($resp.Headers['Location'])[0] }
     } catch {
         $resp = $_.Exception.Response
         if ($null -eq $resp) { throw }
@@ -84,7 +86,7 @@ function Invoke-Registry([string]$method, [string]$uri, [string]$acceptHeader, [
             return Invoke-Registry $method $uri $acceptHeader ($resp.Headers['WWW-Authenticate'])
         }
         if ($status -ge 300 -and $status -lt 400) {
-            return [pscustomobject]@{ Status = $status; Body = $null; Challenge = $challenge; Location = $resp.Headers['Location'] }
+            return [pscustomobject]@{ Status = $status; Body = $null; Challenge = $challenge; Location = @($resp.Headers['Location'])[0] }
         }
         return [pscustomobject]@{ Status = $status; Body = $null; Challenge = $challenge }
     }
@@ -145,6 +147,29 @@ function Get-VersionLabel($config) {
     return $config.Labels.'org.opencontainers.image.version'
 }
 
+# The image's version and where it came from: the label org.opencontainers.image.version, else the version
+# variable official images set in their environment instead (postgres PG_VERSION, valkey VALKEY_VERSION,
+# redis REDIS_VERSION, nextcloud NEXTCLOUD_VERSION: <last part of the repo name>_VERSION, PG_ for postgres).
+function Get-ImageVersion($config, [string]$repo) {
+    $label = Get-VersionLabel $config
+    if ($label) { return @($label, 'label') }
+    $base = ($repo -split '/')[-1].ToUpper() -replace '[^A-Z0-9]', '_'
+    $names = @("${base}_VERSION") + $(if ($base -eq 'POSTGRES') { @('PG_VERSION') } else { @() })
+    foreach ($e in @($config.Env)) {
+        foreach ($n in $names) {
+            if ($e -like "$n=*") { return @($e.Substring($n.Length + 1), $n) }
+        }
+    }
+    return @($null, $null)
+}
+
+# Whether an image's version is the authored one or a more precise one of it: "12.4" matches 12.4, 12.4.1 and
+# 12.4-alpine, not 12.40.
+function Test-VersionMatch([string]$actual, [string]$authored) {
+    $a = $actual.TrimStart('v'); $w = $authored.TrimStart('v')
+    return ($a -eq $w) -or ($a.Length -gt $w.Length -and $a.StartsWith($w) -and '.-+'.Contains([string]$a[$w.Length]))
+}
+
 # The VOLUME paths of an image config, normalised (no trailing slash).
 function Get-ImageVolumes($config) {
     if ($null -eq $config.Volumes) { return @() }
@@ -166,6 +191,13 @@ foreach ($case in @(
     @('/data/x', @('/data'), $true), @('/data', @('/data/'), $true), @('/data', @('/'), $true), @('/data', @(), $false)
 )) {
     if ((Test-VolumeCovered $case[0] $case[1]) -ne $case[2]) { throw "Test-VolumeCovered self-test failed for $($case[0]) vs $($case[1] -join ',')" }
+}
+
+foreach ($case in @(
+    @('12.4', '12.4', $true), @('12.4.1', '12.4', $true), @('v12.4-alpine', '12.4', $true), @('12.40', '12.4', $false),
+    @('14.19', '14', $true), @('140', '14', $false), @('9.1.2', '9.1.2', $true), @('9.1', '9.1.2', $false)
+)) {
+    if ((Test-VersionMatch $case[0] $case[1]) -ne $case[2]) { throw "Test-VersionMatch self-test failed for $($case[0]) vs $($case[1])" }
 }
 
 $failed = 0
@@ -200,13 +232,19 @@ foreach ($row in $rows) {
         if ($row.Version -eq '-') {
             $note += ' (no authored version)'
         } else {
-            $label = Get-VersionLabel $config
-            if (-not $label) {
-                $note += ", no version label (authored $($row.Version))"
-            } elseif ($label.TrimStart('v').StartsWith($row.Version.TrimStart('v'))) {
-                $note += ", version $label matches $($row.Version)"
+            $found, $source = Get-ImageVersion $config $img.Repo
+            $tagOf = if ($row.Ref -match ':([^/:]+)$') { $Matches[1] } else { $null }
+            if (-not $found) {
+                # Nothing in the image says its version: the definition must at least agree with itself.
+                if ($tagOf -and (Test-VersionMatch $tagOf $row.Version)) {
+                    $note += ", no version in the image; tag $tagOf matches $($row.Version)"
+                } else {
+                    $problems += "no version in the image, and the tag $tagOf is not $($row.Version)"
+                }
+            } elseif (Test-VersionMatch $found $row.Version) {
+                $note += ", version $found ($source) matches $($row.Version)"
             } else {
-                $problems += "version label $label does not start with $($row.Version)"
+                $problems += "version $found ($source) is not $($row.Version)"
             }
         }
         $volumes = Get-ImageVolumes $config

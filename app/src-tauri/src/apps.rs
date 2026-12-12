@@ -280,7 +280,7 @@ fn podman_ps_with(paths: &Paths, wait: std::time::Duration) -> Result<Ps, String
     if !out.ok && out.text != "distro_not_responding" {
         // Within a streak of failures (`ps_streak`), not logged at every poll.
         if !PS_FAILING.lock().unwrap_or_else(|e| e.into_inner()).contains(&paths.home) {
-            crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
+            crate::log(paths, &format!("podman ps failed, tried again: {}", Redactor::new(vec![]).apply(&tail(&out.text, 2))));
         }
         std::thread::sleep(wait);
         out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
@@ -960,7 +960,7 @@ fn write_mounts(paths: &Paths, m: &Manifest, start: bool, new: &BTreeMap<String,
         args.push("start");
     }
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
-    crate::log(paths, &format!("mounts of {}: {}", m.id(), tail(&out.text, 2)));
+    crate::log(paths, &format!("mounts of {}: {}", m.id(), Redactor::new(vec![]).apply(&tail(&out.text, 2))));
     // Started mounts clear a boot skip, as `mounts_start` does (storage.sh drops its reason file).
     mounts_result(&out).inspect(|()| if start { clear_boot_skipped(m.id()) })
 }
@@ -1049,7 +1049,7 @@ pub(crate) fn refresh_changed_mounts(paths: &Paths, ids: &[String], busy: &std::
             waited = true;
             let out = shell::distro_script(&paths.distro, BOOT_WAIT_SH, &[&BOOT_WAIT_S.to_string()]);
             if !out.ok {
-                crate::log(paths, &format!("mount refresh goes on: {}", tail(&out.text, 2)));
+                crate::log(paths, &format!("mount refresh goes on: {}", Redactor::new(vec![]).apply(&tail(&out.text, 2))));
             }
         }
         let r = refresh_mounts(paths, id);
@@ -1067,6 +1067,13 @@ fn redacted(paths: &Paths, text: &str) -> String {
 /// Renders the app under `name` for the web `ports` and, with `up`, (re)creates and starts it; with
 /// `hook`, runs it after the app is healthy. Without `up` only the files are written (a stopped app
 /// stays stopped) and `hook` is not run.
+/// An image registry refused the pull for too many downloads (Docker Hub's limit for anonymous pulls
+/// from one IP address): the panel says to try again later instead of showing the raw error.
+fn rate_limited(output: &str) -> bool {
+    let o = output.to_ascii_lowercase();
+    o.contains("toomanyrequests") || o.contains("429 too many requests")
+}
+
 pub(crate) fn run_install(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Option<&str>, ports: WebPorts, up: bool) -> Result<(), String> {
     port_of(m)?;
     // Mount units first: they are started before the containers, and a missing folder stops here.
@@ -1093,7 +1100,8 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
     crate::log(paths, &format!("install {} as {name}: {}", m.id(), redacted(paths, &tail(&out.text, 2))));
     if !out.ok {
-        return Err(redacted(paths, &format!("install of {} failed: {}", m.id(), tail(&out.text, 6))));
+        let failure = redacted(paths, &format!("install of {} failed: {}", m.id(), tail(&out.text, 6)));
+        return Err(if rate_limited(&out.text) { format!("registry_rate_limited: {failure}") } else { failure });
     }
     if up {
         windows_side_check(m.id(), port, PORT_WINDOW)?;
@@ -1450,7 +1458,7 @@ fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>,
     let mut args = vec![m.id(), uid.as_str(), gid.as_str()];
     args.extend(vars.iter().map(String::as_str));
     let out = run(PROBE_SH, &args);
-    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id(), tail(&out.text, 3)));
+    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id(), Redactor::new(vec![]).apply(&tail(&out.text, 3))));
     if out.ok {
         return Ok(());
     }
@@ -2416,6 +2424,17 @@ pub(crate) mod tests {
     /// Keep data: containers down and the mount units disabled; the subvolume, the cache and the
     /// record stay. Delete data: containers and volumes down, units removed, then the subvolume, its
     /// snapshots and the cache (`app-delete`), and the record. A failed step stops the rest.
+    /// Ledger 04 Tier 1 #9: what the distro prints reaches `install.log` (which users attach to bug
+    /// reports) only through the redactor, or as a hook's output, which `run_hook` redacts.
+    #[test]
+    fn distro_output_is_redacted_before_it_is_logged() {
+        let src = include_str!("apps.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let raw: Vec<&str> = src.lines().filter(|l| l.contains("crate::log(") && l.contains("tail(&out.text") && !l.contains("redacted(") && !l.contains("Redactor::")).collect();
+        assert!(raw.is_empty(), "{raw:#?}");
+        assert!(src.contains("let text = redacted(paths, &tail(&out.text, 6));"), "run_hook redacts its output");
+    }
+
     #[test]
     fn remove_keep_data_keeps_subvolume_and_record() {
         for (tag, delete_data) in [("keep", false), ("delete", true)] {
@@ -3554,6 +3573,9 @@ pub(crate) mod tests {
         assert!(health_failed("install of immich failed: curl: (7) ...\nimmich did not answer on /api/server/ping within 300 seconds"));
         assert!(health_failed(&windows_side_check("immich", 1, std::time::Duration::ZERO).unwrap_err()));
         assert!(!health_failed("install of immich failed: Error response from daemon: pull access denied"));
+        assert!(rate_limited("Error response from daemon: toomanyrequests: You have reached your unauthenticated pull rate limit."));
+        assert!(rate_limited("pulling image: 429 Too Many Requests"));
+        assert!(!rate_limited("Error response from daemon: pull access denied"));
     }
 
     #[test]

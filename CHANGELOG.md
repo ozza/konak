@@ -4,11 +4,32 @@ All notable changes to Konak are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Konak has no published release yet. Until the first one, every change goes under **Unreleased**.
+Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-12
+
+The first public release.
+
 ### Added
+- **Konak updates itself.** Konak looks for a newer version on GitHub shortly after start and once a day
+  (a setting turns this off) and shows it on the Updates page, with its notes and an "Install now"
+  button; Konak then restarts in the same folder, and the apps restart with it (a few minutes). A new
+  setting installs Konak's updates on their own at night (03:00-05:00, while the PC is on), off by
+  default. An update never starts while a backup, restore, app install or app update runs, is installed
+  only when it is signed with Konak's release key for that version, and never goes back to an older
+  version. Settings show Konak's version.
+- **Installer and uninstaller.** The installer names its publisher, Konak contributors. On uninstall,
+  "Delete the application data" is the one choice about Konak's data; Konak asks once more before it
+  deletes anything. The README lists the system requirements, what Konak connects to, and what an
+  uninstall keeps.
+- **Konak's own icon** for the installer, the window, the taskbar and the tray, instead of the
+  framework's default.
+- **Licences.** The installer ships the licence notices of the third-party software in it; Settings
+  links to them and to the source code.
+- **Unsupported PCs are told at once.** Setup stops with a clear message on an ARM PC or on Windows 10,
+  before it installs anything.
 - **Twelve apps in the catalog.** The app catalog now holds twelve apps for a family: films and music, photo
   backup, files and calendars, passwords, documents, recipes, budget, audiobooks, notes, to-do lists,
   bookmarks and app monitoring. Each was tested on a clean PC through install, backup and restore, and
@@ -69,6 +90,21 @@ Konak has no published release yet. Until the first one, every change goes under
 - MCP: `konak_status` lists the catalog's app ids; the tool texts no longer name apps.
 
 ### Fixed
+- A scheduled backup that fails, or that Konak's closing cuts off, is tried again an hour later, up to
+  three times, instead of waiting for the next scheduled day.
+- When port 80 is taken and Konak's web server restarts, it keeps the same fallback ports, so app
+  addresses and bookmarks stay the same.
+- After the Linux environment restarts, Konak checks its app storage again at once instead of during
+  the next app action, which could freeze the window; when the check fails, the panel shows the storage
+  notice with Try again.
+- A WSL service that stops answering no longer hangs the panel's checks or AI agents' tools: Konak waits
+  ten seconds for it and then reports WSL as not responding.
+- When Konak has to make a new root certificate because the old one's key is gone, the old one no longer
+  stays trusted on this PC: it is removed at the next "Trust on this PC" or at uninstall.
+- The uninstaller says when a cleanup step did not finish (for example a declined certificate or
+  administrator prompt) and where the details are, instead of finishing silently.
+- A restore cut off by Konak closing is rolled back at the next start as before, and the panel now says
+  so, instead of leaving the user to think it finished.
 - Folder names that differ only in upper and lower case (`Report.pdf`, `report.pdf`) are kept as two files
   in app folders, including folders that a restore creates.
 - Apps installed right after first-run setup could not find their own folder until the Linux environment

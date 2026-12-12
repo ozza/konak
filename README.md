@@ -8,7 +8,7 @@
 ![Rust + Tauri](https://img.shields.io/badge/Rust-Tauri-B7410E?style=flat-square)
 ![Apps](https://img.shields.io/badge/apps-12-2563EB?style=flat-square)
 [![GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-3DA639?style=flat-square)](LICENSE)
-![Status](https://img.shields.io/badge/status-in%20development-D9A03A?style=flat-square)
+![Status](https://img.shields.io/badge/status-early%20release-D9A03A?style=flat-square)
 ![Vibe coded](https://img.shields.io/badge/vibe-coded-8A63D2?style=flat-square)
 
 **English** · [Türkçe](README.tr.md)
@@ -26,8 +26,7 @@ firewall rules, certificates, backups. Konak does all of it. You pick an app, cl
 finish its setup in the browser.
 
 > [!WARNING]
-> **Konak is in active development.** It is not released yet, and there is no installer to download.
-> Features, file formats and the install layout can still change. Do not keep data in it that you have
+> **Konak is an early release.** Features, file formats and the install layout can still change. Do not keep data in it that you have
 > no other copy of.
 
 > [!NOTE]
@@ -42,6 +41,55 @@ finish its setup in the browser.
 </picture></a>
 
 </div>
+
+## Install
+
+You need:
+
+- Windows 11 on an x64 PC (Intel or AMD; ARM PCs are not supported yet), with virtualization turned on
+  in the firmware (most PCs have it on).
+- Memory: 8 GB is enough for a few small apps; 16 GB for the photo and media apps together.
+- Disk space: a few GB for Konak's own Linux environment, then each app's images (a few hundred MB to a
+  few GB) and its data.
+- An internet connection while Konak sets up and while it installs or updates an app.
+
+1. Download `Konak_<version>_x64-setup.exe` from the [latest release](https://github.com/ozza/konak/releases/latest).
+2. Run it. The installer is not code-signed yet, so Windows may show "Windows protected your PC". Choose
+   **More info**, check that the app is Konak, then **Run anyway**. The release page lists the file's
+   SHA-256, which shows that the download arrived whole.
+3. Konak opens and sets up the rest. It asks for administrator rights once. If WSL is not on the PC yet,
+   it may ask for one restart and continues by itself afterwards.
+
+Konak looks for its own updates once a day and shows them on its Updates page, or installs them at night
+if you turn that on. It installs only updates signed with its own release key. Your apps restart with
+Konak during an update and are unavailable for a few minutes.
+
+### What Konak connects to
+
+Konak sends no usage data. It goes online only for these:
+
+- Once a day, GitHub, to see whether a newer Konak exists (Settings can turn this off), and the download
+  when you install one.
+- During setup: Microsoft for WSL, the Debian image and its package mirrors, and GitHub for
+  docker-compose.
+- When you install, update or restore an app: Docker Hub and GitHub's container registry, for the app's
+  images.
+
+The apps themselves may go online on their own, for example to fetch film artwork.
+
+### Uninstall
+
+Uninstall Konak in Windows Settings › Apps › Installed apps. On the uninstaller's first page, **Delete
+the application data** decides what happens to Konak's data:
+
+- Not ticked (the default): the apps and everything they keep inside Konak (settings, passwords,
+  databases) stay on the disk, often several GB, and Konak picks up where it left off when you install
+  it again. To delete them later, install Konak again and uninstall it with the box ticked.
+- Ticked: Konak asks once more, then deletes them for good.
+
+Either way these stay: your Photos and Media folders and the folders that hold your apps' files, your
+backup files, and WSL itself. Phones and other PCs that installed Konak's certificate keep it until you
+remove it in their certificate settings. A home network that setup switched to Private stays Private.
 
 ## Apps
 
@@ -62,7 +110,7 @@ Twelve apps a household can use every day:
 | Budget | [Actual Budget](https://actualbudget.org) | Plan the household budget and track every expense. |
 | Monitoring | [Uptime Kuma](https://uptime.kuma.pet) | Tells you when one of your apps or websites stops. |
 
-Every app is tested on a clean Windows PC before it joins: install, backup, restore, update and Undo.
+Every app went through install, backup, restore, update and Undo on a clean Windows PC before it joined.
 The catalog keeps growing. Missing an app you use? [Suggest it](../../issues).
 
 The Android apps of Vaultwarden and Actual Budget, which need a secure connection, are not tested yet.
@@ -75,8 +123,8 @@ The Android apps of Vaultwarden and Actual Budget, which need a secure connectio
   `.local` names reaches most apps by the PC's IP address instead.
 - **Guided installs.** A short wizard says what the app does, the memory it needs and where its files
   live, and checks the PC before it starts.
-- **Updates you can undo.** Konak copies the app before an update, puts it back if something fails,
-  and lets you undo the update for 7 days.
+- **Updates you can undo.** Konak takes a snapshot of the app before an update, goes back to it if
+  something fails, and lets you undo the update for 7 days.
 - **Encrypted backups.** Apps, their data and your Photos and Media folders go into one encrypted file,
   on a schedule. Restore everything or only some apps, on the same PC or a new one.
 - **Home network only.** Apps are reachable at home and blocked on public networks. Windows never asks
@@ -119,13 +167,12 @@ compose file and its texts in both languages.
 
 | Platform | Status |
 |---|---|
-| Windows 11 (x64) | In development |
+| Windows 11 (x64) | Early release |
 | Linux | Planned |
 | macOS | Planned |
 
 ## Roadmap
 
-- A first release, with an installer and updates of Konak itself
 - More apps in the catalog
 - Remote access from outside the home through a guided Tailscale setup
 - Your own domain (for example `home.arpa`) instead of `.local` names
@@ -140,7 +187,8 @@ touches that app's folder and one line of the lock file.
 <details>
 <summary><b>Build from source</b></summary>
 
-You need Windows 11 x64, [Node.js](https://nodejs.org) and [Rust](https://rustup.rs).
+You need Windows 11 x64, [Node.js](https://nodejs.org), [Rust](https://rustup.rs) and the Visual Studio
+Build Tools with "Desktop development with C++".
 
 ```powershell
 cd app
@@ -150,7 +198,7 @@ npm run tauri build                          # per-user installer in src-tauri/t
 ```
 
 [`app/README.md`](app/README.md) covers development runs, where Konak keeps its files, the MCP server,
-adding an app and uninstalling.
+adding an app, uninstalling and making a release.
 
 </details>
 

@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, failureOp, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type KonakUpdate, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -66,7 +66,9 @@
   let updates = $state<PendingApp[] | null>(null);
   /** The update or Undo each app runs, or the one that failed (kept until its failure is dismissed). */
   let runs = $state<Record<string, UpdateRun>>({});
-  let updateCount = $derived(updates ? updates.filter(offered).length : null);
+  /** Konak's own update (`konak_update_status`, then the `konak-update` event). */
+  let konakUpdate = $state<KonakUpdate | null>(null);
+  let updateCount = $derived(updates ? updates.filter(offered).length + (konakUpdate?.offer ? 1 : 0) : null);
   const loadUpdates = () =>
     invoke<PendingApp[]>("pending_updates")
       .then((u) => (updates = u))
@@ -89,6 +91,13 @@
   /** An app installed without its backup choice saved (`install-note`); cleared once the backup settings are opened. */
   let backupChoiceLost = $state<string | null>(null);
   const loadScheduled = () => invoke<ScheduledRun | null>("last_scheduled_backup").then((r) => (lastScheduled = r)).catch(() => {});
+  /** An app whose restore Konak's end cut off, rolled back to its earlier data at the next start. */
+  let restoreRolledBack = $state<string | null>(null);
+  const loadRolledBack = () => invoke<string | null>("restore_rolled_back").then((r) => (restoreRolledBack = r)).catch(() => {});
+  const dismissRolledBack = () => {
+    restoreRolledBack = null;
+    invoke("dismiss_restore_rollback").catch(() => {});
+  };
   let logsFor = $state<AppInfo | null>(null);
   let removeFor = $state<AppInfo | null>(null);
 
@@ -204,7 +213,10 @@
     // Network category and firewall rules can change while Konak is not running; both reads are cheap.
     invoke("refresh_network");
     loadScheduled();
+    loadRolledBack();
     loadUpdates();
+    invoke<KonakUpdate>("konak_update_status").then((s) => (konakUpdate = s));
+    const unlistenKonak = listen<KonakUpdate>("konak-update", ({ payload }) => (konakUpdate = payload));
     // Poll only while the window is visible; the tray keeps Konak running when it is hidden.
     const visible = () => document.visibilityState === "visible";
     // A poll still waiting for its answer (a hung distro) is not started again.
@@ -243,6 +255,7 @@
         refresh();
         if (["install", "remove", "restore", "update", "undo"].includes(p.op)) loadUpdates();
         if (["install", "remove", "forget_kept", "restore"].includes(p.op)) loadKept();
+        if (p.op === "restore") loadRolledBack();
       }
     });
     const unlistenUpdate = listen<UpdateProgress>("update-progress", ({ payload: p }) => {
@@ -269,6 +282,7 @@
     const unlistenBackup = listen<{ state: string }>("backup-progress", ({ payload }) => payload.state !== "running" && loadScheduled());
     return () => {
       unlistenBackup.then((f) => f());
+      unlistenKonak.then((f) => f());
       unlistenNote.then((f) => f());
       clearTimeout(diagTimer);
       clearInterval(diagRefresh);
@@ -308,7 +322,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} restoreRolledBack={restoreRolledBack ? appName(restoreRolledBack) : null} ondismissrollback={dismissRolledBack} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp
@@ -334,7 +348,7 @@
           ondismiss={(id) => (failed = patch(failed, id, null))}
         />
       {:else if shown === "updates"}
-        <UpdatesPage {updates} onopen={openUpdate} />
+        <UpdatesPage {updates} konak={konakUpdate} onopen={openUpdate} />
       {:else if shown === "settings"}
         <SettingsPage apps={apps ?? []} />
       {:else if shown === "host"}

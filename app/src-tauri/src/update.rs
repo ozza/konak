@@ -752,13 +752,17 @@ fn inflight_offline_with(paths: &Paths, known: &dyn Fn(&str, u32) -> bool) -> Op
 fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_of: &dyn Fn(&str, u32) -> Option<Manifest>) -> Option<String> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
-        crate::log(paths, "update: the record of an unfinished update is unreadable; removed");
-        // Its app's route was paused before the services started.
-        if let Some(id) = inflight_app(paths) {
-            t.resume_route(&id);
-        }
-        unmark(paths);
-        return None;
+        // Without the phase and the snapshot nothing tells whether the app's state was migrated half
+        // way: the app stays offline with the record kept (the panel's `no_snapshot` notice says to
+        // remove it with its data and restore it). A record that does not even name its app is removed.
+        let Some(id) = inflight_app(paths) else {
+            crate::log(paths, "update: the record of an unfinished update is unreadable and names no app; removed");
+            unmark(paths);
+            return None;
+        };
+        t.pause_route(&id);
+        crate::log(paths, &format!("update {id}: THE RECORD OF ITS UNFINISHED UPDATE IS UNREADABLE; the app stays offline. Remove it with its data deleted, then restore it from a backup"));
+        return Some(id);
     };
     let id = m.id.clone();
     let old_port = records::decode(m.old_record.clone()).ok().map(|r| r.definition.port());
@@ -1765,6 +1769,29 @@ mod tests {
     /// Konak ended at the commit and this catalog lacks the revision the state was migrated to:
     /// the old record is never left on the new state as if nothing happened. The operation record
     /// stays, the route stays closed, and a Konak that has the revision finishes the commit.
+    /// A damaged operation record never puts the app back online on data that may be half migrated:
+    /// the route stays closed and the record stays, so the panel shows the way out. One that names no
+    /// app cannot be acted on and is removed.
+    #[test]
+    fn an_unreadable_record_keeps_the_app_offline() {
+        let paths = konak("record-unreadable");
+        std::fs::write(inflight_file(&paths), format!(r#"{{"id":"{ID}","phase":7}}"#)).unwrap();
+        let t = Fake::new();
+        let named = recover_with(&paths, &Quiet, &t, &|_, _| None);
+        let (kept, offline) = (inflight_file(&paths).exists(), inflight_offline_with(&paths, &|_, _| false));
+        std::fs::write(inflight_file(&paths), b"not json").unwrap();
+        let t2 = Fake::new();
+        let none = recover_with(&paths, &Quiet, &t2, &|_, _| None);
+        let gone = !inflight_file(&paths).exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(named.as_deref(), Some(ID));
+        assert_eq!(t.calls(), s(&["pause jellyfin"]));
+        assert!(kept);
+        assert_eq!(offline, Some((ID.to_string(), Offline::NoSnapshot)));
+        assert_eq!(none, None);
+        assert!(t2.calls().is_empty() && gone);
+    }
+
     #[test]
     fn a_commit_without_its_definition_keeps_the_record_and_the_route_closed() {
         let paths = konak("commit-no-def");

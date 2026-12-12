@@ -90,6 +90,7 @@ pub fn busy_code_for(op: Option<&str>) -> &'static str {
     match op {
         Some("recover") => "backup_housekeeping",
         Some("forget") => "forget_running",
+        Some("konak-update") => "konak_update_running",
         _ => "backup_running",
     }
 }
@@ -465,18 +466,37 @@ pub fn due(s: &Schedule, last: PrimitiveDateTime, now: PrimitiveDateTime) -> boo
     latest_slot(s, now).is_some_and(|slot| slot > last)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct ScheduleState {
     /// The last scheduled run, or when the schedule was set or changed.
     baseline_unix: u64,
+    /// When the slot's run is tried again: set while a scheduled run goes on (so a Konak that
+    /// ended mid-run tries again) and after it failed; cleared when it ends well or is cancelled.
+    #[serde(default)]
+    retry_unix: Option<u64>,
+    /// The runs the current slot has had, the first included.
+    #[serde(default)]
+    tries: u8,
 }
+
+/// A failed or interrupted scheduled run is tried again an hour later, up to three runs a slot.
+const RETRY_AFTER: u64 = 3600;
+const MAX_TRIES: u8 = 3;
 
 fn schedule_file(paths: &Paths) -> PathBuf {
     paths.home.join("backup-schedule.json")
 }
 
 fn write_baseline(paths: &Paths, unix: u64) {
-    let body = serde_json::to_vec(&ScheduleState { baseline_unix: unix }).unwrap();
+    write_schedule_state(paths, &ScheduleState { baseline_unix: unix, ..Default::default() });
+}
+
+fn read_schedule_state(paths: &Paths) -> Option<ScheduleState> {
+    std::fs::read(schedule_file(paths)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn write_schedule_state(paths: &Paths, state: &ScheduleState) {
+    let body = serde_json::to_vec(state).unwrap();
     if let Err(e) = settings::write_atomic(&schedule_file(paths), &body) {
         crate::log(paths, &format!("backup schedule: cannot save its state: {e}"));
     }
@@ -490,8 +510,9 @@ pub fn reset_schedule(paths: &Paths) {
 /// The slot a skip was last logged for, so a slot kept due is logged once, not every tick.
 static SKIP_LOGGED: Mutex<Option<PrimitiveDateTime>> = Mutex::new(None);
 
+#[cfg(test)]
 fn read_baseline(paths: &Paths) -> Option<u64> {
-    std::fs::read(schedule_file(paths)).ok().and_then(|b| serde_json::from_slice::<ScheduleState>(&b).ok()).map(|b| b.baseline_unix)
+    read_schedule_state(paths).map(|b| b.baseline_unix)
 }
 
 /// Logs `msg` once for the current scheduled slot.
@@ -523,6 +544,7 @@ fn drive_missing(location: &str) -> bool {
 /// due. While no location or no password is set, the slot is passed over (the starting point moves
 /// on), so the first scheduled run after setting them is the next slot, not one at once. While the
 /// location's drive is missing, the slot stays due (logged once) and runs when the drive is back.
+/// A run that failed or did not end (Konak was closed) is due again an hour later (`RETRY_AFTER`).
 pub fn scheduled_due(paths: &Paths) -> bool {
     !running() && schedule_check(paths, &settings::load(paths), now())
 }
@@ -532,10 +554,11 @@ fn schedule_check(paths: &Paths, s: &settings::Settings, t: u64) -> bool {
     if sched.kind == "off" {
         return false;
     }
-    let Some(baseline) = read_baseline(paths) else {
+    let Some(state) = read_schedule_state(paths) else {
         write_baseline(paths, t);
         return false;
     };
+    let baseline = state.baseline_unix;
     // A run made while the clock was wrong in the future would hold every later slot back.
     if baseline > t + FUTURE_SLACK {
         crate::log(paths, &format!("backup schedule: its last run ({baseline}) is in the future; counting from now"));
@@ -543,7 +566,7 @@ fn schedule_check(paths: &Paths, s: &settings::Settings, t: u64) -> bool {
         return false;
     }
     let (Some(last), Some(local)) = (local_of(baseline), local_of(t)) else { return false };
-    if !due(sched, last, local) {
+    if !due(sched, last, local) && state.retry_unix.is_none_or(|r| t < r) {
         return false;
     }
     let reason = if s.backup.location.is_none() {
@@ -565,9 +588,28 @@ fn schedule_check(paths: &Paths, s: &settings::Settings, t: u64) -> bool {
     true
 }
 
-/// Marks the current slot as done; called once a scheduled run has started.
+/// Marks the current slot as done; called once a scheduled run has started. Until the run ends
+/// well (`settle_slot`), it is tried again after `RETRY_AFTER`, up to `MAX_TRIES` runs a slot.
 pub fn consume_slot(paths: &Paths) {
-    write_baseline(paths, now());
+    consume_slot_at(paths, &settings::load(paths).backup.schedule, now());
+}
+
+fn consume_slot_at(paths: &Paths, sched: &Schedule, t: u64) {
+    let old = read_schedule_state(paths).unwrap_or_default();
+    let fresh = match (local_of(old.baseline_unix), local_of(t)) {
+        (Some(last), Some(local)) => due(sched, last, local),
+        _ => true,
+    };
+    let tries = if fresh { 1 } else { old.tries.saturating_add(1) };
+    write_schedule_state(paths, &ScheduleState { baseline_unix: t, retry_unix: (tries < MAX_TRIES).then_some(t + RETRY_AFTER), tries });
+}
+
+/// A scheduled run has ended: done or cancelled, the slot is settled; failed, it is tried again
+/// `RETRY_AFTER` from now while it has tries left.
+fn settle_slot(paths: &Paths, failed: bool, t: u64) {
+    let Some(mut state) = read_schedule_state(paths) else { return };
+    state.retry_unix = (failed && state.tries < MAX_TRIES).then_some(t + RETRY_AFTER);
+    write_schedule_state(paths, &state);
 }
 
 // ---- History and listing ---------------------------------------------------------------------------
@@ -1636,6 +1678,10 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
         notes,
         scheduled,
     };
+    // A manual backup that ends well also stands for a scheduled run still to be tried again.
+    if scheduled || result.is_ok() {
+        settle_slot(paths, result.is_err() && !was_cancelled, now());
+    }
     match &result {
         Ok((p, left_out)) => {
             let size = std::fs::metadata(p).map_or(0, |m| m.len());
@@ -3444,6 +3490,51 @@ pub(crate) mod tests {
             assert_eq!(baseline, Some(t - 3 * day), "still due once the drive is back");
         }
         assert!(!drive_missing(r"\\nas\share") && !drive_missing(r"C:\x"));
+    }
+
+    /// Ledger 04 Tier 1 #3: a scheduled run that failed, or that Konak's end cut off, is tried
+    /// again an hour later, up to three runs a slot; one that ends well or is cancelled is not.
+    #[test]
+    fn a_failed_or_cut_off_scheduled_run_is_tried_again() {
+        let paths = crate::settings::tests::temp_paths("schedule-retry");
+        let out = temp_dir("schedule-retry-out");
+        let (t, day, hour) = (now(), 86_400, RETRY_AFTER);
+        let mut s = settings::Settings::default();
+        s.backup.location = Some(out.to_string_lossy().to_string());
+        s.backup.password_set = true;
+        let sched = s.backup.schedule.clone();
+        // A slot is due and its run starts; Konak ends before the run does.
+        write_baseline(&paths, t - 3 * day);
+        let first = schedule_check(&paths, &s, t);
+        consume_slot_at(&paths, &sched, t);
+        let during = schedule_check(&paths, &s, t + 60);
+        let cut_off = schedule_check(&paths, &s, t + hour);
+        // The second run fails: tried again an hour after it ended.
+        consume_slot_at(&paths, &sched, t + hour);
+        settle_slot(&paths, true, t + 2 * hour);
+        let too_soon = schedule_check(&paths, &s, t + 2 * hour + 60);
+        let third_due = schedule_check(&paths, &s, t + 3 * hour);
+        // The third run fails too: no fourth run for this slot.
+        consume_slot_at(&paths, &sched, t + 3 * hour);
+        settle_slot(&paths, true, t + 3 * hour + 60);
+        let fourth = schedule_check(&paths, &s, t + 5 * hour);
+        // The next slot starts counting again from one.
+        consume_slot_at(&paths, &sched, t + day + 60);
+        let next_slot_tries = read_schedule_state(&paths).map(|x| (x.tries, x.retry_unix));
+        // A run that ends well is settled, and so is a cancelled one.
+        settle_slot(&paths, false, t + day + 120);
+        let after_ok = schedule_check(&paths, &s, t + day + 2 * hour);
+        // A file an older Konak wrote (no retry fields) still reads.
+        std::fs::write(schedule_file(&paths), format!("{{\"baseline_unix\":{}}}", t - 3 * day)).unwrap();
+        let old_file = schedule_check(&paths, &s, t);
+        cleanup(&paths, &out);
+        assert!(first && !during, "{first} {during}");
+        assert!(cut_off, "a run Konak's end cut off is tried again");
+        assert!(!too_soon && third_due, "{too_soon} {third_due}");
+        assert!(!fourth, "three runs a slot at most");
+        assert_eq!(next_slot_tries, Some((1, Some(t + day + 60 + hour))));
+        assert!(!after_ok);
+        assert!(old_file);
     }
 
     #[test]

@@ -11,5 +11,8 @@ $rx = (Get-NetAdapter -Physical | Get-NetAdapterStatistics | Measure-Object -Pro
     network_category  = if ($profile) { [string]$profile.NetworkCategory } else { 'Unknown' }
     virtualization_fw = [bool](Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled
     hypervisor_present = [bool](Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+    # The CPU's own architecture (12 = ARM64), also when this x64 script runs emulated on an ARM PC.
+    cpu_architecture  = [int](Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture
+    os_build          = [int][Environment]::OSVersion.Version.Build
     rx_bytes          = [int64]$rx
 } | ConvertTo-Json -Compress

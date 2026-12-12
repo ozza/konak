@@ -680,8 +680,27 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
         _ => None,
     };
     log(paths, &format!("restore {id}: an unfinished restore was rolled back to the previous data (state.json: {put_back:?}, started again: {started:?})"));
+    // For the panel's notice (`rolled_back_app`), so the user does not take the restore as done.
+    if let Err(e) = settings::write_atomic(&rolled_back_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
+        log(paths, &format!("restore {id}: cannot save the rollback notice: {e}"));
+    }
     unmark(paths);
     Some((id, Ok(())))
+}
+
+fn rolled_back_file(paths: &Paths) -> PathBuf {
+    paths.home.join("restore-rolled-back.json")
+}
+
+/// The app an unfinished restore was rolled back for, until the user dismisses the panel's notice.
+pub fn rolled_back_app(paths: &Paths) -> Option<String> {
+    let body = std::fs::read(rolled_back_file(paths)).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["app"].as_str().map(String::from))
+}
+
+/// The notice was read (dismissed, or the run's own failure already said it).
+pub fn clear_rolled_back(paths: &Paths) {
+    let _ = std::fs::remove_file(rolled_back_file(paths));
 }
 
 // ---- Rules ---------------------------------------------------------------------------------------
@@ -3911,8 +3930,11 @@ mod tests {
         let after_new = State::load(&paths).apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         // A replaced, stopped app: its old entry comes back, it is not started.
         mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
+        let new_app_notice = rolled_back_app(&paths);
         recover(&paths, &t);
         let after_old = State::load(&paths).apps;
+        let notice = rolled_back_app(&paths);
+        clear_rolled_back(&paths);
         mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
         recover(&paths, &t);
         let commit_marker_left = inflight_file(&paths).exists();
@@ -3920,7 +3942,12 @@ mod tests {
         mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &failing);
         let failed_marker_left = inflight_file(&paths).exists();
+        let no_notice = rolled_back_app(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
+        // Ledger 04 Tier 1 #5: a rollback is told in the panel; a commit or a failed rollback is not.
+        assert_eq!(new_app_notice.as_deref(), Some("nextcloud"));
+        assert_eq!(notice.as_deref(), Some("vaultwarden"));
+        assert_eq!(no_notice, None);
         assert_eq!(*t.calls.borrow(), ["rollback nextcloud false", "rollback vaultwarden true", "commit vaultwarden"]);
         assert_eq!(after_new, ["vaultwarden"]);
         assert_eq!(after_old, [old]);

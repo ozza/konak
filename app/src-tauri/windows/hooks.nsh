@@ -45,14 +45,16 @@
   ${EndIf}
 !macroend
 
-; Before the uninstaller removes any file: one question (delete all Konak data too? default No),
-; then `konak.exe --uninstall [--purge]` (src/uninstall.rs) undoes what Konak set up outside its
-; folder. Silent (/S) and passive (/P) runs take the default, No, without asking. Updates run the
+; Before the uninstaller removes any file: when "Delete the application data" was ticked on the
+; confirm page (Tauri's checkbox, the one choice), a confirmation that says what goes and what stays
+; (default No); then `konak.exe --uninstall [--purge]` (src/uninstall.rs) undoes what Konak set up
+; outside its folder. Silent (/S) and passive (/P) runs never show the page, so they keep the data. Updates run the
 ; old uninstaller with /UPDATE; then nothing is cleaned up, so the distro, apps and settings stay.
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
     StrCpy $R9 ""
     ${If} $PassiveMode <> 1
+    ${AndIf} $DeleteAppDataCheckboxState = 1
       ${If} $LANGUAGE = 1055 ; Turkish
         StrCpy $R8 "Konak'ın tüm verileri de silinsin mi?$\n$\nKurulu uygulamalar ve Konak içinde tuttukları her şey (ayarlar, parolalar, veritabanları) kalıcı olarak silinir. Hayır derseniz veriler kalır ve Konak yeniden kurulunca kaldığı yerden devam eder.$\n$\nFotoğraflarınız, medya dosyalarınız ve uygulamalarınızın dosyalarını tutan klasörler, nerede olurlarsa olsunlar, her iki durumda da silinmez."
       ${Else}
@@ -83,6 +85,16 @@
       SetErrorLevel 3
       ; Quit, not Abort: Abort leaves the window on its "aborted" page, which needs a second click.
       Quit
+    ${EndIf}
+    ; 1: a cleanup step failed (a declined certificate or UAC prompt, a purge that stopped part-way).
+    ; The uninstall goes on; the user is told, with where the details are.
+    ${If} $R7 = 1
+      ${If} $LANGUAGE = 1055 ; Turkish
+        StrCpy $R8 "Konak'ın temizlik adımlarından bazıları tamamlanmadı; örneğin kök sertifika ya da güvenlik duvarı kuralları kaldırılmamış olabilir. Konak'ın program dosyaları yine de kaldırılacak.$\n$\nAyrıntılar $TEMP klasöründeki konak-uninstall-*.log dosyasında."
+      ${Else}
+        StrCpy $R8 "Some of Konak's cleanup steps did not finish; for example the root certificate or the firewall rules may still be there. Konak's program files are removed anyway.$\n$\nThe details are in konak-uninstall-*.log in $TEMP."
+      ${EndIf}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$R8" /SD IDOK
     ${EndIf}
   ${EndIf}
 !macroend

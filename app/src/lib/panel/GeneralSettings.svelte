@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
+  import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import { t } from "$lib/i18n";
   import { applyTheme, loadTheme, THEMES, type Theme } from "$lib/theme";
-  import type { Language, Settings } from "./api";
+  import type { KonakUpdate, Language, Settings } from "./api";
 
   // Theme lives in this browser profile (localStorage); language and autostart are Konak settings.
   let { settings, onsave }: { settings: Settings; onsave: (patch: (s: Settings) => Settings) => Promise<string | null> } = $props();
@@ -15,6 +18,12 @@
   let language = $state<Language>(settings.language);
   let languageError = $state<string | null>(null);
   let autostartError = $state<string | null>(null);
+  let autoUpdateError = $state<string | null>(null);
+  let updateCheckError = $state<string | null>(null);
+  let version = $state<string | null>(null);
+  onMount(() => {
+    invoke<KonakUpdate>("konak_update_status").then((s) => (version = s.current));
+  });
 
   async function applyLanguage() {
     languageError = await onsave((s) => ({ ...s, language }));
@@ -31,6 +40,18 @@
     const on = input.checked;
     autostartError = await onsave((s) => ({ ...s, autostart: on }));
     if (autostartError) input.checked = settings.autostart;
+  }
+
+  async function setUpdateCheck(input: HTMLInputElement) {
+    const on = input.checked;
+    updateCheckError = await onsave((s) => ({ ...s, konak_update_check: on }));
+    if (updateCheckError) input.checked = settings.konak_update_check;
+  }
+
+  async function setAutoUpdate(input: HTMLInputElement) {
+    const on = input.checked;
+    autoUpdateError = await onsave((s) => ({ ...s, konak_auto_update: on }));
+    if (autoUpdateError) input.checked = settings.konak_auto_update;
   }
 </script>
 
@@ -79,5 +100,36 @@
       </span>
     </label>
     {#if autostartError}<p class="text-xs text-error" role="alert">{autostartError}</p>{/if}
+  </div>
+
+  <div class="flex flex-col gap-1.5">
+    <label class="flex items-start gap-3 text-sm">
+      <input type="checkbox" checked={settings.konak_update_check} onchange={(e) => setUpdateCheck(e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 shrink-0 accent-accent" />
+      <span class="flex flex-col gap-0.5">
+        <span class="font-medium">{t("panel.settings.konak_update_check")}</span>
+        <span class="text-xs text-muted">{t("panel.settings.konak_update_check_hint")}</span>
+      </span>
+    </label>
+    {#if updateCheckError}<p class="text-xs text-error" role="alert">{updateCheckError}</p>{/if}
+  </div>
+
+  <div class="flex flex-col gap-1.5">
+    <label class="flex items-start gap-3 text-sm">
+      <input type="checkbox" checked={settings.konak_auto_update} onchange={(e) => setAutoUpdate(e.currentTarget as HTMLInputElement)} class="mt-0.5 size-4 shrink-0 accent-accent" />
+      <span class="flex flex-col gap-0.5">
+        <span class="font-medium">{t("panel.settings.konak_auto_update")}</span>
+        <span class="text-xs text-muted">{t("panel.settings.konak_auto_update_hint")}</span>
+      </span>
+    </label>
+    {#if autoUpdateError}<p class="text-xs text-error" role="alert">{autoUpdateError}</p>{/if}
+  </div>
+
+  <div class="flex flex-col gap-1.5 text-xs text-muted">
+    {#if version}<p>{t("panel.settings.version", { version })}</p>{/if}
+    <p>{t("panel.settings.license")}</p>
+    <div class="flex flex-wrap gap-x-4 gap-y-1">
+      <button type="button" class="rounded text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl("https://github.com/ozza/konak")}>{t("panel.settings.source")}</button>
+      <button type="button" class="rounded text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => invoke<string>("notices_path").then((p) => revealItemInDir(p))}>{t("panel.settings.notices")}</button>
+    </div>
   </div>
 </section>

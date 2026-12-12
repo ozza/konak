@@ -351,6 +351,22 @@ fn root_trusted(paths: &Paths) -> Result<bool, String> {
 }
 
 fn remove_root(paths: &Paths) -> Result<String, String> {
+    // Earlier roots whose key was lost too: the uninstall is the last chance to name them.
+    let retired = crate::ca::untrust_retired(paths).map_err(|e| format!("an earlier root stays trusted: {e}"));
+    match (remove_current_root(paths), retired) {
+        (Ok(a), Ok(b)) => Ok(format!("{a}; {b}")),
+        (a, b) => Err([a.err(), b.err()].into_iter().flatten().collect::<Vec<_>>().join("; ")),
+    }
+}
+
+/// Whether the root is in the LocalMachine Root store (put there by hand or by another tool).
+fn root_in_machine_store(paths: &Paths) -> bool {
+    let cert = paths.ca_cert().to_string_lossy().replace('\'', "''");
+    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new('{cert}'); Test-Path ('Cert:\\LocalMachine\\Root\\' + $c.Thumbprint)");
+    shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]).text.trim() == "True"
+}
+
+fn remove_current_root(paths: &Paths) -> Result<String, String> {
     if !paths.ca_cert().exists() {
         return Ok("no root certificate in the Konak home".into());
     }
@@ -360,7 +376,12 @@ fn remove_root(paths: &Paths) -> Result<String, String> {
     // Windows asks the user to confirm; the call returns after the answer.
     crate::ca::untrust_on_this_pc(paths)?;
     if root_trusted(paths)? {
-        return Err("still trusted (removal declined?)".into());
+        // `Cert:\CurrentUser\Root` lists the machine's roots too, which Konak never writes.
+        return Err(if root_in_machine_store(paths) {
+            "still trusted: it is also in the machine's trusted roots (LocalMachine), which Konak never writes; remove it there by hand".into()
+        } else {
+            "still trusted (removal declined?)".into()
+        });
     }
     Ok("removed from the CurrentUser Root store".into())
 }
@@ -573,6 +594,17 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A root Konak just made is in neither store; the machine-store read answers (no dialog).
+    #[test]
+    fn a_new_root_is_not_in_the_machine_store() {
+        let paths = crate::settings::tests::temp_paths("uninstall-lm-root");
+        crate::ca::ensure(&paths).unwrap();
+        let (machine, user) = (root_in_machine_store(&paths), root_trusted(&paths));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!machine);
+        assert_eq!(user, Ok(false));
     }
 
     #[test]

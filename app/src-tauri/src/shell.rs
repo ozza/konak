@@ -156,6 +156,33 @@ fn script_run(distro: &str, script: &str, args: &[&str], limit: Option<std::time
     }
 }
 
+/// Runs `cmd` (stdin closed) and returns its output, or `None` when it did not end within `limit`;
+/// then it is killed with what it started.
+pub fn output_within(cmd: &mut Command, limit: std::time::Duration) -> Option<std::io::Result<std::process::Output>> {
+    let child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+    let job = Job::new().ok().filter(|j| j.assign(&child).is_ok());
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => Some(out),
+        Err(_) => {
+            match job {
+                Some(job) => drop(job),
+                None => {
+                    let _ = run("taskkill.exe", &["/F", "/T", "/PID", &pid.to_string()]);
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Feeds the script through stdin and closes it. Scripts are authored with LF endings;
 /// `script_input` strips any CR git or an editor added.
 fn feed(child: &mut Child, input: &str) {

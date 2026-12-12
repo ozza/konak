@@ -56,6 +56,9 @@
     "folder_entry_unknown": "Konak'ın bu sürümünde uygulamanın dosyaları için bu yer artık yok, bu yüzden onun için klasör seçilemez. Dosyaları Konak'ın bu uygulama için varsayılan klasörüne gider.",
     "title": "Bir sorun oluştu",
     "uac_declined": "Yönetici izni reddedildi. Konak'ın WSL'i ve güvenlik duvarını kurmak için bu izne bir kez ihtiyacı var.",
+    "pc_arm_unsupported": "Bu bilgisayarda ARM işlemci var. Konak şimdilik yalnızca x64 (Intel ya da AMD) bilgisayarlarda çalışır.",
+    "windows_too_old": "Konak, Windows 11 gerektirir. Windows'u güncelleyip yeniden deneyin.",
+    "registry_rate_limited": "İmaj kayıt defteri (Docker Hub), bir internet bağlantısının yapabileceği indirme sayısını sınırlıyor. Birkaç saat bekleyip yeniden deneyin.",
     "virtualization_off": "Bu bilgisayarın donanım ayarlarında (BIOS/UEFI) sanallaştırma kapalı. Açıp tekrar deneyin.",
     "details": "Ayrıntılar",
     "invalid_name": "1 ile 63 arasında küçük harf, rakam veya tire kullanın; tire ile başlamasın ve bitmesin.",
@@ -185,7 +188,18 @@
     "first_login_none": "Bu uygulamanın Konak'tan gelen bir ilk parolası yok.",
     "first_login_unreadable": "Konak parolayı şu anda okuyamadı. Biraz sonra yeniden deneyin.",
     "clipboard_busy": "Panoyu başka bir program kullanıyor. Biraz sonra yeniden Kopyala'ya basın.",
-    "clipboard_failed": "Windows kopyalamayı kabul etmedi. Göster'e basıp parolayı elle yazın."
+    "clipboard_failed": "Windows kopyalamayı kabul etmedi. Göster'e basıp parolayı elle yazın.",
+    "konak_update_running": "Konak kendi güncellemesini indiriyor. Bitince yeniden deneyin.",
+    "konak_update_setup": "Konak'ı güncellemeden önce Konak'ın kurulumunu tamamlayın.",
+    "konak_update_wait": "Konak hâlâ başlıyor, kuruluyor ya da ağ erişimini onarıyor. Bir dakika sonra yeniden deneyin.",
+    "konak_update_elevated": "Konak yönetici olarak çalışıyor, bu yüzden güncellemesini kurmuyor. Konak'ı normal başlatıp yeniden deneyin.",
+    "konak_update_changed": "Şimdi başka bir sürüm var. Yeniliklere bakıp yeniden kurun.",
+    "konak_update_signature": "İndirilen dosya Konak'ın sürüm anahtarıyla imzalanmamış, bu yüzden kurulmadı. Konak değiştirilmedi.",
+    "konak_update_apps_busy": "Bir uygulama kuruluyor, kaldırılıyor ya da değiştiriliyor. Bitince Konak'ı güncelleyin.",
+    "konak_update_check": "Konak güncelleme sunucusuna ulaşamadı. İnternet bağlantısını denetleyip yeniden deneyin.",
+    "konak_update_download": "Güncelleme indirilemedi. Daha sonra yeniden deneyin.",
+    "konak_update_install": "Kurulum programı başlamadı, bu yüzden güncelleme kurulmadı. Konak değiştirilmedi ve çalışmaya devam ediyor.",
+    "konak_update_none": "Konak'ın daha yeni bir sürümü yok."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -193,7 +207,8 @@
     "quit_refused_backup": "Bir yedekleme çalışıyor. Şimdi çıkmak bir uygulamayı durmuş bırakır. Bitmesini bekleyin ya da Ayarlar sayfasında iptal edin, sonra Konak'tan çıkın.",
     "quit_refused_restore": "Bir geri yükleme çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
     "quit_refused_update": "Bir uygulama güncellemesi çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
-    "quit_refused_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat). Şimdi çıkmak bunu yarıda keser. Bitmesini biraz bekleyin, sonra Konak'tan çıkın."
+    "quit_refused_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat). Şimdi çıkmak bunu yarıda keser. Bitmesini biraz bekleyin, sonra Konak'tan çıkın.",
+    "quit_refused_konak_update": "Konak güncellemesini indiriyor. Bitmesini bekleyin; güncelleme kurulunca Konak kendiliğinden yeniden başlar."
   },
   "home": {
     "apps": "Uygulamalar",
@@ -680,6 +695,14 @@
       "language_hint": "Dili değiştirmek için Konak penceresini yeniden yükler.",
       "autostart": "Konak'ı Windows ile başlat",
       "autostart_hint": "Uygulamalarınız yalnızca Konak çalışırken erişilebilir.",
+      "konak_update_check": "Konak güncellemelerini denetle",
+      "konak_update_check_hint": "Konak günde bir kez, sürümlerinin yayımlandığı GitHub'a daha yeni bir sürüm olup olmadığını sorar. Size ya da uygulamalarınıza dair hiçbir şey gönderilmez.",
+      "konak_auto_update": "Konak'ı kendiliğinden güncelle",
+      "konak_auto_update_hint": "Konak kendi güncellemelerini gece 03:00 ile 05:00 arasında, bu bilgisayar açıkken ve çalışan bir işlem yokken kurar. Uygulamalarınız Konak'la birlikte yeniden başlar ve birkaç dakika erişilemez.",
+      "version": "Konak {version}",
+      "license": "Konak, GNU Genel Kamu Lisansı sürüm 3 ya da sonrası altında özgür bir yazılımdır. Kendi lisanslarıyla gelen üçüncü taraf yazılımlar içerir.",
+      "source": "Kaynak kod",
+      "notices": "Üçüncü taraf lisansları",
       "backup": "Yedekler",
       "backup_intro": "Konak uygulamalarınızı ve verilerini şifreli tek bir dosyaya kopyalar. Bu dosyayı burada, yeniden kurulmuş bir bilgisayarda ya da yeni bir bilgisayarda geri yükleyebilirsiniz.",
       "location": "Yedek klasörü",
@@ -779,7 +802,8 @@
       "busy_restore": "Bir geri yükleme çalışıyor.",
       "busy_recover": "Konak yarım kalan bir yedeklemeyi, geri yüklemeyi ya da güncellemeyi tamamlıyor.",
       "busy_update": "Bir uygulama güncellemesi çalışıyor.",
-      "busy_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat)."
+      "busy_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat).",
+      "busy_konak_update": "Konak kendi güncellemesini indiriyor."
     },
     "restore": {
       "title": "Yedekten geri yükle",
@@ -849,6 +873,7 @@
       "backup_failed": "Son zamanlanmış yedekleme başarısız oldu: {reason}",
       "backup_partial": "Son zamanlanmış yedekleme kaydedildi, ancak içinde olması gerekenlerden {count} tanesi dışarıda kaldı; örneğin sürücüsü bağlı olmayan bir klasör. Hangileri olduğunu görmek için yedekleme ayarlarını açın.",
       "backup_open": "Yedekleme ayarları",
+      "restore_rolled_back": "{app} geri yüklemesi tamamlanmadı, çünkü sürerken Konak kapandı. {app} geri yüklemeden önceki verilerine döndü. Yedekleme ayarlarından yeniden geri yükleyebilirsiniz.",
       "drive_low": "Konak'ı barındıran {drive} sürücüsünde yalnızca {free} boş yer kaldı. Dolduğunda hiçbir uygulama bir şey kaydedemez. O sürücüde yer açın.",
       "backup_choice_not_saved": "{app} kuruldu, ancak Konak dosyalarının yedeklenmesiyle ilgili seçiminizi kaydedemedi. Yedekleme ayarlarını açıp oradan kontrol edin."
     },
@@ -856,7 +881,22 @@
       "title": "Güncellemeler",
       "intro": "Yeni sürümü olan uygulamalar. Konak bir uygulamayı asla kendiliğinden güncellemez: neyin değiştiğini görmek ve güncellemek için birini açın.",
       "none": "Yüklenecek bir güncelleme yok.",
-      "undone": "bu güncellemeyi geri aldınız"
+      "none_apps": "Hiçbir uygulamanın güncellemesi yok.",
+      "undone": "bu güncellemeyi geri aldınız",
+      "konak": {
+        "title": "Konak",
+        "current": "Sürüm {version}",
+        "available": "Konak {version} hazır",
+        "up_to_date": "Konak güncel.",
+        "checked": "Son denetim: {when}.",
+        "not_checked": "Henüz denetlenmedi.",
+        "check": "Şimdi denetle",
+        "checking": "Denetleniyor…",
+        "install": "Şimdi kur",
+        "installing": "İndiriliyor ve kuruluyor…",
+        "notes": "Yenilikler",
+        "restart_note": "Kurulumu bitirmek için Konak yeniden başlar ve uygulamalarınız da onunla birlikte yeniden başlar: birkaç dakika, büyük uygulamalar biraz daha uzun süre erişilemez."
+      }
     },
     "update": {
       "title": "Güncelleme",

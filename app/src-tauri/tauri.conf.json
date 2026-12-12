@@ -28,7 +28,12 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "publisher": "Konak contributors",
+    "copyright": "Copyright (C) 2026 Konak contributors. GPL-3.0-or-later.",
+    "homepage": "https://github.com/ozza/konak",
     "windows": {
+      "allowDowngrades": false,
       "nsis": {
         "installMode": "currentUser",
         "languages": ["English", "Turkish"],
@@ -38,7 +43,9 @@
     },
     "resources": {
       "resources/bin/caddy.exe": "bin/caddy.exe",
-      "resources/bin/mdns-responder.exe": "bin/mdns-responder.exe"
+      "resources/bin/mdns-responder.exe": "bin/mdns-responder.exe",
+      "resources/bin/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
+      "../../LICENSE": "LICENSE.txt"
     },
     "icon": [
       "icons/32x32.png",
@@ -47,5 +54,17 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg5NUFFODQ4Qzk0OUE2QzUKUldURnBrbkpTT2hhaVRLQ3B5bjRwdXFCVkhIbVQrNEZQVUVFRTJQRUt5L0VWYXBleGsrUkNIV1EK",
+      "endpoints": [
+        "https://github.com/ozza/konak/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

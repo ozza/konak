@@ -8,6 +8,7 @@
 // rolls it back, ?updrollback fails the rollback too (the offline notice), ?updrestart fails the restart of
 // the old app before a snapshot (offline, no snapshot), ?undofail fails an Undo there. ?offline starts with
 // Jellyfin offline after a failed update (as after a reload).
+// Konak's own update: ?konakupd offers Konak 0.2.0 (Install now fails with ?konakfail, else it "restarts" the page).
 // Install wizard (use ?empty to install any app): ?lowram (3 GB, too little for Immich), ?holdsfiles (the
 // suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
 // suggested name is taken on the LAN, so the wizard starts from <name>-2; any name "taken" is too), ?settingsfail (the settings
@@ -207,9 +208,19 @@ const status = () => ({
   summary: q.has("setup") ? null : { minutes: 11.4, uac_prompts: 1, reboots: 1, download_mb: 612 },
 });
 
+let konakUpdate = {
+  current: "0.1.0",
+  offer: q.has("konakupd") ? { version: "0.2.0", notes: "Konak can now update itself.\nFaster backups." } : null,
+  checked_at: Math.floor(Date.now() / 1000) - 3600,
+  error: null as string | null,
+  installing: false,
+};
+
 let settings = {
   language: q.get("lang") ?? "system",
   autostart: true,
+  konak_update_check: true,
+  konak_auto_update: false,
   backup: {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",
     schedule: { kind: "daily", time: "03:00", weekday: 1 },
@@ -353,6 +364,26 @@ export function installMock() {
               : null;
           return { id: "req-1", requester: "claude.exe", op, app: "jellyfin", name: op === "rename" ? "films" : null, delete_data: q.has("delete"), update, disk_bytes: null, backup,  expires_unix: Date.now() / 1000 + 300 };
         }
+        case "notices_path":
+          return "C:\\Users\\you\\AppData\\Local\\Konak\\THIRD-PARTY-NOTICES.txt";
+        case "konak_update_status":
+          return konakUpdate;
+        case "konak_update_check":
+          await wait(800);
+          konakUpdate = { ...konakUpdate, checked_at: nowUnix(), error: null };
+          emit("konak-update", konakUpdate);
+          return konakUpdate;
+        case "konak_update_install":
+          konakUpdate = { ...konakUpdate, installing: true, error: null };
+          emit("konak-update", konakUpdate);
+          await wait(2000);
+          if (q.has("konakfail")) {
+            konakUpdate = { ...konakUpdate, installing: false, error: "konak_update_download" };
+            emit("konak-update", konakUpdate);
+            throw "konak_update_download";
+          }
+          location.reload();
+          return null;
         case "pending_updates":
           await wait(300);
           return updates.filter((u) => apps.some((x) => x.id === u.id));
@@ -415,6 +446,10 @@ export function installMock() {
           return { running: null };
         case "cancel_backup":
           throw "backup_not_running";
+        case "restore_rolled_back":
+          return new URLSearchParams(location.search).has("rolledback") ? "nextcloud" : null;
+        case "dismiss_restore_rollback":
+          return null;
         case "last_scheduled_backup":
           return new URLSearchParams(location.search).has("backupfail")
             ? { created_unix: 1795575600, status: "failed", error: "backup_no_space", detail: null, skipped: 0 }

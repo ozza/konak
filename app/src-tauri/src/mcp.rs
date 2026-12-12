@@ -243,7 +243,7 @@ const DISTRO_HUNG: &str = "distro_hung: Konak's Linux environment runs but did n
 /// `tool_reply` with the secret values of a running distro, read within `limit`. When they cannot
 /// be read, the reply fails closed (`DISTRO_HUNG`): nothing the distro said is sent unredacted.
 fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: std::time::Duration) -> Result<String, String> {
-    if !d.running {
+    if !d.may_be_running() {
         return tool_reply(&Redactor::new(vec![]), result);
     }
     match Redactor::load_within(paths, limit) {
@@ -255,7 +255,7 @@ fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limi
 /// `redacted_reply` for a write request, whose operation may have run: when the secret values cannot
 /// be read, the agent still gets its outcome, without any text from the distro.
 fn write_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: std::time::Duration) -> Result<String, String> {
-    if !d.running {
+    if !d.may_be_running() {
         return tool_reply(&Redactor::new(vec![]), result);
     }
     match (Redactor::load_within(paths, limit), result) {

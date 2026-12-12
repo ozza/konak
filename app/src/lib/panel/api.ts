@@ -154,6 +154,9 @@ export type Schedule = { kind: "off" | "daily" | "weekly"; time: string; weekday
 export type Settings = {
   language: Language;
   autostart: boolean;
+  /** Install Konak's own updates at night (03:00-05:00). */
+  konak_update_check: boolean;
+  konak_auto_update: boolean;
   backup: {
     location: string | null;
     schedule: Schedule;
@@ -183,8 +186,17 @@ export type ScheduledRun = {
   detail: string | null;
   skipped: number;
 };
+/** Konak's own version and update (`konak_update_status`, the `konak-update` event). */
+export type KonakUpdate = {
+  current: string;
+  offer: { version: string; notes: string | null } | null;
+  checked_at: number | null;
+  /** An `errors.*` code from the last check or install. */
+  error: string | null;
+  installing: boolean;
+};
 /** What runs now (`backup_status`): "recover" is the startup recovery of an interrupted run, "forget" is Start afresh. */
-export type BackupStatus = { running: "backup" | "restore" | "update" | "recover" | "forget" | null };
+export type BackupStatus = { running: "backup" | "restore" | "update" | "recover" | "forget" | "konak-update" | null };
 export type BackupManifest = {
   format: number;
   konak_version: string;
