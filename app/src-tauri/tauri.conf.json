@@ -43,7 +43,9 @@
     },
     "resources": {
       "resources/bin/caddy.exe": "bin/caddy.exe",
-      "resources/bin/mdns-responder.exe": "bin/mdns-responder.exe"
+      "resources/bin/mdns-responder.exe": "bin/mdns-responder.exe",
+      "resources/bin/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
+      "../../LICENSE": "LICENSE.txt"
     },
     "icon": [
       "icons/32x32.png",

@@ -20,6 +20,10 @@ Konak has no published release yet. Until the first one, every change goes under
   "Delete the application data" is the one choice about Konak's data; Konak asks once more before it
   deletes anything. The README lists the system requirements, what Konak connects to, and what an
   uninstall keeps.
+- **Licences.** The installer ships the licence notices of the third-party software in it; Settings
+  links to them and to the source code.
+- **Unsupported PCs are told at once.** Setup stops with a clear message on an ARM PC or on Windows 10,
+  before it installs anything.
 - **Twelve apps in the catalog.** The app catalog now holds twelve apps for a family: films and music, photo
   backup, files and calendars, passwords, documents, recipes, budget, audiobooks, notes, to-do lists,
   bookmarks and app monitoring. Each was tested on a clean PC through install, backup and restore, and

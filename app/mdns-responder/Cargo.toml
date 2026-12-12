@@ -2,6 +2,8 @@
 name = "mdns-responder"
 version = "0.1.0"
 edition = "2024"
+description = "Konak's mDNS responder: announces konak.local and the app names on the home network"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 mdns-sd = "0.21.7"

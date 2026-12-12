@@ -364,6 +364,8 @@ export function installMock() {
               : null;
           return { id: "req-1", requester: "claude.exe", op, app: "jellyfin", name: op === "rename" ? "films" : null, delete_data: q.has("delete"), update, disk_bytes: null, backup,  expires_unix: Date.now() / 1000 + 300 };
         }
+        case "notices_path":
+          return "C:\\Users\\you\\AppData\\Local\\Konak\\THIRD-PARTY-NOTICES.txt";
         case "konak_update_status":
           return konakUpdate;
         case "konak_update_check":

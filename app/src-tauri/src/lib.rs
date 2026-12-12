@@ -1335,6 +1335,13 @@ fn konak_update_loop(app: AppHandle) {
     }
 }
 
+/// The licence notices the installer ships beside konak.exe (Settings › "Licences" shows it in Explorer).
+#[tauri::command]
+fn notices_path(app: AppHandle) -> Result<String, String> {
+    let path = app.path().resource_dir().map_err(|e| e.to_string())?.join("THIRD-PARTY-NOTICES.txt");
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// The Updates page's Konak card.
 #[tauri::command]
 fn konak_update_status() -> konak_update::Status {
@@ -1902,6 +1909,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            notices_path,
             start_install,
             refresh_network,
             firewall_programs,

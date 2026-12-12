@@ -133,6 +133,27 @@ pub struct Preflight {
     pub virtualization_fw: bool,
     pub hypervisor_present: bool,
     pub rx_bytes: i64,
+    /// Win32_Processor.Architecture: 9 x64, 12 ARM64; 0 when unknown (an older preflight).
+    #[serde(default)]
+    pub cpu_architecture: i64,
+    /// The Windows build; 0 when unknown.
+    #[serde(default)]
+    pub os_build: i64,
+}
+
+/// Windows 11's first build.
+const WINDOWS_11_BUILD: i64 = 22000;
+
+/// Why this PC cannot run Konak at all, before anything is installed: an ARM PC (the Linux side and
+/// every app image are x64) or a Windows older than 11. Unknown values pass.
+pub fn unsupported_pc(pre: &Preflight) -> Option<&'static str> {
+    if pre.cpu_architecture == 12 {
+        Some("pc_arm_unsupported")
+    } else if pre.os_build > 0 && pre.os_build < WINDOWS_11_BUILD {
+        Some("windows_too_old")
+    } else {
+        None
+    }
 }
 
 pub enum Flow {
@@ -771,6 +792,9 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
     let distro = paths.distro.as_str();
     match step {
         "preflight" => {
+            if let Some(code) = unsupported_pc(pre) {
+                return Err(code.into());
+            }
             if !pre.virtualization_fw && !pre.hypervisor_present {
                 return Err("virtualization_off".into());
             }
@@ -885,6 +909,18 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_arm_pc_or_windows_10_is_refused_before_setup() {
+        use super::{unsupported_pc, Preflight};
+        let pc = |cpu_architecture, os_build| Preflight { cpu_architecture, os_build, ..Preflight::default() };
+        assert_eq!(unsupported_pc(&pc(12, 26100)), Some("pc_arm_unsupported"));
+        assert_eq!(unsupported_pc(&pc(9, 19045)), Some("windows_too_old"));
+        assert_eq!(unsupported_pc(&pc(9, 22000)), None);
+        assert_eq!(unsupported_pc(&pc(0, 0)), None, "unknown values pass");
+        let old: Preflight = serde_json::from_str(r#"{"interface_index":1,"network_category":"Private","virtualization_fw":true,"hypervisor_present":true,"rx_bytes":0}"#).unwrap();
+        assert_eq!(unsupported_pc(&old), None);
+    }
+
     /// The distro mounts no Windows drive by itself: nothing in Konak needs `/mnt/<drive>` (the
     /// app folders are its own drvfs units, data goes through wsl.exe's pipes), so an escape into
     /// the distro does not get the whole C: drive. Interop stays off and systemd on.

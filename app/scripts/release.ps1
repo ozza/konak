@@ -71,9 +71,12 @@ if ($confKeyId -ne $releaseKeyId) { throw "tauri.conf.json holds the public key 
 
 if (-not (Test-Path $KeyFile)) { throw "Key file not found: $KeyFile" }
 $KeyFile = (Resolve-Path $KeyFile).Path
-foreach ($bin in 'caddy.exe', 'mdns-responder.exe') {
+foreach ($bin in 'caddy.exe', 'caddy-LICENSE', 'mdns-responder.exe') {
     if (-not (Test-Path (Join-Path $crate "resources\bin\$bin"))) { throw "Missing resources\bin\${bin}: run scripts/prepare-bins.ps1 first" }
 }
+# The licence notices of this build's dependencies, written again so they match the lock files.
+node (Join-Path $PSScriptRoot 'notices.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'notices.mjs failed' }
 
 # The CHANGELOG section of this version (`## [0.1.0] - 2026-12-20` up to the next `## [` or a link reference).
 $changelog = Get-Content (Join-Path $repo 'CHANGELOG.md') -Raw -Encoding UTF8

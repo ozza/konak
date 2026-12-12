@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
+  import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import { t } from "$lib/i18n";
   import { applyTheme, loadTheme, THEMES, type Theme } from "$lib/theme";
   import type { KonakUpdate, Language, Settings } from "./api";
@@ -123,5 +124,12 @@
     {#if autoUpdateError}<p class="text-xs text-error" role="alert">{autoUpdateError}</p>{/if}
   </div>
 
-  {#if version}<p class="text-xs text-muted">{t("panel.settings.version", { version })}</p>{/if}
+  <div class="flex flex-col gap-1.5 text-xs text-muted">
+    {#if version}<p>{t("panel.settings.version", { version })}</p>{/if}
+    <p>{t("panel.settings.license")}</p>
+    <div class="flex flex-wrap gap-x-4 gap-y-1">
+      <button type="button" class="rounded text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl("https://github.com/ozza/konak")}>{t("panel.settings.source")}</button>
+      <button type="button" class="rounded text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => invoke<string>("notices_path").then((p) => revealItemInDir(p))}>{t("panel.settings.notices")}</button>
+    </div>
+  </div>
 </section>
