@@ -20,6 +20,8 @@ Every change goes under **Unreleased** until the release that ships it.
   and says to remove it with its data, then restore again, instead of asking for a removal twice.
 - **Restore works on a PC with no network.** It no longer stops because the PC has no LAN address; the
   apps' addresses by IP follow once the PC is on the network.
+- **Windows waits for a restore.** While a restore runs and the Konak window is open, signing out or shutting
+  down shows why Konak is holding it; the restore dialog says to keep Konak and Windows running.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate

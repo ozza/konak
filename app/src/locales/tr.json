@@ -211,7 +211,8 @@
     "quit_refused_restore": "Bir geri yükleme çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
     "quit_refused_update": "Bir uygulama güncellemesi çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
     "quit_refused_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat). Şimdi çıkmak bunu yarıda keser. Bitmesini biraz bekleyin, sonra Konak'tan çıkın.",
-    "quit_refused_konak_update": "Konak güncellemesini indiriyor. Bitmesini bekleyin; güncelleme kurulunca Konak kendiliğinden yeniden başlar."
+    "quit_refused_konak_update": "Konak güncellemesini indiriyor. Bitmesini bekleyin; güncelleme kurulunca Konak kendiliğinden yeniden başlar.",
+    "shutdown_restore": "Konak bir yedeği geri yüklüyor. Windows şimdi kapanırsa geri yüklenen uygulama önceki hâline döner ve geri yüklemenin yeniden başlatılması gerekir."
   },
   "home": {
     "apps": "Uygulamalar",
@@ -855,6 +856,7 @@
       "password_needed": "Bu yedeğin alındığı parolayı girin.",
       "opening": "Yedek açılıyor…",
       "starting": "Geri yükleme başlıyor…",
+      "keep_open": "Geri yükleme bitene kadar Konak'ı ve Windows'u açık tutun. Biri yarıda kapanırsa geri yüklenen uygulama önceki hâline döner ve geri yüklemeyi yeniden başlatırsınız.",
       "ca": "Konak'ın sertifikasını da geri yükle",
       "ca_hint": "Ona güvenen telefonlar ve tarayıcılar yeni bir sertifika kurmadan çalışmaya devam eder.",
       "ca_not_empty": "Yalnızca burada hiç uygulama kurulu değilken yapılabilir. Bu bilgisayar kendi sertifikasını korur; cihazların ona bir kez güvenmesi gerekir.",

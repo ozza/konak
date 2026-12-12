@@ -311,6 +311,7 @@
         </div>
       {/if}
     </div>
+    {#if running}<p class="text-xs text-muted">{t("panel.restore.keep_open")}</p>{/if}
     {#if progress?.summary}<RestoreSummary summary={progress.summary} />{/if}
     {#if error}<p class="text-sm text-error" role="alert">{error}</p>{/if}
   {/if}

@@ -211,7 +211,8 @@
     "quit_refused_restore": "A restore is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak.",
     "quit_refused_update": "An app update is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak.",
     "quit_refused_forget": "Konak is deleting the data a removed app left behind (Start afresh). Quitting now would cut it in the middle. Wait a moment until it is done, then quit Konak.",
-    "quit_refused_konak_update": "Konak is downloading its update. Wait until it is done; when the update installs, Konak restarts on its own."
+    "quit_refused_konak_update": "Konak is downloading its update. Wait until it is done; when the update installs, Konak restarts on its own.",
+    "shutdown_restore": "Konak is restoring a backup. If Windows ends now, the app being restored goes back to how it was before, and the restore has to be started again."
   },
   "home": {
     "apps": "Apps",
@@ -855,6 +856,7 @@
       "password_needed": "Enter the password this backup was made with.",
       "opening": "Opening the backup…",
       "starting": "Starting the restore…",
+      "keep_open": "Keep Konak and Windows running until the restore is done. If either ends in the middle, the app being restored goes back to how it was, and you start the restore again.",
       "ca": "Also restore Konak's certificate",
       "ca_hint": "Phones and browsers that trusted it keep working without installing a new one.",
       "ca_not_empty": "Only possible while no app is installed here. This PC keeps its own certificate; devices need to trust it once.",

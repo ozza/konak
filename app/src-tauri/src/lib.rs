@@ -17,6 +17,7 @@ pub mod redact;
 pub mod restore;
 pub mod services;
 pub mod settings;
+pub mod shutdown;
 pub mod shell;
 pub mod uninstall;
 pub mod update;
@@ -1557,6 +1558,7 @@ fn restore_backup(
     log(&paths, &format!("restore of {} starting", req.path));
     std::thread::spawn(move || {
         let _awake = backup::KeepAwake::new();
+        let _hold = hold_shutdown(&app, "tray.shutdown_restore");
         let k = app.state::<Konak>();
         let host = RestoreHost { app: app.clone(), held: Mutex::new(vec![]) };
         let target = restore::DistroTarget(&k.paths);
@@ -1577,6 +1579,18 @@ fn restore_backup(
         drop(guard);
     });
     Ok(())
+}
+
+/// Holds a logoff or shutdown while the returned value lives, with the reason `key` (a `ui_text` key)
+/// shown on the Konak window; the reason is set and cleared on the window's thread.
+fn hold_shutdown(app: &AppHandle, key: &str) -> shutdown::Hold {
+    let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+    let (app, reason) = (app.clone(), ui_text(key));
+    shutdown::Hold::new(move |on| {
+        let Some(hwnd) = hwnd else { return };
+        let reason = on.then(|| reason.clone());
+        let _ = app.run_on_main_thread(move || shutdown::reason_on_window(hwnd, reason.as_deref()));
+    })
 }
 
 /// The apps an unfinished backup or restore left behind, with the op the panel shows while the
@@ -1885,6 +1899,10 @@ pub fn run() {
             std::thread::spawn(move || serve_pipe(handle));
             let handle = app.handle().clone();
             std::thread::spawn(move || konak_update_loop(handle));
+            // A restore holds a logoff or shutdown (`shutdown::Hold`); setup runs on the window's thread.
+            if let Some(hwnd) = app.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+                shutdown::install(hwnd.0 as isize);
+            }
 
             let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
@@ -2275,7 +2293,7 @@ mod tests {
         assert_eq!(quit_refused_key("forget"), "tray.quit_refused_forget");
         assert_eq!(quit_refused_key("konak-update"), "tray.quit_refused_konak_update");
         let konak_update = ["tray.quit_refused_konak_update", "panel.backup.busy_konak_update", "errors.konak_update_running", "errors.konak_update_setup", "errors.konak_update_wait", "errors.konak_update_apps_busy", "errors.konak_update_elevated", "errors.konak_update_changed", "errors.konak_update_check", "errors.konak_update_download", "errors.konak_update_signature", "errors.konak_update_install", "errors.konak_update_none"];
-        for key in ["tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"].into_iter().chain(konak_update) {
+        for key in ["tray.shutdown_restore", "tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"].into_iter().chain(konak_update) {
             for l in [LOCALE_EN, LOCALE_TR] {
                 let v: serde_json::Value = serde_json::from_str(l).unwrap();
                 assert!(key.split('.').try_fold(&v, |v, p| v.get(p)).is_some_and(|v| v.is_string()), "{key}");
