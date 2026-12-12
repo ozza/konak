@@ -1,12 +1,13 @@
 <script lang="ts">
   import { t } from "$lib/i18n";
-  import { appName, offered, updateSteps, type PendingApp } from "./api";
+  import { appName, offered, updateSteps, type KonakUpdate, type PendingApp } from "./api";
   import AppTile from "./AppTile.svelte";
   import Icon from "./Icon.svelte";
+  import KonakUpdateCard from "./KonakUpdateCard.svelte";
 
   // Every app with an update to offer, newest information from `pending_updates`; picking one opens
   // the update section of its page. Updates the user undid are listed last, marked as such.
-  let { updates, onopen }: { updates: PendingApp[] | null; onopen: (id: string) => void } = $props();
+  let { updates, konak, onopen }: { updates: PendingApp[] | null; konak: KonakUpdate | null; onopen: (id: string) => void } = $props();
 
   let listed = $derived((updates ?? []).filter((u) => updateSteps(u.pending)).sort((a, b) => Number(offered(b)) - Number(offered(a))));
   const revision = (r: number | null) => (r === null ? t("panel.mcp.update.unknown") : String(r));
@@ -17,6 +18,8 @@
     <h1 id="updates-title" class="text-2xl font-bold tracking-tight">{t("panel.updates.title")}</h1>
     <p class="text-[13px] text-muted">{t("panel.updates.intro")}</p>
   </div>
+
+  <KonakUpdateCard status={konak} />
 
   {#if updates === null}
     <p class="text-sm text-muted" role="status">{t("panel.loading")}</p>

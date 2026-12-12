@@ -21,7 +21,7 @@
   // What runs now, from the backend: survives leaving this page and a reload of the window.
   let other = $state<BackupStatus["running"]>(null);
   let running = $derived(progress?.state === "running" || other === "backup");
-  let blocked = $derived(running || other === "restore" || other === "update" || other === "recover" || other === "forget");
+  let blocked = $derived(running || other === "restore" || other === "update" || other === "recover" || other === "forget" || other === "konak-update");
   let cancelling = $state(false);
   let pct = $derived(progress?.total_bytes ? Math.min(100, Math.round(((progress.done_bytes ?? 0) / progress.total_bytes) * 100)) : null);
 

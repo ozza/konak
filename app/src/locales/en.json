@@ -185,7 +185,14 @@
     "first_login_none": "This app has no first password from Konak.",
     "first_login_unreadable": "Konak could not read the password just now. Try again in a moment.",
     "clipboard_busy": "Another program is using the clipboard. Try Copy again in a moment.",
-    "clipboard_failed": "Windows did not accept the copy. Use Show and type the password instead."
+    "clipboard_failed": "Windows did not accept the copy. Use Show and type the password instead.",
+    "konak_update_running": "Konak is downloading its own update. Try again once it is done.",
+    "konak_update_setup": "Finish Konak's setup before updating Konak.",
+    "konak_update_apps_busy": "An app is being installed, removed or changed. Update Konak once it is done.",
+    "konak_update_check": "Konak could not reach the update server. Check the internet connection and try again.",
+    "konak_update_download": "The update could not be downloaded. Try again later.",
+    "konak_update_install": "The update could not be installed: its signature did not match, or the installer did not start. Konak was not changed.",
+    "konak_update_none": "There is no newer version of Konak."
   },
   "tray": {
     "open": "Open Konak",
@@ -193,7 +200,8 @@
     "quit_refused_backup": "A backup is running. Quitting now would leave an app stopped. Wait until it is done, or cancel it on the Settings page, then quit Konak.",
     "quit_refused_restore": "A restore is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak.",
     "quit_refused_update": "An app update is running. Quitting now would cut it in the middle. Wait until it is done, then quit Konak.",
-    "quit_refused_forget": "Konak is deleting the data a removed app left behind (Start afresh). Quitting now would cut it in the middle. Wait a moment until it is done, then quit Konak."
+    "quit_refused_forget": "Konak is deleting the data a removed app left behind (Start afresh). Quitting now would cut it in the middle. Wait a moment until it is done, then quit Konak.",
+    "quit_refused_konak_update": "Konak is downloading its update. Wait until it is done; Konak then restarts on its own."
   },
   "home": {
     "apps": "Apps",
@@ -680,6 +688,9 @@
       "language_hint": "Konak restarts its window to switch language.",
       "autostart": "Start Konak with Windows",
       "autostart_hint": "Your apps are only available while Konak runs.",
+      "konak_auto_update": "Update Konak automatically",
+      "konak_auto_update_hint": "Konak installs its own updates at night, between 03:00 and 05:00, when nothing is running. Your apps drop off the network for a moment while Konak restarts.",
+      "version": "Konak {version}",
       "backup": "Backups",
       "backup_intro": "Konak copies your apps and their data into one encrypted file. You can restore it here, on a reinstalled PC or on a new one.",
       "location": "Backup folder",
@@ -856,7 +867,21 @@
       "title": "Updates",
       "intro": "Apps with a newer version. Konak never updates an app on its own: open one to see what changes and update it.",
       "none": "There is no update to install.",
-      "undone": "you undid this update"
+      "undone": "you undid this update",
+      "konak": {
+        "title": "Konak",
+        "current": "Version {version}",
+        "available": "Konak {version} is available",
+        "up_to_date": "Konak is up to date.",
+        "checked": "Last checked {when}.",
+        "not_checked": "Not checked yet.",
+        "check": "Check now",
+        "checking": "Checking…",
+        "install": "Install now",
+        "installing": "Downloading and installing…",
+        "notes": "What's new",
+        "restart_note": "Konak restarts to finish. Your apps keep running, but they drop off the network for a moment."
+      }
     },
     "update": {
       "title": "Update",

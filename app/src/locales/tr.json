@@ -185,7 +185,14 @@
     "first_login_none": "Bu uygulamanın Konak'tan gelen bir ilk parolası yok.",
     "first_login_unreadable": "Konak parolayı şu anda okuyamadı. Biraz sonra yeniden deneyin.",
     "clipboard_busy": "Panoyu başka bir program kullanıyor. Biraz sonra yeniden Kopyala'ya basın.",
-    "clipboard_failed": "Windows kopyalamayı kabul etmedi. Göster'e basıp parolayı elle yazın."
+    "clipboard_failed": "Windows kopyalamayı kabul etmedi. Göster'e basıp parolayı elle yazın.",
+    "konak_update_running": "Konak kendi güncellemesini indiriyor. Bitince yeniden deneyin.",
+    "konak_update_setup": "Konak'ı güncellemeden önce Konak'ın kurulumunu tamamlayın.",
+    "konak_update_apps_busy": "Bir uygulama kuruluyor, kaldırılıyor ya da değiştiriliyor. Bitince Konak'ı güncelleyin.",
+    "konak_update_check": "Konak güncelleme sunucusuna ulaşamadı. İnternet bağlantısını denetleyip yeniden deneyin.",
+    "konak_update_download": "Güncelleme indirilemedi. Daha sonra yeniden deneyin.",
+    "konak_update_install": "Güncelleme kurulamadı: imzası tutmadı ya da kurulum programı başlamadı. Konak değiştirilmedi.",
+    "konak_update_none": "Konak'ın daha yeni bir sürümü yok."
   },
   "tray": {
     "open": "Konak'ı aç",
@@ -193,7 +200,8 @@
     "quit_refused_backup": "Bir yedekleme çalışıyor. Şimdi çıkmak bir uygulamayı durmuş bırakır. Bitmesini bekleyin ya da Ayarlar sayfasında iptal edin, sonra Konak'tan çıkın.",
     "quit_refused_restore": "Bir geri yükleme çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
     "quit_refused_update": "Bir uygulama güncellemesi çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
-    "quit_refused_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat). Şimdi çıkmak bunu yarıda keser. Bitmesini biraz bekleyin, sonra Konak'tan çıkın."
+    "quit_refused_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat). Şimdi çıkmak bunu yarıda keser. Bitmesini biraz bekleyin, sonra Konak'tan çıkın.",
+    "quit_refused_konak_update": "Konak güncellemesini indiriyor. Bitmesini bekleyin; ardından Konak kendiliğinden yeniden başlar."
   },
   "home": {
     "apps": "Uygulamalar",
@@ -680,6 +688,9 @@
       "language_hint": "Dili değiştirmek için Konak penceresini yeniden yükler.",
       "autostart": "Konak'ı Windows ile başlat",
       "autostart_hint": "Uygulamalarınız yalnızca Konak çalışırken erişilebilir.",
+      "konak_auto_update": "Konak'ı kendiliğinden güncelle",
+      "konak_auto_update_hint": "Konak kendi güncellemelerini gece 03:00 ile 05:00 arasında, çalışan bir işlem yokken kurar. Konak yeniden başlarken uygulamalarınız kısa bir süre ağdan düşer.",
+      "version": "Konak {version}",
       "backup": "Yedekler",
       "backup_intro": "Konak uygulamalarınızı ve verilerini şifreli tek bir dosyaya kopyalar. Bu dosyayı burada, yeniden kurulmuş bir bilgisayarda ya da yeni bir bilgisayarda geri yükleyebilirsiniz.",
       "location": "Yedek klasörü",
@@ -856,7 +867,21 @@
       "title": "Güncellemeler",
       "intro": "Yeni sürümü olan uygulamalar. Konak bir uygulamayı asla kendiliğinden güncellemez: neyin değiştiğini görmek ve güncellemek için birini açın.",
       "none": "Yüklenecek bir güncelleme yok.",
-      "undone": "bu güncellemeyi geri aldınız"
+      "undone": "bu güncellemeyi geri aldınız",
+      "konak": {
+        "title": "Konak",
+        "current": "Sürüm {version}",
+        "available": "Konak {version} hazır",
+        "up_to_date": "Konak güncel.",
+        "checked": "Son denetim: {when}.",
+        "not_checked": "Henüz denetlenmedi.",
+        "check": "Şimdi denetle",
+        "checking": "Denetleniyor…",
+        "install": "Şimdi kur",
+        "installing": "İndiriliyor ve kuruluyor…",
+        "notes": "Yenilikler",
+        "restart_note": "Kurulumu bitirmek için Konak yeniden başlar. Uygulamalarınız çalışmaya devam eder ama kısa bir süre ağdan düşer."
+      }
     },
     "update": {
       "title": "Güncelleme",
