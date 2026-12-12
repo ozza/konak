@@ -91,6 +91,13 @@
   /** An app installed without its backup choice saved (`install-note`); cleared once the backup settings are opened. */
   let backupChoiceLost = $state<string | null>(null);
   const loadScheduled = () => invoke<ScheduledRun | null>("last_scheduled_backup").then((r) => (lastScheduled = r)).catch(() => {});
+  /** An app whose restore Konak's end cut off, rolled back to its earlier data at the next start. */
+  let restoreRolledBack = $state<string | null>(null);
+  const loadRolledBack = () => invoke<string | null>("restore_rolled_back").then((r) => (restoreRolledBack = r)).catch(() => {});
+  const dismissRolledBack = () => {
+    restoreRolledBack = null;
+    invoke("dismiss_restore_rollback").catch(() => {});
+  };
   let logsFor = $state<AppInfo | null>(null);
   let removeFor = $state<AppInfo | null>(null);
 
@@ -206,6 +213,7 @@
     // Network category and firewall rules can change while Konak is not running; both reads are cheap.
     invoke("refresh_network");
     loadScheduled();
+    loadRolledBack();
     loadUpdates();
     invoke<KonakUpdate>("konak_update_status").then((s) => (konakUpdate = s));
     const unlistenKonak = listen<KonakUpdate>("konak-update", ({ payload }) => (konakUpdate = payload));
@@ -247,6 +255,7 @@
         refresh();
         if (["install", "remove", "restore", "update", "undo"].includes(p.op)) loadUpdates();
         if (["install", "remove", "forget_kept", "restore"].includes(p.op)) loadKept();
+        if (p.op === "restore") loadRolledBack();
       }
     });
     const unlistenUpdate = listen<UpdateProgress>("update-progress", ({ payload: p }) => {
@@ -313,7 +322,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} restoreRolledBack={restoreRolledBack ? appName(restoreRolledBack) : null} ondismissrollback={dismissRolledBack} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp

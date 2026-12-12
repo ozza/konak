@@ -86,6 +86,12 @@ Konak has no published release yet. Until the first one, every change goes under
 - MCP: `konak_status` lists the catalog's app ids; the tool texts no longer name apps.
 
 ### Fixed
+- A scheduled backup that fails, or that Konak's closing cuts off, is tried again an hour later, up to
+  three times, instead of waiting for the next scheduled day.
+- When port 80 is taken and Konak's web server restarts, it keeps the same fallback ports, so app
+  addresses and bookmarks stay the same.
+- A restore cut off by Konak closing is rolled back at the next start as before, and the panel now says
+  so, instead of leaving the user to think it finished.
 - Folder names that differ only in upper and lower case (`Report.pdf`, `report.pdf`) are kept as two files
   in app folders, including folders that a restore creates.
 - Apps installed right after first-run setup could not find their own folder until the Linux environment

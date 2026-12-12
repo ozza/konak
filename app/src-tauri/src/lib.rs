@@ -1150,6 +1150,18 @@ async fn last_scheduled_backup(app: AppHandle) -> Result<Option<backup::Schedule
     blocking(app, backup::last_scheduled).await
 }
 
+/// The app a restore Konak's end cut off was rolled back for (null when none), for the panel's notice.
+#[tauri::command]
+async fn restore_rolled_back(app: AppHandle) -> Result<Option<String>, String> {
+    blocking(app, restore::rolled_back_app).await
+}
+
+/// The user dismissed the rolled-back restore notice.
+#[tauri::command]
+async fn dismiss_restore_rollback(app: AppHandle) -> Result<(), String> {
+    blocking(app, restore::clear_rolled_back).await
+}
+
 /// The tray's Quit: refused, with a dialog of Konak's own, while a backup, restore or startup
 /// recovery runs, because quitting would cut it and leave an app stopped or half restored until
 /// the next start. Returns whether Konak may quit.
@@ -1550,6 +1562,8 @@ fn restore_backup(
             log(&k.paths, "restore: the run panicked");
             // The app whose turn was cut short goes back to its previous data, as at the next start.
             restore::recover(&k.paths, &target);
+            // The failed run's own message says it; no second notice.
+            restore::clear_rolled_back(&k.paths);
             let held = host.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             for id in held {
                 restore::Host::release(&host, &id, &Err("internal error".into()));
@@ -1950,6 +1964,8 @@ pub fn run() {
             cancel_backup,
             backup_status,
             last_scheduled_backup,
+            restore_rolled_back,
+            dismiss_restore_rollback,
             list_backups,
             inspect_backup,
             user_file_sizes,

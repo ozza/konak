@@ -446,6 +446,10 @@ export function installMock() {
           return { running: null };
         case "cancel_backup":
           throw "backup_not_running";
+        case "restore_rolled_back":
+          return new URLSearchParams(location.search).has("rolledback") ? "nextcloud" : null;
+        case "dismiss_restore_rollback":
+          return null;
         case "last_scheduled_backup":
           return new URLSearchParams(location.search).has("backupfail")
             ? { created_unix: 1795575600, status: "failed", error: "backup_no_space", detail: null, skipped: 0 }

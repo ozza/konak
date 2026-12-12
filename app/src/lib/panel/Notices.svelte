@@ -6,6 +6,8 @@
 
   let {
     backupChoiceLost,
+    restoreRolledBack,
+    ondismissrollback,
     lowDrive,
     networkCategory,
     firewallMissing,
@@ -18,6 +20,9 @@
   }: {
     /** The name of an app just installed whose backup choice could not be saved; `null` otherwise. */
     backupChoiceLost: string | null;
+    /** The name of an app whose cut-off restore was rolled back at start; `null` otherwise. */
+    restoreRolledBack: string | null;
+    ondismissrollback: () => void;
     /** Konak's drive while it has little free space left; `null` otherwise. */
     lowDrive: Drive | null;
     networkCategory: string | null;
@@ -138,6 +143,14 @@
     <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-warn-icon text-warn-title"><Icon name="warn" size={18} /></span>
     <p id="backup-choice-title" class="min-w-0 flex-[1_1_320px] text-[13px] text-warn-text">{t("panel.notice.backup_choice_not_saved", { app: backupChoiceLost })}</p>
     <button type="button" class="btn" onclick={onbackup}>{t("panel.notice.backup_open")}</button>
+  </section>
+{/if}
+
+{#if restoreRolledBack}
+  <section class="flex flex-wrap items-start gap-4 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-4" aria-labelledby="restore-rolled-back-title">
+    <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-warn-icon text-warn-title"><Icon name="warn" size={18} /></span>
+    <p id="restore-rolled-back-title" class="min-w-0 flex-[1_1_320px] text-[13px] text-warn-text">{t("panel.notice.restore_rolled_back", { app: restoreRolledBack })}</p>
+    <button type="button" class="btn" onclick={ondismissrollback}>{t("panel.dismiss")}</button>
   </section>
 {/if}
 
