@@ -34,6 +34,9 @@ Every change goes under **Unreleased** until the release that ships it.
   "waiting for your approval" notification goes away once the request is answered or ends.
 - **The backup list opens faster** after the first time, and a backup made with another password (such as
   the one before a change) is marked as such instead of looking like a normal backup.
+- **Old backups are cleaned up in every case.** A backup made while Konak could not read its own install id
+  is now deleted by the "number to keep" like the others. An app whose settings file cannot be read is still
+  backed up, and the run says that a restore uses the default settings for it.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate

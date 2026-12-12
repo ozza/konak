@@ -1095,8 +1095,9 @@ fn fresh_install_id(paths: &Paths) -> (String, bool) {
 /// wrote and verified: it takes one of the `keep` places and is never deleted. Of the other files
 /// with Konak's name pattern and magic line, only those that open with `password` (age header,
 /// manifest entry and its tar checksum: a quick check, not a full verify, which would read every
-/// file end to end), were made by this install (its id in the manifest, or, for files of earlier
-/// builds without an id, listed in this install's history) and whose manifest time is not in the
+/// file end to end), were made by this install (its id in the manifest, or listed in this install's
+/// history: a file of an earlier build without an id, or of a run that could not read the id file
+/// and used one made for that run) and whose manifest time is not in the
 /// future are counted, ranked by that time, and may be deleted. Any other file (another password,
 /// another install, planted, damaged, a future time) is neither counted nor deleted, with a log
 /// line.
@@ -1138,7 +1139,7 @@ pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, wr
         let in_history = || history.iter().any(|h| has_file(&h.status) && same_file(&h.file, &path.to_string_lossy()));
         match open_cached(&path, password) {
             Ok(m) if m.created_unix > limit => crate::log(paths, &format!("backup retention: {name} not counted, its time is in the future")),
-            Ok(m) if !(m.install_id.as_deref() == Some(ours.as_str()) || (m.install_id.is_none() && in_history())) => {
+            Ok(m) if !(m.install_id.as_deref() == Some(ours.as_str()) || in_history()) => {
                 crate::log(paths, &format!("backup retention: {name} not counted, another Konak install made it"))
             }
             Ok(m) => {
@@ -1458,18 +1459,27 @@ fn catalog_images(id: &str) -> Vec<String> {
 /// The app's record for the manifest, and the images it ran with. A record of this Konak's format
 /// gives both. A record of a newer format is stored as it is (an older Konak refuses it at a
 /// restore, a newer one restores it faithfully); its images come from the catalog's entry. Without
-/// a readable record the file has none, and a restore uses the catalog's entry.
-fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>) {
+/// a readable record the file has none, and a restore uses the catalog's entry. The third value is
+/// set when a record is there but cannot be read: the run notes it (`RECORD_NOTE`).
+fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>, bool) {
     use crate::records::Loaded;
     match crate::records::load(paths, id) {
-        Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(r.definition.compose())),
+        Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(r.definition.compose()), false),
         Ok(Loaded::Newer { .. }) => {
-            let raw = crate::records::path(paths, id).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
-            (raw, catalog_images(id))
+            let raw: Option<serde_json::Value> = crate::records::path(paths, id).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
+            let unreadable = raw.is_none();
+            (raw, catalog_images(id), unreadable)
         }
-        _ => (None, catalog_images(id)),
+        Err(e) => {
+            crate::log(paths, &format!("backup: the install record of {id} cannot be read ({e}); the backup holds its data without it"));
+            (None, catalog_images(id), true)
+        }
+        _ => (None, catalog_images(id), false),
     }
 }
+
+/// The note of an app backed up without its unreadable install record.
+const RECORD_NOTE: &str = " (install record unreadable: a restore uses the catalog's settings)";
 
 /// Refuses a per-run choice that names something that is not there: an app that is neither in the
 /// catalog nor installed (`backup_unknown_app`), a catalog app that is not installed
@@ -1579,6 +1589,8 @@ pub fn left_out_code(note: &str) -> &'static str {
         "app_removed"
     } else if note.contains(" (backed up, but ") {
         "app_not_started_again"
+    } else if note.ends_with(RECORD_NOTE) {
+        "app_record_unreadable"
     } else if note.ends_with(NESTED_NOTE) {
         "nested_volume"
     } else if note.ends_with(NOT_FILE_NOTE) || note.ends_with(" that are not files or folders: left out)") {
@@ -1884,6 +1896,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     let ca = [("ca/root.crt", paths.ca_cert()), ("ca/root.key", paths.ca_key())];
     let mut konak_files: Vec<String> = ca.iter().filter(|(_, p)| p.is_file()).map(|(n, _)| n.to_string()).collect();
     konak_files.extend(["state.json".to_string(), "settings.json".to_string()]);
+    let mut no_record = vec![];
     let mut manifest = Manifest {
         format: fmt::FORMAT,
         konak_version: env!("CARGO_PKG_VERSION").into(),
@@ -1894,7 +1907,10 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             .iter()
             .zip(&sizes)
             .map(|(a, z)| {
-                let (record, images) = record_of(paths, &a.id);
+                let (record, images, unreadable) = record_of(paths, &a.id);
+                if unreadable {
+                    no_record.push(format!("apps/{}{RECORD_NOTE}", a.id));
+                }
                 AppManifest {
                     id: a.id.clone(),
                     name: a.name.clone(),
@@ -1916,6 +1932,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     manifest.own_proof = own_proof(paths, &manifest);
     crate::log(paths, &format!("backup started: {} ({} apps, about {total} bytes)", partial.display(), manifest.apps.len()));
     let mut w = Writer::new(BufWriter::with_capacity(1 << 20, file), pw, &manifest, log_n).map_err(|e| fail("prepare", write_error(e)))?;
+    for note in no_record {
+        w.skip(note);
+    }
 
     ctx.step("konak", None, w.bytes());
     let konak = |e| fail("konak", write_error(e));
@@ -2497,6 +2516,25 @@ pub(crate) mod tests {
         assert!(left.contains(&"konak-20261104-030000.konakbackup".to_string()) && left.contains(&"konak-20261105-030000.konakbackup".to_string()));
         assert_eq!(prune_candidates(vec![("a".into(), 1), ("b".into(), 3), ("c".into(), 2)], 1), ["c", "a"]);
         assert!(prune_candidates(vec![("a".into(), 1)], 5).is_empty());
+    }
+
+    /// A run made while the install id could not be read carries an id made for that run only; it
+    /// is still this install's file, by its history entry, and is pruned like the others.
+    #[test]
+    fn retention_counts_a_file_of_this_installs_history_whatever_its_id() {
+        use crate::backup_format::tests::{manifest, pw, write_sample};
+        let paths = crate::settings::tests::temp_paths("retention-id");
+        let dir = temp_dir("retention-id");
+        let (pw_now, t, day) = ("the backup password", now(), 86_400);
+        let old = dir.join("konak-20261120-030000.konakbackup");
+        write_sample(&old, pw_now, &Manifest { install_id: Some("1".repeat(32)), ..manifest(t - 3 * day) }, b"x");
+        record(&paths, HistoryEntry { file: old.to_string_lossy().to_string(), created_unix: t - 3 * day, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None });
+        let written = dir.join("konak-20261123-030000.konakbackup");
+        write_sample(&written, pw_now, &Manifest { install_id: Some(install_id(&paths)), ..manifest(t) }, b"x");
+        let deleted = prune(&paths, &dir, 1, &pw(pw_now), &written, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(deleted, ["konak-20261120-030000.konakbackup"]);
     }
 
     /// Newer runs that left something out (a folder on an unplugged drive, a busy app) never push
@@ -3328,6 +3366,31 @@ pub(crate) mod tests {
         assert!(apps.calls.borrow().starts_with(&["running nextcloud".to_string(), "stop nextcloud".to_string(), "start nextcloud".to_string()]));
     }
 
+    /// An app whose install record cannot be read is still backed up, with a note: the file holds
+    /// its data but not its settings, and a restore uses the catalog's entry.
+    #[test]
+    fn an_app_with_an_unreadable_record_is_backed_up_with_a_note() {
+        let (paths, out) = konak_with_apps("run-no-record", &["nextcloud", "jellyfin"]);
+        let rec = crate::records::path(&paths, "nextcloud").unwrap();
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        std::fs::write(&rec, b"{ not json").unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[]), size("jellyfin", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
+        drop(guard);
+        let file = r.unwrap();
+        let (_, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        let note = format!("apps/nextcloud{RECORD_NOTE}");
+        assert!(sums.entries.iter().any(|e| e.path.starts_with("apps/nextcloud/")), "its data is in the file");
+        assert_eq!(history[0].apps, ["nextcloud", "jellyfin"]);
+        assert_eq!((history[0].status.as_str(), history[0].notes.as_slice()), ("partial", &[note.clone()][..]));
+        assert_eq!(left_out_code(&note), "app_record_unreadable");
+    }
+
     #[test]
     fn a_file_damaged_after_writing_is_never_published() {
         let (paths, out) = konak_with_apps("run-verify", &["nextcloud"]);
@@ -3829,6 +3892,7 @@ pub(crate) mod tests {
                 assert_eq!(routed_port(&state, &paths, id), None, "{id} {format}: route");
                 assert!(included(&paths, &state, &[]).is_empty(), "{id} {format}: backup");
                 assert_eq!(record_of(&paths, id).0, None, "{id} {format}: no record in a backup");
+                assert!(!record_of(&paths, id).2, "{id} {format}: a legacy record is not noted");
                 assert_eq!(crate::apps::definition(&paths, id), Err("record_legacy".to_string()), "{id} {format}: definition");
                 assert_eq!(std::fs::read_to_string(paths.records_dir().join(format!("{id}.json"))).unwrap(), text, "{id} {format}");
                 let _ = std::fs::remove_dir_all(&paths.home);
