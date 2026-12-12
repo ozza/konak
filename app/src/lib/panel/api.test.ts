@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -406,5 +406,28 @@ describe("pendingInstalls", () => {
     const apps = [{ id: "memos" }] as AppInfo[];
     expect(pendingInstalls(apps, { memos: "install", linkding: "install", vikunja: "restore" })).toEqual(["linkding"]);
     expect(pendingInstalls(null, { linkding: "install" })).toEqual([]);
+  });
+});
+
+describe("matchesQuery", () => {
+  it("dotted and dotless I match each other in Turkish and English", () => {
+    for (const lang of ["tr", "en"] as const) {
+      expect(matchesQuery("İzmir Fotoğrafları", "izmir", lang)).toBe(true);
+      expect(matchesQuery("Immich", "imm", lang)).toBe(true);
+      expect(matchesQuery("Immich", "İMM", lang)).toBe(true);
+      expect(matchesQuery("IŞIK", "ışık", lang)).toBe(true);
+    }
+  });
+  it("an empty or blank query matches everything; other text does not match", () => {
+    expect(matchesQuery("Memos", "  ", "tr")).toBe(true);
+    expect(matchesQuery("Memos", "jelly", "tr")).toBe(false);
+  });
+});
+
+describe("networkKey", () => {
+  it("a domain network has its own label", () => {
+    expect(networkKey("Public")).toBe("panel.header.network_public");
+    expect(networkKey("Private")).toBe("panel.header.network_private");
+    expect(networkKey("DomainAuthenticated")).toBe("panel.header.network_domain");
   });
 });

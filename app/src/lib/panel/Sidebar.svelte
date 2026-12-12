@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
-  import { appName, formatBytes, hostOf, hostProblems, pendingInstalls, type AppInfo, type Check, type HostInfo, type Op } from "./api";
+  import { locale, t } from "$lib/i18n";
+  import { appName, formatBytes, hostOf, hostProblems, matchesQuery, pendingInstalls, type AppInfo, type Check, type HostInfo, type Op } from "./api";
   import AppTile from "./AppTile.svelte";
   import Icon from "./Icon.svelte";
   import Meter from "./Meter.svelte";
@@ -26,10 +26,10 @@
   } = $props();
 
   let query = $state("");
-  let shown = $derived((apps ?? []).filter((a) => `${appName(a.id)} ${a.name}`.toLowerCase().includes(query.trim().toLowerCase())));
+  let shown = $derived((apps ?? []).filter((a) => matchesQuery(`${appName(a.id)} ${a.name}`, query, locale)));
   // Installs under way: in the list (and its count) before the app list has them.
   let installing = $derived(pendingInstalls(apps, busy));
-  let installingShown = $derived(installing.filter((id) => appName(id).toLowerCase().includes(query.trim().toLowerCase())));
+  let installingShown = $derived(installing.filter((id) => matchesQuery(appName(id), query, locale)));
   let problems = $derived(hostProblems(host, checks));
   let hostOk = $derived(problems === null ? null : problems === 0);
   const searchId = $props.id();

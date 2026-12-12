@@ -375,6 +375,7 @@
       "engine_running": "Motor çalışıyor",
       "engine_stopped": "Motor durdu",
       "network_private": "Özel ağ",
+      "network_domain": "Etki alanı ağı",
       "network_public": "Ortak ağ",
       "add": "Uygulama ekle",
       "settings": "Ayarlar",

@@ -375,6 +375,7 @@
       "engine_running": "Engine running",
       "engine_stopped": "Engine stopped",
       "network_private": "Private network",
+      "network_domain": "Domain network",
       "network_public": "Public network",
       "add": "Add app",
       "settings": "Settings",

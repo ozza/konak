@@ -1054,10 +1054,27 @@ async fn get_settings(app: AppHandle) -> Result<settings::Settings, String> {
     blocking(app, settings::load).await
 }
 
-/// Validated; errors are `errors.*` locale keys (`settings_time`, ...).
+/// Validated; errors are `errors.*` locale keys (`settings_time`, ...). A new Language also changes
+/// the text outside the webview, and the tray menu is built again in it.
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<settings::Settings, String> {
-    blocking(app, move |p| settings::save(p, &settings)).await?
+    let saved = blocking(app.clone(), move |p| settings::save(p, &settings)).await??;
+    set_ui_language(&saved.language);
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Err(e) = tray_menu(&app).and_then(|m| tray.set_menu(Some(m))) {
+            log(&app.state::<Konak>().paths, &format!("tray: cannot rebuild the menu: {e}"));
+        }
+    }
+    Ok(saved)
+}
+
+const TRAY_ID: &str = "konak";
+
+/// The tray menu, in the current language of text outside the webview.
+fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &quit])
 }
 
 /// `current` is required once a password is set. The password is never logged or returned.
@@ -1775,11 +1792,31 @@ extern "system" {
     fn GetUserDefaultUILanguage() -> u16;
 }
 
-/// Text outside the webview (tray, the konak.local page) follows the Windows display language, from
-/// the same locale files as the UI. `key` is dotted, e.g. `tray.open`; `apps.<id>.<rest>` is read from
-/// the app's catalog folder (`catalog::text`).
+/// Konak's Language setting for text outside the webview (`set_ui_language`); "system" until set.
+static UI_LANGUAGE: Mutex<String> = Mutex::new(String::new());
+
+/// Sets the language of text outside the webview (`settings.language`: system, tr or en).
+pub fn set_ui_language(language: &str) {
+    *UI_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = language.to_string();
+}
+
+/// Whether text outside the webview is Turkish: the Language setting, or for "system" (or none) the
+/// Windows display language.
+fn turkish_for(language: &str, windows_turkish: bool) -> bool {
+    match language {
+        "tr" => true,
+        "en" => false,
+        "system" | "" => windows_turkish,
+        _ => false,
+    }
+}
+
+/// Text outside the webview (tray, notifications, dialogs, the konak.local page) follows Konak's
+/// Language setting like the UI, from the same locale files. `key` is dotted, e.g. `tray.open`;
+/// `apps.<id>.<rest>` is read from the app's catalog folder (`catalog::text`).
 pub fn ui_text(key: &str) -> String {
-    let turkish = unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f;
+    let language = UI_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let turkish = turkish_for(&language, unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f);
     if let Some((id, rest)) = key.strip_prefix("apps.").and_then(|k| k.split_once('.')) {
         return catalog::text(id, turkish, rest).unwrap_or_else(|| key.to_string());
     }
@@ -1922,13 +1959,11 @@ pub fn run() {
                 shutdown::install(hwnd.0 as isize);
             }
 
-            let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
-            TrayIconBuilder::new()
+            set_ui_language(&settings::load(&paths).language);
+            TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Konak")
-                .menu(&menu)
+                .menu(&tray_menu(app.handle())?)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => {
                         if let Some(w) = app.get_webview_window("main") {
@@ -2285,6 +2320,15 @@ mod tests {
         }
         assert_eq!(ui_text("apps.nosuchapp.name"), "apps.nosuchapp.name");
         assert_ne!(ui_text("tray.open"), "tray.open");
+    }
+
+    /// Text outside the webview follows Konak's Language setting; "system" follows Windows.
+    #[test]
+    fn outside_text_follows_the_language_setting() {
+        assert!(turkish_for("tr", false));
+        assert!(!turkish_for("en", true));
+        assert!(turkish_for("system", true) && !turkish_for("system", false));
+        assert!(!turkish_for("unknown", false));
     }
 
     /// The "waiting for your approval" toast is removed once the request ends (R11): Konak's toast

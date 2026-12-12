@@ -499,3 +499,19 @@ export function rowStates(run: UpdateRun): { id: string; state: "pending" | "run
     return { id, state: "pending" };
   });
 }
+
+/** Search text folded for matching: lower case in the UI's language, with dotted and dotless I as one
+ * letter (Turkish "İ", "ı" and English "I", "i"), so either spelling finds an app. */
+const fold = (s: string, lang: string) => s.toLocaleLowerCase(lang).normalize("NFD").replace(/̇/g, "").replace(/ı/g, "i");
+
+/** Whether `text` contains the search `query` (blank matches everything). */
+export function matchesQuery(text: string, query: string, lang: string): boolean {
+  return fold(text, lang).includes(fold(query.trim(), lang));
+}
+
+/** The header's label key for a Windows network category; a domain network has its own. */
+export function networkKey(category: string): string {
+  if (category === "Public") return "panel.header.network_public";
+  if (category === "DomainAuthenticated") return "panel.header.network_domain";
+  return "panel.header.network_private";
+}
