@@ -155,6 +155,7 @@ export type Settings = {
   language: Language;
   autostart: boolean;
   /** Install Konak's own updates at night (03:00-05:00). */
+  konak_update_check: boolean;
   konak_auto_update: boolean;
   backup: {
     location: string | null;

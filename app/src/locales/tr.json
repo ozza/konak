@@ -188,10 +188,14 @@
     "clipboard_failed": "Windows kopyalamayı kabul etmedi. Göster'e basıp parolayı elle yazın.",
     "konak_update_running": "Konak kendi güncellemesini indiriyor. Bitince yeniden deneyin.",
     "konak_update_setup": "Konak'ı güncellemeden önce Konak'ın kurulumunu tamamlayın.",
+    "konak_update_wait": "Konak hâlâ başlıyor, kuruluyor ya da ağ erişimini onarıyor. Bir dakika sonra yeniden deneyin.",
+    "konak_update_elevated": "Konak yönetici olarak çalışıyor, bu yüzden güncellemesini kurmuyor. Konak'ı normal başlatıp yeniden deneyin.",
+    "konak_update_changed": "Şimdi başka bir sürüm var. Yeniliklere bakıp yeniden kurun.",
+    "konak_update_signature": "İndirilen dosya Konak'ın sürüm anahtarıyla imzalanmamış, bu yüzden kurulmadı. Konak değiştirilmedi.",
     "konak_update_apps_busy": "Bir uygulama kuruluyor, kaldırılıyor ya da değiştiriliyor. Bitince Konak'ı güncelleyin.",
     "konak_update_check": "Konak güncelleme sunucusuna ulaşamadı. İnternet bağlantısını denetleyip yeniden deneyin.",
     "konak_update_download": "Güncelleme indirilemedi. Daha sonra yeniden deneyin.",
-    "konak_update_install": "Güncelleme kurulamadı: imzası tutmadı ya da kurulum programı başlamadı. Konak değiştirilmedi.",
+    "konak_update_install": "Kurulum programı başlamadı, bu yüzden güncelleme kurulmadı. Konak değiştirilmedi ve çalışmaya devam ediyor.",
     "konak_update_none": "Konak'ın daha yeni bir sürümü yok."
   },
   "tray": {
@@ -201,7 +205,7 @@
     "quit_refused_restore": "Bir geri yükleme çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
     "quit_refused_update": "Bir uygulama güncellemesi çalışıyor. Şimdi çıkmak onu yarıda keser. Bitmesini bekleyin, sonra Konak'tan çıkın.",
     "quit_refused_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat). Şimdi çıkmak bunu yarıda keser. Bitmesini biraz bekleyin, sonra Konak'tan çıkın.",
-    "quit_refused_konak_update": "Konak güncellemesini indiriyor. Bitmesini bekleyin; ardından Konak kendiliğinden yeniden başlar."
+    "quit_refused_konak_update": "Konak güncellemesini indiriyor. Bitmesini bekleyin; güncelleme kurulunca Konak kendiliğinden yeniden başlar."
   },
   "home": {
     "apps": "Uygulamalar",
@@ -688,8 +692,10 @@
       "language_hint": "Dili değiştirmek için Konak penceresini yeniden yükler.",
       "autostart": "Konak'ı Windows ile başlat",
       "autostart_hint": "Uygulamalarınız yalnızca Konak çalışırken erişilebilir.",
+      "konak_update_check": "Konak güncellemelerini denetle",
+      "konak_update_check_hint": "Konak günde bir kez, sürümlerinin yayımlandığı GitHub'a daha yeni bir sürüm olup olmadığını sorar. Size ya da uygulamalarınıza dair hiçbir şey gönderilmez.",
       "konak_auto_update": "Konak'ı kendiliğinden güncelle",
-      "konak_auto_update_hint": "Konak kendi güncellemelerini gece 03:00 ile 05:00 arasında, çalışan bir işlem yokken kurar. Uygulamalarınız Konak'la birlikte yeniden başlar ve birkaç dakika erişilemez.",
+      "konak_auto_update_hint": "Konak kendi güncellemelerini gece 03:00 ile 05:00 arasında, bu bilgisayar açıkken ve çalışan bir işlem yokken kurar. Uygulamalarınız Konak'la birlikte yeniden başlar ve birkaç dakika erişilemez.",
       "version": "Konak {version}",
       "backup": "Yedekler",
       "backup_intro": "Konak uygulamalarınızı ve verilerini şifreli tek bir dosyaya kopyalar. Bu dosyayı burada, yeniden kurulmuş bir bilgisayarda ya da yeni bir bilgisayarda geri yükleyebilirsiniz.",
@@ -790,7 +796,8 @@
       "busy_restore": "Bir geri yükleme çalışıyor.",
       "busy_recover": "Konak yarım kalan bir yedeklemeyi, geri yüklemeyi ya da güncellemeyi tamamlıyor.",
       "busy_update": "Bir uygulama güncellemesi çalışıyor.",
-      "busy_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat)."
+      "busy_forget": "Konak, kaldırılan bir uygulamadan kalan verileri siliyor (Sıfırdan başlat).",
+      "busy_konak_update": "Konak kendi güncellemesini indiriyor."
     },
     "restore": {
       "title": "Yedekten geri yükle",
@@ -867,6 +874,7 @@
       "title": "Güncellemeler",
       "intro": "Yeni sürümü olan uygulamalar. Konak bir uygulamayı asla kendiliğinden güncellemez: neyin değiştiğini görmek ve güncellemek için birini açın.",
       "none": "Yüklenecek bir güncelleme yok.",
+      "none_apps": "Hiçbir uygulamanın güncellemesi yok.",
       "undone": "bu güncellemeyi geri aldınız",
       "konak": {
         "title": "Konak",

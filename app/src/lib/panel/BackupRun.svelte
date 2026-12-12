@@ -82,7 +82,8 @@
   {#if other === "restore"}<p class="text-xs text-muted">{t("panel.backup.busy_restore")}</p>
   {:else if other === "update"}<p class="text-xs text-muted">{t("panel.backup.busy_update")}</p>
   {:else if other === "recover"}<p class="text-xs text-muted">{t("panel.backup.busy_recover")}</p>
-  {:else if other === "forget"}<p class="text-xs text-muted">{t("panel.backup.busy_forget")}</p>{/if}
+  {:else if other === "forget"}<p class="text-xs text-muted">{t("panel.backup.busy_forget")}</p>
+  {:else if other === "konak-update"}<p class="text-xs text-muted">{t("panel.backup.busy_konak_update")}</p>{/if}
   {#if !ready}<p class="text-xs text-muted">{t("panel.backup.not_ready")}</p>{/if}
   {#if startError}<p class="text-sm text-error" role="alert">{startError}</p>{/if}
 

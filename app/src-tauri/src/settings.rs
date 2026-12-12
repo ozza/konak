@@ -18,6 +18,8 @@ pub struct Settings {
     pub language: String,
     /// Start Konak with Windows (the per-user Run value).
     pub autostart: bool,
+    /// Look for a newer Konak once a day (`konak_update`); on by default.
+    pub konak_update_check: bool,
     /// Install Konak's own updates on their own, at night (`konak_update`); off by default.
     pub konak_auto_update: bool,
     pub backup: BackupSettings,
@@ -90,7 +92,7 @@ impl From<IncludeFile> for Include {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { language: "system".into(), autostart: true, konak_auto_update: false, backup: BackupSettings::default() }
+        Settings { language: "system".into(), autostart: true, konak_update_check: true, konak_auto_update: false, backup: BackupSettings::default() }
     }
 }
 
@@ -866,6 +868,14 @@ pub(crate) mod tests {
         let mid = bad.len() / 2;
         bad[mid] ^= 1;
         assert!(dpapi::unprotect(&bad).is_err());
+    }
+
+    /// A settings file an older Konak wrote: the daily check is on, the automatic install off.
+    #[test]
+    fn konak_update_settings_default_for_older_files() {
+        let s: Settings = serde_json::from_str(r#"{"language":"tr","autostart":false}"#).unwrap();
+        assert!(s.konak_update_check);
+        assert!(!s.konak_auto_update);
     }
 
     #[test]

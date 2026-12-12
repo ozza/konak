@@ -8,7 +8,7 @@
 ![Rust + Tauri](https://img.shields.io/badge/Rust-Tauri-B7410E?style=flat-square)
 ![Uygulama](https://img.shields.io/badge/uygulama-12-2563EB?style=flat-square)
 [![GPL-3.0](https://img.shields.io/badge/lisans-GPL--3.0-3DA639?style=flat-square)](LICENSE)
-![Durum](https://img.shields.io/badge/durum-geli%C5%9Ftiriliyor-D9A03A?style=flat-square)
+![Durum](https://img.shields.io/badge/durum-erken%20s%C3%BCr%C3%BCm-D9A03A?style=flat-square)
 ![Vibe coded](https://img.shields.io/badge/vibe-coded-8A63D2?style=flat-square)
 
 [English](README.md) · **Türkçe**
@@ -44,14 +44,52 @@ seçersiniz, Kur'a tıklarsınız ve kurulumunu tarayıcıda bitirirsiniz.
 
 ## Kurulum
 
+Gerekenler:
+
+- x64 bir bilgisayarda Windows 11 (Intel ya da AMD; ARM bilgisayarlar henüz desteklenmiyor), donanım
+  yazılımında sanallaştırma açık (çoğu bilgisayarda açıktır).
+- Bellek: birkaç küçük uygulama için 8 GB yeter; fotoğraf ve medya uygulamaları birlikte için 16 GB.
+- Disk alanı: Konak'ın kendi Linux ortamı için birkaç GB, ardından her uygulamanın imajları (birkaç yüz
+  MB ile birkaç GB arası) ve verileri.
+- Konak kurulurken ve bir uygulamayı kurarken ya da güncellerken internet bağlantısı.
+
 1. [Son sürümden](https://github.com/ozza/konak/releases/latest) `Konak_<sürüm>_x64-setup.exe` dosyasını indirin.
 2. Çalıştırın. Kurulum dosyası henüz kod imzalı değil, bu yüzden Windows "Windows bilgisayarınızı korudu"
    diyebilir. **Ek bilgi**'yi seçin, uygulamanın Konak olduğunu görün, sonra **Yine de çalıştır**'a tıklayın.
-   İsterseniz önce dosyanın SHA-256 değerini sürüm sayfasındakiyle karşılaştırabilirsiniz.
-3. Konak açılır ve gerisini kendisi kurar. Yönetici iznini bir kez ister.
+   Sürüm sayfasındaki SHA-256 değeri, dosyanın eksiksiz indiğini gösterir.
+3. Konak açılır ve gerisini kendisi kurar. Yönetici iznini bir kez ister. Bilgisayarda WSL henüz yoksa
+   bir kez yeniden başlatma isteyebilir; ardından kendiliğinden devam eder.
 
 Konak kendi güncellemelerini günde bir kez denetler ve Güncellemeler sayfasında gösterir; isterseniz gece
-kendiliğinden kurar. Yalnızca kendi sürüm anahtarıyla imzalanmış güncellemeleri kurar.
+kendiliğinden kurar. Yalnızca kendi sürüm anahtarıyla imzalanmış güncellemeleri kurar. Güncelleme
+sırasında uygulamalarınız Konak'la birlikte yeniden başlar ve birkaç dakika erişilemez.
+
+### Konak nelere bağlanır
+
+Konak kullanım verisi göndermez. Yalnızca şunlar için internete çıkar:
+
+- Günde bir kez, daha yeni bir Konak olup olmadığını görmek için GitHub'a (Ayarlar'dan kapatılabilir);
+  bir güncelleme kurduğunuzda da indirmek için.
+- Kurulum sırasında: WSL için Microsoft'a, Debian imajına ve paket yansılarına, docker-compose için
+  GitHub'a.
+- Bir uygulamayı kurarken, güncellerken ya da geri yüklerken: uygulamanın imajları için Docker Hub'a ve
+  GitHub'ın konteyner kayıt defterine.
+
+Uygulamaların kendileri de internete çıkabilir, örneğin film görselleri indirmek için.
+
+### Kaldırma
+
+Konak'ı Windows Ayarlar › Uygulamalar › Yüklü uygulamalar'dan kaldırın. Kaldırıcının ilk sayfasındaki
+**Uygulama verilerini sil** kutusu Konak'ın verilerine ne olacağını belirler:
+
+- İşaretli değilse (varsayılan): uygulamalar ve Konak içinde tuttukları her şey (ayarlar, parolalar,
+  veritabanları) diskte kalır, çoğu zaman birkaç GB; Konak yeniden kurulunca kaldığı yerden devam eder.
+  Sonradan silmek için Konak'ı yeniden kurun ve kutuyu işaretleyerek kaldırın.
+- İşaretliyse: Konak bir kez daha sorar, sonra kalıcı olarak siler.
+
+Her iki durumda da şunlar kalır: Fotoğraflar ve Medya klasörleriniz ile uygulamalarınızın dosyalarını
+tutan klasörler, yedek dosyalarınız ve WSL'nin kendisi. Konak'ın sertifikasını kuran telefonlar ve
+başka bilgisayarlar, siz onların sertifika ayarlarından kaldırana dek onu tutar.
 
 ## Uygulamalar
 
@@ -72,7 +110,7 @@ Bir evin her gün kullanabileceği on iki uygulama:
 | Bütçe | [Actual Budget](https://actualbudget.org) | Ev bütçesini planlayın, her harcamayı takip edin. |
 | İzleme | [Uptime Kuma](https://uptime.kuma.pet) | Uygulamalarınızdan ya da sitelerinizden biri durunca haber verir. |
 
-Her uygulama kataloğa girmeden önce temiz bir Windows bilgisayarda denenir: kurulum, yedekleme, geri
+Her uygulama kataloğa girmeden önce temiz bir Windows bilgisayarda denendi: kurulum, yedekleme, geri
 yükleme, güncelleme ve geri alma. Katalog büyümeye devam ediyor. Kullandığınız bir uygulama eksik mi?
 [Önerin](../../issues).
 
@@ -86,8 +124,8 @@ Güvenli bağlantı isteyen Vaultwarden ile Actual Budget'ın Android uygulamala
   açamayan bir telefon çoğu uygulamaya bilgisayarın IP adresiyle ulaşır.
 - **Yol gösteren kurulum.** Kısa bir sihirbaz uygulamanın ne yaptığını, ne kadar bellek istediğini ve
   dosyalarının nerede duracağını anlatır, başlamadan önce bilgisayarı kontrol eder.
-- **Geri alınabilen güncellemeler.** Konak güncellemeden önce uygulamanın bir kopyasını alır, bir şey
-  ters giderse eski haline döndürür ve güncellemeyi 7 gün içinde geri almanıza izin verir.
+- **Geri alınabilen güncellemeler.** Konak güncellemeden önce uygulamanın anlık görüntüsünü alır, bir
+  şey ters giderse ona döner ve güncellemeyi 7 gün içinde geri almanıza izin verir.
 - **Şifreli yedekler.** Uygulamalar, verileri ve Fotoğraflar ile Medya klasörleriniz zamanlanmış
   olarak tek bir şifreli dosyaya yedeklenir. Hepsini ya da yalnızca bazı uygulamaları, aynı bilgisayara
   ya da yeni bir bilgisayara geri yükleyin.
@@ -153,7 +191,8 @@ uygulamanın klasörüne ve kilit dosyasının bir satırına dokunur.
 <details>
 <summary><b>Kaynaktan derleme</b></summary>
 
-Windows 11 x64, [Node.js](https://nodejs.org) ve [Rust](https://rustup.rs) gerekir.
+Windows 11 x64, [Node.js](https://nodejs.org), [Rust](https://rustup.rs) ve "Desktop development with
+C++" seçili Visual Studio Build Tools gerekir.
 
 ```powershell
 cd app
@@ -162,8 +201,8 @@ powershell -File scripts/prepare-bins.ps1   # Caddy'yi indirir, mDNS yanıtlayı
 npm run tauri build                          # kullanıcıya özel kurulum: src-tauri/target/release/bundle/nsis/
 ```
 
-Geliştirme çalıştırmaları, Konak'ın dosyalarını nerede tuttuğu, MCP sunucusu, uygulama ekleme ve
-kaldırma [`app/README.md`](app/README.md) içinde anlatılıyor (İngilizce).
+Geliştirme çalıştırmaları, Konak'ın dosyalarını nerede tuttuğu, MCP sunucusu, uygulama ekleme,
+kaldırma ve sürüm çıkarma [`app/README.md`](app/README.md) içinde anlatılıyor (İngilizce).
 
 </details>
 

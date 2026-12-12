@@ -28,20 +28,33 @@ What it does today:
 ## Release
 Releases are built by hand on the owner's PC and published on GitHub Releases. Konak's updater
 (`src/konak_update.rs`) reads `https://github.com/ozza/konak/releases/latest/download/latest.json` and installs
-only an installer signed with the key whose public half is `plugins.updater.pubkey` in `tauri.conf.json`, and
-never an older version. Losing that key, or its password, means installed copies can never take an update.
+only an installer signed with the release key (`RELEASE_KEY_ID` in `src/konak_update.rs`, whose public half is
+`plugins.updater.pubkey` in `tauri.conf.json`), whose signature names the version `latest.json` announces
+(`requireSignedVersion`), and never an older version. The installer is downloaded only from the endpoint's
+host. A test (`the_updater_config_is_the_release_config`) keeps these settings on every pull request; they are
+compiled into every shipped Konak and cannot be changed for it afterwards. Losing that key, or its password,
+means installed copies can never take an update.
 
-1. On main, move **Unreleased** in `CHANGELOG.md` to `## [<version>] - <date>`; the version is the same in
-   `tauri.conf.json`, `Cargo.toml` and `package.json`.
-2. `powershell -File scripts/release.ps1 -KeyFile <the updater key>`: asks the key's password, builds, checks
-   that the signature's key id matches the public key in `tauri.conf.json`, and writes `latest.json` beside the
-   installer. It publishes nothing; it prints the tag and `gh release create` commands, and the installer's
-   SHA-256 for the release notes.
+1. On main, equal to origin/main, move **Unreleased** in `CHANGELOG.md` to `## [<version>] - <date>`; the
+   version is the same in `tauri.conf.json`, `Cargo.toml` and `package.json`.
+2. `powershell -File scripts/release.ps1 -KeyFile <the updater key>`: builds without the key, then asks the
+   key's password and signs the installer in a separate step (connect the key's disk only for that step),
+   verifies the signature against the release key and checks that it names this installer and version, and
+   writes `latest.json` and `release-notes.md` (the CHANGELOG section and the installer's SHA-256) beside the
+   installer. It publishes nothing; it prints the tag and `gh release create` commands.
 3. Publish the installer and `latest.json` together in one release (not a draft or pre-release: the updater
-   follows `releases/latest`).
+   follows `releases/latest`). GitHub's immutable releases must be on for the repository (Settings ›
+   General › Releases), so a published release's files and tag cannot be changed afterwards.
 
-The key stays outside the repo and the dev PC's disk (a password manager or an offline disk); it is in the
-build's environment only while `release.ps1` runs.
+The key stays outside the repo and the dev PC's disk (a password manager or an offline disk).
+
+During an update the updater stops Caddy, mDNS and the keepalive, starts the installer (`/P /UPDATE /R`) and
+exits; the installer starts Konak again (with `--autostart` when Konak had been started at sign-in; a click
+on "Install now" brings the window back through `show-after-update`). When the installer does not start,
+Konak starts its services again and keeps running. When the installer starts but fails (a locked file, or
+the user cancels it), Konak stays closed and the apps are offline until Konak is started again; the installer
+shows its own error. `plugins.updater.windows.installMode` stays `passive`: with `quiet` (`/S`) both the
+installer hook and the updater's `/R` would start Konak.
 
 ## Where things live (installed)
 - `%LOCALAPPDATA%\Konak`:
@@ -52,10 +65,10 @@ build's environment only while `release.ps1` runs.
   - the supervisor heartbeat (`supervisor.json`);
   - each app's install record, the definition it was rendered from (`records\<id>.json`, the previous one as `.prev`);
   - the run marker an uninstall waits on (`op-running.json`);
-  - the install key that proves a backup or update copy was made here (`install-key.dpapi`) and the key
-    that encrypts update copies (`update-key.dpapi`), both DPAPI-protected for this Windows user and never exported;
-  - update copies kept for Undo (`update-copies\`), and the record of an update or Undo that has not finished
-    (`update-inflight.json`; the next start finishes it or rolls it back);
+  - the install key that proves a backup was made here (`install-key.dpapi`), DPAPI-protected for this
+    Windows user and never exported;
+  - the record of an update or Undo that has not finished (`update-inflight.json`; the next start finishes it
+    or rolls it back); the snapshots kept for Undo are in the distro's app store;
   - the distro disk (`wsl\`).
 - App data lives in the distro under `/var/lib/konak/apps/<id>/` (generated secrets in `.env`, mode 600).
 - Media goes in `%USERPROFILE%\Konak\Media`, photos in `%USERPROFILE%\Konak\Photos`.

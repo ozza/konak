@@ -487,6 +487,8 @@ pub struct Supervisor {
     paths: Paths,
     procs: Mutex<Procs>,
     started: Mutex<bool>,
+    /// The background loop exists (it runs once per process; `stop_all` only idles it).
+    looping: AtomicBool,
     /// What the panel shows; its own lock, so reading it never waits for a tick.
     web: Mutex<WebStatus>,
     job: Mutex<RerenderJob>,
@@ -604,6 +606,7 @@ impl Supervisor {
             paths,
             procs: Mutex::new(Procs::default()),
             started: Mutex::new(false),
+            looping: AtomicBool::new(false),
             web: Mutex::new(WebStatus::default()),
             job: Mutex::new(RerenderJob::default()),
             notify: OnceLock::new(),
@@ -680,12 +683,13 @@ impl Supervisor {
     }
 
     /// Starts the background loop once; later calls do nothing. Ticks do nothing before this.
+    /// After `stop_all` it lets the same loop tick again (a Konak update whose installer did not
+    /// start), so the children come back on the next tick.
     pub fn start(self: &Arc<Self>) {
-        let mut started = self.started.lock().unwrap();
-        if *started {
+        *self.started.lock().unwrap() = true;
+        if self.looping.swap(true, Ordering::SeqCst) {
             return;
         }
-        *started = true;
         let me = Arc::clone(self);
         std::thread::spawn(move || loop {
             me.tick();
@@ -1015,7 +1019,7 @@ impl Supervisor {
         self.tick();
     }
 
-    /// Stops the children for good: later ticks (the loop, an op thread) do nothing.
+    /// Stops the children: later ticks (the loop, an op thread) do nothing until `start` again.
     pub fn stop_all(&self) {
         *self.started.lock().unwrap() = false;
         let mut p = self.procs.lock().unwrap();
@@ -1154,6 +1158,21 @@ mod tests {
         assert!(!s.begin_owner_lookup(), "a second lookup while the first runs");
         s.end_owner_lookup();
         assert!(s.begin_owner_lookup());
+    }
+
+    /// A Konak update whose installer did not start: `start` after `stop_all` lets the one loop
+    /// tick again, without a second loop.
+    #[test]
+    fn start_after_stop_all_resumes_the_same_loop() {
+        let s = Supervisor::new(crate::settings::tests::temp_paths("resume"));
+        s.looping.store(true, Ordering::SeqCst); // the loop of an earlier `start`, not spawned here
+        s.start();
+        assert!(*s.started.lock().unwrap());
+        s.stop_all();
+        assert!(!*s.started.lock().unwrap());
+        s.start();
+        assert!(*s.started.lock().unwrap(), "ticks again");
+        assert!(s.looping.load(Ordering::SeqCst));
     }
 
     #[test]

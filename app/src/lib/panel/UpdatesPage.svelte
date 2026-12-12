@@ -24,7 +24,7 @@
   {#if updates === null}
     <p class="text-sm text-muted" role="status">{t("panel.loading")}</p>
   {:else if listed.length === 0}
-    <p class="card text-[13px] text-muted">{t("panel.updates.none")}</p>
+    <p class="card text-[13px] text-muted">{konak?.offer ? t("panel.updates.none_apps") : t("panel.updates.none")}</p>
   {:else}
     <ul class="flex flex-col gap-2">
       {#each listed as u (u.id)}

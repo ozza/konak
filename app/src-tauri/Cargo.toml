@@ -68,3 +68,5 @@ zstd-sys = { opt-level = 3 }
 [dev-dependencies]
 # `datetime!` in the schedule tests.
 time = { version = "0.3", features = ["macros"] }
+# examples/verify_update.rs, run by app/scripts/release.ps1 (already in the tree through the updater).
+minisign-verify = "0.3"

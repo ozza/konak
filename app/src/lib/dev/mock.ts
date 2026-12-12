@@ -219,6 +219,7 @@ let konakUpdate = {
 let settings = {
   language: q.get("lang") ?? "system",
   autostart: true,
+  konak_update_check: true,
   konak_auto_update: false,
   backup: {
     location: q.has("nobackup") ? null : "D:\\Backups\\Konak",

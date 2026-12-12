@@ -24,15 +24,19 @@
     }
   }
 
-  async function install() {
+  async function install(version: string) {
     failure = null;
+    notice = null;
     try {
-      await invoke("konak_update_install");
+      await invoke("konak_update_install", { version });
     } catch (e) {
-      failure = message(String(e));
+      // Not a failure: the release was withdrawn, or another version replaced it (the card shows it).
+      if (e === "konak_update_none" || e === "konak_update_changed") notice = message(String(e));
+      else failure = message(String(e));
     }
   }
 
+  let notice = $state<string | null>(null);
   let shownError = $derived(failure ?? (status?.error ? message(status.error) : null));
 </script>
 
@@ -60,11 +64,12 @@
       </p>
     {/if}
 
-    {#if shownError}<p class="text-xs text-error" role="alert">{shownError}</p>{/if}
+    {#if shownError}<p class="text-xs text-error" role="alert">{shownError}</p>
+    {:else if notice}<p class="text-xs text-muted" role="status">{notice}</p>{/if}
 
     <div class="flex flex-wrap gap-2">
       {#if status.offer}
-        <button type="button" class="btn-primary" disabled={status.installing} onclick={install}>
+        <button type="button" class="btn-primary" disabled={status.installing} onclick={() => status.offer && install(status.offer.version)}>
           {status.installing ? t("panel.updates.konak.installing") : t("panel.updates.konak.install")}
         </button>
       {/if}
