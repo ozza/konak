@@ -62,13 +62,20 @@ files `src-tauri/icons/` already has, and the 64 px one to `static/favicon.png`.
 
 ## Where things live (installed)
 - `%LOCALAPPDATA%\Konak`:
-  - state (`state.json`);
+  - state (`state.json`) and the settings (`settings.json`);
+  - the backup password (`backup-password.dpapi`), DPAPI-protected for this Windows user; the backup schedule's
+    state (`backup-schedule.json`), the backup history (`backup-history.json`) and this install's id, written into
+    its backups so retention deletes only its own files (`install-id`);
   - logs (`logs/install.log`, `caddy.log`, `mdns.log`);
   - the generated `Caddyfile`, Caddy's storage (`caddy\`) and the `konak.local` page (`site\`);
   - the root CA (`ca\root.crt`, `ca\root.key`; the folder is readable by the current user only);
   - the supervisor heartbeat (`supervisor.json`);
   - each app's install record, the definition it was rendered from (`records\<id>.json`, the previous one as `.prev`);
-  - the run marker an uninstall waits on (`op-running.json`);
+  - the run markers `--stop` and an uninstall wait on (`op-running.json` for a backup, restore or update,
+    `install-running.json` for an app install);
+  - the record of a backup or restore that has not finished (`backup-inflight.json`, `restore-inflight.json`;
+    the next start cleans up or rolls back) and the note that a restore was rolled back
+    (`restore-rolled-back.json`, until the panel's notice is dismissed);
   - the install key that proves a backup was made here (`install-key.dpapi`), DPAPI-protected for this
     Windows user and never exported;
   - the record of an update or Undo that has not finished (`update-inflight.json`; the next start finishes it

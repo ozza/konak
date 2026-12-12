@@ -77,6 +77,25 @@ Konak kullanım verisi göndermez. Yalnızca şunlar için internete çıkar:
 
 Uygulamaların kendileri de internete çıkabilir, örneğin film görselleri indirmek için.
 
+### Yedekleme ve geri yükleme
+
+Ayarlar › Yedekler'de bir yedek klasörü ve bir parola seçin. Her yedek tek bir şifreli dosyadır: içinde
+uygulamalarınızın ayarları ve veritabanları, Konak'ın kendi ayarları ve sertifikası, bir de "Neler yedeklenecek"
+altında işaretlediğiniz dosyalar (Fotoğraflar ve Medya klasörleriniz, her uygulamanın dosyaları) vardır.
+
+- **Parola.** Konak parolayı bu bilgisayarda, Windows hesabınıza özel korumayla saklar; zamanlanmış yedekler
+  bu sayede kendiliğinden çalışır. Parolayı başka bir yere de not edin: bir yedek, alındığı parola olmadan
+  açılamaz ve kaybolan parolayı kimse kurtaramaz. Parolayı değiştirdikten sonra eski yedekler eski parolayı
+  ister.
+- **Değiştirme.** Kurulu bir uygulamayı geri yüklemeden önce Konak sorar. **… yedektekiyle değiştirilsin**
+  işaretliyse uygulama ve şimdiki verileri yedektekiyle değiştirilir; şimdiki veriler geri yükleme başarılı
+  olunca silinir ve geri alınamaz. İşaretli değilse geri yükleme başlamaz; diğerlerini geri yüklemek için o uygulamanın işaretini
+  kaldırın. Geri yükleme yarıda kalırsa uygulama eski haline döner.
+- **Sertifika.** Konak'ın sertifikası yedekten yalnızca henüz hiç uygulama kurulmamış bir bilgisayarda (örneğin
+  yeni bir bilgisayarda) geri gelir. Böylece eski bilgisayara güvenen telefonlar ve diğer cihazlar çalışmaya
+  devam eder. Uygulama kurulu bir bilgisayarda Konak kendi sertifikasını tutar ve her cihazın ona bir kez
+  güvenmesi gerekir.
+
 ### Kaldırma
 
 Konak'ı Windows Ayarlar › Uygulamalar › Yüklü uygulamalar'dan kaldırın. Kaldırıcının ilk sayfasındaki
