@@ -86,7 +86,7 @@ These environment variables keep a dev run away from a real install:
 | `KONAK_PHOTOS` | Photos folder |
 | `KONAK_DATA` | Content root (each app's content folder defaults to `<root>\<app name>`) instead of `%USERPROFILE%\Konak\Data` |
 | `KONAK_SKIP_ELEVATION=1` | Skips the UAC step and autostart registration. WSL must already be installed, and no firewall rules are added, so other LAN devices cannot reach the app. |
-| `KONAK_DEV_AUTO_INSTALL=1` | Starts the install at launch, without a click |
+| `KONAK_DEV_AUTO_INSTALL=1` | Starts the install at launch, without a click (debug builds only) |
 
 Port 80 and 443 on the LAN IP must be free. Stop any other web server that holds them first.
 

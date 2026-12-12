@@ -58,6 +58,7 @@
     "uac_declined": "Administrator permission was declined. Konak needs it once to set up WSL and the firewall.",
     "pc_arm_unsupported": "This PC has an ARM processor. Konak runs only on x64 PCs (Intel or AMD) for now.",
     "windows_too_old": "Konak needs Windows 11. Update Windows, then try again.",
+    "registry_rate_limited": "The image registry (Docker Hub) limits how many downloads one internet connection may make. Wait a few hours, then try again.",
     "virtualization_off": "Virtualization is turned off in this PC's firmware (BIOS/UEFI). Turn it on, then try again.",
     "details": "Details",
     "invalid_name": "Use 1 to 63 lower-case letters, digits or hyphens, not starting or ending with a hyphen.",

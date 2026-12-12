@@ -58,6 +58,7 @@
     "uac_declined": "Yönetici izni reddedildi. Konak'ın WSL'i ve güvenlik duvarını kurmak için bu izne bir kez ihtiyacı var.",
     "pc_arm_unsupported": "Bu bilgisayarda ARM işlemci var. Konak şimdilik yalnızca x64 (Intel ya da AMD) bilgisayarlarda çalışır.",
     "windows_too_old": "Konak, Windows 11 gerektirir. Windows'u güncelleyip yeniden deneyin.",
+    "registry_rate_limited": "İmaj kayıt defteri (Docker Hub), bir internet bağlantısının yapabileceği indirme sayısını sınırlıyor. Birkaç saat bekleyip yeniden deneyin.",
     "virtualization_off": "Bu bilgisayarın donanım ayarlarında (BIOS/UEFI) sanallaştırma kapalı. Açıp tekrar deneyin.",
     "details": "Ayrıntılar",
     "invalid_name": "1 ile 63 arasında küçük harf, rakam veya tire kullanın; tire ile başlamasın ve bitmesin.",

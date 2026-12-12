@@ -1880,7 +1880,8 @@ pub fn run() {
                 }
             }
             let handle = app.handle().clone();
-            let dev_auto = std::env::var("KONAK_DEV_AUTO_INSTALL").is_ok_and(|v| v == "1");
+            // Debug builds only: a release Konak never starts its setup without the user's click.
+            let dev_auto = cfg!(debug_assertions) && std::env::var("KONAK_DEV_AUTO_INSTALL").is_ok_and(|v| v == "1");
             if resume || (dev_auto && !state.done) {
                 std::thread::spawn(move || run_all(handle, false));
             } else if !state.done {
