@@ -689,7 +689,7 @@
       "autostart": "Start Konak with Windows",
       "autostart_hint": "Your apps are only available while Konak runs.",
       "konak_auto_update": "Update Konak automatically",
-      "konak_auto_update_hint": "Konak installs its own updates at night, between 03:00 and 05:00, when nothing is running. Your apps drop off the network for a moment while Konak restarts.",
+      "konak_auto_update_hint": "Konak installs its own updates at night, between 03:00 and 05:00, when nothing is running. Your apps restart with Konak and are unavailable for a few minutes.",
       "version": "Konak {version}",
       "backup": "Backups",
       "backup_intro": "Konak copies your apps and their data into one encrypted file. You can restore it here, on a reinstalled PC or on a new one.",
@@ -880,7 +880,7 @@
         "install": "Install now",
         "installing": "Downloading and installing…",
         "notes": "What's new",
-        "restart_note": "Konak restarts to finish. Your apps keep running, but they drop off the network for a moment."
+        "restart_note": "Konak restarts to finish, and your apps restart with it: they are unavailable for a few minutes, larger apps a little longer."
       }
     },
     "update": {

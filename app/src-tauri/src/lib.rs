@@ -1212,7 +1212,8 @@ async fn konak_update_check_now(app: &AppHandle) -> konak_update::Status {
     status
 }
 
-/// Downloads and installs the newer Konak. Refused while an operation runs; holds the run guard
+/// Downloads and installs the newer Konak. The apps restart with Konak: its exit ends the distro's
+/// keepalive, so WSL stops the distro, and the next start brings the apps back. Refused while an operation runs; holds the run guard
 /// while it downloads, so no backup, restore or app update starts meanwhile, and checks the app
 /// operations again right before the installer starts. On success the updater starts the installer
 /// and exits Konak (after stopping Caddy, mDNS and the keepalive), so this returns only an error.

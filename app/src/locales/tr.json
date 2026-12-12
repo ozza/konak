@@ -689,7 +689,7 @@
       "autostart": "Konak'ı Windows ile başlat",
       "autostart_hint": "Uygulamalarınız yalnızca Konak çalışırken erişilebilir.",
       "konak_auto_update": "Konak'ı kendiliğinden güncelle",
-      "konak_auto_update_hint": "Konak kendi güncellemelerini gece 03:00 ile 05:00 arasında, çalışan bir işlem yokken kurar. Konak yeniden başlarken uygulamalarınız kısa bir süre ağdan düşer.",
+      "konak_auto_update_hint": "Konak kendi güncellemelerini gece 03:00 ile 05:00 arasında, çalışan bir işlem yokken kurar. Uygulamalarınız Konak'la birlikte yeniden başlar ve birkaç dakika erişilemez.",
       "version": "Konak {version}",
       "backup": "Yedekler",
       "backup_intro": "Konak uygulamalarınızı ve verilerini şifreli tek bir dosyaya kopyalar. Bu dosyayı burada, yeniden kurulmuş bir bilgisayarda ya da yeni bir bilgisayarda geri yükleyebilirsiniz.",
@@ -880,7 +880,7 @@
         "install": "Şimdi kur",
         "installing": "İndiriliyor ve kuruluyor…",
         "notes": "Yenilikler",
-        "restart_note": "Kurulumu bitirmek için Konak yeniden başlar. Uygulamalarınız çalışmaya devam eder ama kısa bir süre ağdan düşer."
+        "restart_note": "Kurulumu bitirmek için Konak yeniden başlar ve uygulamalarınız da onunla birlikte yeniden başlar: birkaç dakika, büyük uygulamalar biraz daha uzun süre erişilemez."
       }
     },
     "update": {
