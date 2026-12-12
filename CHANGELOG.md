@@ -9,6 +9,12 @@ Konak has no published release yet. Until the first one, every change goes under
 ## [Unreleased]
 
 ### Added
+- **Konak updates itself.** Konak looks for a newer version at start and once a day and shows it on the
+  Updates page, with its notes and an "Install now" button; Konak then restarts in the same folder, and
+  apps drop off the network only for a moment. A new setting installs Konak's updates on their own at
+  night (03:00-05:00), off by default. An update never starts while a backup, restore, app install or app
+  update runs, is installed only when it is signed with Konak's release key, and never goes back to an
+  older version. Settings show Konak's version.
 - **Twelve apps in the catalog.** The app catalog now holds twelve apps for a family: films and music, photo
   backup, files and calendars, passwords, documents, recipes, budget, audiobooks, notes, to-do lists,
   bookmarks and app monitoring. Each was tested on a clean PC through install, backup and restore, and

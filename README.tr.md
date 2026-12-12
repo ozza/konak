@@ -26,8 +26,7 @@ adları, güvenlik duvarı kuralları, sertifikalar, yedekler. Konak hepsini ken
 seçersiniz, Kur'a tıklarsınız ve kurulumunu tarayıcıda bitirirsiniz.
 
 > [!WARNING]
-> **Konak geliştirilme aşamasında.** Henüz yayınlanmadı ve indirilecek bir kurulum dosyası yok.
-> Özellikler, dosya biçimleri ve kurulum düzeni hâlâ değişebilir. Başka kopyası olmayan verileri
+> **Konak erken bir sürüm.** Özellikler, dosya biçimleri ve kurulum düzeni hâlâ değişebilir. Başka kopyası olmayan verileri
 > Konak'ta tutmayın.
 
 > [!NOTE]
@@ -42,6 +41,17 @@ seçersiniz, Kur'a tıklarsınız ve kurulumunu tarayıcıda bitirirsiniz.
 </picture></a>
 
 </div>
+
+## Kurulum
+
+1. [Son sürümden](https://github.com/ozza/konak/releases/latest) `Konak_<sürüm>_x64-setup.exe` dosyasını indirin.
+2. Çalıştırın. Kurulum dosyası henüz kod imzalı değil, bu yüzden Windows "Windows bilgisayarınızı korudu"
+   diyebilir. **Ek bilgi**'yi seçin, uygulamanın Konak olduğunu görün, sonra **Yine de çalıştır**'a tıklayın.
+   İsterseniz önce dosyanın SHA-256 değerini sürüm sayfasındakiyle karşılaştırabilirsiniz.
+3. Konak açılır ve gerisini kendisi kurar. Yönetici iznini bir kez ister.
+
+Konak kendi güncellemelerini günde bir kez denetler ve Güncellemeler sayfasında gösterir; isterseniz gece
+kendiliğinden kurar. Yalnızca kendi sürüm anahtarıyla imzalanmış güncellemeleri kurar.
 
 ## Uygulamalar
 
@@ -122,13 +132,12 @@ uygulama tek bir klasördür: tanımı, compose dosyası ve iki dildeki metinler
 
 | Platform | Durum |
 |---|---|
-| Windows 11 (x64) | Geliştiriliyor |
+| Windows 11 (x64) | Erken sürüm |
 | Linux | Planlanıyor |
 | macOS | Planlanıyor |
 
 ## Yol haritası
 
-- Kurulum dosyası ve Konak'ın kendi güncellemeleriyle ilk sürüm
 - Katalogda daha fazla uygulama
 - Ev dışından erişim için yol gösteren bir Tailscale kurulumu
 - `.local` adları yerine kendi alan adınız (örneğin `home.arpa`)

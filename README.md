@@ -26,8 +26,7 @@ firewall rules, certificates, backups. Konak does all of it. You pick an app, cl
 finish its setup in the browser.
 
 > [!WARNING]
-> **Konak is in active development.** It is not released yet, and there is no installer to download.
-> Features, file formats and the install layout can still change. Do not keep data in it that you have
+> **Konak is an early release.** Features, file formats and the install layout can still change. Do not keep data in it that you have
 > no other copy of.
 
 > [!NOTE]
@@ -42,6 +41,17 @@ finish its setup in the browser.
 </picture></a>
 
 </div>
+
+## Install
+
+1. Download `Konak_<version>_x64-setup.exe` from the [latest release](https://github.com/ozza/konak/releases/latest).
+2. Run it. The installer is not code-signed yet, so Windows may show "Windows protected your PC". Choose
+   **More info**, check that the app is Konak, then **Run anyway**. The release page lists the file's
+   SHA-256 if you want to compare it first.
+3. Konak opens and sets up the rest. It asks for administrator rights once.
+
+Konak looks for its own updates once a day and shows them on its Updates page, or installs them at night
+if you turn that on. It installs only updates signed with its own release key.
 
 ## Apps
 
@@ -119,13 +129,12 @@ compose file and its texts in both languages.
 
 | Platform | Status |
 |---|---|
-| Windows 11 (x64) | In development |
+| Windows 11 (x64) | Early release |
 | Linux | Planned |
 | macOS | Planned |
 
 ## Roadmap
 
-- A first release, with an installer and updates of Konak itself
 - More apps in the catalog
 - Remote access from outside the home through a guided Tailscale setup
 - Your own domain (for example `home.arpa`) instead of `.local` names

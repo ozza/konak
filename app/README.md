@@ -22,6 +22,26 @@ What it does today:
    - Builds `mdns-responder` (Konak's own mDNS responder, in `app/mdns-responder/`).
    - Puts both into `src-tauri/resources/bin/`, which is git-ignored.
 3. `npm run tauri build`. The result is a per-user NSIS installer at `src-tauri/target/release/bundle/nsis/`.
+   Without the updater key (`TAURI_SIGNING_PRIVATE_KEY`) the installer is still made, but the command then ends
+   with an error about the missing private key: expected for a local test build, which has no update signature.
+
+## Release
+Releases are built by hand on the owner's PC and published on GitHub Releases. Konak's updater
+(`src/konak_update.rs`) reads `https://github.com/ozza/konak/releases/latest/download/latest.json` and installs
+only an installer signed with the key whose public half is `plugins.updater.pubkey` in `tauri.conf.json`, and
+never an older version. Losing that key, or its password, means installed copies can never take an update.
+
+1. On main, move **Unreleased** in `CHANGELOG.md` to `## [<version>] - <date>`; the version is the same in
+   `tauri.conf.json`, `Cargo.toml` and `package.json`.
+2. `powershell -File scripts/release.ps1 -KeyFile <the updater key>`: asks the key's password, builds, checks
+   that the signature's key id matches the public key in `tauri.conf.json`, and writes `latest.json` beside the
+   installer. It publishes nothing; it prints the tag and `gh release create` commands, and the installer's
+   SHA-256 for the release notes.
+3. Publish the installer and `latest.json` together in one release (not a draft or pre-release: the updater
+   follows `releases/latest`).
+
+The key stays outside the repo and the dev PC's disk (a password manager or an offline disk); it is in the
+build's environment only while `release.ps1` runs.
 
 ## Where things live (installed)
 - `%LOCALAPPDATA%\Konak`:
@@ -62,6 +82,7 @@ Port 80 and 443 on the LAN IP must be free. Stop any other web server that holds
 production builds). URL flags give other states, listed at the top of that file: for example `?empty` (no apps),
 `?setup` (the first-run flow), `?lang=tr`. `?showcase` is the household the README's screenshots show; take them
 at 1280x800, in the light and the dark theme.
+`?konakupd` offers a Konak update on the Updates page (`&konakfail` makes Install now fail).
 
 ### Script tests
 The tests of the distro scripts run under Git for Windows' bash (`KONAK_TEST_BASH` names another one)
