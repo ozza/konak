@@ -1,6 +1,6 @@
 [package]
 name = "konak"
-version = "0.1.0"
+version = "0.1.1"
 description = "Konak: turn a Windows PC into a home server"
 authors = ["Konak contributors"]
 edition = "2021"
