@@ -1708,6 +1708,8 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
     let t0 = Instant::now();
     let _marker = RunMarker::new(paths, "backup");
     let created = now();
+    // Before the run reads the password: a change during the run does not mark its file as new.
+    let stamp = password_stamp(paths);
     let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
     let mut ids = vec![];
@@ -1740,7 +1742,7 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
         skipped,
         notes,
         scheduled,
-        password: password_stamp(paths),
+        password: stamp.clone(),
     };
     // A manual backup that ends well also stands for a scheduled run still to be tried again.
     if scheduled || result.is_ok() {
@@ -3364,6 +3366,32 @@ pub(crate) mod tests {
         assert_eq!((done.state, done.skipped), ("done", Some(1)));
         // Its stop was undone.
         assert!(apps.calls.borrow().starts_with(&["running nextcloud".to_string(), "stop nextcloud".to_string(), "start nextcloud".to_string()]));
+    }
+
+    /// A password change during a run does not mark the run's file as made with the new password:
+    /// the stamp is the one of the password the run read at its start.
+    #[test]
+    fn a_password_change_during_a_run_keeps_the_runs_stamp() {
+        let (paths, out) = konak_with_apps("run-stamp", &["nextcloud"]);
+        let before = password_stamp(&paths);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        let p = paths.clone();
+        apps.on_read = Some(Box::new(move |_| {
+            std::thread::sleep(Duration::from_millis(20));
+            settings::set_password(&p, Some(PW), "a new password for later runs").unwrap();
+        }));
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
+        drop(guard);
+        let history = load_history(&paths);
+        let listed = list(&paths);
+        cleanup(&paths, &out);
+        r.unwrap();
+        assert!(before.is_some());
+        assert_eq!(history[0].password, before);
+        assert_eq!(listed[0].status, "other_password", "made with the password before the change");
     }
 
     /// An app whose install record cannot be read is still backed up, with a note: the file holds

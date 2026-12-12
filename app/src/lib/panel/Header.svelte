@@ -31,7 +31,7 @@
     <span class="inline-flex items-center gap-2 rounded-full border border-border bg-raised px-2.5 py-1 text-xs text-text-2">
       <span class={engineRunning ? "text-ok" : "text-error"} aria-hidden="true">●</span>
       {engineRunning ? t("panel.header.engine_running") : t("panel.header.engine_stopped")}
-      {#if networkCategory}· {t(networkKey(networkCategory))}{/if}
+      {#if networkCategory && networkKey(networkCategory)}· {t(networkKey(networkCategory)!)}{/if}
     </span>
   {/if}
   <div class="flex-1"></div>

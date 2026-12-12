@@ -429,5 +429,6 @@ describe("networkKey", () => {
     expect(networkKey("Public")).toBe("panel.header.network_public");
     expect(networkKey("Private")).toBe("panel.header.network_private");
     expect(networkKey("DomainAuthenticated")).toBe("panel.header.network_domain");
+    expect(networkKey("Unknown"), "no connection profile: no label").toBeNull();
   });
 });

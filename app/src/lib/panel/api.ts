@@ -509,9 +509,11 @@ export function matchesQuery(text: string, query: string, lang: string): boolean
   return fold(text, lang).includes(fold(query.trim(), lang));
 }
 
-/** The header's label key for a Windows network category; a domain network has its own. */
-export function networkKey(category: string): string {
+/** The header's label key for a Windows network category; a domain network has its own, and an
+ * unknown one (no connection profile) none. */
+export function networkKey(category: string): string | null {
   if (category === "Public") return "panel.header.network_public";
+  if (category === "Private") return "panel.header.network_private";
   if (category === "DomainAuthenticated") return "panel.header.network_domain";
-  return "panel.header.network_private";
+  return null;
 }

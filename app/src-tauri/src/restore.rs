@@ -4236,7 +4236,7 @@ mod tests {
         // Other tests' runs hold the process-wide run guard for a moment, which precheck reports first.
         let precheck = |paths: &Paths, r: &Request| loop {
             match super::precheck(paths, r) {
-                Err(e) if ["backup_running", "backup_housekeeping", "forget_running"].contains(&e.as_str()) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) if ["backup_running", "backup_housekeeping", "forget_running", "restore_running", "update_running"].contains(&e.as_str()) => std::thread::sleep(Duration::from_millis(20)),
                 other => break other,
             }
         };

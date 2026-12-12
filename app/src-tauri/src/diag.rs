@@ -873,14 +873,32 @@ fn caddy_moved(f: &Facts) -> bool {
 }
 
 pub fn gather(paths: &Paths) -> Facts {
-    let mut f = gather_once(paths);
-    // Konak's own Caddy, restarted mid-check, is not "another program on port 80": the heartbeat
-    // names its new pid within a supervisor tick, so it is read again for up to two ticks.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while caddy_moved(&f) && std::time::Instant::now() < deadline {
+    settle_caddy(gather_once(paths), || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        f.heartbeat = heartbeat(paths);
-        f.now = now();
+        (heartbeat(paths), now())
+    })
+}
+
+/// Konak's own Caddy, restarted mid-check, is not "another program on port 80": the heartbeat names
+/// its new pid within a supervisor tick, so it is read again (`next`, one second apart) while
+/// `caddy_moved`, for at most 20 reads, and no longer once two new ticks name the same Caddy pid
+/// as the first read (the caddy.exe on port 80 is then not a restart of Konak's).
+fn settle_caddy(mut f: Facts, mut next: impl FnMut() -> (Option<Heartbeat>, u64)) -> Facts {
+    let first = f.heartbeat.as_ref().map(|h| (h.last_tick_unix, h.pids.caddy));
+    let mut ticks = vec![];
+    for _ in 0..20 {
+        if !caddy_moved(&f) {
+            break;
+        }
+        (f.heartbeat, f.now) = next();
+        if let (Some((t0, pid)), Some(h)) = (first, f.heartbeat.as_ref()) {
+            if h.pids.caddy == pid && h.last_tick_unix != t0 && !ticks.contains(&h.last_tick_unix) {
+                ticks.push(h.last_tick_unix);
+            }
+        }
+        if ticks.len() >= 2 {
+            break;
+        }
     }
     f
 }
@@ -1049,7 +1067,8 @@ pub fn port80(f: &Facts) -> Check {
     // service in a WSL distro holds it, and Windows lists no listener for it (.audit/mirrored/12).
     // In NAT mode no Linux socket can hold the LAN address, so no distro is blamed there.
     let held_unseen = relevant.is_empty() && f.port80_bindable == Some(false);
-    let mirrored = f.wsl_net.as_deref().is_some_and(|o| parse_wsl_net(o).0.as_deref() == Some("mirrored"));
+    // Unknown (Konak's distro down) counts as mirrored: there netstat cannot show the holder.
+    let mirrored = f.wsl_net.as_deref().is_none_or(|o| parse_wsl_net(o).0.as_deref() == Some("mirrored"));
     let wsl_service = held_unseen && mirrored;
     let held_unseen = held_unseen && !mirrored;
     const UNSEEN_FIX: &str = "Find the program with `netstat -ano | findstr :80` in a command prompt, then stop or reconfigure it; Konak then takes port 80 by itself.";
@@ -1115,12 +1134,12 @@ pub fn wsl_networking(f: &Facts) -> Check {
     // No `wslinfo --networking-mode` (an older WSL) and no `loopback0`: every mode Konak can meet
     // there is NAT.
     let inferred = mode.is_none();
-    let mode = mode.or_else(|| Some("nat".to_string()));
+    let mode = mode.unwrap_or_else(|| "nat".to_string());
     let shown_range = range.map(|(lo, hi)| format!("{lo}-{hi}")).unwrap_or_else(|| "unknown".into());
     // Only mirrored mode reserves the distro's ephemeral range on Windows. On the fallback the pair
     // in use counts; on 80/443 a warning only when no fallback pair is left outside the range.
     let inside = |p: &WebPorts, (lo, hi): (u16, u16)| [p.http, p.https].iter().any(|x| (lo..=hi).contains(x));
-    let blocked = range.filter(|_| mode.as_deref() == Some("mirrored")).and_then(|r| match f.heartbeat.as_ref().map(|h| h.web_ports).filter(|p| p.is_fallback()) {
+    let blocked = range.filter(|_| mode == "mirrored").and_then(|r| match f.heartbeat.as_ref().map(|h| h.web_ports).filter(|p| p.is_fallback()) {
         Some(active) => inside(&active, r).then_some((active, r)),
         None => WebPorts::FALLBACKS.iter().all(|p| inside(p, r)).then_some((WebPorts::FALLBACKS[0], r)),
     });
@@ -1135,13 +1154,13 @@ pub fn wsl_networking(f: &Facts) -> Check {
         .msg("wsl_networking.fallback_reserved", &[("ports", ports), ("range", format!("{lo}-{hi}"))]);
     }
     let shown_range = if inferred { format!("{shown_range}; mode inferred: no wslinfo networking mode and no loopback0 interface") } else { shown_range };
-    match mode.as_deref() {
-        Some("nat") => check("wsl_networking", "ok", format!("WSL networking mode nat; distro ephemeral port range {shown_range}"), "").msg("wsl_networking.nat", &[("mode", "nat".into())]),
-        Some("mirrored") => check("wsl_networking", "ok", format!("WSL networking mode mirrored; distro ephemeral port range {shown_range} (reserved on Windows in this mode)"), "").msg("wsl_networking.mirrored", &[("mode", "mirrored".into())]),
+    match mode.as_str() {
+        "nat" => check("wsl_networking", "ok", format!("WSL networking mode nat; distro ephemeral port range {shown_range}"), "").msg("wsl_networking.nat", &[("mode", "nat".into())]),
+        "mirrored" => check("wsl_networking", "ok", format!("WSL networking mode mirrored; distro ephemeral port range {shown_range} (reserved on Windows in this mode)"), "").msg("wsl_networking.mirrored", &[("mode", "mirrored".into())]),
         other => check(
             "wsl_networking",
             "warn",
-            format!("WSL networking mode {}: Konak is built for nat and mirrored", other.map_or_else(|| "could not be read (no wslinfo, no loopback0 interface)".to_string(), |m| format!("{m:?}"))),
+            format!("WSL networking mode {other:?}: Konak is built for nat and mirrored"),
             "Check `networkingMode` in %UserProfile%\\.wslconfig (nat or mirrored) and run `wsl --version`; Konak never edits .wslconfig.",
         )
         .msg("wsl_networking.unknown", &[]),
@@ -1844,6 +1863,17 @@ port nextcloud-app-1 17103
         assert!(!c.evidence.contains("WSL distro"), "{c:?}");
     }
 
+    /// With Konak's distro down the networking mode is unknown: a port 80 held by no Windows program
+    /// keeps the WSL wording (in mirrored mode netstat cannot show a Linux listener).
+    #[test]
+    fn port80_held_unseen_with_the_mode_unknown_names_wsl() {
+        let mut f = facts();
+        f.net.as_mut().unwrap().port80.clear();
+        f.port80_bindable = Some(false);
+        f.wsl_net = None;
+        assert_eq!(port80(&f).code, "port80_owner.wsl_service");
+    }
+
     /// An older WSL with no `wslinfo --networking-mode` and no `loopback0` is in NAT mode: no warning.
     #[test]
     fn wsl_networking_without_wslinfo_or_loopback0_is_nat() {
@@ -1904,6 +1934,32 @@ port nextcloud-app-1 17103
         g.net.as_mut().unwrap().port80 = vec![Listener { address: "0.0.0.0".into(), pid: 4242, image: Some(r"C:\xampp\apache\bin\httpd.exe".into()) }];
         g.port80_bindable = Some(false);
         assert_eq!(port80(&g).code, "port80_owner.fallback");
+    }
+
+    /// A bundled caddy.exe that is not Konak's (or a Konak Caddy that is down) holds port 80: the
+    /// wait for a fresh heartbeat ends once two new ticks name the same Caddy pid, not after 20 s.
+    #[test]
+    fn the_wait_for_a_fresh_heartbeat_ends_after_two_ticks_with_the_same_caddy() {
+        let mut f = facts();
+        f.net.as_mut().unwrap().port80 = vec![Listener { address: "192.168.1.5".into(), pid: 77, image: Some(r"C:\Konak\bin\caddy.exe".into()) }];
+        let reads = std::cell::Cell::new(0u64);
+        let base = f.heartbeat.clone().unwrap();
+        let f = settle_caddy(f, || {
+            reads.set(reads.get() + 1);
+            // A tick every two reads, Caddy's pid unchanged.
+            let mut h = base.clone();
+            h.last_tick_unix += reads.get() / 2;
+            (Some(h), 1000 + reads.get())
+        });
+        assert_eq!(reads.get(), 4, "two new ticks seen");
+        assert!(caddy_moved(&f), "still reported as another program");
+        // A restart: the next tick names the listening pid, and the wait ends there.
+        let mut g = facts();
+        g.net.as_mut().unwrap().port80 = vec![Listener { address: "192.168.1.5".into(), pid: 77, image: Some(r"C:\Konak\bin\caddy.exe".into()) }];
+        let mut moved = base.clone();
+        moved.pids.caddy = Some(77);
+        let g = settle_caddy(g, || (Some(moved.clone()), 1001));
+        assert!(!caddy_moved(&g));
     }
 
     /// Caddy restarted between the heartbeat read and the port listing (R8): the bundled caddy.exe

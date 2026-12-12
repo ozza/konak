@@ -718,6 +718,17 @@ impl Supervisor {
         p.ca_ready
     }
 
+    /// Writes the home page again from the running config (its texts follow Konak's Language setting,
+    /// `crate::ui_text`); Caddy serves the file as it is, so nothing restarts.
+    pub fn rewrite_home_page(&self) {
+        let p = self.procs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((ip, routes, _, ports)) = &p.config {
+            let routes: Vec<Route> = routes.iter().map(|r| Route { lan: r.lan && !p.ip_sites_off, ..r.clone() }).collect();
+            let _ = std::fs::create_dir_all(self.paths.site_dir());
+            let _ = std::fs::write(self.paths.site_dir().join("index.html"), home_page(&routes, *ports, Some(ip), &crate::ui_text));
+        }
+    }
+
     /// Writes the home page, the downloadable root certificate and the Caddyfile.
     fn write_config(&self, ip: &str, routes: &[Route], https: bool, ports: WebPorts) {
         let p = &self.paths;
@@ -1151,6 +1162,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(!log.contains("mdns (re)started"), "{log}");
         assert_eq!(log.matches("supervisor: mdns did not start: ").count(), 3, "tried at 0, 11 and 31 s: {log}");
+    }
+
+    /// A change of Konak's Language writes the home page again from the running config, without
+    /// a Caddy restart; with no config yet there is nothing to write.
+    #[test]
+    fn the_home_page_is_written_again_from_the_running_config() {
+        let paths = crate::settings::tests::temp_paths("home-again");
+        let s = Supervisor::new(paths.clone());
+        let page = paths.site_dir().join("index.html");
+        s.rewrite_home_page();
+        let before = page.exists();
+        let route = Route { id: "memos".into(), name: "My notes".into(), port: 17100, https: false, lan: false };
+        s.procs.lock().unwrap().config = Some(("192.168.1.5".into(), vec![route], false, WebPorts::STANDARD));
+        s.rewrite_home_page();
+        let html = std::fs::read_to_string(&page).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!before);
+        assert!(html.contains("My notes"), "{html}");
     }
 
     /// One port 80 owner lookup at a time; once it ended, the next may start.

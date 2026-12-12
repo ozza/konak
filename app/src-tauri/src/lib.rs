@@ -864,7 +864,6 @@ fn call_attention(app: &AppHandle, payload: &confirm::Payload) {
     }
 }
 
-/// The notification's title and body: the dialog's own title ("Install Jellyfin?") and intro.
 /// The PowerShell that removes Konak's toasts from the notification centre. The notification plugin
 /// cannot remove a shown toast on Windows; Konak shows toasts only for MCP requests, so the whole
 /// history of its app id goes.
@@ -881,6 +880,7 @@ fn clear_attention(app: &AppHandle) {
     });
 }
 
+/// The notification's title and body: the dialog's own title ("Install Jellyfin?") and intro.
 fn attention_text(op: &str, app: &str) -> (String, String) {
     let key = format!("apps.{app}.name");
     let name = Some(ui_text(&key)).filter(|n| *n != key).unwrap_or_else(|| app.to_string());
@@ -1055,11 +1055,12 @@ async fn get_settings(app: AppHandle) -> Result<settings::Settings, String> {
 }
 
 /// Validated; errors are `errors.*` locale keys (`settings_time`, ...). A new Language also changes
-/// the text outside the webview, and the tray menu is built again in it.
+/// the text outside the webview: the tray menu and the konak.local page are written again in it.
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<settings::Settings, String> {
     let saved = blocking(app.clone(), move |p| settings::save(p, &settings)).await??;
     set_ui_language(&saved.language);
+    app.state::<Konak>().sup.rewrite_home_page();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         if let Err(e) = tray_menu(&app).and_then(|m| tray.set_menu(Some(m))) {
             log(&app.state::<Konak>().paths, &format!("tray: cannot rebuild the menu: {e}"));
@@ -1859,6 +1860,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let paths = Paths::new(app.path().resource_dir()?);
+            // Before the supervisor writes the konak.local page and before the tray is built.
+            set_ui_language(&settings::load(&paths).language);
             let sup = Supervisor::new(paths.clone());
             // Port switches update the open window; the apps' settings follow as app operations.
             let handle = app.handle().clone();
@@ -1959,7 +1962,6 @@ pub fn run() {
                 shutdown::install(hwnd.0 as isize);
             }
 
-            set_ui_language(&settings::load(&paths).language);
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Konak")

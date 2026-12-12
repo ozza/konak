@@ -38,9 +38,9 @@ Every change goes under **Unreleased** until the release that ships it.
   is now deleted by the "number to keep" like the others. An app whose settings file cannot be read is still
   backed up, and the run says that a restore uses the default settings for it.
 - **Language fixes.** Searching the app list finds a name whether it is typed with "I" or "İ", "ı" or "i". A
-  PC on a work domain network shows "Domain network" instead of "Private network". The tray menu,
-  notifications and Konak's own dialogs follow Konak's Language setting instead of the Windows language, and
-  change with it.
+  PC on a work domain network shows "Domain network" instead of "Private network", and a PC with no network
+  shows neither. The tray menu, notifications, Konak's own dialogs and the konak.local page follow Konak's
+  Language setting instead of the Windows language, and change with it.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate
