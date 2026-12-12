@@ -93,6 +93,8 @@ Konak has no published release yet. Until the first one, every change goes under
 - After the Linux environment restarts, Konak checks its app storage again at once instead of during
   the next app action, which could freeze the window; when the check fails, the panel shows the storage
   notice with Try again.
+- A WSL service that stops answering no longer hangs the panel's checks or AI agents' tools: Konak waits
+  ten seconds for it and then reports WSL as not responding.
 - A restore cut off by Konak closing is rolled back at the next start as before, and the panel now says
   so, instead of leaving the user to think it finished.
 - Folder names that differ only in upper and lower case (`Report.pdf`, `report.pdf`) are kept as two files

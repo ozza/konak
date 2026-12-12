@@ -55,25 +55,40 @@ pub struct Distro {
     pub version: Option<u8>,
 }
 
-fn wsl_text(args: &[&str]) -> (bool, String) {
-    match shell::hidden("wsl.exe").args(args).output() {
-        Ok(o) => (o.status.success(), decode_wsl(&o.stdout)),
-        Err(_) => (false, String::new()),
+/// How long a `wsl -l` may take: a hung WSL service never answers it.
+const WSL_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `Distro::state` when `wsl -l` did not answer within `WSL_LIST_LIMIT`.
+pub const NOT_RESPONDING: &str = "not responding";
+
+/// wsl.exe's success and stdout; `None` when it did not answer in time.
+fn wsl_text(args: &[&str], limit: std::time::Duration) -> Option<(bool, String)> {
+    match shell::output_within(shell::hidden("wsl.exe").args(args), limit)? {
+        Ok(o) => Some((o.status.success(), decode_wsl(&o.stdout))),
+        Err(_) => Some((false, String::new())),
     }
 }
 
-/// Konak's distro state. "Running" comes from `--running -q`, which is not localized.
+/// Konak's distro state. "Running" comes from `--running -q`, which is not localized. A WSL that
+/// does not answer is told as such (`NOT_RESPONDING`), not as a missing distro.
 pub fn distro(paths: &Paths) -> Distro {
+    distro_within(paths, WSL_LIST_LIMIT)
+}
+
+fn distro_within(paths: &Paths, limit: std::time::Duration) -> Distro {
     let name = paths.distro.clone();
-    let (_, list) = wsl_text(&["-l", "-v"]);
+    let hung = || Distro { name: name.clone(), exists: true, running: false, state: Some(NOT_RESPONDING.into()), version: None };
+    let Some((_, list)) = wsl_text(&["-l", "-v"], limit) else { return hung() };
     let row = parse_list_v(&list).into_iter().find(|r| r.0.eq_ignore_ascii_case(&name));
-    let (ok, running) = wsl_text(&["-l", "--running", "-q"]);
+    let Some((ok, running)) = wsl_text(&["-l", "--running", "-q"], limit) else { return hung() };
     let running = ok && parse_running(&running).iter().any(|n| n.eq_ignore_ascii_case(&name));
     Distro { exists: row.is_some(), running, state: row.as_ref().map(|r| r.1.clone()), version: row.map(|r| r.2), name }
 }
 
 pub fn not_running(d: &Distro) -> String {
-    if d.exists {
+    if d.state.as_deref() == Some(NOT_RESPONDING) {
+        format!("WSL is not responding: `wsl -l` did not answer within {} s; Konak's distro is treated as not running", WSL_LIST_LIMIT.as_secs())
+    } else if d.exists {
         format!("distro not running: {} (left stopped; Konak's tray app starts it)", d.name)
     } else {
         format!("distro not running: {} does not exist", d.name)
@@ -1156,6 +1171,25 @@ mod tests {
     /// This PC's disk numbers are real drives: Konak's (which holds the distro's disk; a VHDX's
     /// virtual size says nothing about the room left), then each other drive an app's folder is on,
     /// once, in letter order.
+    /// Ledger 04 Tier 1 #7: a hung WSL service (`wsl -l` never answers) ends at the limit and is
+    /// told as not responding, not as a missing distro.
+    #[test]
+    fn a_hung_wsl_list_ends_at_its_limit() {
+        let paths = crate::settings::tests::temp_paths("diag-hung");
+        let hang = crate::shell::fake::hanging_wsl("diag-list");
+        let started = std::time::Instant::now();
+        let d = {
+            let _wsl = crate::shell::fake::wsl_program(&hang);
+            distro_within(&paths, std::time::Duration::from_secs(2))
+        };
+        let took = started.elapsed();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(took < std::time::Duration::from_secs(8), "{took:?}");
+        assert!(d.exists && !d.running, "{d:?}");
+        assert_eq!(d.state.as_deref(), Some(NOT_RESPONDING));
+        assert!(not_running(&d).starts_with("WSL is not responding"), "{}", not_running(&d));
+    }
+
     #[test]
     fn the_folder_drives_are_the_other_drives_once() {
         let folders = [r"D:\Cloud", r"c:\Users\Jane\Pictures", r"d:\Films", r"E:\Photos\x", r"\\server\share", "relative"].map(String::from);
