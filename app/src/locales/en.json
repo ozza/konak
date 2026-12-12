@@ -569,6 +569,7 @@
         "ok": "Konak's web server answers on port 80.",
         "nothing": "Nothing answers on port 80.",
         "wsl_service": "Port 80 is taken, probably by a service in a WSL distribution, so Windows cannot name the program.",
+        "held_unseen": "Port 80 is taken, but Windows does not show which program holds it.",
         "lan_blocked": "Konak keeps its web server off the network until its firewall rules are back."
       },
       "lan_adapter": {
@@ -618,6 +619,7 @@
         "taken": "Stop or reconfigure that program to free port 80. Konak then starts its web server within seconds.",
         "nothing": "Quit Konak from the tray icon and start it again.",
         "wsl_service": "Stop the web server in your other WSL distribution, or move it to another port. Konak then takes port 80 by itself.",
+        "held_unseen": "Run `netstat -ano | findstr :80` in a command prompt to find the program, then stop it or move it to another port. Konak then takes port 80 by itself.",
         "lan_blocked": "Use Repair network access at the top of the panel; Windows asks for administrator permission once."
       },
       "lan_adapter": {

@@ -864,7 +864,28 @@ echo \"range $(cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null)\"\ntrue\n
 /// The app store's mount: "<fstype> <options>" of what is mounted at the apps folder, or `none`.
 pub const STORE_SH: &str = "findmnt -n -o FSTYPE,OPTIONS --mountpoint /var/lib/konak/apps 2>/dev/null || echo none\n";
 
+/// Whether the bundled caddy.exe listens on port 80 under a pid the fresh heartbeat does not name:
+/// Caddy restarted while the ports were listed, and the heartbeat has not caught up (R8).
+fn caddy_moved(f: &Facts) -> bool {
+    let Some(h) = f.heartbeat.as_ref().filter(|h| !h.stale(f.now)) else { return false };
+    let Ok(net) = &f.net else { return false };
+    net.port80.iter().any(|l| Some(l.pid) != h.pids.caddy && KonakCaddy::Image(&f.caddy).is(l))
+}
+
 pub fn gather(paths: &Paths) -> Facts {
+    let mut f = gather_once(paths);
+    // Konak's own Caddy, restarted mid-check, is not "another program on port 80": the heartbeat
+    // names its new pid within a supervisor tick, so it is read again for up to two ticks.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while caddy_moved(&f) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        f.heartbeat = heartbeat(paths);
+        f.now = now();
+    }
+    f
+}
+
+fn gather_once(paths: &Paths) -> Facts {
     let distro = distro(paths);
     let heartbeat = heartbeat(paths);
     let lan_ip = crate::services::lan_ip();
@@ -1026,12 +1047,21 @@ pub fn port80(f: &Facts) -> Check {
     }
     // No Windows program listens, yet the port cannot be bound: under mirrored networking a Linux
     // service in a WSL distro holds it, and Windows lists no listener for it (.audit/mirrored/12).
-    let wsl_service = relevant.is_empty() && f.port80_bindable == Some(false);
+    // In NAT mode no Linux socket can hold the LAN address, so no distro is blamed there.
+    let held_unseen = relevant.is_empty() && f.port80_bindable == Some(false);
+    let mirrored = f.wsl_net.as_deref().is_some_and(|o| parse_wsl_net(o).0.as_deref() == Some("mirrored"));
+    let wsl_service = held_unseen && mirrored;
+    let held_unseen = held_unseen && !mirrored;
+    const UNSEEN_FIX: &str = "Find the program with `netstat -ano | findstr :80` in a command prompt, then stop or reconfigure it; Konak then takes port 80 by itself.";
+    let unseen_evidence = format!("port 80 on {ip} cannot be bound, but Windows lists no program listening on it");
     const WSL_FIX: &str = "Stop or reconfigure the web server (nginx, apache2, caddy, ...) listening on port 80 in another WSL distro, e.g. `sudo systemctl stop nginx` there; Konak then takes port 80 by itself.";
     let wsl_evidence = format!("port 80 on {ip} cannot be bound but no Windows program listens on it: a service in a WSL distro probably holds it (mirrored networking)");
     if on_fallback {
         if wsl_service {
             return check("port80_owner", "warn", format!("{wsl_evidence}; {serving}"), WSL_FIX).msg("port80_owner.wsl_service", &[]);
+        }
+        if held_unseen {
+            return check("port80_owner", "warn", format!("{unseen_evidence}; {serving}"), UNSEEN_FIX).msg("port80_owner.held_unseen", &[]);
         }
         return check("port80_owner", "warn", format!("port 80 on {ip} is free again; {serving} until port 80 tests free twice, a minute apart"), "Nothing to do: Konak returns to port 80 by itself within about 2 minutes.")
             .msg("port80_owner.returning", &[]);
@@ -1039,6 +1069,7 @@ pub fn port80(f: &Facts) -> Check {
     match relevant.first() {
         Some(l) => check("port80_owner", "ok", format!("Konak's caddy (pid {}) listens on {}:80", l.pid, l.address), "").msg("port80_owner.ok", &[]),
         None if wsl_service => check("port80_owner", "fail", wsl_evidence, WSL_FIX).msg("port80_owner.wsl_service", &[]),
+        None if held_unseen => check("port80_owner", "fail", unseen_evidence, UNSEEN_FIX).msg("port80_owner.held_unseen", &[]),
         None if f.heartbeat.as_ref().is_some_and(|h| !h.stale(f.now) && h.lan_blocked) => {
             check("port80_owner", "warn", format!("nothing listens on {ip}:80: Konak keeps Caddy off the LAN while its firewall rules are missing"), "Use Repair network access in the panel (one administrator prompt).").msg("port80_owner.lan_blocked", &[])
         }
@@ -1081,19 +1112,29 @@ pub fn parse_wsl_net(out: &str) -> (Option<String>, Option<(u16, u16)>) {
 pub fn wsl_networking(f: &Facts) -> Check {
     let Some(out) = &f.wsl_net else { return distro_unavailable("wsl_networking", f) };
     let (mode, range) = parse_wsl_net(out);
-    // The pair Caddy serves on while on the fallback, else the first one it would try.
-    let pair = f.heartbeat.as_ref().map(|h| h.web_ports).filter(|p| p.is_fallback()).unwrap_or(WebPorts::FALLBACKS[0]);
+    // No `wslinfo --networking-mode` (an older WSL) and no `loopback0`: every mode Konak can meet
+    // there is NAT.
+    let inferred = mode.is_none();
+    let mode = mode.or_else(|| Some("nat".to_string()));
     let shown_range = range.map(|(lo, hi)| format!("{lo}-{hi}")).unwrap_or_else(|| "unknown".into());
-    if let Some((lo, hi)) = range.filter(|(lo, hi)| [pair.http, pair.https].iter().any(|p| (*lo..=*hi).contains(p))) {
+    // Only mirrored mode reserves the distro's ephemeral range on Windows. On the fallback the pair
+    // in use counts; on 80/443 a warning only when no fallback pair is left outside the range.
+    let inside = |p: &WebPorts, (lo, hi): (u16, u16)| [p.http, p.https].iter().any(|x| (lo..=hi).contains(x));
+    let blocked = range.filter(|_| mode.as_deref() == Some("mirrored")).and_then(|r| match f.heartbeat.as_ref().map(|h| h.web_ports).filter(|p| p.is_fallback()) {
+        Some(active) => inside(&active, r).then_some((active, r)),
+        None => WebPorts::FALLBACKS.iter().all(|p| inside(p, r)).then_some((WebPorts::FALLBACKS[0], r)),
+    });
+    if let Some((pair, (lo, hi))) = blocked {
         let ports = format!("{}/{}", pair.http, pair.https);
         return check(
             "wsl_networking",
             "warn",
-            format!("WSL networking mode {}; the fallback web ports {ports} lie inside the distro's ephemeral port range {lo}-{hi}, which mirrored mode reserves on Windows", mode.as_deref().unwrap_or("unknown")),
+            format!("WSL networking mode mirrored; the fallback web ports {ports} lie inside the distro's ephemeral port range {lo}-{hi}, which mirrored mode reserves on Windows"),
             "Free port 80 on the LAN IP so Konak serves on 80/443; the fallback ports cannot be used while WSL reserves them.",
         )
         .msg("wsl_networking.fallback_reserved", &[("ports", ports), ("range", format!("{lo}-{hi}"))]);
     }
+    let shown_range = if inferred { format!("{shown_range}; mode inferred: no wslinfo networking mode and no loopback0 interface") } else { shown_range };
     match mode.as_deref() {
         Some("nat") => check("wsl_networking", "ok", format!("WSL networking mode nat; distro ephemeral port range {shown_range}"), "").msg("wsl_networking.nat", &[("mode", "nat".into())]),
         Some("mirrored") => check("wsl_networking", "ok", format!("WSL networking mode mirrored; distro ephemeral port range {shown_range} (reserved on Windows in this mode)"), "").msg("wsl_networking.mirrored", &[("mode", "mirrored".into())]),
@@ -1768,12 +1809,13 @@ port nextcloud-app-1 17103
         let c = wsl_networking(&f);
         assert_eq!((c.status, c.code, c.args["mode"].as_str()), ("ok", "wsl_networking.mirrored", "mirrored"));
         assert!(c.evidence.contains("44620-48715"), "{c:?}");
-        // The first fallback pair inside the range (not on the fallback now).
-        f.wsl_net = Some("mode mirrored\nrange 18000\t19000\n".into());
+        // Every fallback pair inside the range (not on the fallback now): the first is named.
+        f.wsl_net = Some("mode mirrored\nrange 15000\t29000\n".into());
         let c = wsl_networking(&f);
         assert_eq!((c.status, c.code), ("warn", "wsl_networking.fallback_reserved"));
-        assert_eq!((c.args["ports"].as_str(), c.args["range"].as_str()), ("18080/18443", "18000-19000"));
+        assert_eq!((c.args["ports"].as_str(), c.args["range"].as_str()), ("18080/18443", "15000-29000"));
         // On the fallback, the active pair is the one checked.
+        f.wsl_net = Some("mode mirrored\nrange 18000\t19000\n".into());
         f.heartbeat.as_mut().unwrap().web_ports = WebPorts::FALLBACKS[1];
         assert_eq!(wsl_networking(&f).code, "wsl_networking.mirrored");
         f.wsl_net = Some("mode mirrored\nrange 28000\t28500\n".into());
@@ -1784,11 +1826,47 @@ port nextcloud-app-1 17103
         assert_eq!(wsl_networking(&f).code, "wsl_networking.fallback_reserved");
         // Mode unreadable, or a mode Konak does not support.
         f.heartbeat.as_mut().unwrap().web_ports = WebPorts::STANDARD;
-        f.wsl_net = Some("range 32768\t60999\n".into());
-        assert_eq!((wsl_networking(&f).status, wsl_networking(&f).code), ("warn", "wsl_networking.unknown"));
+
         f.wsl_net = Some("mode virtioproxy\n".into());
         let c = wsl_networking(&f);
         assert!(c.code == "wsl_networking.unknown" && c.evidence.contains("virtioproxy") && c.args.is_empty(), "{c:?}");
+    }
+
+    /// In NAT mode no Linux socket can hold the Windows LAN address, so a port 80 that cannot be bound
+    /// with no listener shown is not blamed on another WSL distro.
+    #[test]
+    fn port80_held_unseen_in_nat_mode_does_not_blame_wsl() {
+        let mut f = facts();
+        f.net.as_mut().unwrap().port80.clear();
+        f.port80_bindable = Some(false);
+        let c = port80(&f);
+        assert_eq!((c.status, c.code), ("fail", "port80_owner.held_unseen"), "{c:?}");
+        assert!(!c.evidence.contains("WSL distro"), "{c:?}");
+    }
+
+    /// An older WSL with no `wslinfo --networking-mode` and no `loopback0` is in NAT mode: no warning.
+    #[test]
+    fn wsl_networking_without_wslinfo_or_loopback0_is_nat() {
+        let mut f = facts();
+        f.wsl_net = Some("range 32768\t60999\n".into());
+        let c = wsl_networking(&f);
+        assert_eq!((c.status, c.code), ("ok", "wsl_networking.nat"), "{c:?}");
+        assert!(c.evidence.contains("inferred"), "{c:?}");
+    }
+
+    /// Only mirrored mode reserves the distro's ephemeral range on Windows; and while on 80/443 the
+    /// check warns only when no fallback pair is left outside it.
+    #[test]
+    fn wsl_networking_warns_only_for_a_reservation_that_blocks_every_fallback() {
+        let mut f = facts();
+        f.wsl_net = Some("mode nat\nrange 1024\t65535\n".into());
+        assert_eq!(wsl_networking(&f).code, "wsl_networking.nat", "NAT reserves nothing on Windows");
+        f.wsl_net = Some("mode mirrored\nrange 18000\t19000\n".into());
+        let c = wsl_networking(&f);
+        assert_eq!((c.status, c.code), ("ok", "wsl_networking.mirrored"), "28080/28443 is still free: {c:?}");
+        f.wsl_net = Some("mode mirrored\nrange 15000\t29000\n".into());
+        let c = wsl_networking(&f);
+        assert_eq!((c.status, c.code), ("warn", "wsl_networking.fallback_reserved"), "{c:?}");
     }
 
     #[test]
@@ -1796,6 +1874,7 @@ port nextcloud-app-1 17103
         // Evidence 12: a Linux listener under mirrored mode makes the Windows bind fail but shows no
         // Get-NetTCPConnection row.
         let mut f = facts();
+        f.wsl_net = Some("mode mirrored\nmarker loopback0\nrange 44620\t48715\n".into());
         f.net.as_mut().unwrap().port80.clear();
         f.port80_bindable = Some(false);
         let c = port80(&f);
@@ -1811,6 +1890,7 @@ port nextcloud-app-1 17103
         assert_eq!((blocked.status, blocked.code), ("warn", "port80_owner.lan_blocked"), "{blocked:?}");
         // Konak serves on the fallback meanwhile: a warning.
         let mut g = facts();
+        g.wsl_net = f.wsl_net.clone();
         g.net.as_mut().unwrap().port80.clear();
         g.net.as_mut().unwrap().fallback_http = vec![Listener { address: "192.168.1.5".into(), pid: 22, image: None }];
         g.heartbeat.as_mut().unwrap().web_ports = WebPorts::FALLBACKS[0];
@@ -1824,6 +1904,18 @@ port nextcloud-app-1 17103
         g.net.as_mut().unwrap().port80 = vec![Listener { address: "0.0.0.0".into(), pid: 4242, image: Some(r"C:\xampp\apache\bin\httpd.exe".into()) }];
         g.port80_bindable = Some(false);
         assert_eq!(port80(&g).code, "port80_owner.fallback");
+    }
+
+    /// Caddy restarted between the heartbeat read and the port listing (R8): the bundled caddy.exe
+    /// listens under a pid the heartbeat does not name yet, so the heartbeat is read again.
+    #[test]
+    fn a_bundled_caddy_under_a_new_pid_asks_for_a_fresh_heartbeat() {
+        let mut f = facts();
+        assert!(!caddy_moved(&f), "the heartbeat's pid listens");
+        f.net.as_mut().unwrap().port80 = vec![Listener { address: "192.168.1.5".into(), pid: 77, image: Some(r"C:\Konak\bin\caddy.exe".into()) }];
+        assert!(caddy_moved(&f));
+        f.net.as_mut().unwrap().port80 = vec![Listener { address: "192.168.1.5".into(), pid: 77, image: Some(r"C:\xampp\apache\bin\httpd.exe".into()) }];
+        assert!(!caddy_moved(&f), "another program is not Konak's Caddy");
     }
 
     #[test]

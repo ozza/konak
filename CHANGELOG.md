@@ -22,6 +22,11 @@ Every change goes under **Unreleased** until the release that ships it.
   apps' addresses by IP follow once the PC is on the network.
 - **Windows waits for a restore.** While a restore runs and the Konak window is open, signing out or shutting
   down shows why Konak is holding it; the restore dialog says to keep Konak and Windows running.
+- **Fewer false alarms in the diagnostics.** In WSL's standard (NAT) networking a busy port 80 is no longer
+  blamed on another WSL distribution, and an older WSL that cannot name its networking mode no longer shows
+  a warning. The fallback ports are reported as blocked only when WSL really reserves them and no other
+  pair is left. Konak's own web server, restarted during a check, is no longer reported as a program
+  holding port 80.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate

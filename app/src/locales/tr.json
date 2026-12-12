@@ -569,6 +569,7 @@
         "ok": "Konak'ın web sunucusu 80 numaralı portta yanıt veriyor.",
         "nothing": "80 numaralı portta yanıt veren yok.",
         "wsl_service": "80 numaralı port dolu, büyük olasılıkla bir WSL dağıtımındaki bir servis tarafından; bu yüzden Windows programın adını veremiyor.",
+        "held_unseen": "80 numaralı port dolu, ancak Windows onu hangi programın tuttuğunu göstermiyor.",
         "lan_blocked": "Güvenlik duvarı kuralları geri gelene kadar Konak web sunucusunu ağa açmıyor."
       },
       "lan_adapter": {
@@ -618,6 +619,7 @@
         "taken": "80 numaralı portu boşaltmak için o programı durdurun ya da ayarını değiştirin. Konak web sunucusunu birkaç saniye içinde başlatır.",
         "nothing": "Konak'ı sistem tepsisindeki simgesinden kapatıp yeniden açın.",
         "wsl_service": "Diğer WSL dağıtımınızdaki web sunucusunu durdurun ya da başka bir porta taşıyın. Konak sonra 80 numaralı portu kendiliğinden alır.",
+        "held_unseen": "Programı bulmak için bir komut isteminde `netstat -ano | findstr :80` çalıştırın, sonra onu durdurun ya da başka bir porta taşıyın. Konak ardından 80 numaralı portu kendiliğinden alır.",
         "lan_blocked": "Panelin üstündeki Ağ erişimini onar düğmesini kullanın; Windows bir kez yönetici izni ister."
       },
       "lan_adapter": {
