@@ -85,6 +85,14 @@ fn distro_within(paths: &Paths, limit: std::time::Duration) -> Distro {
     Distro { exists: row.is_some(), running, state: row.as_ref().map(|r| r.1.clone()), version: row.map(|r| r.2), name }
 }
 
+impl Distro {
+    /// Running, or not known because WSL did not answer (`NOT_RESPONDING`): secret values must then
+    /// still be read (with a limit, failing closed) before any text leaves Konak.
+    pub fn may_be_running(&self) -> bool {
+        self.running || self.state.as_deref() == Some(NOT_RESPONDING)
+    }
+}
+
 pub fn not_running(d: &Distro) -> String {
     if d.state.as_deref() == Some(NOT_RESPONDING) {
         format!("WSL is not responding: `wsl -l` did not answer within {} s; Konak's distro is treated as not running", WSL_LIST_LIMIT.as_secs())
@@ -1185,7 +1193,7 @@ mod tests {
         let took = started.elapsed();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(took < std::time::Duration::from_secs(8), "{took:?}");
-        assert!(d.exists && !d.running, "{d:?}");
+        assert!(d.exists && !d.running && d.may_be_running(), "{d:?}");
         assert_eq!(d.state.as_deref(), Some(NOT_RESPONDING));
         assert!(not_running(&d).starts_with("WSL is not responding"), "{}", not_running(&d));
     }

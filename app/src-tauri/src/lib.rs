@@ -931,7 +931,7 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
 /// The redactor for failure texts that leave Konak (MCP replies, update events). Secret values are
 /// read only from a running distro, as the MCP server does.
 fn failure_redactor(paths: &Paths) -> redact::Redactor {
-    if diag::distro(paths).running {
+    if diag::distro(paths).may_be_running() {
         redact::Redactor::load(paths)
     } else {
         redact::Redactor::new(vec![])
