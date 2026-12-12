@@ -803,6 +803,7 @@ impl confirm::Host for PipeHost<'_> {
     }
 
     fn closed(&self, id: &str) {
+        clear_attention(self.app);
         // `serve_connection`'s audit line is the denial's only line.
         let _ = self.app.emit("mcp-confirm-closed", serde_json::json!({ "id": id }));
     }
@@ -815,6 +816,7 @@ impl confirm::Host for PipeHost<'_> {
     fn approved(&self, payload: &confirm::Payload) {
         // Logged now: the operation may run for minutes before the audit line is written.
         log(&self.k.paths, &format!("mcp request {}: approved", payload.id));
+        clear_attention(self.app);
         // Lets the panel open the app's page before the operation starts.
         let _ = self.app.emit("mcp-approved", serde_json::json!({ "id": payload.id, "op": payload.op, "app": payload.app }));
     }
@@ -863,6 +865,22 @@ fn call_attention(app: &AppHandle, payload: &confirm::Payload) {
 }
 
 /// The notification's title and body: the dialog's own title ("Install Jellyfin?") and intro.
+/// The PowerShell that removes Konak's toasts from the notification centre. The notification plugin
+/// cannot remove a shown toast on Windows; Konak shows toasts only for MCP requests, so the whole
+/// history of its app id goes.
+fn clear_toasts_script(app_id: &str) -> String {
+    let id: String = app_id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
+    format!("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; [Windows.UI.Notifications.ToastNotificationManager]::History.Clear('{id}')")
+}
+
+/// Removes the request's toast once it ends (approved, denied, timed out), off the caller's thread.
+fn clear_attention(app: &AppHandle) {
+    let script = clear_toasts_script(&app.config().identifier);
+    std::thread::spawn(move || {
+        let _ = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
+    });
+}
+
 fn attention_text(op: &str, app: &str) -> (String, String) {
     let key = format!("apps.{app}.name");
     let name = Some(ui_text(&key)).filter(|n| *n != key).unwrap_or_else(|| app.to_string());
@@ -972,13 +990,13 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
 /// The MCP write request awaiting an answer, for a window that missed the `mcp-confirm` event.
 #[tauri::command]
 fn mcp_pending(k: tauri::State<Konak>) -> Option<confirm::Payload> {
-    k.confirm.lock().unwrap().current(installer::now())
+    confirm::lock(&k.confirm).current(installer::now())
 }
 
 /// The user's answer to MCP write request `id`. Only the current request's id is accepted.
 #[tauri::command]
 fn mcp_answer(k: tauri::State<Konak>, id: String, approve: bool) -> Result<(), String> {
-    k.confirm.lock().unwrap().answer(&id, approve, installer::now())
+    confirm::lock(&k.confirm).answer(&id, approve, installer::now())
 }
 
 #[tauri::command]
@@ -1959,7 +1977,7 @@ pub fn run() {
                 // A hidden dialog cannot be answered: deny the pending MCP request, the same way as
                 // the Deny button (its handler replies `denied` and emits `mcp-confirm-closed`).
                 if let Some(k) = window.app_handle().try_state::<Konak>() {
-                    k.confirm.lock().unwrap().deny_current(installer::now());
+                    confirm::lock(&k.confirm).deny_current(installer::now());
                 }
             }
         })
@@ -2267,6 +2285,15 @@ mod tests {
         }
         assert_eq!(ui_text("apps.nosuchapp.name"), "apps.nosuchapp.name");
         assert_ne!(ui_text("tray.open"), "tray.open");
+    }
+
+    /// The "waiting for your approval" toast is removed once the request ends (R11): Konak's toast
+    /// history is cleared for its app id, the only thing Konak shows toasts for.
+    #[test]
+    fn the_attention_toast_is_cleared_by_the_app_id() {
+        let script = clear_toasts_script("io.github.ozza.konak");
+        assert!(script.contains("History.Clear('io.github.ozza.konak')"), "{script}");
+        assert_eq!(clear_toasts_script("a'b"), clear_toasts_script("ab"), "no quote can leave the string");
     }
 
     #[test]

@@ -30,6 +30,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **Certificate steps in the right order.** On iPhone and iPad the fingerprint is checked before Install,
   and the Windows step shows the fingerprint exactly as `certutil` prints it.
 - **An app being installed shows in the side list** with "Installing…", and the app count includes it.
+- **Closing the window can no longer crash Konak** after an internal error in an AI agent's request, and the
+  "waiting for your approval" notification goes away once the request is answered or ends.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate

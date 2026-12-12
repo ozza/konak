@@ -96,6 +96,12 @@ impl Key {
     }
 }
 
+/// The slot, also after a thread panicked while holding it: its data stays valid (every change is
+/// one assignment), and the window's close handler must never panic the event loop.
+pub fn lock(slot: &Mutex<Slot>) -> std::sync::MutexGuard<'_, Slot> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Default)]
 pub struct Slot {
     pending: Option<Pending>,
@@ -293,13 +299,13 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
     };
     // Sizes are measured only for a request the slot would open (a backup's walks its folders), before
     // the clock starts and with the slot's lock let go: the walk may take a while.
-    let checked = host.slot().lock().unwrap().check(&payload, host.now());
+    let checked = lock(host.slot()).check(&payload, host.now());
     let opened = checked.and_then(|()| {
         payload.disk_bytes = action.update.as_ref().and_then(|_| host.disk_bytes(&action.id));
         payload.backup = action.backup.as_ref().map(|b| BackupChoice { estimate_bytes: host.backup_estimate(b), ..b.clone() });
         let now = host.now();
         payload.expires_unix = now + ANSWER_TIMEOUT_S;
-        host.slot().lock().unwrap().open(payload.clone(), now)
+        lock(host.slot()).open(payload.clone(), now)
     });
     let answer = match opened {
         Ok(rx) => rx,
@@ -352,7 +358,7 @@ fn wait_for_answer(host: &impl Host, id: &str, answer: &Receiver<bool>, deadline
             Err(RecvTimeoutError::Timeout) => {
                 // Give up, unless an answer took the request first: it was sent under this lock.
                 // Only the timeout counts as a denial for the cooldown, not a client that left.
-                let mut slot = host.slot().lock().unwrap();
+                let mut slot = lock(host.slot());
                 if slot.withdraw(id, host.now(), Instant::now() >= deadline) {
                     return false;
                 }
@@ -369,6 +375,22 @@ mod tests {
 
     fn payload(id: &str, expires_unix: u64) -> Payload {
         Payload { id: id.into(), requester: Some("konak.exe".into()), op: "remove", app: "jellyfin".into(), name: None, delete_data: true, update: None, disk_bytes: None, backup: None, expires_unix }
+    }
+
+    /// A thread that panicked while holding the slot leaves it poisoned; closing the window (a denial)
+    /// and every other use still work instead of panicking the event loop (R10).
+    #[test]
+    fn a_poisoned_slot_is_still_usable() {
+        let m = std::sync::Arc::new(Mutex::new(Slot::default()));
+        let held = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = held.lock().unwrap();
+            panic!("poison it");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        lock(&m).deny_current(100);
+        assert!(lock(&m).current(100).is_none());
     }
 
     #[test]
