@@ -399,7 +399,7 @@ pub(crate) fn link_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
 pub const MIN_PASSWORD_CHARS: usize = 12;
 pub const MAX_PASSWORD_CHARS: usize = 1024;
 
-fn password_file(paths: &Paths) -> PathBuf {
+pub fn password_file(paths: &Paths) -> PathBuf {
     paths.home.join("backup-password.dpapi")
 }
 

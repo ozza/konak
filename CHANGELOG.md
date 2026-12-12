@@ -32,6 +32,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **An app being installed shows in the side list** with "Installing…", and the app count includes it.
 - **Closing the window can no longer crash Konak** after an internal error in an AI agent's request, and the
   "waiting for your approval" notification goes away once the request is answered or ends.
+- **The backup list opens faster** after the first time, and a backup made with another password (such as
+  the one before a change) is marked as such instead of looking like a normal backup.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate

@@ -33,7 +33,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use time::{Date, Month, PrimitiveDateTime, Time};
@@ -44,7 +44,7 @@ const PARTIAL: &str = ".partial";
 pub(crate) const SPACE_MARGIN: u64 = 64 << 20;
 /// How long an app's turn waits for another operation on it to end.
 const BUSY_WAIT: Duration = Duration::from_secs(10 * 60);
-const HISTORY_MAX: usize = 30;
+const HISTORY_MAX: usize = settings::MAX_KEEP as usize + 30;
 
 // ---- One run at a time ---------------------------------------------------------------------------
 
@@ -638,6 +638,10 @@ struct HistoryEntry {
     /// Started by the schedule, not by "Back up now".
     #[serde(default)]
     scheduled: bool,
+    /// The stored password's stamp when the file was written (`password_stamp`); a file of an
+    /// earlier password is listed as `other_password`. `None` in entries of older builds.
+    #[serde(default)]
+    password: Option<String>,
 }
 
 /// How many notes a history entry or a `done` event keeps.
@@ -645,6 +649,44 @@ const NOTES_MAX: usize = 10;
 
 fn has_file(status: &str) -> bool {
     status == "ok" || status == "partial"
+}
+
+/// The stored backup password's stamp: its file's write time (only `set_password` writes it), so a
+/// history entry tells whether the current password made its file. `None` without a password.
+fn password_stamp(paths: &Paths) -> Option<String> {
+    let t = std::fs::metadata(settings::password_file(paths)).and_then(|m| m.modified()).ok()?;
+    t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos().to_string())
+}
+
+/// Manifests of backup files already opened, by path, size, write time and password (its SHA-256,
+/// in memory only): listing and retention open each file (one scrypt, about a second) once, not on
+/// every refresh and run (L12). The result is a manifest or an error code.
+type Opened = Result<Manifest, &'static str>;
+/// Path, size, write time, SHA-256 of the password.
+type OpenKey = (PathBuf, u64, std::time::SystemTime, [u8; 32]);
+static OPENED: Mutex<Vec<(OpenKey, Opened)>> = Mutex::new(Vec::new());
+/// Files actually opened by `open_cached` (for the tests).
+static OPENS: AtomicUsize = AtomicUsize::new(0);
+
+fn open_cached(path: &Path, password: &SecretString) -> Opened {
+    use age::secrecy::ExposeSecret;
+    use sha2::Digest;
+    let Ok(meta) = std::fs::metadata(path) else { return Err("backup_unreadable") };
+    let Ok(modified) = meta.modified() else { return fmt::open(path, password).map(|b| b.manifest).map_err(|e| e.code) };
+    let key = (path.to_path_buf(), meta.len(), modified, <[u8; 32]>::from(sha2::Sha256::digest(password.expose_secret().as_bytes())));
+    if let Some((_, r)) = OPENED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return r.clone();
+    }
+    OPENS.fetch_add(1, Ordering::SeqCst);
+    let r = fmt::open(path, password).map(|b| b.manifest).map_err(|e| e.code);
+    let mut cache = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(k, _)| k.0 != key.0);
+    // Bounded: a folder holds at most `MAX_KEEP` of this install's files, plus some others.
+    if cache.len() >= 4 * settings::MAX_KEEP as usize {
+        let _ = cache.remove(0);
+    }
+    cache.push((key, r.clone()));
+    r
 }
 
 fn history_file(paths: &Paths) -> PathBuf {
@@ -736,20 +778,26 @@ pub fn list(paths: &Paths) -> Vec<BackupEntry> {
     let mut out = vec![];
     if let Some(loc) = settings::load(paths).backup.location {
         let mut pw: Option<Option<SecretString>> = None;
+        let stamp = password_stamp(paths);
         for (name, meta) in konak_files(Path::new(&loc)) {
             let file = Path::new(&loc).join(&name).to_string_lossy().to_string();
             let known = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, &file));
+            let mut other_password = known.is_some_and(|h| h.password.is_some() && h.password != stamp);
             let (created_unix, apps) = match known {
                 Some(h) => (h.created_unix, h.apps.clone()),
                 None => {
                     let pw = pw.get_or_insert_with(|| settings::password(paths).ok().flatten());
-                    match pw.as_ref().and_then(|pw| fmt::open(Path::new(&file), pw).ok()) {
-                        Some(b) => (b.manifest.created_unix, b.manifest.apps.iter().map(|a| a.id.clone()).collect()),
-                        None => (meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()), vec![]),
+                    match pw.as_ref().map(|pw| open_cached(Path::new(&file), pw)) {
+                        Some(Ok(m)) => (m.created_unix, m.apps.iter().map(|a| a.id.clone()).collect()),
+                        r => {
+                            other_password = matches!(r, Some(Err("backup_wrong_password")));
+                            (meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()), vec![])
+                        }
                     }
                 }
             };
             let status = match known {
+                _ if other_password => "other_password",
                 Some(h) if h.status == "partial" => "partial",
                 Some(_) => "ok",
                 None => "unverified",
@@ -1088,18 +1136,18 @@ pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, wr
         }
         let path = dir.join(&name);
         let in_history = || history.iter().any(|h| has_file(&h.status) && same_file(&h.file, &path.to_string_lossy()));
-        match fmt::open(&path, password) {
-            Ok(b) if b.manifest.created_unix > limit => crate::log(paths, &format!("backup retention: {name} not counted, its time is in the future")),
-            Ok(b) if !(b.manifest.install_id.as_deref() == Some(ours.as_str()) || (b.manifest.install_id.is_none() && in_history())) => {
+        match open_cached(&path, password) {
+            Ok(m) if m.created_unix > limit => crate::log(paths, &format!("backup retention: {name} not counted, its time is in the future")),
+            Ok(m) if !(m.install_id.as_deref() == Some(ours.as_str()) || (m.install_id.is_none() && in_history())) => {
                 crate::log(paths, &format!("backup retention: {name} not counted, another Konak install made it"))
             }
-            Ok(b) => {
+            Ok(m) => {
                 let entry = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, &path.to_string_lossy()));
-                let apps = entry.map(|h| h.apps.clone()).unwrap_or_else(|| b.manifest.apps.iter().map(|a| a.id.clone()).collect());
-                held.push((name.clone(), b.manifest.created_unix, holds(&b.manifest, apps)));
-                counted.push((name, b.manifest.created_unix));
+                let apps = entry.map(|h| h.apps.clone()).unwrap_or_else(|| m.apps.iter().map(|a| a.id.clone()).collect());
+                held.push((name.clone(), m.created_unix, holds(&m, apps)));
+                counted.push((name, m.created_unix));
             }
-            Err(e) => crate::log(paths, &format!("backup retention: {name} not counted, it does not open with the current password ({})", e.code)),
+            Err(code) => crate::log(paths, &format!("backup retention: {name} not counted, it does not open with the current password ({code})")),
         }
     }
     // The newest file of each item the written one lacks.
@@ -1680,6 +1728,7 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
         skipped,
         notes,
         scheduled,
+        password: password_stamp(paths),
     };
     // A manual backup that ends well also stands for a scheduled run still to be tried again.
     if scheduled || result.is_ok() {
@@ -2470,7 +2519,7 @@ pub(crate) mod tests {
             ..manifest(created)
         };
         let name = |d: u64| format!("konak-202611{d:02}-030000.konakbackup");
-        let entry = |file: &Path, created: u64, apps: &[&str], status: &str| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true };
+        let entry = |file: &Path, created: u64, apps: &[&str], status: &str| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None };
         // Day 10: everything. From day 11 on vaultwarden is busy, left out (its manifest lists it,
         // its history does not); from day 12 on the content folder's drive is unplugged too.
         let files = [(10, &["nextcloud", "vaultwarden"][..], true, "ok"), (11, &["nextcloud"][..], true, "partial"), (12, &["nextcloud"][..], false, "partial"), (13, &["nextcloud"][..], false, "partial")];
@@ -2505,7 +2554,7 @@ pub(crate) mod tests {
         let app = |id: &str| AppManifest { id: id.into(), ..manifest(0).apps[0].clone() };
         let ours = |created: u64, apps: &[&str]| Manifest { install_id: Some(install_id(&paths)), apps: apps.iter().map(|a| app(a)).collect(), ..manifest(created) };
         let name = |d: u64| format!("konak-202611{d:02}-030000.konakbackup");
-        let entry = |file: &Path, created: u64, apps: &[&str]| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true };
+        let entry = |file: &Path, created: u64, apps: &[&str]| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None };
         // Day 10: both apps. Then vaultwarden was taken out of backups.
         for (d, apps) in [(10, &["nextcloud", "vaultwarden"][..]), (11, &["nextcloud"][..]), (12, &["nextcloud"][..]), (13, &["nextcloud"][..])] {
             let path = dir.join(name(d));
@@ -2530,7 +2579,7 @@ pub(crate) mod tests {
         // A file of an earlier build (no install id) that this install's history lists: its own.
         let old = dir.join("konak-20261120-030000.konakbackup");
         write_sample(&old, "the backup password", &manifest(t - 100), b"x");
-        record(&paths, HistoryEntry { file: old.to_string_lossy().to_string(), created_unix: t - 100, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: false });
+        record(&paths, HistoryEntry { file: old.to_string_lossy().to_string(), created_unix: t - 100, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: false, password: None });
         let written = dir.join("konak-20261121-030000.konakbackup");
         write_sample(&written, "the backup password", &manifest(t), b"x");
         let deleted = prune(&paths, &dir, 1, &pw("the backup password"), &written, &[]);
@@ -2563,7 +2612,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_scheduled_run_needs_no_notice_after_a_newer_good_run_or_with_the_schedule_off() {
         let paths = crate::settings::tests::temp_paths("last-scheduled");
-        let e = |status: &str, scheduled: bool| HistoryEntry { file: String::new(), created_unix: 1, size_bytes: 0, apps: vec![], status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled };
+        let e = |status: &str, scheduled: bool| HistoryEntry { file: String::new(), created_unix: 1, size_bytes: 0, apps: vec![], status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled, password: None };
         record(&paths, e("failed", true));
         let failed = last_scheduled(&paths).map(|r| r.status);
         record(&paths, e("cancelled", false));
@@ -2758,10 +2807,62 @@ pub(crate) mod tests {
         let row = |name: &str| unknown.iter().find(|e| e.file.ends_with(name)).cloned().unwrap();
         let (copied, foreign) = (row("konak-20250101-000000.konakbackup"), row("konak-20240101-000000.konakbackup"));
         assert_eq!((copied.status, copied.created_unix, copied.apps.as_slice()), ("unverified", 5, &["nextcloud".to_string()][..]), "the manifest's time and apps");
-        assert_eq!(foreign.status, "unverified");
+        assert_eq!(foreign.status, "other_password", "the stored password does not open it");
         assert!(foreign.created_unix > 1_000_000_000 && foreign.apps.is_empty(), "the file's write time: {foreign:?}");
         let steps: Vec<&str> = host.events.borrow().iter().map(|e| e.step).collect();
         assert!(steps.starts_with(&["prepare", "konak", "photos"]) && steps.ends_with(&["verify", "finish", "done"]), "{steps:?}");
+    }
+
+    /// Every file `keep` can hold stays in the history, so listing never opens (scrypt) a file this
+    /// PC wrote (L12).
+    #[test]
+    fn the_history_holds_every_file_keep_can_hold() {
+        assert!(HISTORY_MAX >= settings::MAX_KEEP as usize + 10, "{HISTORY_MAX}");
+    }
+
+    /// A file is opened (scrypt) once per size and write time, not on every list and prune (L12, 11-27 #4).
+    #[test]
+    fn a_backup_file_is_opened_once_until_it_changes() {
+        let dir = temp_dir("open-cache");
+        let file = dir.join("konak-20250101-000000.konakbackup");
+        let write = |path: &Path, created: u64| {
+            crate::backup_format::tests::write_sample(path, PW, &crate::backup_format::tests::manifest(created), b"x");
+        };
+        write(&file, 7);
+        let pw = SecretString::from(PW.to_string());
+        let first = open_cached(&file, &pw).map(|m| m.created_unix);
+        let opens = OPENS.load(Ordering::SeqCst);
+        let again = open_cached(&file, &pw).map(|m| m.created_unix);
+        let after_again = OPENS.load(Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&file, 8);
+        let changed = open_cached(&file, &pw).map(|m| m.created_unix);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((first, again, changed), (Ok(7), Ok(7), Ok(8)));
+        assert_eq!(after_again, opens, "the second list did not open the file again");
+    }
+
+    /// A file this PC wrote before the password was changed: listed as made with another password
+    /// (L9), and never deleted by retention (the settings promise that).
+    #[test]
+    fn a_backup_made_before_a_password_change_is_flagged() {
+        let paths = crate::settings::tests::temp_paths("old-password");
+        let out = temp_dir("old-password-out");
+        let mut s = settings::Settings::default();
+        s.backup.location = Some(out.to_string_lossy().to_string());
+        settings::save(&paths, &s).unwrap();
+        settings::set_password(&paths, None, PW).unwrap();
+        let file = out.join("konak-20250101-000000.konakbackup");
+        std::fs::write(&file, fmt::MAGIC).unwrap();
+        record(&paths, HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: 5, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: false, password: password_stamp(&paths) });
+        let before = list(&paths);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        settings::set_password(&paths, Some(PW), "another long secret").unwrap();
+        let after = list(&paths);
+        let _ = std::fs::remove_dir_all(&out);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(before[0].status, "ok");
+        assert_eq!(after[0].status, "other_password");
     }
 
     const PW: &str = "a long enough secret";
@@ -3016,7 +3117,7 @@ pub(crate) mod tests {
         let other = precheck(&paths);
         drop(g);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "backup_running"));
+        assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "update_running"));
     }
 
     /// An app from an older install record with named volumes (a database volume) has them
@@ -4036,6 +4137,7 @@ pub(crate) mod tests {
             skipped: notes.len() as u64,
             notes: notes.iter().map(|n| n.to_string()).collect(),
             scheduled: false,
+            password: None,
         };
         for e in [
             entry(1, "ok", 10, &[]),
@@ -4077,6 +4179,7 @@ pub(crate) mod tests {
             skipped: notes.len() as u64,
             notes: notes.iter().map(|n| n.to_string()).collect(),
             scheduled,
+            password: None,
         };
         record(&paths, entry(r"D:\B\konak-20261210-100000.konakbackup", 100, "partial", false, &["apps/nextcloud (left out: busy)"]));
         record(&paths, entry("", 101, "failed", true, &[]));

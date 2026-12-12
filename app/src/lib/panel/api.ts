@@ -172,7 +172,7 @@ export type BackupEntry = {
   created_unix: number;
   size_bytes: number;
   apps: string[];
-  status: "ok" | "partial" | "failed" | "cancelled" | "unverified";
+  status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password";
   error: string | null;
   /** How many items were left out, and the first notes on them (as the backend wrote them). */
   skipped?: number;
