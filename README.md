@@ -89,7 +89,7 @@ the application data** decides what happens to Konak's data:
 
 Either way these stay: your Photos and Media folders and the folders that hold your apps' files, your
 backup files, and WSL itself. Phones and other PCs that installed Konak's certificate keep it until you
-remove it in their certificate settings.
+remove it in their certificate settings. A home network that setup switched to Private stays Private.
 
 ## Apps
 

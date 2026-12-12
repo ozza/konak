@@ -89,7 +89,7 @@ Konak'ı Windows Ayarlar › Uygulamalar › Yüklü uygulamalar'dan kaldırın.
 
 Her iki durumda da şunlar kalır: Fotoğraflar ve Medya klasörleriniz ile uygulamalarınızın dosyalarını
 tutan klasörler, yedek dosyalarınız ve WSL'nin kendisi. Konak'ın sertifikasını kuran telefonlar ve
-başka bilgisayarlar, siz onların sertifika ayarlarından kaldırana dek onu tutar.
+başka bilgisayarlar, siz onların sertifika ayarlarından kaldırana dek onu tutar. Kurulumun Özel'e çevirdiği ev ağı Özel kalır.
 
 ## Uygulamalar
 
