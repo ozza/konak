@@ -18,6 +18,8 @@ Every change goes under **Unreleased** until the release that ships it.
   restore or an app update runs now names that run.
 - **Restore messages show the way out.** When an earlier restore did not finish, the message names the app
   and says to remove it with its data, then restore again, instead of asking for a removal twice.
+- **Restore works on a PC with no network.** It no longer stops because the PC has no LAN address; the
+  apps' addresses by IP follow once the PC is on the network.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate
