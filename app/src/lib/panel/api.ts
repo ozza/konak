@@ -376,6 +376,9 @@ export function errorText(error: unknown): ErrorText {
     const base = errorText(n[1]);
     return { message: [base.message, t(`errors.${n[2]}`)].filter(Boolean).join(" "), details: base.details ?? (base.message ? null : n[1]) };
   }
+  // An earlier restore turn that did not finish, with the app it was for: the way out names that app.
+  const r = /^restore_aside_exists: ([a-z0-9][a-z0-9-]*): (.+)$/s.exec(e);
+  if (r) return { message: t("errors.restore_aside_exists_app", { app: appName(r[1]) }), details: r[2] };
   // Any other code with what it is about after it (`storage_folder_missing: <folder>`): the text,
   // and the rest for the details.
   const c = /^([a-z][a-z0-9_]*): (.+)$/s.exec(e);

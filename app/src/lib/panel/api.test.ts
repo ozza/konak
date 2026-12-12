@@ -385,3 +385,12 @@ describe("undoDeadline", () => {
     expect(text).toMatch(/2:05\s?PM/);
   });
 });
+
+describe("errorText for an earlier restore that did not finish", () => {
+  beforeEach(() => setLanguage("en"));
+  it("names the app in the message, since the restore dialog shows no details", () => {
+    const e = errorText("restore_aside_exists: memos: data an earlier restore set aside is still in the distro");
+    expect(e.message).toContain(appName("memos"));
+    expect(e.message).not.toContain("{app}");
+  });
+});

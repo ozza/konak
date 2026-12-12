@@ -16,6 +16,8 @@ Every change goes under **Unreleased** until the release that ships it.
   update texts use one word for a revision.
 - **"A backup is already running" only when it is one.** A backup or restore that cannot start while a
   restore or an app update runs now names that run.
+- **Restore messages show the way out.** When an earlier restore did not finish, the message names the app
+  and says to remove it with its data, then restore again, instead of asking for a removal twice.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate
