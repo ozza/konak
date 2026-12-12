@@ -1803,6 +1803,26 @@ pub fn run() {
             let handle = app.handle().clone();
             sup.set_after_tick(move || {
                 let Some(k) = handle.try_state::<Konak>() else { return };
+                // The distro restarted: the store is checked again at once, off the window's thread,
+                // and a failure is the panel's storage notice, with its Try again.
+                if installer::take_storage_recheck() {
+                    let (h, paths) = (handle.clone(), k.paths.clone());
+                    std::thread::spawn(move || {
+                        let _pending = installer::storage_ensure_pending();
+                        let r = installer::storage_ensure(&paths, false);
+                        let k = h.state::<Konak>();
+                        if let Err(e) = &r {
+                            log(&paths, &format!("app storage: the check after a distro restart failed: {e}"));
+                        }
+                        let mut rt = k.rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let changed = rt.storage_error != r.as_ref().err().cloned();
+                        rt.storage_error = r.err();
+                        drop(rt);
+                        if changed {
+                            emit(&h);
+                        }
+                    });
+                }
                 if backup::scheduled_due(&k.paths) {
                     // The slot stays due, so this is retried every tick: logged once per slot.
                     if let Err(e) = start_backup(handle.clone(), "scheduled", None, None) {

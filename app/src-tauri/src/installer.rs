@@ -630,7 +630,8 @@ fn http_status(ip: &str, port: u16, host: &str) -> Option<u16> {
 /// The last `storage.sh ensure` result in this process; `None` until one ran.
 static STORAGE: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
 
-/// Set while Konak's startup sequence has an `ensure` still to finish.
+/// Set while Konak's startup sequence, or the re-check after a distro restart, has an `ensure`
+/// still to finish.
 static STARTUP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Konak's startup sequence will run `storage_ensure`: until it has, `storage_ready` answers
@@ -727,17 +728,34 @@ fn lock_storage(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> std::syn
     cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Set when the store is to be checked again after a distro restart (`take_storage_recheck`).
+static RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The distro restarted (the supervisor saw its keepalive end): a "ready" result no longer says
-/// the store is mounted, so the gate's next check runs `ensure` again. A failure stays for Retry.
+/// the store is mounted. The re-check is Konak's own (`take_storage_recheck`, on a thread of its
+/// own); until it is in, the gate answers `storage_not_ready` instead of running `ensure` on the
+/// caller's thread, which may be the window's. A failure stays for Retry.
 pub fn storage_forget_ready() {
-    forget_ready_in(&STORAGE);
+    if forget_ready_in(&STORAGE) {
+        STARTUP_ENSURE.store(true, std::sync::atomic::Ordering::SeqCst);
+        RECHECK.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
-fn forget_ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>) {
+/// Whether the store is to be checked again now (once per distro restart): the caller runs
+/// `storage_ensure` under `storage_ensure_pending` and shows a failure as the storage notice.
+pub fn take_storage_recheck() -> bool {
+    RECHECK.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Forgets a "ready" result; true when it did.
+fn forget_ready_in(cell: &std::sync::Mutex<Option<Result<(), String>>>) -> bool {
     let mut last = lock_storage(cell);
-    if matches!(*last, Some(Ok(()))) {
+    let ready = matches!(*last, Some(Ok(())));
+    if ready {
         *last = None;
     }
+    ready
 }
 
 /// Whether the last `ensure` succeeded; never runs one (the supervisor's daily prune asks).
@@ -955,13 +973,17 @@ mod tests {
         assert_eq!(order(None, true), ["ensure"]);
     }
 
-    /// After a distro restart the gate checks the store again: a "ready" result is forgotten, so
-    /// the next operation runs `ensure`; a failure is kept for the panel's Retry.
+    /// After a distro restart the gate checks the store again: a "ready" result is forgotten;
+    /// while Konak's own re-check is pending the gate runs no `ensure` (ledger 04 Tier 1 #6: not on
+    /// the window's thread); without one, the next operation runs it. A failure is kept for Retry.
     #[test]
     fn a_distro_restart_makes_the_gate_check_the_store_again() {
         let cell = |r: Option<Result<(), String>>| std::sync::Mutex::new(r);
         let ready = cell(Some(Ok(())));
-        forget_ready_in(&ready);
+        assert!(forget_ready_in(&ready));
+        assert!(!forget_ready_in(&ready), "forgotten once");
+        let waiting = ready_in(&ready, true, || true, || panic!("no ensure while the re-check is pending"));
+        assert_eq!(waiting, Err("storage_not_ready".to_string()));
         let ensured = std::cell::Cell::new(0);
         let r = ready_in(&ready, false, || true, || {
             ensured.set(ensured.get() + 1);
@@ -969,7 +991,7 @@ mod tests {
         });
         assert_eq!((r, ensured.get()), (Err("storage_not_ready".to_string()), 1), "ensure ran again and its failure counts");
         let failed = cell(Some(Err("storage_read_only".into())));
-        forget_ready_in(&failed);
+        assert!(!forget_ready_in(&failed));
         assert_eq!(*lock_storage(&failed), Some(Err("storage_read_only".into())), "a failure waits for Retry");
     }
 

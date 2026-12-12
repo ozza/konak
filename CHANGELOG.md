@@ -90,6 +90,9 @@ Konak has no published release yet. Until the first one, every change goes under
   three times, instead of waiting for the next scheduled day.
 - When port 80 is taken and Konak's web server restarts, it keeps the same fallback ports, so app
   addresses and bookmarks stay the same.
+- After the Linux environment restarts, Konak checks its app storage again at once instead of during
+  the next app action, which could freeze the window; when the check fails, the panel shows the storage
+  notice with Try again.
 - A restore cut off by Konak closing is rolled back at the next start as before, and the panel now says
   so, instead of leaving the user to think it finished.
 - Folder names that differ only in upper and lower case (`Report.pdf`, `report.pdf`) are kept as two files
