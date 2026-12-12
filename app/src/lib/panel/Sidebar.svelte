@@ -1,6 +1,6 @@
 <script lang="ts">
   import { t } from "$lib/i18n";
-  import { appName, formatBytes, hostOf, hostProblems, type AppInfo, type Check, type HostInfo, type Op } from "./api";
+  import { appName, formatBytes, hostOf, hostProblems, pendingInstalls, type AppInfo, type Check, type HostInfo, type Op } from "./api";
   import AppTile from "./AppTile.svelte";
   import Icon from "./Icon.svelte";
   import Meter from "./Meter.svelte";
@@ -27,6 +27,9 @@
 
   let query = $state("");
   let shown = $derived((apps ?? []).filter((a) => `${appName(a.id)} ${a.name}`.toLowerCase().includes(query.trim().toLowerCase())));
+  // Installs under way: in the list (and its count) before the app list has them.
+  let installing = $derived(pendingInstalls(apps, busy));
+  let installingShown = $derived(installing.filter((id) => appName(id).toLowerCase().includes(query.trim().toLowerCase())));
   let problems = $derived(hostProblems(host, checks));
   let hostOk = $derived(problems === null ? null : problems === 0);
   const searchId = $props.id();
@@ -74,12 +77,12 @@
     {/if}
   </button>
 
-  <p class="label-caps px-2.5 pt-3.5 pb-1">{t("panel.sidebar.apps", { n: apps?.length ?? 0 })}</p>
+  <p class="label-caps px-2.5 pt-3.5 pb-1">{t("panel.sidebar.apps", { n: (apps?.length ?? 0) + installing.length })}</p>
   {#if apps === null}
     <p class="px-2.5 text-sm text-muted" role="status">{t("panel.loading")}</p>
-  {:else if apps.length === 0}
+  {:else if apps.length === 0 && installing.length === 0}
     <p class="px-2.5 text-sm text-muted">{t("panel.empty")}</p>
-  {:else if shown.length === 0}
+  {:else if shown.length === 0 && installingShown.length === 0}
     <p class="px-2.5 text-sm text-muted">{t("panel.sidebar.no_match")}</p>
   {/if}
   <ul class="flex flex-col gap-1">
@@ -97,6 +100,15 @@
             <span aria-hidden="true">{app.claimed ? glyph[app.status] : "!"}</span><span class="sr-only">{t(`panel.status.${app.status}`)}</span>
           </span>
         </button>
+      </li>
+    {/each}
+    {#each installingShown as id (id)}
+      <li class="flex min-h-[52px] items-center gap-3 rounded-lg border border-transparent px-2.5 py-2">
+        <AppTile {id} />
+        <span class="flex min-w-0 flex-1 flex-col">
+          <span class="text-sm font-semibold">{appName(id)}</span>
+          <span class="truncate font-mono text-xs text-muted" role="status">{t("panel.busy.install")}</span>
+        </span>
       </li>
     {/each}
   </ul>

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, undoDeadline, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -398,5 +398,13 @@ describe("errorText for an earlier restore that did not finish", () => {
 describe("certutilHash", () => {
   it("writes the fingerprint as certutil -dump shows it: lower case, no colons", () => {
     expect(certutilHash("AB:0C:FF")).toBe("ab0cff");
+  });
+});
+
+describe("pendingInstalls", () => {
+  it("lists the apps being installed that are not in the app list yet, so the sidebar shows them", () => {
+    const apps = [{ id: "memos" }] as AppInfo[];
+    expect(pendingInstalls(apps, { memos: "install", linkding: "install", vikunja: "restore" })).toEqual(["linkding"]);
+    expect(pendingInstalls(null, { linkding: "install" })).toEqual([]);
   });
 });

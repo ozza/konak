@@ -431,6 +431,10 @@ export type UpdateRun = { op: "update" | "undo"; rows: string[]; at: string; sta
 export const UNDO_DAYS = 7;
 export const undoUntil = (last: LastUpdate) => last.unix + UNDO_DAYS * 86400;
 export const canUndo = (last: LastUpdate | null, nowUnix = Date.now() / 1000) => !!last && nowUnix <= undoUntil(last);
+/** Apps an install is under way for that the app list does not hold yet (`null`: not loaded). */
+export const pendingInstalls = (apps: AppInfo[] | null, busy: Record<string, Op>) =>
+  apps === null ? [] : Object.keys(busy).filter((id) => busy[id] === "install" && !apps.some((a) => a.id === id));
+
 /** A certificate fingerprint (`AB:0C:...`) as `certutil -dump` prints its `Cert Hash(sha256)`. */
 export const certutilHash = (fingerprint: string) => fingerprint.replaceAll(":", "").toLowerCase();
 

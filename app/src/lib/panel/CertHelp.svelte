@@ -82,7 +82,7 @@
       {#each Object.entries(oses) as [os, count] (os)}
         <details class="group px-3 py-2">
           <summary class="cursor-pointer rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-accent">{t(`panel.cert.${os}`)}</summary>
-          <ol class="mt-2 mb-1 ml-5 list-decimal space-y-1 text-sm">
+          <ol class="mt-2 mb-1 ml-5 list-decimal space-y-1 text-sm wrap-anywhere">
             {#each { length: count }, i (i)}
               <li>{t(`panel.cert.${os}_${i + 1}`, { hash: ca ? certutilHash(ca.fingerprint) : "…" })}</li>
             {/each}

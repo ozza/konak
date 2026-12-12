@@ -29,6 +29,7 @@ Every change goes under **Unreleased** until the release that ships it.
   holding port 80.
 - **Certificate steps in the right order.** On iPhone and iPad the fingerprint is checked before Install,
   and the Windows step shows the fingerprint exactly as `certutil` prints it.
+- **An app being installed shows in the side list** with "Installing…", and the app count includes it.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate
