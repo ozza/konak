@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Konak's mark: a house on the accent blue, as in the panel header and docs/hero.svg -->
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="#2563eb"/>
+  <path d="M512 196 L842 486 H748 V812 H276 V486 H182 Z" fill="#ffffff" stroke="#ffffff" stroke-width="28" stroke-linejoin="round"/>
+  <rect x="452" y="604" width="120" height="208" rx="16" fill="#2563eb"/>
+</svg>

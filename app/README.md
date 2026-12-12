@@ -56,6 +56,10 @@ the user cancels it), Konak stays closed and the apps are offline until Konak is
 shows its own error. `plugins.updater.windows.installMode` stays `passive`: with `quiet` (`/S`) both the
 installer hook and the updater's `/R` would start Konak.
 
+## Icon
+`icon-src/konak.svg` is the source of every icon: `npx tauri icon icon-src/konak.svg -o <folder>`, then copy the
+files `src-tauri/icons/` already has, and the 64 px one to `static/favicon.png`.
+
 ## Where things live (installed)
 - `%LOCALAPPDATA%\Konak`:
   - state (`state.json`);

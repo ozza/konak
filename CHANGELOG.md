@@ -20,6 +20,8 @@ Konak has no published release yet. Until the first one, every change goes under
   "Delete the application data" is the one choice about Konak's data; Konak asks once more before it
   deletes anything. The README lists the system requirements, what Konak connects to, and what an
   uninstall keeps.
+- **Konak's own icon** for the installer, the window, the taskbar and the tray, instead of the
+  framework's default.
 - **Licences.** The installer ships the licence notices of the third-party software in it; Settings
   links to them and to the source code.
 - **Unsupported PCs are told at once.** Setup stops with a clear message on an ARM PC or on Windows 10,
