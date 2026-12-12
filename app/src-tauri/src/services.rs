@@ -123,9 +123,12 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     result
 }
 
-/// The first fallback pair whose two ports are `free`, or `None` when no pair is.
-pub fn first_free_fallback(free: impl Fn(u16) -> bool) -> Option<WebPorts> {
-    WebPorts::FALLBACKS.into_iter().find(|p| free(p.http) && free(p.https))
+/// The fallback pair to serve on: `before` while it is a fallback pair whose two ports are `free`
+/// (a Caddy restart keeps every app's address), otherwise the first free pair; `None` when no
+/// pair is free.
+pub fn first_free_fallback(before: Option<WebPorts>, free: impl Fn(u16) -> bool) -> Option<WebPorts> {
+    let both = |p: &WebPorts| free(p.http) && free(p.https);
+    before.filter(|b| b.is_fallback() && both(b)).or_else(|| WebPorts::FALLBACKS.into_iter().find(both))
 }
 
 /// The port choice, kept apart from sockets and clocks so it can be tested. Only port 80 decides
@@ -766,7 +769,7 @@ impl Supervisor {
     /// Port 80 is tested before Caddy starts on its own (first start, or after it exited), and once
     /// a minute while on the fallback. A restart for a new app list keeps the current choice: Konak's
     /// own Caddy held the port until a moment ago. The fallback pair is picked on a fresh start only,
-    /// for the same reason.
+    /// for the same reason, and then the pair in use stays while it is free.
     fn choose_ports(&self, p: &mut Procs, ip: &str) -> (WebPorts, bool) {
         let before = p.choice.ports;
         let starting = !alive(&mut p.caddy) && p.caddy_retry_at.is_none_or(|t| Instant::now() >= t);
@@ -778,7 +781,7 @@ impl Supervisor {
                 }
                 WebPorts::STANDARD
             } else {
-                first_free_fallback(|port| can_bind(ip, port)).unwrap_or_else(|| {
+                first_free_fallback(before, |port| can_bind(ip, port)).unwrap_or_else(|| {
                     // As with a single fallback pair: Caddy tries the first one, fails, and backs off.
                     let all = WebPorts::FALLBACKS.map(|f| format!("{}/{}", f.http, f.https)).join(", ");
                     crate::log(&self.paths, &format!("supervisor: port 80 and every fallback pair ({all}) on {ip} are held by other programs; trying the first pair anyway"));
@@ -1247,11 +1250,17 @@ mod tests {
                 assert!(!crate::catalog::PORT_RANGE.contains(&port), "{port}");
             }
         }
-        assert_eq!(first_free_fallback(|_| true), Some(WebPorts::FALLBACKS[0]));
+        assert_eq!(first_free_fallback(None, |_| true), Some(WebPorts::FALLBACKS[0]));
         // Both ports of a pair must be free: a taken HTTPS port skips the pair.
-        assert_eq!(first_free_fallback(|p| p != WebPorts::FALLBACKS[0].https), Some(WebPorts::FALLBACKS[1]));
-        assert_eq!(first_free_fallback(|p| p == WebPorts::FALLBACKS[2].http || p == WebPorts::FALLBACKS[2].https), Some(WebPorts::FALLBACKS[2]));
-        assert_eq!(first_free_fallback(|_| false), None);
+        assert_eq!(first_free_fallback(None, |p| p != WebPorts::FALLBACKS[0].https), Some(WebPorts::FALLBACKS[1]));
+        assert_eq!(first_free_fallback(None, |p| p == WebPorts::FALLBACKS[2].http || p == WebPorts::FALLBACKS[2].https), Some(WebPorts::FALLBACKS[2]));
+        assert_eq!(first_free_fallback(None, |_| false), None);
+        // Ledger 04 R6: a Caddy restart keeps the pair in use while it is free, even when an earlier
+        // pair has come free (every app's address stays); a taken one is left; 80/443 is no pair.
+        let second = Some(WebPorts::FALLBACKS[1]);
+        assert_eq!(first_free_fallback(second, |_| true), second);
+        assert_eq!(first_free_fallback(second, |p| p != WebPorts::FALLBACKS[1].http), Some(WebPorts::FALLBACKS[0]));
+        assert_eq!(first_free_fallback(Some(WebPorts::STANDARD), |_| true), Some(WebPorts::FALLBACKS[0]));
     }
 
     #[test]
