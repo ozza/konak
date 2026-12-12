@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { encode } from "uqr";
   import { t } from "$lib/i18n";
-  import { certUrl, errorText, type CaInfo, type ErrorText } from "./api";
+  import { certUrl, certutilHash, errorText, type CaInfo, type ErrorText } from "./api";
   import Icon from "./Icon.svelte";
 
   let { homeUrl }: { homeUrl: string } = $props();
@@ -84,7 +84,7 @@
           <summary class="cursor-pointer rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-accent">{t(`panel.cert.${os}`)}</summary>
           <ol class="mt-2 mb-1 ml-5 list-decimal space-y-1 text-sm">
             {#each { length: count }, i (i)}
-              <li>{t(`panel.cert.${os}_${i + 1}`)}</li>
+              <li>{t(`panel.cert.${os}_${i + 1}`, { hash: ca ? certutilHash(ca.fingerprint) : "…" })}</li>
             {/each}
           </ol>
         </details>

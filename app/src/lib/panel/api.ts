@@ -431,6 +431,9 @@ export type UpdateRun = { op: "update" | "undo"; rows: string[]; at: string; sta
 export const UNDO_DAYS = 7;
 export const undoUntil = (last: LastUpdate) => last.unix + UNDO_DAYS * 86400;
 export const canUndo = (last: LastUpdate | null, nowUnix = Date.now() / 1000) => !!last && nowUnix <= undoUntil(last);
+/** A certificate fingerprint (`AB:0C:...`) as `certutil -dump` prints its `Cert Hash(sha256)`. */
+export const certutilHash = (fingerprint: string) => fingerprint.replaceAll(":", "").toLowerCase();
+
 /** When Undo ends, with the time: the button goes at that second, not at the end of the day. */
 export const undoDeadline = (last: LastUpdate, locale: string, timeZone?: string) =>
   new Date(undoUntil(last) * 1000).toLocaleString(locale, { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", timeZone });

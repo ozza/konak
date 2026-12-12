@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, undoDeadline, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, undoDeadline, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -392,5 +392,11 @@ describe("errorText for an earlier restore that did not finish", () => {
     const e = errorText("restore_aside_exists: memos: data an earlier restore set aside is still in the distro");
     expect(e.message).toContain(appName("memos"));
     expect(e.message).not.toContain("{app}");
+  });
+});
+
+describe("certutilHash", () => {
+  it("writes the fingerprint as certutil -dump shows it: lower case, no colons", () => {
+    expect(certutilHash("AB:0C:FF")).toBe("ab0cff");
   });
 });

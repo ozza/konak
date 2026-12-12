@@ -27,6 +27,8 @@ Every change goes under **Unreleased** until the release that ships it.
   a warning. The fallback ports are reported as blocked only when WSL really reserves them and no other
   pair is left. Konak's own web server, restarted during a check, is no longer reported as a program
   holding port 80.
+- **Certificate steps in the right order.** On iPhone and iPad the fingerprint is checked before Install,
+  and the Windows step shows the fingerprint exactly as `certutil` prints it.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate
