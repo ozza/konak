@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, type AppInfo, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, undoDeadline, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -362,5 +362,26 @@ describe("setup text", () => {
       withSetup(() => {
         for (const a of [app({}), app({ first_login_user: "admin" })]) expect(claimLines(a)).not.toContain(generic());
       }));
+  });
+});
+
+describe("asBefore", () => {
+  const run = (end: string): UpdateRun => ({ op: "update", rows: ["check"], at: end, state: "failed", end });
+  it("says the app is as before only when a started update was put back", () => {
+    expect(asBefore(run("render:3"))).toBe(true);
+    expect(asBefore(run("rollback"))).toBe(false);
+    expect(asBefore(run("restart_old"))).toBe(false);
+  });
+  it("says nothing for a refusal at the check, which can follow an earlier update that left the app offline", () => {
+    expect(asBefore(run("check"))).toBe(false);
+  });
+});
+
+describe("undoDeadline", () => {
+  it("names the time as well as the day, since Undo ends at that second", () => {
+    const at = Date.UTC(2026, 11, 12, 14, 5) / 1000 - UNDO_DAYS * 86400;
+    const text = undoDeadline({ from: 1, to: 2, unix: at }, "en", "UTC");
+    expect(text).toContain("Dec 12, 2026");
+    expect(text).toMatch(/2:05\s?PM/);
   });
 });

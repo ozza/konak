@@ -220,7 +220,7 @@ fn check<'d>(paths: &Paths, req: &UpdateRequest, defs: &[&'d Manifest]) -> Resul
     }
     let rec = match records::load(paths, &req.id) {
         Ok(Loaded::Known(r)) => r,
-        Ok(Loaded::Newer { .. }) => return Err(refuse("record_newer")),
+        Ok(Loaded::Newer { .. }) => return Err(refuse("update_record_newer")),
         Ok(Loaded::Legacy { .. }) => return Err(refuse("record_legacy")),
         Ok(Loaded::Missing) => return Err(refuse("update_no_record")),
         Err(e) => return Err(refuse(&e)),
@@ -1621,6 +1621,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(u.unwrap_err(), fail("check", "restore_unfinished"));
         assert!(t.calls().is_empty(), "{:?}", t.calls());
+    }
+
+    /// A record a newer Konak wrote is refused with its own text: the person is told why an update
+    /// cannot run, not the settings text `record_newer` gives elsewhere.
+    #[test]
+    fn a_record_of_a_newer_konak_refuses_the_update_with_its_own_code() {
+        let paths = konak("record-newer");
+        let file = paths.records_dir().join("jellyfin.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        v["format"] = serde_json::json!(999);
+        std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+        let t = Fake::new();
+        let r = go(&paths, &t, &req(2, &[]));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail("check", "update_record_newer"));
+        assert!(t.calls().is_empty());
     }
 
     /// The record moved since the person confirmed the update (another update, a restore): nothing runs.

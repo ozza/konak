@@ -8,6 +8,17 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+### Fixed
+- **Update texts say what really happens.** The update dialog no longer promises that the app always runs as
+  before: Konak tries to put the saved state back and says what to do if that fails too. A refused update no
+  longer says "the app is as it was before" next to a notice that it is offline. The Undo deadline shows the
+  time as well as the day. An app set up by a newer Konak gets its own reason why it cannot be updated. Turkish
+  update texts use one word for a revision.
+
+### Documentation
+- The README has a section on backups: the password, replacing installed apps and when Konak's certificate
+  comes back from a backup.
+
 ## [0.1.0] - 2026-12-12
 
 The first public release.

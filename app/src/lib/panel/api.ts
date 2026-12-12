@@ -428,6 +428,9 @@ export type UpdateRun = { op: "update" | "undo"; rows: string[]; at: string; sta
 export const UNDO_DAYS = 7;
 export const undoUntil = (last: LastUpdate) => last.unix + UNDO_DAYS * 86400;
 export const canUndo = (last: LastUpdate | null, nowUnix = Date.now() / 1000) => !!last && nowUnix <= undoUntil(last);
+/** When Undo ends, with the time: the button goes at that second, not at the end of the day. */
+export const undoDeadline = (last: LastUpdate, locale: string, timeZone?: string) =>
+  new Date(undoUntil(last) * 1000).toLocaleString(locale, { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", timeZone });
 
 /** The steps an update would take, or null when there is nothing to update. */
 export function updateSteps(p: Pending): UpdateStep[] | null {
@@ -470,8 +473,11 @@ export function advance(run: UpdateRun, p: UpdateProgress): UpdateRun {
   return { ...run, rows, at: p.step, state: "running" };
 }
 
-/** A failed update that left the app as it was: neither its rollback nor the restart of the old app failed. */
-export const asBefore = (run: UpdateRun) => run.op === "update" && run.state === "failed" && run.end !== "rollback" && run.end !== "restart_old";
+/** A failed update that was put back: it got past its check (a refusal there changed nothing, and can
+ *  follow an earlier update that left the app offline), and neither its rollback nor the restart of the
+ *  old app failed. */
+export const asBefore = (run: UpdateRun) =>
+  run.op === "update" && run.state === "failed" && run.end !== "check" && run.end !== "rollback" && run.end !== "restart_old";
 
 /** Each row's state, for StepList. */
 export function rowStates(run: UpdateRun): { id: string; state: "pending" | "running" | "done" | "failed" }[] {
