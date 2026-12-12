@@ -14,6 +14,8 @@ Every change goes under **Unreleased** until the release that ships it.
   longer says "the app is as it was before" next to a notice that it is offline. The Undo deadline shows the
   time as well as the day. An app set up by a newer Konak gets its own reason why it cannot be updated. Turkish
   update texts use one word for a revision.
+- **"A backup is already running" only when it is one.** A backup or restore that cannot start while a
+  restore or an app update runs now names that run.
 
 ### Documentation
 - The README has a section on backups: the password, replacing installed apps and when Konak's certificate

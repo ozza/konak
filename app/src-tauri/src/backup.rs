@@ -78,9 +78,10 @@ pub fn running() -> bool {
 /// The op of the run in progress (set with the guard), for the panel and the tray's Quit.
 static CURRENT_OP: Mutex<Option<String>> = Mutex::new(None);
 
-/// Why "Back up now" cannot start while the run guard is held: `backup_housekeeping` while Konak's
-/// own upkeep holds it (start-up recovery, the daily snapshot prune), `forget_running` while Start
-/// afresh deletes a kept app's data, else `backup_running`.
+/// Why "Back up now" or a restore cannot start while the run guard is held: what holds it (a restore,
+/// an app update, Konak's own update), `backup_housekeeping` while Konak's own upkeep holds it
+/// (start-up recovery, the daily snapshot prune), `forget_running` while Start afresh deletes a kept
+/// app's data, else `backup_running`.
 pub fn busy_code() -> String {
     busy_code_for(running_op().as_deref()).into()
 }
@@ -88,6 +89,8 @@ pub fn busy_code() -> String {
 /// `busy_code` for the op `op` that holds the run guard (a pure mapping, for tests).
 pub fn busy_code_for(op: Option<&str>) -> &'static str {
     match op {
+        Some("restore") => "restore_running",
+        Some("update") => "update_running",
         Some("recover") => "backup_housekeeping",
         Some("forget") => "forget_running",
         Some("konak-update") => "konak_update_running",
@@ -2170,6 +2173,16 @@ pub(crate) mod tests {
 
     /// Makers racing for the first install key all end with the one key stored: the losers of
     /// the create-new link read the winner's, never replace it.
+    /// "Back up now" and a restore that cannot start name what holds the run guard, not always a backup.
+    #[test]
+    fn the_busy_code_names_the_run_that_holds_the_guard() {
+        assert_eq!(busy_code_for(Some("backup")), "backup_running");
+        assert_eq!(busy_code_for(Some("restore")), "restore_running");
+        assert_eq!(busy_code_for(Some("update")), "update_running");
+        assert_eq!(busy_code_for(Some("recover")), "backup_housekeeping");
+        assert_eq!(busy_code_for(None), "backup_running");
+    }
+
     #[test]
     fn racing_makers_of_the_install_key_get_one_key() {
         let paths = crate::settings::tests::temp_paths("install-key-race");

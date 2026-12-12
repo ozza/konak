@@ -915,7 +915,7 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
         Err(e) => {
             return match e.as_str() {
                 "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
-                "backup_running" | "update_running" | "backup_housekeeping" | "forget_running" | "konak_update_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
+                "backup_running" | "restore_running" | "update_running" | "backup_housekeeping" | "forget_running" | "konak_update_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
                 _ => reply(Failed, e),
             }
         }
@@ -1191,14 +1191,9 @@ fn quit_refused_key(op: &str) -> &'static str {
     }
 }
 
-/// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself,
-/// the others as `backup::busy_code_for` does.
+/// Why the run lock refuses, after `op` (`backup::running_op`) took it.
 fn held_reason(op: Option<&str>) -> String {
-    if op == Some("update") {
-        "update_running".into()
-    } else {
-        backup::busy_code_for(op).into()
-    }
+    backup::busy_code_for(op).into()
 }
 
 // ---- Konak's own updates -------------------------------------------------------------------------
@@ -2289,7 +2284,7 @@ mod tests {
         // A pure mapping of the op it is given: never the process-wide guard other tests hold.
         assert_eq!(held_reason(Some("update")), "update_running");
         assert_eq!(held_reason(Some("backup")), "backup_running");
-        assert_eq!(held_reason(Some("restore")), "backup_running");
+        assert_eq!(held_reason(Some("restore")), "restore_running");
         assert_eq!(held_reason(Some("recover")), "backup_housekeeping");
         assert_eq!(held_reason(Some("forget")), "forget_running");
         assert_eq!(held_reason(None), "backup_running");
