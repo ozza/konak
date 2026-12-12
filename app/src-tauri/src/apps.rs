@@ -280,7 +280,7 @@ fn podman_ps_with(paths: &Paths, wait: std::time::Duration) -> Result<Ps, String
     if !out.ok && out.text != "distro_not_responding" {
         // Within a streak of failures (`ps_streak`), not logged at every poll.
         if !PS_FAILING.lock().unwrap_or_else(|e| e.into_inner()).contains(&paths.home) {
-            crate::log(paths, &format!("podman ps failed, tried again: {}", tail(&out.text, 2)));
+            crate::log(paths, &format!("podman ps failed, tried again: {}", Redactor::new(vec![]).apply(&tail(&out.text, 2))));
         }
         std::thread::sleep(wait);
         out = shell::distro_script_within(&paths.distro, PS_SH, &[], shell::STATUS_LIMIT);
@@ -960,7 +960,7 @@ fn write_mounts(paths: &Paths, m: &Manifest, start: bool, new: &BTreeMap<String,
         args.push("start");
     }
     let out = shell::distro_script(&paths.distro, crate::installer::STORAGE_SH, &args);
-    crate::log(paths, &format!("mounts of {}: {}", m.id(), tail(&out.text, 2)));
+    crate::log(paths, &format!("mounts of {}: {}", m.id(), Redactor::new(vec![]).apply(&tail(&out.text, 2))));
     // Started mounts clear a boot skip, as `mounts_start` does (storage.sh drops its reason file).
     mounts_result(&out).inspect(|()| if start { clear_boot_skipped(m.id()) })
 }
@@ -1049,7 +1049,7 @@ pub(crate) fn refresh_changed_mounts(paths: &Paths, ids: &[String], busy: &std::
             waited = true;
             let out = shell::distro_script(&paths.distro, BOOT_WAIT_SH, &[&BOOT_WAIT_S.to_string()]);
             if !out.ok {
-                crate::log(paths, &format!("mount refresh goes on: {}", tail(&out.text, 2)));
+                crate::log(paths, &format!("mount refresh goes on: {}", Redactor::new(vec![]).apply(&tail(&out.text, 2))));
             }
         }
         let r = refresh_mounts(paths, id);
@@ -1458,7 +1458,7 @@ fn probe_mounts(paths: &Paths, m: &Manifest, folders: &BTreeMap<String, String>,
     let mut args = vec![m.id(), uid.as_str(), gid.as_str()];
     args.extend(vars.iter().map(String::as_str));
     let out = run(PROBE_SH, &args);
-    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id(), tail(&out.text, 3)));
+    crate::log(paths, &format!("install {}: write check of its content folders: {}", m.id(), Redactor::new(vec![]).apply(&tail(&out.text, 3))));
     if out.ok {
         return Ok(());
     }
@@ -2424,6 +2424,17 @@ pub(crate) mod tests {
     /// Keep data: containers down and the mount units disabled; the subvolume, the cache and the
     /// record stay. Delete data: containers and volumes down, units removed, then the subvolume, its
     /// snapshots and the cache (`app-delete`), and the record. A failed step stops the rest.
+    /// Ledger 04 Tier 1 #9: what the distro prints reaches `install.log` (which users attach to bug
+    /// reports) only through the redactor, or as a hook's output, which `run_hook` redacts.
+    #[test]
+    fn distro_output_is_redacted_before_it_is_logged() {
+        let src = include_str!("apps.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let raw: Vec<&str> = src.lines().filter(|l| l.contains("crate::log(") && l.contains("tail(&out.text") && !l.contains("redacted(") && !l.contains("Redactor::")).collect();
+        assert!(raw.is_empty(), "{raw:#?}");
+        assert!(src.contains("let text = redacted(paths, &tail(&out.text, 6));"), "run_hook redacts its output");
+    }
+
     #[test]
     fn remove_keep_data_keeps_subvolume_and_record() {
         for (tag, delete_data) in [("keep", false), ("delete", true)] {
