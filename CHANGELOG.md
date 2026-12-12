@@ -4,9 +4,13 @@ All notable changes to Konak are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Konak has no published release yet. Until the first one, every change goes under **Unreleased**.
+Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-12
+
+The first public release.
 
 ### Added
 - **Konak updates itself.** Konak looks for a newer version on GitHub shortly after start and once a day
