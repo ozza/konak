@@ -122,6 +122,7 @@
           <span class="text-muted">{h.apps.map(appName).join(", ")}</span>
           <span class="sr-only">{t(`panel.backup.status_${h.status}`)}</span>
           {#if h.error}<span class="w-full pl-7 text-xs {h.status === 'cancelled' ? 'text-muted' : 'text-error'}">{message(h.error)}</span>{/if}
+          {#if h.status === "other_password"}<span class="w-full pl-7 text-xs text-muted">{t("panel.backup.other_password")}</span>{/if}
           {#if h.status === "partial"}
             <details class="w-full pl-7 text-xs text-warn-text"><summary class="cursor-pointer">{t("panel.backup.status_partial")} ({h.skipped ?? 0})</summary>
               <ul class="mt-1 font-mono break-all text-muted">{#each h.notes ?? [] as n, i (i)}<li>{n}</li>{/each}</ul></details>

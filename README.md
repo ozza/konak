@@ -77,6 +77,23 @@ Konak sends no usage data. It goes online only for these:
 
 The apps themselves may go online on their own, for example to fetch film artwork.
 
+### Backups and restore
+
+Set a backup folder and a password in Settings › Backups. Each backup is one encrypted file with your apps'
+settings and databases, Konak's own settings and its certificate, and the files you tick under "What to back
+up" (your Photos and Media folders, the files of each app).
+
+- **The password.** Konak keeps it on this PC, protected for your Windows account, so scheduled backups run
+  on their own. Write it down somewhere else too: a backup cannot be opened without the password it was made
+  with, and nobody can recover a lost one. After a password change, older backups still need the old one.
+- **Replace.** Restoring an app that is already installed asks first. With **Replace … with the backup**
+  ticked, the app and its current data are swapped for the backup, and the current data is deleted once the restore succeeds; this
+  cannot be undone. Without it the restore does not start; untick that app to restore the others. If a restore fails part-way, the app goes back to how it
+  was.
+- **The certificate.** Konak's certificate comes back from a backup only on a PC with no apps installed yet,
+  such as a new PC. Then phones and other devices that trusted the old PC keep working. On a PC that already
+  has apps, Konak keeps its own certificate, and each device has to trust it once.
+
 ### Uninstall
 
 Uninstall Konak in Windows Settings › Apps › Installed apps. On the uninstaller's first page, **Delete

@@ -17,6 +17,7 @@ pub mod redact;
 pub mod restore;
 pub mod services;
 pub mod settings;
+pub mod shutdown;
 pub mod shell;
 pub mod uninstall;
 pub mod update;
@@ -802,6 +803,7 @@ impl confirm::Host for PipeHost<'_> {
     }
 
     fn closed(&self, id: &str) {
+        clear_attention(self.app);
         // `serve_connection`'s audit line is the denial's only line.
         let _ = self.app.emit("mcp-confirm-closed", serde_json::json!({ "id": id }));
     }
@@ -814,6 +816,7 @@ impl confirm::Host for PipeHost<'_> {
     fn approved(&self, payload: &confirm::Payload) {
         // Logged now: the operation may run for minutes before the audit line is written.
         log(&self.k.paths, &format!("mcp request {}: approved", payload.id));
+        clear_attention(self.app);
         // Lets the panel open the app's page before the operation starts.
         let _ = self.app.emit("mcp-approved", serde_json::json!({ "id": payload.id, "op": payload.op, "app": payload.app }));
     }
@@ -859,6 +862,22 @@ fn call_attention(app: &AppHandle, payload: &confirm::Payload) {
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         log(&app.state::<Konak>().paths, &format!("mcp request {}: notification not shown: {e}", payload.id));
     }
+}
+
+/// The PowerShell that removes Konak's toasts from the notification centre. The notification plugin
+/// cannot remove a shown toast on Windows; Konak shows toasts only for MCP requests, so the whole
+/// history of its app id goes.
+fn clear_toasts_script(app_id: &str) -> String {
+    let id: String = app_id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
+    format!("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; [Windows.UI.Notifications.ToastNotificationManager]::History.Clear('{id}')")
+}
+
+/// Removes the request's toast once it ends (approved, denied, timed out), off the caller's thread.
+fn clear_attention(app: &AppHandle) {
+    let script = clear_toasts_script(&app.config().identifier);
+    std::thread::spawn(move || {
+        let _ = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
+    });
 }
 
 /// The notification's title and body: the dialog's own title ("Install Jellyfin?") and intro.
@@ -915,7 +934,7 @@ fn execute(app: &AppHandle, action: &pipe::Action) -> pipe::Reply {
         Err(e) => {
             return match e.as_str() {
                 "busy" => reply(Busy, format!("{} has an operation in progress", action.id)),
-                "backup_running" | "update_running" | "backup_housekeeping" | "forget_running" | "konak_update_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
+                "backup_running" | "restore_running" | "update_running" | "backup_housekeeping" | "forget_running" | "konak_update_running" => reply(Busy, format!("{e}: a backup, restore or update is running; nothing was done")),
                 _ => reply(Failed, e),
             }
         }
@@ -971,13 +990,13 @@ fn start_action(app: AppHandle, a: &pipe::Action, done: mpsc::Sender<Result<(), 
 /// The MCP write request awaiting an answer, for a window that missed the `mcp-confirm` event.
 #[tauri::command]
 fn mcp_pending(k: tauri::State<Konak>) -> Option<confirm::Payload> {
-    k.confirm.lock().unwrap().current(installer::now())
+    confirm::lock(&k.confirm).current(installer::now())
 }
 
 /// The user's answer to MCP write request `id`. Only the current request's id is accepted.
 #[tauri::command]
 fn mcp_answer(k: tauri::State<Konak>, id: String, approve: bool) -> Result<(), String> {
-    k.confirm.lock().unwrap().answer(&id, approve, installer::now())
+    confirm::lock(&k.confirm).answer(&id, approve, installer::now())
 }
 
 #[tauri::command]
@@ -1035,10 +1054,28 @@ async fn get_settings(app: AppHandle) -> Result<settings::Settings, String> {
     blocking(app, settings::load).await
 }
 
-/// Validated; errors are `errors.*` locale keys (`settings_time`, ...).
+/// Validated; errors are `errors.*` locale keys (`settings_time`, ...). A new Language also changes
+/// the text outside the webview: the tray menu and the konak.local page are written again in it.
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: settings::Settings) -> Result<settings::Settings, String> {
-    blocking(app, move |p| settings::save(p, &settings)).await?
+    let saved = blocking(app.clone(), move |p| settings::save(p, &settings)).await??;
+    set_ui_language(&saved.language);
+    app.state::<Konak>().sup.rewrite_home_page();
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Err(e) = tray_menu(&app).and_then(|m| tray.set_menu(Some(m))) {
+            log(&app.state::<Konak>().paths, &format!("tray: cannot rebuild the menu: {e}"));
+        }
+    }
+    Ok(saved)
+}
+
+const TRAY_ID: &str = "konak";
+
+/// The tray menu, in the current language of text outside the webview.
+fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &quit])
 }
 
 /// `current` is required once a password is set. The password is never logged or returned.
@@ -1191,14 +1228,9 @@ fn quit_refused_key(op: &str) -> &'static str {
     }
 }
 
-/// Why the run lock refuses, after `op` (`backup::running_op`) took it: an update names itself,
-/// the others as `backup::busy_code_for` does.
+/// Why the run lock refuses, after `op` (`backup::running_op`) took it.
 fn held_reason(op: Option<&str>) -> String {
-    if op == Some("update") {
-        "update_running".into()
-    } else {
-        backup::busy_code_for(op).into()
-    }
+    backup::busy_code_for(op).into()
 }
 
 // ---- Konak's own updates -------------------------------------------------------------------------
@@ -1562,6 +1594,7 @@ fn restore_backup(
     log(&paths, &format!("restore of {} starting", req.path));
     std::thread::spawn(move || {
         let _awake = backup::KeepAwake::new();
+        let _hold = hold_shutdown(&app, "tray.shutdown_restore");
         let k = app.state::<Konak>();
         let host = RestoreHost { app: app.clone(), held: Mutex::new(vec![]) };
         let target = restore::DistroTarget(&k.paths);
@@ -1582,6 +1615,18 @@ fn restore_backup(
         drop(guard);
     });
     Ok(())
+}
+
+/// Holds a logoff or shutdown while the returned value lives, with the reason `key` (a `ui_text` key)
+/// shown on the Konak window; the reason is set and cleared on the window's thread.
+fn hold_shutdown(app: &AppHandle, key: &str) -> shutdown::Hold {
+    let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+    let (app, reason) = (app.clone(), ui_text(key));
+    shutdown::Hold::new(move |on| {
+        let Some(hwnd) = hwnd else { return };
+        let reason = on.then(|| reason.clone());
+        let _ = app.run_on_main_thread(move || shutdown::reason_on_window(hwnd, reason.as_deref()));
+    })
 }
 
 /// The apps an unfinished backup or restore left behind, with the op the panel shows while the
@@ -1748,11 +1793,31 @@ extern "system" {
     fn GetUserDefaultUILanguage() -> u16;
 }
 
-/// Text outside the webview (tray, the konak.local page) follows the Windows display language, from
-/// the same locale files as the UI. `key` is dotted, e.g. `tray.open`; `apps.<id>.<rest>` is read from
-/// the app's catalog folder (`catalog::text`).
+/// Konak's Language setting for text outside the webview (`set_ui_language`); "system" until set.
+static UI_LANGUAGE: Mutex<String> = Mutex::new(String::new());
+
+/// Sets the language of text outside the webview (`settings.language`: system, tr or en).
+pub fn set_ui_language(language: &str) {
+    *UI_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = language.to_string();
+}
+
+/// Whether text outside the webview is Turkish: the Language setting, or for "system" (or none) the
+/// Windows display language.
+fn turkish_for(language: &str, windows_turkish: bool) -> bool {
+    match language {
+        "tr" => true,
+        "en" => false,
+        "system" | "" => windows_turkish,
+        _ => false,
+    }
+}
+
+/// Text outside the webview (tray, notifications, dialogs, the konak.local page) follows Konak's
+/// Language setting like the UI, from the same locale files. `key` is dotted, e.g. `tray.open`;
+/// `apps.<id>.<rest>` is read from the app's catalog folder (`catalog::text`).
 pub fn ui_text(key: &str) -> String {
-    let turkish = unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f;
+    let language = UI_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let turkish = turkish_for(&language, unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f);
     if let Some((id, rest)) = key.strip_prefix("apps.").and_then(|k| k.split_once('.')) {
         return catalog::text(id, turkish, rest).unwrap_or_else(|| key.to_string());
     }
@@ -1795,6 +1860,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let paths = Paths::new(app.path().resource_dir()?);
+            // Before the supervisor writes the konak.local page and before the tray is built.
+            set_ui_language(&settings::load(&paths).language);
             let sup = Supervisor::new(paths.clone());
             // Port switches update the open window; the apps' settings follow as app operations.
             let handle = app.handle().clone();
@@ -1890,14 +1957,15 @@ pub fn run() {
             std::thread::spawn(move || serve_pipe(handle));
             let handle = app.handle().clone();
             std::thread::spawn(move || konak_update_loop(handle));
+            // A restore holds a logoff or shutdown (`shutdown::Hold`); setup runs on the window's thread.
+            if let Some(hwnd) = app.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+                shutdown::install(hwnd.0 as isize);
+            }
 
-            let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
-            TrayIconBuilder::new()
+            TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Konak")
-                .menu(&menu)
+                .menu(&tray_menu(app.handle())?)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => {
                         if let Some(w) = app.get_webview_window("main") {
@@ -1946,7 +2014,7 @@ pub fn run() {
                 // A hidden dialog cannot be answered: deny the pending MCP request, the same way as
                 // the Deny button (its handler replies `denied` and emits `mcp-confirm-closed`).
                 if let Some(k) = window.app_handle().try_state::<Konak>() {
-                    k.confirm.lock().unwrap().deny_current(installer::now());
+                    confirm::lock(&k.confirm).deny_current(installer::now());
                 }
             }
         })
@@ -2256,6 +2324,24 @@ mod tests {
         assert_ne!(ui_text("tray.open"), "tray.open");
     }
 
+    /// Text outside the webview follows Konak's Language setting; "system" follows Windows.
+    #[test]
+    fn outside_text_follows_the_language_setting() {
+        assert!(turkish_for("tr", false));
+        assert!(!turkish_for("en", true));
+        assert!(turkish_for("system", true) && !turkish_for("system", false));
+        assert!(!turkish_for("unknown", false));
+    }
+
+    /// The "waiting for your approval" toast is removed once the request ends (R11): Konak's toast
+    /// history is cleared for its app id, the only thing Konak shows toasts for.
+    #[test]
+    fn the_attention_toast_is_cleared_by_the_app_id() {
+        let script = clear_toasts_script("io.github.ozza.konak");
+        assert!(script.contains("History.Clear('io.github.ozza.konak')"), "{script}");
+        assert_eq!(clear_toasts_script("a'b"), clear_toasts_script("ab"), "no quote can leave the string");
+    }
+
     #[test]
     fn attention_text_names_the_action_and_the_app() {
         for op in [pipe::Op::Install, pipe::Op::Remove, pipe::Op::Start, pipe::Op::Stop, pipe::Op::Restart, pipe::Op::Rename, pipe::Op::Claim, pipe::Op::Update] {
@@ -2280,7 +2366,7 @@ mod tests {
         assert_eq!(quit_refused_key("forget"), "tray.quit_refused_forget");
         assert_eq!(quit_refused_key("konak-update"), "tray.quit_refused_konak_update");
         let konak_update = ["tray.quit_refused_konak_update", "panel.backup.busy_konak_update", "errors.konak_update_running", "errors.konak_update_setup", "errors.konak_update_wait", "errors.konak_update_apps_busy", "errors.konak_update_elevated", "errors.konak_update_changed", "errors.konak_update_check", "errors.konak_update_download", "errors.konak_update_signature", "errors.konak_update_install", "errors.konak_update_none"];
-        for key in ["tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"].into_iter().chain(konak_update) {
+        for key in ["tray.shutdown_restore", "tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"].into_iter().chain(konak_update) {
             for l in [LOCALE_EN, LOCALE_TR] {
                 let v: serde_json::Value = serde_json::from_str(l).unwrap();
                 assert!(key.split('.').try_fold(&v, |v, p| v.get(p)).is_some_and(|v| v.is_string()), "{key}");
@@ -2289,7 +2375,7 @@ mod tests {
         // A pure mapping of the op it is given: never the process-wide guard other tests hold.
         assert_eq!(held_reason(Some("update")), "update_running");
         assert_eq!(held_reason(Some("backup")), "backup_running");
-        assert_eq!(held_reason(Some("restore")), "backup_running");
+        assert_eq!(held_reason(Some("restore")), "restore_running");
         assert_eq!(held_reason(Some("recover")), "backup_housekeeping");
         assert_eq!(held_reason(Some("forget")), "forget_running");
         assert_eq!(held_reason(None), "backup_running");

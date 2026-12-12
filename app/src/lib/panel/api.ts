@@ -172,7 +172,7 @@ export type BackupEntry = {
   created_unix: number;
   size_bytes: number;
   apps: string[];
-  status: "ok" | "partial" | "failed" | "cancelled" | "unverified";
+  status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password";
   error: string | null;
   /** How many items were left out, and the first notes on them (as the backend wrote them). */
   skipped?: number;
@@ -376,6 +376,9 @@ export function errorText(error: unknown): ErrorText {
     const base = errorText(n[1]);
     return { message: [base.message, t(`errors.${n[2]}`)].filter(Boolean).join(" "), details: base.details ?? (base.message ? null : n[1]) };
   }
+  // An earlier restore turn that did not finish, with the app it was for: the way out names that app.
+  const r = /^restore_aside_exists: ([a-z0-9][a-z0-9-]*): (.+)$/s.exec(e);
+  if (r) return { message: t("errors.restore_aside_exists_app", { app: appName(r[1]) }), details: r[2] };
   // Any other code with what it is about after it (`storage_folder_missing: <folder>`): the text,
   // and the rest for the details.
   const c = /^([a-z][a-z0-9_]*): (.+)$/s.exec(e);
@@ -428,6 +431,16 @@ export type UpdateRun = { op: "update" | "undo"; rows: string[]; at: string; sta
 export const UNDO_DAYS = 7;
 export const undoUntil = (last: LastUpdate) => last.unix + UNDO_DAYS * 86400;
 export const canUndo = (last: LastUpdate | null, nowUnix = Date.now() / 1000) => !!last && nowUnix <= undoUntil(last);
+/** Apps an install is under way for that the app list does not hold yet (`null`: not loaded). */
+export const pendingInstalls = (apps: AppInfo[] | null, busy: Record<string, Op>) =>
+  apps === null ? [] : Object.keys(busy).filter((id) => busy[id] === "install" && !apps.some((a) => a.id === id));
+
+/** A certificate fingerprint (`AB:0C:...`) as `certutil -dump` prints its `Cert Hash(sha256)`. */
+export const certutilHash = (fingerprint: string) => fingerprint.replaceAll(":", "").toLowerCase();
+
+/** When Undo ends, with the time: the button goes at that second, not at the end of the day. */
+export const undoDeadline = (last: LastUpdate, locale: string, timeZone?: string) =>
+  new Date(undoUntil(last) * 1000).toLocaleString(locale, { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", timeZone });
 
 /** The steps an update would take, or null when there is nothing to update. */
 export function updateSteps(p: Pending): UpdateStep[] | null {
@@ -470,8 +483,11 @@ export function advance(run: UpdateRun, p: UpdateProgress): UpdateRun {
   return { ...run, rows, at: p.step, state: "running" };
 }
 
-/** A failed update that left the app as it was: neither its rollback nor the restart of the old app failed. */
-export const asBefore = (run: UpdateRun) => run.op === "update" && run.state === "failed" && run.end !== "rollback" && run.end !== "restart_old";
+/** A failed update that was put back: it got past its check (a refusal there changed nothing, and can
+ *  follow an earlier update that left the app offline), and neither its rollback nor the restart of the
+ *  old app failed. */
+export const asBefore = (run: UpdateRun) =>
+  run.op === "update" && run.state === "failed" && run.end !== "check" && run.end !== "rollback" && run.end !== "restart_old";
 
 /** Each row's state, for StepList. */
 export function rowStates(run: UpdateRun): { id: string; state: "pending" | "running" | "done" | "failed" }[] {
@@ -482,4 +498,22 @@ export function rowStates(run: UpdateRun): { id: string; state: "pending" | "run
     if (i === at) return { id, state: run.state === "running" ? "running" : "done" };
     return { id, state: "pending" };
   });
+}
+
+/** Search text folded for matching: lower case in the UI's language, with dotted and dotless I as one
+ * letter (Turkish "İ", "ı" and English "I", "i"), so either spelling finds an app. */
+const fold = (s: string, lang: string) => s.toLocaleLowerCase(lang).normalize("NFD").replace(/̇/g, "").replace(/ı/g, "i");
+
+/** Whether `text` contains the search `query` (blank matches everything). */
+export function matchesQuery(text: string, query: string, lang: string): boolean {
+  return fold(text, lang).includes(fold(query.trim(), lang));
+}
+
+/** The header's label key for a Windows network category; a domain network has its own, and an
+ * unknown one (no connection profile) none. */
+export function networkKey(category: string): string | null {
+  if (category === "Public") return "panel.header.network_public";
+  if (category === "Private") return "panel.header.network_private";
+  if (category === "DomainAuthenticated") return "panel.header.network_domain";
+  return null;
 }

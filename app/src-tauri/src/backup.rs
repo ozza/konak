@@ -33,7 +33,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use time::{Date, Month, PrimitiveDateTime, Time};
@@ -44,7 +44,7 @@ const PARTIAL: &str = ".partial";
 pub(crate) const SPACE_MARGIN: u64 = 64 << 20;
 /// How long an app's turn waits for another operation on it to end.
 const BUSY_WAIT: Duration = Duration::from_secs(10 * 60);
-const HISTORY_MAX: usize = 30;
+const HISTORY_MAX: usize = settings::MAX_KEEP as usize + 30;
 
 // ---- One run at a time ---------------------------------------------------------------------------
 
@@ -78,9 +78,10 @@ pub fn running() -> bool {
 /// The op of the run in progress (set with the guard), for the panel and the tray's Quit.
 static CURRENT_OP: Mutex<Option<String>> = Mutex::new(None);
 
-/// Why "Back up now" cannot start while the run guard is held: `backup_housekeeping` while Konak's
-/// own upkeep holds it (start-up recovery, the daily snapshot prune), `forget_running` while Start
-/// afresh deletes a kept app's data, else `backup_running`.
+/// Why "Back up now" or a restore cannot start while the run guard is held: what holds it (a restore,
+/// an app update, Konak's own update), `backup_housekeeping` while Konak's own upkeep holds it
+/// (start-up recovery, the daily snapshot prune), `forget_running` while Start afresh deletes a kept
+/// app's data, else `backup_running`.
 pub fn busy_code() -> String {
     busy_code_for(running_op().as_deref()).into()
 }
@@ -88,6 +89,8 @@ pub fn busy_code() -> String {
 /// `busy_code` for the op `op` that holds the run guard (a pure mapping, for tests).
 pub fn busy_code_for(op: Option<&str>) -> &'static str {
     match op {
+        Some("restore") => "restore_running",
+        Some("update") => "update_running",
         Some("recover") => "backup_housekeeping",
         Some("forget") => "forget_running",
         Some("konak-update") => "konak_update_running",
@@ -635,6 +638,10 @@ struct HistoryEntry {
     /// Started by the schedule, not by "Back up now".
     #[serde(default)]
     scheduled: bool,
+    /// The stored password's stamp when the file was written (`password_stamp`); a file of an
+    /// earlier password is listed as `other_password`. `None` in entries of older builds.
+    #[serde(default)]
+    password: Option<String>,
 }
 
 /// How many notes a history entry or a `done` event keeps.
@@ -642,6 +649,44 @@ const NOTES_MAX: usize = 10;
 
 fn has_file(status: &str) -> bool {
     status == "ok" || status == "partial"
+}
+
+/// The stored backup password's stamp: its file's write time (only `set_password` writes it), so a
+/// history entry tells whether the current password made its file. `None` without a password.
+fn password_stamp(paths: &Paths) -> Option<String> {
+    let t = std::fs::metadata(settings::password_file(paths)).and_then(|m| m.modified()).ok()?;
+    t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos().to_string())
+}
+
+/// Manifests of backup files already opened, by path, size, write time and password (its SHA-256,
+/// in memory only): listing and retention open each file (one scrypt, about a second) once, not on
+/// every refresh and run (L12). The result is a manifest or an error code.
+type Opened = Result<Manifest, &'static str>;
+/// Path, size, write time, SHA-256 of the password.
+type OpenKey = (PathBuf, u64, std::time::SystemTime, [u8; 32]);
+static OPENED: Mutex<Vec<(OpenKey, Opened)>> = Mutex::new(Vec::new());
+/// Files actually opened by `open_cached` (for the tests).
+static OPENS: AtomicUsize = AtomicUsize::new(0);
+
+fn open_cached(path: &Path, password: &SecretString) -> Opened {
+    use age::secrecy::ExposeSecret;
+    use sha2::Digest;
+    let Ok(meta) = std::fs::metadata(path) else { return Err("backup_unreadable") };
+    let Ok(modified) = meta.modified() else { return fmt::open(path, password).map(|b| b.manifest).map_err(|e| e.code) };
+    let key = (path.to_path_buf(), meta.len(), modified, <[u8; 32]>::from(sha2::Sha256::digest(password.expose_secret().as_bytes())));
+    if let Some((_, r)) = OPENED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return r.clone();
+    }
+    OPENS.fetch_add(1, Ordering::SeqCst);
+    let r = fmt::open(path, password).map(|b| b.manifest).map_err(|e| e.code);
+    let mut cache = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(k, _)| k.0 != key.0);
+    // Bounded: a folder holds at most `MAX_KEEP` of this install's files, plus some others.
+    if cache.len() >= 4 * settings::MAX_KEEP as usize {
+        let _ = cache.remove(0);
+    }
+    cache.push((key, r.clone()));
+    r
 }
 
 fn history_file(paths: &Paths) -> PathBuf {
@@ -733,20 +778,26 @@ pub fn list(paths: &Paths) -> Vec<BackupEntry> {
     let mut out = vec![];
     if let Some(loc) = settings::load(paths).backup.location {
         let mut pw: Option<Option<SecretString>> = None;
+        let stamp = password_stamp(paths);
         for (name, meta) in konak_files(Path::new(&loc)) {
             let file = Path::new(&loc).join(&name).to_string_lossy().to_string();
             let known = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, &file));
+            let mut other_password = known.is_some_and(|h| h.password.is_some() && h.password != stamp);
             let (created_unix, apps) = match known {
                 Some(h) => (h.created_unix, h.apps.clone()),
                 None => {
                     let pw = pw.get_or_insert_with(|| settings::password(paths).ok().flatten());
-                    match pw.as_ref().and_then(|pw| fmt::open(Path::new(&file), pw).ok()) {
-                        Some(b) => (b.manifest.created_unix, b.manifest.apps.iter().map(|a| a.id.clone()).collect()),
-                        None => (meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()), vec![]),
+                    match pw.as_ref().map(|pw| open_cached(Path::new(&file), pw)) {
+                        Some(Ok(m)) => (m.created_unix, m.apps.iter().map(|a| a.id.clone()).collect()),
+                        r => {
+                            other_password = matches!(r, Some(Err("backup_wrong_password")));
+                            (meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()), vec![])
+                        }
                     }
                 }
             };
             let status = match known {
+                _ if other_password => "other_password",
                 Some(h) if h.status == "partial" => "partial",
                 Some(_) => "ok",
                 None => "unverified",
@@ -1044,8 +1095,9 @@ fn fresh_install_id(paths: &Paths) -> (String, bool) {
 /// wrote and verified: it takes one of the `keep` places and is never deleted. Of the other files
 /// with Konak's name pattern and magic line, only those that open with `password` (age header,
 /// manifest entry and its tar checksum: a quick check, not a full verify, which would read every
-/// file end to end), were made by this install (its id in the manifest, or, for files of earlier
-/// builds without an id, listed in this install's history) and whose manifest time is not in the
+/// file end to end), were made by this install (its id in the manifest, or listed in this install's
+/// history: a file of an earlier build without an id, or of a run that could not read the id file
+/// and used one made for that run) and whose manifest time is not in the
 /// future are counted, ranked by that time, and may be deleted. Any other file (another password,
 /// another install, planted, damaged, a future time) is neither counted nor deleted, with a log
 /// line.
@@ -1085,18 +1137,18 @@ pub fn prune(paths: &Paths, dir: &Path, keep: usize, password: &SecretString, wr
         }
         let path = dir.join(&name);
         let in_history = || history.iter().any(|h| has_file(&h.status) && same_file(&h.file, &path.to_string_lossy()));
-        match fmt::open(&path, password) {
-            Ok(b) if b.manifest.created_unix > limit => crate::log(paths, &format!("backup retention: {name} not counted, its time is in the future")),
-            Ok(b) if !(b.manifest.install_id.as_deref() == Some(ours.as_str()) || (b.manifest.install_id.is_none() && in_history())) => {
+        match open_cached(&path, password) {
+            Ok(m) if m.created_unix > limit => crate::log(paths, &format!("backup retention: {name} not counted, its time is in the future")),
+            Ok(m) if !(m.install_id.as_deref() == Some(ours.as_str()) || in_history()) => {
                 crate::log(paths, &format!("backup retention: {name} not counted, another Konak install made it"))
             }
-            Ok(b) => {
+            Ok(m) => {
                 let entry = history.iter().find(|h| has_file(&h.status) && same_file(&h.file, &path.to_string_lossy()));
-                let apps = entry.map(|h| h.apps.clone()).unwrap_or_else(|| b.manifest.apps.iter().map(|a| a.id.clone()).collect());
-                held.push((name.clone(), b.manifest.created_unix, holds(&b.manifest, apps)));
-                counted.push((name, b.manifest.created_unix));
+                let apps = entry.map(|h| h.apps.clone()).unwrap_or_else(|| m.apps.iter().map(|a| a.id.clone()).collect());
+                held.push((name.clone(), m.created_unix, holds(&m, apps)));
+                counted.push((name, m.created_unix));
             }
-            Err(e) => crate::log(paths, &format!("backup retention: {name} not counted, it does not open with the current password ({})", e.code)),
+            Err(code) => crate::log(paths, &format!("backup retention: {name} not counted, it does not open with the current password ({code})")),
         }
     }
     // The newest file of each item the written one lacks.
@@ -1407,18 +1459,27 @@ fn catalog_images(id: &str) -> Vec<String> {
 /// The app's record for the manifest, and the images it ran with. A record of this Konak's format
 /// gives both. A record of a newer format is stored as it is (an older Konak refuses it at a
 /// restore, a newer one restores it faithfully); its images come from the catalog's entry. Without
-/// a readable record the file has none, and a restore uses the catalog's entry.
-fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>) {
+/// a readable record the file has none, and a restore uses the catalog's entry. The third value is
+/// set when a record is there but cannot be read: the run notes it (`RECORD_NOTE`).
+fn record_of(paths: &Paths, id: &str) -> (Option<serde_json::Value>, Vec<String>, bool) {
     use crate::records::Loaded;
     match crate::records::load(paths, id) {
-        Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(r.definition.compose())),
+        Ok(Loaded::Known(r)) => (serde_json::to_value(&r).ok(), fmt::compose_images(r.definition.compose()), false),
         Ok(Loaded::Newer { .. }) => {
-            let raw = crate::records::path(paths, id).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
-            (raw, catalog_images(id))
+            let raw: Option<serde_json::Value> = crate::records::path(paths, id).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
+            let unreadable = raw.is_none();
+            (raw, catalog_images(id), unreadable)
         }
-        _ => (None, catalog_images(id)),
+        Err(e) => {
+            crate::log(paths, &format!("backup: the install record of {id} cannot be read ({e}); the backup holds its data without it"));
+            (None, catalog_images(id), true)
+        }
+        _ => (None, catalog_images(id), false),
     }
 }
+
+/// The note of an app backed up without its unreadable install record.
+const RECORD_NOTE: &str = " (install record unreadable: a restore uses the catalog's settings)";
 
 /// Refuses a per-run choice that names something that is not there: an app that is neither in the
 /// catalog nor installed (`backup_unknown_app`), a catalog app that is not installed
@@ -1528,6 +1589,8 @@ pub fn left_out_code(note: &str) -> &'static str {
         "app_removed"
     } else if note.contains(" (backed up, but ") {
         "app_not_started_again"
+    } else if note.ends_with(RECORD_NOTE) {
+        "app_record_unreadable"
     } else if note.ends_with(NESTED_NOTE) {
         "nested_volume"
     } else if note.ends_with(NOT_FILE_NOTE) || note.ends_with(" that are not files or folders: left out)") {
@@ -1645,6 +1708,8 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
     let t0 = Instant::now();
     let _marker = RunMarker::new(paths, "backup");
     let created = now();
+    // Before the run reads the password: a change during the run does not mark its file as new.
+    let stamp = password_stamp(paths);
     let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
     let mut ids = vec![];
@@ -1677,6 +1742,7 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
         skipped,
         notes,
         scheduled,
+        password: stamp.clone(),
     };
     // A manual backup that ends well also stands for a scheduled run still to be tried again.
     if scheduled || result.is_ok() {
@@ -1832,6 +1898,7 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     let ca = [("ca/root.crt", paths.ca_cert()), ("ca/root.key", paths.ca_key())];
     let mut konak_files: Vec<String> = ca.iter().filter(|(_, p)| p.is_file()).map(|(n, _)| n.to_string()).collect();
     konak_files.extend(["state.json".to_string(), "settings.json".to_string()]);
+    let mut no_record = vec![];
     let mut manifest = Manifest {
         format: fmt::FORMAT,
         konak_version: env!("CARGO_PKG_VERSION").into(),
@@ -1842,7 +1909,10 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             .iter()
             .zip(&sizes)
             .map(|(a, z)| {
-                let (record, images) = record_of(paths, &a.id);
+                let (record, images, unreadable) = record_of(paths, &a.id);
+                if unreadable {
+                    no_record.push(format!("apps/{}{RECORD_NOTE}", a.id));
+                }
                 AppManifest {
                     id: a.id.clone(),
                     name: a.name.clone(),
@@ -1864,6 +1934,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
     manifest.own_proof = own_proof(paths, &manifest);
     crate::log(paths, &format!("backup started: {} ({} apps, about {total} bytes)", partial.display(), manifest.apps.len()));
     let mut w = Writer::new(BufWriter::with_capacity(1 << 20, file), pw, &manifest, log_n).map_err(|e| fail("prepare", write_error(e)))?;
+    for note in no_record {
+        w.skip(note);
+    }
 
     ctx.step("konak", None, w.bytes());
     let konak = |e| fail("konak", write_error(e));
@@ -2170,6 +2243,16 @@ pub(crate) mod tests {
 
     /// Makers racing for the first install key all end with the one key stored: the losers of
     /// the create-new link read the winner's, never replace it.
+    /// "Back up now" and a restore that cannot start name what holds the run guard, not always a backup.
+    #[test]
+    fn the_busy_code_names_the_run_that_holds_the_guard() {
+        assert_eq!(busy_code_for(Some("backup")), "backup_running");
+        assert_eq!(busy_code_for(Some("restore")), "restore_running");
+        assert_eq!(busy_code_for(Some("update")), "update_running");
+        assert_eq!(busy_code_for(Some("recover")), "backup_housekeeping");
+        assert_eq!(busy_code_for(None), "backup_running");
+    }
+
     #[test]
     fn racing_makers_of_the_install_key_get_one_key() {
         let paths = crate::settings::tests::temp_paths("install-key-race");
@@ -2437,6 +2520,25 @@ pub(crate) mod tests {
         assert!(prune_candidates(vec![("a".into(), 1)], 5).is_empty());
     }
 
+    /// A run made while the install id could not be read carries an id made for that run only; it
+    /// is still this install's file, by its history entry, and is pruned like the others.
+    #[test]
+    fn retention_counts_a_file_of_this_installs_history_whatever_its_id() {
+        use crate::backup_format::tests::{manifest, pw, write_sample};
+        let paths = crate::settings::tests::temp_paths("retention-id");
+        let dir = temp_dir("retention-id");
+        let (pw_now, t, day) = ("the backup password", now(), 86_400);
+        let old = dir.join("konak-20261120-030000.konakbackup");
+        write_sample(&old, pw_now, &Manifest { install_id: Some("1".repeat(32)), ..manifest(t - 3 * day) }, b"x");
+        record(&paths, HistoryEntry { file: old.to_string_lossy().to_string(), created_unix: t - 3 * day, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None });
+        let written = dir.join("konak-20261123-030000.konakbackup");
+        write_sample(&written, pw_now, &Manifest { install_id: Some(install_id(&paths)), ..manifest(t) }, b"x");
+        let deleted = prune(&paths, &dir, 1, &pw(pw_now), &written, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(deleted, ["konak-20261120-030000.konakbackup"]);
+    }
+
     /// Newer runs that left something out (a folder on an unplugged drive, a busy app) never push
     /// out the newest file that still holds it: each installed app and each ticked folder keeps one
     /// file, beyond `keep` if need be.
@@ -2457,7 +2559,7 @@ pub(crate) mod tests {
             ..manifest(created)
         };
         let name = |d: u64| format!("konak-202611{d:02}-030000.konakbackup");
-        let entry = |file: &Path, created: u64, apps: &[&str], status: &str| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true };
+        let entry = |file: &Path, created: u64, apps: &[&str], status: &str| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None };
         // Day 10: everything. From day 11 on vaultwarden is busy, left out (its manifest lists it,
         // its history does not); from day 12 on the content folder's drive is unplugged too.
         let files = [(10, &["nextcloud", "vaultwarden"][..], true, "ok"), (11, &["nextcloud"][..], true, "partial"), (12, &["nextcloud"][..], false, "partial"), (13, &["nextcloud"][..], false, "partial")];
@@ -2492,7 +2594,7 @@ pub(crate) mod tests {
         let app = |id: &str| AppManifest { id: id.into(), ..manifest(0).apps[0].clone() };
         let ours = |created: u64, apps: &[&str]| Manifest { install_id: Some(install_id(&paths)), apps: apps.iter().map(|a| app(a)).collect(), ..manifest(created) };
         let name = |d: u64| format!("konak-202611{d:02}-030000.konakbackup");
-        let entry = |file: &Path, created: u64, apps: &[&str]| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true };
+        let entry = |file: &Path, created: u64, apps: &[&str]| HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: created, size_bytes: 1, apps: apps.iter().map(|a| a.to_string()).collect(), status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None };
         // Day 10: both apps. Then vaultwarden was taken out of backups.
         for (d, apps) in [(10, &["nextcloud", "vaultwarden"][..]), (11, &["nextcloud"][..]), (12, &["nextcloud"][..]), (13, &["nextcloud"][..])] {
             let path = dir.join(name(d));
@@ -2517,7 +2619,7 @@ pub(crate) mod tests {
         // A file of an earlier build (no install id) that this install's history lists: its own.
         let old = dir.join("konak-20261120-030000.konakbackup");
         write_sample(&old, "the backup password", &manifest(t - 100), b"x");
-        record(&paths, HistoryEntry { file: old.to_string_lossy().to_string(), created_unix: t - 100, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: false });
+        record(&paths, HistoryEntry { file: old.to_string_lossy().to_string(), created_unix: t - 100, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: false, password: None });
         let written = dir.join("konak-20261121-030000.konakbackup");
         write_sample(&written, "the backup password", &manifest(t), b"x");
         let deleted = prune(&paths, &dir, 1, &pw("the backup password"), &written, &[]);
@@ -2550,7 +2652,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_scheduled_run_needs_no_notice_after_a_newer_good_run_or_with_the_schedule_off() {
         let paths = crate::settings::tests::temp_paths("last-scheduled");
-        let e = |status: &str, scheduled: bool| HistoryEntry { file: String::new(), created_unix: 1, size_bytes: 0, apps: vec![], status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled };
+        let e = |status: &str, scheduled: bool| HistoryEntry { file: String::new(), created_unix: 1, size_bytes: 0, apps: vec![], status: status.into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled, password: None };
         record(&paths, e("failed", true));
         let failed = last_scheduled(&paths).map(|r| r.status);
         record(&paths, e("cancelled", false));
@@ -2745,10 +2847,62 @@ pub(crate) mod tests {
         let row = |name: &str| unknown.iter().find(|e| e.file.ends_with(name)).cloned().unwrap();
         let (copied, foreign) = (row("konak-20250101-000000.konakbackup"), row("konak-20240101-000000.konakbackup"));
         assert_eq!((copied.status, copied.created_unix, copied.apps.as_slice()), ("unverified", 5, &["nextcloud".to_string()][..]), "the manifest's time and apps");
-        assert_eq!(foreign.status, "unverified");
+        assert_eq!(foreign.status, "other_password", "the stored password does not open it");
         assert!(foreign.created_unix > 1_000_000_000 && foreign.apps.is_empty(), "the file's write time: {foreign:?}");
         let steps: Vec<&str> = host.events.borrow().iter().map(|e| e.step).collect();
         assert!(steps.starts_with(&["prepare", "konak", "photos"]) && steps.ends_with(&["verify", "finish", "done"]), "{steps:?}");
+    }
+
+    /// Every file `keep` can hold stays in the history, so listing never opens (scrypt) a file this
+    /// PC wrote (L12).
+    #[test]
+    fn the_history_holds_every_file_keep_can_hold() {
+        assert!(HISTORY_MAX >= settings::MAX_KEEP as usize + 10, "{HISTORY_MAX}");
+    }
+
+    /// A file is opened (scrypt) once per size and write time, not on every list and prune (L12, 11-27 #4).
+    #[test]
+    fn a_backup_file_is_opened_once_until_it_changes() {
+        let dir = temp_dir("open-cache");
+        let file = dir.join("konak-20250101-000000.konakbackup");
+        let write = |path: &Path, created: u64| {
+            crate::backup_format::tests::write_sample(path, PW, &crate::backup_format::tests::manifest(created), b"x");
+        };
+        write(&file, 7);
+        let pw = SecretString::from(PW.to_string());
+        let first = open_cached(&file, &pw).map(|m| m.created_unix);
+        let opens = OPENS.load(Ordering::SeqCst);
+        let again = open_cached(&file, &pw).map(|m| m.created_unix);
+        let after_again = OPENS.load(Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&file, 8);
+        let changed = open_cached(&file, &pw).map(|m| m.created_unix);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((first, again, changed), (Ok(7), Ok(7), Ok(8)));
+        assert_eq!(after_again, opens, "the second list did not open the file again");
+    }
+
+    /// A file this PC wrote before the password was changed: listed as made with another password
+    /// (L9), and never deleted by retention (the settings promise that).
+    #[test]
+    fn a_backup_made_before_a_password_change_is_flagged() {
+        let paths = crate::settings::tests::temp_paths("old-password");
+        let out = temp_dir("old-password-out");
+        let mut s = settings::Settings::default();
+        s.backup.location = Some(out.to_string_lossy().to_string());
+        settings::save(&paths, &s).unwrap();
+        settings::set_password(&paths, None, PW).unwrap();
+        let file = out.join("konak-20250101-000000.konakbackup");
+        std::fs::write(&file, fmt::MAGIC).unwrap();
+        record(&paths, HistoryEntry { file: file.to_string_lossy().to_string(), created_unix: 5, size_bytes: 1, apps: vec![], status: "ok".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled: false, password: password_stamp(&paths) });
+        let before = list(&paths);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        settings::set_password(&paths, Some(PW), "another long secret").unwrap();
+        let after = list(&paths);
+        let _ = std::fs::remove_dir_all(&out);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(before[0].status, "ok");
+        assert_eq!(after[0].status, "other_password");
     }
 
     const PW: &str = "a long enough secret";
@@ -3003,7 +3157,7 @@ pub(crate) mod tests {
         let other = precheck(&paths);
         drop(g);
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "backup_running"));
+        assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "update_running"));
     }
 
     /// An app from an older install record with named volumes (a database volume) has them
@@ -3212,6 +3366,57 @@ pub(crate) mod tests {
         assert_eq!((done.state, done.skipped), ("done", Some(1)));
         // Its stop was undone.
         assert!(apps.calls.borrow().starts_with(&["running nextcloud".to_string(), "stop nextcloud".to_string(), "start nextcloud".to_string()]));
+    }
+
+    /// A password change during a run does not mark the run's file as made with the new password:
+    /// the stamp is the one of the password the run read at its start.
+    #[test]
+    fn a_password_change_during_a_run_keeps_the_runs_stamp() {
+        let (paths, out) = konak_with_apps("run-stamp", &["nextcloud"]);
+        let before = password_stamp(&paths);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        let p = paths.clone();
+        apps.on_read = Some(Box::new(move |_| {
+            std::thread::sleep(Duration::from_millis(20));
+            settings::set_password(&p, Some(PW), "a new password for later runs").unwrap();
+        }));
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
+        drop(guard);
+        let history = load_history(&paths);
+        let listed = list(&paths);
+        cleanup(&paths, &out);
+        r.unwrap();
+        assert!(before.is_some());
+        assert_eq!(history[0].password, before);
+        assert_eq!(listed[0].status, "other_password", "made with the password before the change");
+    }
+
+    /// An app whose install record cannot be read is still backed up, with a note: the file holds
+    /// its data but not its settings, and a restore uses the catalog's entry.
+    #[test]
+    fn an_app_with_an_unreadable_record_is_backed_up_with_a_note() {
+        let (paths, out) = konak_with_apps("run-no-record", &["nextcloud", "jellyfin"]);
+        let rec = crate::records::path(&paths, "nextcloud").unwrap();
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        std::fs::write(&rec, b"{ not json").unwrap();
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[]), size("jellyfin", &[])];
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
+        drop(guard);
+        let file = r.unwrap();
+        let (_, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
+        let history = load_history(&paths);
+        cleanup(&paths, &out);
+        let note = format!("apps/nextcloud{RECORD_NOTE}");
+        assert!(sums.entries.iter().any(|e| e.path.starts_with("apps/nextcloud/")), "its data is in the file");
+        assert_eq!(history[0].apps, ["nextcloud", "jellyfin"]);
+        assert_eq!((history[0].status.as_str(), history[0].notes.as_slice()), ("partial", &[note.clone()][..]));
+        assert_eq!(left_out_code(&note), "app_record_unreadable");
     }
 
     #[test]
@@ -3715,6 +3920,7 @@ pub(crate) mod tests {
                 assert_eq!(routed_port(&state, &paths, id), None, "{id} {format}: route");
                 assert!(included(&paths, &state, &[]).is_empty(), "{id} {format}: backup");
                 assert_eq!(record_of(&paths, id).0, None, "{id} {format}: no record in a backup");
+                assert!(!record_of(&paths, id).2, "{id} {format}: a legacy record is not noted");
                 assert_eq!(crate::apps::definition(&paths, id), Err("record_legacy".to_string()), "{id} {format}: definition");
                 assert_eq!(std::fs::read_to_string(paths.records_dir().join(format!("{id}.json"))).unwrap(), text, "{id} {format}");
                 let _ = std::fs::remove_dir_all(&paths.home);
@@ -4023,6 +4229,7 @@ pub(crate) mod tests {
             skipped: notes.len() as u64,
             notes: notes.iter().map(|n| n.to_string()).collect(),
             scheduled: false,
+            password: None,
         };
         for e in [
             entry(1, "ok", 10, &[]),
@@ -4064,6 +4271,7 @@ pub(crate) mod tests {
             skipped: notes.len() as u64,
             notes: notes.iter().map(|n| n.to_string()).collect(),
             scheduled,
+            password: None,
         };
         record(&paths, entry(r"D:\B\konak-20261210-100000.konakbackup", 100, "partial", false, &["apps/nextcloud (left out: busy)"]));
         record(&paths, entry("", 101, "failed", true, &[]));

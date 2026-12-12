@@ -399,7 +399,7 @@ pub(crate) fn link_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
 pub const MIN_PASSWORD_CHARS: usize = 12;
 pub const MAX_PASSWORD_CHARS: usize = 1024;
 
-fn password_file(paths: &Paths) -> PathBuf {
+pub fn password_file(paths: &Paths) -> PathBuf {
     paths.home.join("backup-password.dpapi")
 }
 
@@ -430,6 +430,11 @@ pub fn set_password(paths: &Paths, current: Option<&str>, new: &str) -> Result<(
         let Some(current) = current else { return Err("password_current_required".into()) };
         if !constant_time_eq(stored.expose_secret().as_bytes(), current.as_bytes()) {
             return Err("password_current_wrong".into());
+        }
+        // The same password again: nothing changes, and the file's write time keeps marking the
+        // backups made before the last real change.
+        if constant_time_eq(stored.expose_secret().as_bytes(), new.as_bytes()) {
+            return Ok(());
         }
     }
     let n = new.chars().count();
@@ -900,5 +905,19 @@ pub(crate) mod tests {
         assert!(!on_disk.windows(7).any(|w| w == b"another"));
         assert_eq!(set_password(&temp_paths("pw-long"), None, &"x".repeat(1025)).unwrap_err(), "password_too_long");
         let _ = std::fs::remove_dir_all(temp_paths("pw-long").home);
+    }
+
+    /// "Changing" the password to the same one leaves the file as it is: its write time marks the
+    /// backups made before a real change (`backup::password_stamp`).
+    #[test]
+    fn the_same_password_again_does_not_rewrite_the_file() {
+        let paths = temp_paths("password-same");
+        set_password(&paths, None, "a long enough secret").unwrap();
+        let before = std::fs::read(password_file(&paths)).unwrap();
+        let again = set_password(&paths, Some("a long enough secret"), "a long enough secret");
+        let after = std::fs::read(password_file(&paths)).unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(again.is_ok());
+        assert_eq!(before, after, "DPAPI output differs on every call, so a rewrite shows");
     }
 }

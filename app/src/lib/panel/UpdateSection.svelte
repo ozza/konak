@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { t, locale } from "$lib/i18n";
   import StepList from "$lib/StepList.svelte";
-  import { appName, asBefore, canUndo, formatBytes, releaseNotes, rowStates, undoUntil, updateSteps, type AppInfo, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
+  import { appName, asBefore, canUndo, formatBytes, releaseNotes, rowStates, undoDeadline, updateSteps, type AppInfo, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
   import UpdateDialog from "./UpdateDialog.svelte";
@@ -152,7 +152,7 @@
     {#if undoable && last}
       <div class="flex flex-wrap items-center gap-3 {offline || run || pending.kind !== 'up_to_date' ? 'border-t border-border pt-3.5' : ''}">
         <p class="min-w-0 flex-[1_1_280px] text-[13px]">
-          {t("panel.update.undo.available", { from: revision(last.from), to: String(last.to), date: date(last.unix), until: date(undoUntil(last)) })}
+          {t("panel.update.undo.available", { from: revision(last.from), to: String(last.to), date: date(last.unix), until: undoDeadline(last, locale) })}
         </p>
         <button type="button" class="btn" disabled={!!busy || !!offline} onclick={() => (undoing = true)}><Icon name="back" />{t("panel.update.undo.button")}</button>
       </div>

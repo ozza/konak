@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, type AppInfo, type Manifest } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -362,5 +362,73 @@ describe("setup text", () => {
       withSetup(() => {
         for (const a of [app({}), app({ first_login_user: "admin" })]) expect(claimLines(a)).not.toContain(generic());
       }));
+  });
+});
+
+describe("asBefore", () => {
+  const run = (end: string): UpdateRun => ({ op: "update", rows: ["check"], at: end, state: "failed", end });
+  it("says the app is as before only when a started update was put back", () => {
+    expect(asBefore(run("render:3"))).toBe(true);
+    expect(asBefore(run("rollback"))).toBe(false);
+    expect(asBefore(run("restart_old"))).toBe(false);
+  });
+  it("says nothing for a refusal at the check, which can follow an earlier update that left the app offline", () => {
+    expect(asBefore(run("check"))).toBe(false);
+  });
+});
+
+describe("undoDeadline", () => {
+  it("names the time as well as the day, since Undo ends at that second", () => {
+    const at = Date.UTC(2026, 11, 12, 14, 5) / 1000 - UNDO_DAYS * 86400;
+    const text = undoDeadline({ from: 1, to: 2, unix: at }, "en", "UTC");
+    expect(text).toContain("Dec 12, 2026");
+    expect(text).toMatch(/2:05\s?PM/);
+  });
+});
+
+describe("errorText for an earlier restore that did not finish", () => {
+  beforeEach(() => setLanguage("en"));
+  it("names the app in the message, since the restore dialog shows no details", () => {
+    const e = errorText("restore_aside_exists: memos: data an earlier restore set aside is still in the distro");
+    expect(e.message).toContain(appName("memos"));
+    expect(e.message).not.toContain("{app}");
+  });
+});
+
+describe("certutilHash", () => {
+  it("writes the fingerprint as certutil -dump shows it: lower case, no colons", () => {
+    expect(certutilHash("AB:0C:FF")).toBe("ab0cff");
+  });
+});
+
+describe("pendingInstalls", () => {
+  it("lists the apps being installed that are not in the app list yet, so the sidebar shows them", () => {
+    const apps = [{ id: "memos" }] as AppInfo[];
+    expect(pendingInstalls(apps, { memos: "install", linkding: "install", vikunja: "restore" })).toEqual(["linkding"]);
+    expect(pendingInstalls(null, { linkding: "install" })).toEqual([]);
+  });
+});
+
+describe("matchesQuery", () => {
+  it("dotted and dotless I match each other in Turkish and English", () => {
+    for (const lang of ["tr", "en"] as const) {
+      expect(matchesQuery("İzmir Fotoğrafları", "izmir", lang)).toBe(true);
+      expect(matchesQuery("Immich", "imm", lang)).toBe(true);
+      expect(matchesQuery("Immich", "İMM", lang)).toBe(true);
+      expect(matchesQuery("IŞIK", "ışık", lang)).toBe(true);
+    }
+  });
+  it("an empty or blank query matches everything; other text does not match", () => {
+    expect(matchesQuery("Memos", "  ", "tr")).toBe(true);
+    expect(matchesQuery("Memos", "jelly", "tr")).toBe(false);
+  });
+});
+
+describe("networkKey", () => {
+  it("a domain network has its own label", () => {
+    expect(networkKey("Public")).toBe("panel.header.network_public");
+    expect(networkKey("Private")).toBe("panel.header.network_private");
+    expect(networkKey("DomainAuthenticated")).toBe("panel.header.network_domain");
+    expect(networkKey("Unknown"), "no connection profile: no label").toBeNull();
   });
 });

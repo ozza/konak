@@ -33,5 +33,5 @@ export function t(key: string, vars: Record<string, string | number> = {}): stri
 
 /** True when an i18n key exists, used to map backend error codes to messages. */
 export function has(key: string): boolean {
-  return lookup(dicts[locale], key) !== undefined;
+  return (lookup(dicts[locale], key) ?? lookup(dicts.en, key)) !== undefined;
 }

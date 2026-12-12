@@ -2380,6 +2380,19 @@ fn drop_update_snapshots(paths: &Paths, target: &dyn Target, id: &str) {
     }
 }
 
+/// Whether no device on the LAN answers for `name`. A PC with no LAN address (offline) has no device
+/// to ask, so the name is free there; its sites by IP follow when an address appears (the supervisor
+/// renders them again).
+fn free_on_lan(paths: &Paths, target: &dyn Target, name: &str) -> Result<bool, String> {
+    match target.name_free_on_lan(name) {
+        Err(e) if e == "no_lan_ip" => {
+            log(paths, &format!("restore: no LAN address, so {name} is not checked on the LAN"));
+            Ok(true)
+        }
+        r => r,
+    }
+}
+
 /// The app's backed-up name, or with `-2`, `-3`, ... when that one is taken by another installed
 /// app, held by another operation, or answers on the LAN. `own` is the app's current name when it
 /// is being replaced: Konak itself may announce it, so it is not asked on the LAN.
@@ -2391,7 +2404,7 @@ fn pick_name(paths: &Paths, state: &State, am: &AppManifest, default_name: &str,
         if held || apps::validate_name(state, &am.id, &cand).is_err() {
             continue;
         }
-        if own == Some(cand.as_str()) || target.name_free_on_lan(&cand)? {
+        if own == Some(cand.as_str()) || free_on_lan(paths, target, &cand)? {
             if let Ok(r) = apps::reserve(paths, &am.id, &cand) {
                 return Ok((cand, r));
             }
@@ -2415,6 +2428,8 @@ mod tests {
         calls: RefCell<Vec<String>>,
         probes: HashMap<String, Probe>,
         lan_taken: Vec<String>,
+        /// The PC has no LAN address: the LAN name check cannot run.
+        no_lan: bool,
         fail_up: Vec<String>,
         data: Data,
         /// Free bytes in the distro and on Windows; `None`: plenty.
@@ -2571,6 +2586,9 @@ mod tests {
         }
         fn name_free_on_lan(&self, name: &str) -> Result<bool, String> {
             self.call(format!("lan {name}"));
+            if self.no_lan {
+                return Err("no_lan_ip".into());
+            }
             Ok(!self.lan_taken.iter().any(|t| t == name))
         }
         fn distro_free(&self) -> Result<u64, String> {
@@ -3598,6 +3616,21 @@ mod tests {
         assert_eq!((last.state, last.step, last.error.as_deref()), ("failed", CHECK, Some("backup_wrong_password")));
     }
 
+    /// A PC with no LAN address (offline, cable out) still restores: no other device can answer for a
+    /// name there, so the name is free; the sites by IP follow when an address appears.
+    #[test]
+    fn a_restore_on_a_pc_without_a_lan_address_keeps_the_name() {
+        let (paths, file) = setup("no-lan", &[]);
+        write_backup(&file, &[app("vaultwarden", "vault-n", false, &[])], None, &[]);
+        let host = FakeHost::default();
+        let target = FakeTarget { no_lan: true, ..Default::default() };
+        let summary = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let summary = summary.unwrap();
+        assert_eq!(summary.restored, [Restored { id: "vaultwarden".into(), name: "vault-n".into(), renamed_from: None }]);
+        assert!(summary.failed.is_empty(), "{:?}", summary.failed);
+    }
+
     #[test]
     fn new_apps_are_restored_and_renamed_when_their_name_is_taken() {
         // Jellyfin is installed as "vault-n" here; "cloud-n" answers on the LAN.
@@ -4203,7 +4236,7 @@ mod tests {
         // Other tests' runs hold the process-wide run guard for a moment, which precheck reports first.
         let precheck = |paths: &Paths, r: &Request| loop {
             match super::precheck(paths, r) {
-                Err(e) if ["backup_running", "backup_housekeeping", "forget_running"].contains(&e.as_str()) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) if ["backup_running", "backup_housekeeping", "forget_running", "restore_running", "update_running"].contains(&e.as_str()) => std::thread::sleep(Duration::from_millis(20)),
                 other => break other,
             }
         };

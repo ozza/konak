@@ -8,6 +8,44 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+### Fixed
+- **Update texts say what really happens.** The update dialog no longer promises that the app always runs as
+  before: Konak tries to put the saved state back and says what to do if that fails too. A refused update no
+  longer says "the app is as it was before" next to a notice that it is offline. The Undo deadline shows the
+  time as well as the day. An app set up by a newer Konak gets its own reason why it cannot be updated. Turkish
+  update texts use one word for a revision.
+- **"A backup is already running" only when it is one.** A backup or restore that cannot start while a
+  restore or an app update runs now names that run.
+- **Restore messages show the way out.** When an earlier restore did not finish, the message names the app
+  and says to remove it with its data, then restore again, instead of asking for a removal twice.
+- **Restore works on a PC with no network.** It no longer stops because the PC has no LAN address; the
+  apps' addresses by IP follow once the PC is on the network.
+- **Windows waits for a restore.** While a restore runs and the Konak window is open, signing out or shutting
+  down shows why Konak is holding it; the restore dialog says to keep Konak and Windows running.
+- **Fewer false alarms in the diagnostics.** In WSL's standard (NAT) networking a busy port 80 is no longer
+  blamed on another WSL distribution, and an older WSL that cannot name its networking mode no longer shows
+  a warning. The fallback ports are reported as blocked only when WSL really reserves them and no other
+  pair is left. Konak's own web server, restarted during a check, is no longer reported as a program
+  holding port 80.
+- **Certificate steps in the right order.** On iPhone and iPad the fingerprint is checked before Install,
+  and the Windows step shows the fingerprint exactly as `certutil` prints it.
+- **An app being installed shows in the side list** with "Installing…", and the app count includes it.
+- **Closing the window can no longer crash Konak** after an internal error in an AI agent's request, and the
+  "waiting for your approval" notification goes away once the request is answered or ends.
+- **The backup list opens faster** after the first time, and a backup made with another password (such as
+  the one before a change) is marked as such instead of looking like a normal backup.
+- **Old backups are cleaned up in every case.** A backup made while Konak could not read its own install id
+  is now deleted by the "number to keep" like the others. An app whose settings file cannot be read is still
+  backed up, and the run says that a restore uses the default settings for it.
+- **Language fixes.** Searching the app list finds a name whether it is typed with "I" or "İ", "ı" or "i". A
+  PC on a work domain network shows "Domain network" instead of "Private network", and a PC with no network
+  shows neither. The tray menu, notifications, Konak's own dialogs and the konak.local page follow Konak's
+  Language setting instead of the Windows language, and change with it.
+
+### Documentation
+- The README has a section on backups: the password, replacing installed apps and when Konak's certificate
+  comes back from a backup.
+
 ## [0.1.0] - 2026-12-12
 
 The first public release.
