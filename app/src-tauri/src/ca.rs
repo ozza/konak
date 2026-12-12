@@ -246,6 +246,7 @@ fn serial_hex(paths: &Paths) -> Result<String, String> {
 }
 
 /// Serial number bytes from a DER certificate: Certificate > TBSCertificate > [0] version > INTEGER.
+/// `None` for a damaged file (lengths past its end), never a panic: the uninstall reads it too.
 fn x509_serial(der: &[u8]) -> Option<&[u8]> {
     fn header(d: &[u8]) -> Option<(u8, usize, usize)> {
         let tag = *d.first()?;
@@ -254,6 +255,9 @@ fn x509_serial(der: &[u8]) -> Option<&[u8]> {
             return Some((tag, 2, first));
         }
         let n = first & 0x7f;
+        if n > 4 {
+            return None;
+        }
         let len = d.get(2..2 + n)?.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
         Some((tag, 2 + n, len))
     }
@@ -263,10 +267,13 @@ fn x509_serial(der: &[u8]) -> Option<&[u8]> {
     let mut rest = &tbs[h..];
     let (tag, h, len) = header(rest)?;
     if tag == 0xa0 {
-        rest = &rest[h + len..]; // skip the explicit version
+        rest = rest.get(h.checked_add(len)?..)?; // skip the explicit version
     }
     let (tag, h, len) = header(rest)?;
-    (tag == 0x02).then(|| &rest[h..h + len])
+    if tag != 0x02 {
+        return None;
+    }
+    rest.get(h..h.checked_add(len)?)
 }
 
 /// Adds the root to the current user's trusted roots (no admin). Windows shows a confirmation dialog.
@@ -342,6 +349,27 @@ mod tests {
         assert_eq!(purposes, [1], "serverAuth and nothing else");
         let serial = x509_serial(&der).unwrap();
         assert_eq!(serial.len(), 16);
+    }
+
+    /// A damaged root.crt gives no serial, never a panic (the uninstall reads it before its later steps).
+    #[test]
+    fn a_damaged_certificate_has_no_serial() {
+        let root = generate_root("Konak Test CA").unwrap();
+        let b64: String = root.cert_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        use base64::Engine;
+        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        for cut in 0..der.len() {
+            let _ = x509_serial(&der[..cut]);
+        }
+        for i in 0..der.len().min(64) {
+            for b in [0x00, 0x7f, 0x80, 0x84, 0x88, 0xff] {
+                let mut d = der.clone();
+                d[i] = b;
+                let _ = x509_serial(&d);
+            }
+        }
+        assert_eq!(x509_serial(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), None);
+        assert_eq!(x509_serial(&[0x30, 0x02, 0x30, 0x00]), None);
     }
 
     #[test]
