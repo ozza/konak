@@ -18,6 +18,8 @@ pub struct Settings {
     pub language: String,
     /// Start Konak with Windows (the per-user Run value).
     pub autostart: bool,
+    /// Install Konak's own updates on their own, at night (`konak_update`); off by default.
+    pub konak_auto_update: bool,
     pub backup: BackupSettings,
 }
 
@@ -88,7 +90,7 @@ impl From<IncludeFile> for Include {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { language: "system".into(), autostart: true, backup: BackupSettings::default() }
+        Settings { language: "system".into(), autostart: true, konak_auto_update: false, backup: BackupSettings::default() }
     }
 }
 

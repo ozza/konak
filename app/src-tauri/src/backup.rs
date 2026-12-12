@@ -90,6 +90,7 @@ pub fn busy_code_for(op: Option<&str>) -> &'static str {
     match op {
         Some("recover") => "backup_housekeeping",
         Some("forget") => "forget_running",
+        Some("konak-update") => "konak_update_running",
         _ => "backup_running",
     }
 }

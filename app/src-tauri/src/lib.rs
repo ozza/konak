@@ -8,6 +8,7 @@ pub mod confirm;
 pub mod diag;
 pub mod folder_check;
 pub mod installer;
+pub mod konak_update;
 pub mod mcp;
 pub mod paths;
 pub mod pipe;
@@ -1165,6 +1166,7 @@ fn quit_refused_key(op: &str) -> &'static str {
         "backup" => "tray.quit_refused_backup",
         "update" => "tray.quit_refused_update",
         "forget" => "tray.quit_refused_forget",
+        "konak-update" => "tray.quit_refused_konak_update",
         _ => "tray.quit_refused_restore",
     }
 }
@@ -1177,6 +1179,127 @@ fn held_reason(op: Option<&str>) -> String {
     } else {
         backup::busy_code_for(op).into()
     }
+}
+
+// ---- Konak's own updates -------------------------------------------------------------------------
+
+/// Why Konak may not install its own update now (`konak_update::refusal`), from this process's state.
+fn konak_update_refusal(k: &Konak) -> Option<String> {
+    let held = backup::running_op().map(|op| held_reason(Some(&op)));
+    konak_update::refusal(State::load(&k.paths).done, held, !k.busy.lock().unwrap().is_empty())
+}
+
+/// Asks the update server for a newer Konak and records the answer; emitted as `konak-update`.
+/// A failed check (offline, server down) is logged and kept as an error code for the panel.
+async fn konak_update_check_now(app: &AppHandle) -> konak_update::Status {
+    use tauri_plugin_updater::UpdaterExt;
+    let found = match app.updater() {
+        Ok(u) => u.check().await.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let status = match found {
+        Ok(update) => konak_update::update_status(|s| {
+            s.checked_at = Some(installer::now());
+            s.error = None;
+            s.offer = update.map(|u| konak_update::Offer { version: u.version, notes: u.body });
+        }),
+        Err(e) => {
+            log(&app.state::<Konak>().paths, &format!("Konak update check failed: {e}"));
+            konak_update::update_status(|s| s.error = Some("konak_update_check".into()))
+        }
+    };
+    let _ = app.emit("konak-update", &status);
+    status
+}
+
+/// Downloads and installs the newer Konak. Refused while an operation runs; holds the run guard
+/// while it downloads, so no backup, restore or app update starts meanwhile, and checks the app
+/// operations again right before the installer starts. On success the updater starts the installer
+/// and exits Konak (after stopping Caddy, mDNS and the keepalive), so this returns only an error.
+async fn konak_update_install_now(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let k = app.state::<Konak>();
+    if let Some(code) = konak_update_refusal(&k) {
+        return Err(code);
+    }
+    let _guard = backup::Guard::acquire("konak-update").map_err(|_| held_reason(backup::running_op().as_deref()))?;
+    let _ = app.emit("konak-update", &konak_update::update_status(|s| {
+        s.installing = true;
+        s.error = None;
+    }));
+    let paths = k.paths.clone();
+    let failed = |code: &str, e: String| {
+        log(&paths, &format!("Konak update failed ({code}): {e}"));
+        code.to_string()
+    };
+    let result = async {
+        let sup = k.sup.clone();
+        let updater = app.updater_builder().on_before_exit(move || sup.stop_all()).build().map_err(|e| failed("konak_update_check", e.to_string()))?;
+        let update = updater.check().await.map_err(|e| failed("konak_update_check", e.to_string()))?.ok_or_else(|| "konak_update_none".to_string())?;
+        let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| failed("konak_update_download", e.to_string()))?;
+        // The app operations do not take the run guard: one started during the download refuses
+        // the install, and holding the busy set's lock keeps any from starting until Konak exits.
+        let busy = k.busy.lock().unwrap();
+        if !busy.is_empty() {
+            return Err("konak_update_apps_busy".to_string());
+        }
+        log(&paths, &format!("Konak update: installing {} over {}", update.version, update.current_version));
+        update.install(bytes).map_err(|e| failed("konak_update_install", e.to_string()))
+    }
+    .await;
+    let code = result.err().unwrap_or_else(|| "konak_update_install".into());
+    let _ = app.emit("konak-update", &konak_update::update_status(|s| {
+        s.installing = false;
+        // No newer version any more (the release was withdrawn): nothing to offer, nothing failed.
+        if code == "konak_update_none" {
+            s.offer = None;
+        } else {
+            s.error = Some(code.clone());
+        }
+    }));
+    Err(code)
+}
+
+/// Checks at start and once a day; with "Update Konak automatically" on, installs a found update in
+/// the night window when nothing runs. Checks wait for Konak's own setup to finish.
+fn konak_update_loop(app: AppHandle) {
+    std::thread::sleep(Duration::from_secs(120));
+    let mut last_try = None;
+    loop {
+        let k = app.state::<Konak>();
+        let now = installer::now();
+        if State::load(&k.paths).done && konak_update::check_due(last_try, now) {
+            last_try = Some(now);
+            tauri::async_runtime::block_on(konak_update_check_now(&app));
+        }
+        let s = konak_update::status();
+        let hour = backup::local_of(now).map(|t| t.hour()).unwrap_or(12);
+        let auto = settings::load(&k.paths).konak_auto_update;
+        if konak_update::auto_install_due(auto, s.offer.is_some(), hour) && !s.installing && s.error.is_none() && konak_update_refusal(&k).is_none() {
+            log(&k.paths, "Konak update: automatic install in the night window");
+            // Returns only on failure, which is logged and shown; it is not tried again before the next check.
+            let _ = tauri::async_runtime::block_on(konak_update_install_now(app.clone()));
+        }
+        std::thread::sleep(Duration::from_secs(600));
+    }
+}
+
+/// The Updates page's Konak card.
+#[tauri::command]
+fn konak_update_status() -> konak_update::Status {
+    konak_update::status()
+}
+
+/// "Check now" on the Updates page.
+#[tauri::command]
+async fn konak_update_check(app: AppHandle) -> konak_update::Status {
+    konak_update_check_now(&app).await
+}
+
+/// "Install now" on the Updates page; returns only when it failed (Konak exits on success).
+#[tauri::command]
+async fn konak_update_install(app: AppHandle) -> Result<(), String> {
+    konak_update_install_now(app).await
 }
 
 // ---- Updates -----------------------------------------------------------------------------------
@@ -1584,6 +1707,8 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         // Folder and file pickers for the Settings page (capability: `dialog:allow-open` only).
         .plugin(tauri_plugin_dialog::init())
+        // Konak's own updates, from Rust only (no updater permission for the webview).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let paths = Paths::new(app.path().resource_dir()?);
             let sup = Supervisor::new(paths.clone());
@@ -1659,6 +1784,8 @@ pub fn run() {
             // MCP write requests; each one waits for the user's answer in the window.
             let handle = app.handle().clone();
             std::thread::spawn(move || serve_pipe(handle));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || konak_update_loop(handle));
 
             let open = MenuItem::with_id(app, "open", ui_text("tray.open"), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", ui_text("tray.quit"), true, None::<&str>)?;
@@ -1762,7 +1889,10 @@ pub fn run() {
             restore_backup,
             pending_updates,
             update_app,
-            undo_update
+            undo_update,
+            konak_update_status,
+            konak_update_check,
+            konak_update_install
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
