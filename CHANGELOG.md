@@ -8,6 +8,8 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
 ### Fixed
 - **Update texts say what really happens.** The update dialog no longer promises that the app always runs as
   before: Konak tries to put the saved state back and says what to do if that fails too. A refused update no
