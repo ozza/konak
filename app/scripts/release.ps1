@@ -36,6 +36,16 @@ if ($version -ne $cargoVersion -or $version -ne $npmVersion) {
 }
 $tag = "v$version"
 
+# The updater must read the real release over HTTPS: a test build's local endpoint or a `dangerous*` switch
+# (vm-updater) must never reach a release.
+$updater = $conf.plugins.updater
+$endpoint = 'https://github.com/ozza/konak/releases/latest/download/latest.json'
+if (@($updater.endpoints).Count -ne 1 -or @($updater.endpoints)[0] -ne $endpoint) {
+    throw "plugins.updater.endpoints must be exactly $endpoint"
+}
+$dangerous = @($updater.PSObject.Properties.Name | Where-Object { $_ -like 'dangerous*' }) + @($updater.windows.PSObject.Properties.Name | Where-Object { $_ -like 'dangerous*' })
+if ($dangerous) { throw "plugins.updater has $($dangerous -join ', '): remove before a release build" }
+
 if (-not (Test-Path $KeyFile)) { throw "Key file not found: $KeyFile" }
 foreach ($bin in 'caddy.exe', 'mdns-responder.exe') {
     if (-not (Test-Path (Join-Path $crate "resources\bin\$bin"))) { throw "Missing resources\bin\${bin}: run scripts/prepare-bins.ps1 first" }
@@ -67,6 +77,8 @@ if (-not $hadPassword) {
 }
 $env:TAURI_SIGNING_PRIVATE_KEY = (Resolve-Path $KeyFile).Path
 Push-Location $app
+# Windows PowerShell turns a native tool's stderr lines into errors when the output is redirected; the exit code decides.
+$ErrorActionPreference = 'Continue'
 try {
     npm run tauri build
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed ($LASTEXITCODE)" }
@@ -74,6 +86,7 @@ try {
     Pop-Location
     Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
     if (-not $hadPassword) { Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue }
+    $ErrorActionPreference = 'Stop'
 }
 
 # ---- Check the signature's key and write latest.json --------------------------------------------------------
