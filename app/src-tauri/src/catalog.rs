@@ -644,7 +644,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     }
     for line in m.0.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
-            if m.0.revision > 1 && m.0.migration_probe.is_none() && DB_IMAGES.iter().any(|db| image.contains(db)) {
+            if m.0.revision > 1 && m.0.migration_probe.is_none() && is_db_image(image_repository(image.trim().trim_matches(|c| c == '"' || c == '\''))) {
                 return err(&format!("a database image above revision 1 needs a migration_probe: {}", image.trim()));
             }
         }
@@ -1464,9 +1464,11 @@ fn image_repository(image: &str) -> &str {
     }
 }
 
-/// Whether image repository `repo` is a database's (`DB_IMAGES`).
+/// Whether image repository `repo` is a database's: its last part is one of `DB_IMAGES` exactly
+/// (`ghcr.io/x/postgres` is, `x/postgres-exporter` is not).
 pub(crate) fn is_db_image(repo: &str) -> bool {
-    DB_IMAGES.iter().any(|db| repo.contains(db))
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    DB_IMAGES.contains(&name)
 }
 
 /// The entries of every `ports:` list in a compose file (`- 127.0.0.1:${KONAK_PORT}:80`, quotes
@@ -1524,11 +1526,17 @@ pub fn diff_requires_breaking(from: &Manifest, to: &Manifest) -> Vec<String> {
         r
     };
     let (old_db, new_db) = (db_repos(from), db_repos(to));
-    for repo in new_db.iter().filter(|r| !old_db.contains(r)) {
-        reasons.push(format!("database image {repo} is added or replaces another repository"));
+    let added: Vec<&String> = new_db.iter().filter(|r| !old_db.contains(r)).collect();
+    let removed: Vec<&String> = old_db.iter().filter(|r| !new_db.contains(r)).collect();
+    // A repository switched for another is one change, told once.
+    for (old, new) in removed.iter().zip(&added) {
+        reasons.push(format!("database image {old} is replaced by {new}"));
     }
-    for repo in old_db.iter().filter(|r| !new_db.contains(r)) {
-        reasons.push(format!("database image {repo} is removed or replaced"));
+    for repo in added.iter().skip(removed.len()) {
+        reasons.push(format!("database image {repo} is added"));
+    }
+    for repo in removed.iter().skip(added.len()) {
+        reasons.push(format!("database image {repo} is removed"));
     }
     let old_vols = from.named_volumes();
     for v in to.named_volumes().iter().filter(|v| !old_vols.contains(v)) {
@@ -2346,6 +2354,16 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         m.0.migration_probe = None;
         m.0.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".into();
         assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
+        // A repository whose last part only contains a database's name is not one.
+        for other in ["postgres-exporter", "mysqld-backup", "mongo-express", "mariadb/backup-tool"] {
+            let mut m = demo.clone();
+            m.0.migration_probe = None;
+            m.0.compose = format!("services:\n  web:\n    image: example.test/{other}:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+            m.0.images = [(format!("example.test/{other}"), "2.0".to_string())].into();
+            assert_eq!(validate(&m), Ok(()), "{other}");
+            assert!(!is_db_image(&format!("example.test/{other}")), "{other}");
+        }
+        assert!(is_db_image("postgres") && is_db_image("ghcr.io/x/postgres") && is_db_image("registry.test:5000/mariadb"));
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
     }
 
@@ -2622,8 +2640,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         };
         let other_repo = swap(&new, "docker.io/library/postgres:", "ghcr.io/immich-app/postgres:");
         let r = diff_requires_breaking(&old, &other_repo);
-        assert_eq!(r.len(), 2, "one reason for the added repository, one for the removed one: {r:?}");
-        assert!(r.iter().all(|x| x.contains("database")), "{r:?}");
+        assert_eq!(r.len(), 1, "one reason for a switched repository: {r:?}");
+        assert!(r[0].contains("database") && r[0].contains("docker.io/library/postgres") && r[0].contains("ghcr.io/immich-app/postgres"), "{r:?}");
         let removed = swap(&new, "docker.io/library/postgres:", "docker.io/library/nginx:");
         assert_eq!(diff_requires_breaking(&old, &removed).len(), 1);
         let mut added = old.clone();

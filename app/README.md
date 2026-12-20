@@ -177,7 +177,7 @@ How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/pane
 An app is one folder, `src-tauri/catalog/<id>/`, plus the lock line below (and a new category's key, see
 `meta.json`): `build.rs` embeds every folder it finds, and the panel, the installer and the MCP tools read the
 catalog. Three cases also touch code outside the folder; the tests name the first and the third:
-- A database image Konak has no entry for (one `catalog::DB_IMAGES` matches, such as a new `postgres`,
+- A database image Konak has no entry for (its repository's last part is one of `catalog::DB_IMAGES`, such as a new `postgres`,
   `mariadb` or `mongo` repository): add it to `MIGRATION_LIMITS` in `src-tauri/src/restore.rs`, with how many
   majors it can step up by itself (0 for a database that refuses data of another major). A restore of an older
   backup is refused by that limit; without an entry it would bring old data under the new image.
