@@ -21,6 +21,8 @@ Every change goes under **Unreleased** until the release that ships it.
   backup, the run left no trace; it is now listed as a backup that did not finish.
 - **A cancelled backup lists only the apps it got to.** Its row in the backup history named every app chosen,
   also those it never reached.
+- **A restore that stops at its first checks says when it changed something.** If it first had to undo or
+  complete an earlier restore that had not finished, it now says so instead of reading as if nothing changed.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed

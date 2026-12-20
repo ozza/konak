@@ -166,7 +166,8 @@ pub struct Summary {
     /// `restore_after_state_rewind_failed` (the app's check of its files after its state came back
     /// failed; see the log), `restore_after_state_rewind_timed_out` (that check ran out of time),
     /// `restore_after_state_rewind_pending` (the app was restored stopped: the check runs when it
-    /// next starts).
+    /// next starts), `restore_earlier_rolled_back` / `restore_earlier_completed` (an earlier
+    /// restore's unfinished turn was undone or completed before this run's checks).
     pub notes: Vec<&'static str>,
     /// Per app whose turn ran (restored or failed), its user folders (content, a library it writes
     /// to) that this run brought nothing back into and that hold no file on this PC: the app may not
@@ -630,8 +631,9 @@ pub fn recover(paths: &Paths, target: &dyn Target) -> Option<String> {
     recover_turn(paths, target).map(|(id, _)| id)
 }
 
-/// `recover`, with why the marker stays when it does.
-fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<(), String>)> {
+/// `recover`, with what it did (a summary note: `restore_earlier_completed`,
+/// `restore_earlier_rolled_back`) or why the marker stays.
+fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'static str, String>)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     load_redactor(target, &[]);
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
@@ -662,7 +664,7 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
                 return Some((id, Err(format!("deleting the set-aside copy failed: {e}"))));
             }
         }
-        return Some((id, Ok(())));
+        return Some((id, Ok("restore_earlier_completed")));
     }
     if let Err(e) = target.roll_back(&id, m.had_old) {
         log(paths, &format!("restore {id}: rolling back an unfinished restore failed, the set-aside data stays in the distro: {e}"));
@@ -679,7 +681,7 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
         log(paths, &format!("restore {id}: cannot save the rollback notice: {e}"));
     }
     unmark(paths);
-    Some((id, Ok(())))
+    Some((id, Ok("restore_earlier_rolled_back")))
 }
 
 /// Puts app `id`'s `state.json` entry from before its restore turn back (`None`: it had none).
@@ -1497,10 +1499,14 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         if inflight_file(paths).is_file() {
             let why = match left {
                 Some((id, Err(e))) => format!("{id}: {e}"),
-                Some((id, Ok(()))) => format!("{id}: the record of the earlier restore could not be removed"),
+                Some((id, Ok(_))) => format!("{id}: the record of the earlier restore could not be removed"),
                 None => "the record of the earlier restore cannot be read".into(),
             };
             return Err(fail(CHECK, format!("restore_aside_exists: {why}")));
+        }
+        // Said whatever happens next: a check that fails below has not left everything as it was.
+        if let Some((_, Ok(note))) = left {
+            summary.notes.push(note);
         }
     }
     let file = Path::new(&req.path);
@@ -4357,6 +4363,25 @@ mod tests {
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!(last.error.as_deref(), Some("restore_aside_exists"));
         assert_eq!(last.detail.as_deref(), Some("vaultwarden: rolling back failed: rollback failed"));
+    }
+
+    /// A restore that fails its checks after it finished an earlier app's turn (rolled back, or
+    /// committed) says so: something did change.
+    #[test]
+    fn a_check_failure_after_an_earlier_turn_was_finished_says_so() {
+        for (phase, note) in [("restore", "restore_earlier_rolled_back"), ("commit", "restore_earlier_completed")] {
+            let (paths, file) = setup(&format!("earlier-{phase}"), &[("vaultwarden", "vault-e", false)]);
+            write_backup(&file, &[app("nextcloud", "cloud-e", false, &[])], None, &[]);
+            let old = State::load(&paths).apps.first().cloned();
+            mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old, phase: phase.into(), record: None }).unwrap();
+            let host = FakeHost::default();
+            let req = Request { password: "not the password".into(), ..request(&file, &["nextcloud"], false, false) };
+            let r = restore(&paths, &host, &FakeTarget::default(), &req);
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(r.unwrap_err(), fail(CHECK, "backup_wrong_password"));
+            let last = host.events.borrow().last().cloned().unwrap();
+            assert_eq!(last.summary.map(|s| s.notes), Some(vec![note]), "{phase}");
+        }
     }
 
     /// A run's failure detail is masked with the secret values the restore knows, not only by the
