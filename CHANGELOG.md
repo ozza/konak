@@ -23,6 +23,10 @@ Every change goes under **Unreleased** until the release that ships it.
 - **A new app gets a port no other program uses on any address of the PC**, not only on 127.0.0.1, so it
   cannot clash with a program that listens on all addresses.
 
+### Security
+- **A restore accepts only Konak's own local certificate authority.** A certificate in a backup is now
+  also refused when it is valid for longer than Konak's ten years or names another owner.
+
 ## [0.1.2] - 2026-12-20
 
 ### Fixed

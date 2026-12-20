@@ -152,8 +152,12 @@ pub fn restored_fingerprint(cert_pem: &str) -> Option<String> {
     single_pem_der(cert_pem).ok().map(|d| fingerprint_of(&d))
 }
 
+/// The longest life `check_restored_root` accepts, in days: `root_params`' 3651 and one of slack.
+const ROOT_DAYS_MAX: i64 = 3652;
+
 /// Accepts a root brought back by a restore only if it is exactly the kind `generate_root` makes:
-/// one PEM block and nothing else; a self-signed CA (subject = issuer, valid signature) with
+/// one PEM block and nothing else; the subject `CN=Konak ..., O=Konak`; a life of at most
+/// `ROOT_DAYS_MAX` days; a self-signed CA (subject = issuer, valid signature) with
 /// pathLenConstraint 1; KeyUsage exactly keyCertSign, cRLSign and digitalSignature; EKU exactly
 /// serverAuth; name constraints exactly "permit DNS `local`, exclude every IPv4 and IPv6 address";
 /// basic and name constraints marked critical (as rcgen writes them, RFC 5280);
@@ -178,6 +182,21 @@ pub fn check_restored_root(cert_pem: &str, key_pem: &str) -> Result<CheckedRoot,
     }
     if !cert.validity().is_valid() {
         return Err("expired or not yet valid".into());
+    }
+    // `root_params` gives a root 3651 days (one before it was made, 3650 after); a day of slack.
+    if cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp() > ROOT_DAYS_MAX * 86_400 {
+        return Err("valid for longer than a Konak root".into());
+    }
+    // `root_params`' subject: one common name `Konak ...`, then the organization `Konak`.
+    {
+        use x509_parser::oid_registry::{OID_X509_COMMON_NAME, OID_X509_ORGANIZATION_NAME};
+        let parts: Vec<_> = cert.subject().iter_rdn().map(|r| r.iter().map(|a| (a.attr_type().clone(), a.as_str().ok())).collect::<Vec<_>>()).collect();
+        let konak = matches!(&parts[..], [cn, o]
+            if matches!(&cn[..], [(t, Some(n))] if *t == OID_X509_COMMON_NAME && n.starts_with("Konak "))
+            && matches!(&o[..], [(t, Some("Konak"))] if *t == OID_X509_ORGANIZATION_NAME));
+        if !konak {
+            return Err("the subject is not a Konak root's".into());
+        }
     }
     let (mut bc, mut ku, mut eku, mut nc) = (false, false, false, false);
     for ext in cert.extensions() {
@@ -459,7 +478,7 @@ mod tests {
         let key_pem = key.serialize_pem();
         assert!(check_restored_root(&make(&|_| {}), &key_pem).is_ok());
         type Change<'a> = &'a dyn Fn(&mut CertificateParams);
-        let cases: [(&str, Change); 8] = [
+        let cases: [(&str, Change); 12] = [
             ("no name constraints", &|p| p.name_constraints = None),
             ("another permitted name", &|p| p.name_constraints.as_mut().unwrap().permitted_subtrees = vec![GeneralSubtree::DnsName("com".into())]),
             ("IPs allowed", &|p| p.name_constraints.as_mut().unwrap().excluded_subtrees.clear()),
@@ -471,6 +490,11 @@ mod tests {
                 p.not_before = OffsetDateTime::now_utc() - Duration::days(30);
                 p.not_after = OffsetDateTime::now_utc() - Duration::days(1);
             }),
+            // Item 44.7: a longer life than Konak gives its roots, and a subject Konak never writes.
+            ("valid for 20 years", &|p| p.not_after = OffsetDateTime::now_utc() + Duration::days(7300)),
+            ("another organization", &|p| p.distinguished_name.push(DnType::OrganizationName, "Example Bank")),
+            ("an extra name part", &|p| p.distinguished_name.push(DnType::OrganizationalUnitName, "IT")),
+            ("not a Konak name", &|p| p.distinguished_name.push(DnType::CommonName, "Example Bank Root")),
         ];
         for (what, f) in cases {
             assert!(check_restored_root(&make(f), &key_pem).is_err(), "{what} must be refused");
