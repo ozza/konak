@@ -12,6 +12,19 @@ Every change goes under **Unreleased** until the release that ships it.
 - **An interrupted backup no longer blocks an uninstall.** When Konak ended in the middle of a backup or
   restore and Windows later gave its process number to another Konak process, the uninstall could wait
   for a backup that was not running and then refuse.
+- **The window shows apps that are busy when it opens.** An app Konak was still working on when the window
+  opened or reloaded (after a language change, or while Konak finished an interrupted backup, restore or
+  update) now shows as busy until it is done, and its update section no longer warns that it is offline
+  meanwhile.
+- **The window opens even when Konak's settings do not answer.** It waits at most a few seconds for them,
+  and the theme can be changed when the settings cannot be read.
+- **Backup and restore details are easier to follow.** The backup history shows the details of a failed
+  run and writes out "Not checked" for a backup this PC has no record of; the restore summary says why a
+  folder could not be restored; after opening a backup the keyboard focus moves to what it holds; and the
+  restore warns when an app keeps files in the Photos or Media folder that the backup does not hold.
+- **Smaller fixes in the window:** an empty size shows as 0 KB, every checkbox, option and password field
+  shows where the keyboard is, the sidebar group with This PC and Updates is called "Konak", and two
+  backup settings texts are clearer.
 
 ## [0.1.2] - 2026-12-20
 

@@ -393,7 +393,7 @@
     "sidebar": {
       "label": "Bu bilgisayar ve uygulamalar",
       "search": "Uygulama ara",
-      "host": "Sunucu",
+      "host": "Konak",
       "host_sub": "Motor ve ağ",
       "host_ok": "Sorun yok",
       "host_attention": "İlgi gerekiyor",

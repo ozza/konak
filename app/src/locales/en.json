@@ -393,7 +393,7 @@
     "sidebar": {
       "label": "This PC and apps",
       "search": "Search apps",
-      "host": "Host",
+      "host": "Konak",
       "host_sub": "Engine and network",
       "host_ok": "Healthy",
       "host_attention": "Needs attention",
