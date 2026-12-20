@@ -184,7 +184,7 @@ fn reply_result(what: Value, reply: pipe::Reply) -> Result<Value, String> {
         Outcome::Running => Ok(json!({"outcome": "running", "request": what, "note": "approved and still running after 15 minutes; konak_status shows the result"})),
         // Konak says why: not approved, or declined moments ago (the cooldown).
         Outcome::Denied => Err(format!("denied: {}", reply.error.as_deref().map_or("the person did not approve this in the Konak window; nothing was changed".into(), without_windows_paths))),
-        o => Err(format!("{}: {}", format!("{o:?}").to_lowercase(), without_windows_paths(&reply.error.unwrap_or_default()))),
+        o => Err(format!("{}: {}", o.as_str(), without_windows_paths(&reply.error.unwrap_or_default()))),
     }
 }
 
@@ -281,7 +281,7 @@ fn write_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: 
         // `reply_result`'s value names only the outcome and the request.
         (Err(_), Ok(v)) => tool_reply(&Redactor::new(vec![]), Ok(v)),
         // `<outcome>: <error>` (`reply_result`): the outcome and the error's code stay, its details go.
-        (Err(_), Err(e)) => match e.split_once(": ").filter(|(o, _)| ["failed", "busy", "invalid", "denied"].contains(o)) {
+        (Err(_), Err(e)) => match e.split_once(": ").filter(|(o, _)| Outcome::ALL.iter().any(|x| !matches!(x, Outcome::Done | Outcome::Running) && x.as_str() == *o)) {
             Some((outcome, error)) => {
                 let (code, _) = crate::redact::code_and_detail(error, "operation_failed");
                 Err(format!("{outcome}: {code} (details withheld: Konak's Linux environment did not answer in time, so they could not be checked for secrets)"))
@@ -928,6 +928,12 @@ mod tests {
             // Konak not running) holds no distro text and is not split into a made-up outcome.
             let pipe_error = write_reply(&paths, &d, Err(pipe::NOT_RUNNING.into()), limit);
             assert_eq!(pipe_error.unwrap_err(), pipe::NOT_RUNNING);
+            // Audit T-F6: every outcome Konak can fail with, as `reply_result` spells it, keeps only its code.
+            for o in Outcome::ALL {
+                let Err(e) = reply_result(json!({}), pipe::Reply::new(o, Some("install_no_port: secret-from-the-distro".into()))) else { continue };
+                let r = write_reply(&paths, &d, Err(e), limit).unwrap_err();
+                assert!(r.starts_with(&format!("{}: install_no_port (details withheld", o.as_str())) && !r.contains("secret-from"), "{r}");
+            }
             (done, coded, plain)
         });
         while !replies.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {
