@@ -587,7 +587,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     // 0: a published definition, whose port is assigned at install. A record made before 2026-11-27
     // holds a port of the old block (`OLD_PORT_RANGE`), which the app keeps.
     if m.0.port != 0 && !PORT_RANGE.contains(&m.0.port) && !OLD_PORT_RANGE.contains(&m.0.port) {
-        return err("port must be inside 17100-17199 (or 47100-47199, before 2026-11-27)");
+        return Err(format!("port must be inside {}-{} (or {}-{}, before 2026-11-27)", PORT_RANGE.start(), PORT_RANGE.end(), OLD_PORT_RANGE.start(), OLD_PORT_RANGE.end()));
     }
     // It ends up in a curl URL inside the distro: no query strings, quotes or shell characters.
     let path_char = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
@@ -1811,8 +1811,10 @@ mod tests {
         for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end(), *OLD_PORT_RANGE.start(), 47150, *OLD_PORT_RANGE.end()] {
             assert_eq!(validate(&m.with_port(port)), Ok(()), "{port}");
         }
-        for port in [80, 8096, 17099, 17200, 47099, 47200] {
-            assert!(validate(&m.with_port(port)).unwrap_err().contains("17100-17199"), "{port}");
+        // Item 45.21: the message names the blocks as the constants hold them.
+        let blocks = format!("{}-{} (or {}-{}, ", PORT_RANGE.start(), PORT_RANGE.end(), OLD_PORT_RANGE.start(), OLD_PORT_RANGE.end());
+        for port in [80, 8096, PORT_RANGE.start() - 1, PORT_RANGE.end() + 1, OLD_PORT_RANGE.start() - 1, OLD_PORT_RANGE.end() + 1] {
+            assert!(validate(&m.with_port(port)).unwrap_err().contains(&blocks), "{port}");
         }
     }
 
@@ -1852,7 +1854,7 @@ mod tests {
         };
         assert!(bad(&|m| m.0.id = "../x".into()).contains("DNS label"));
         assert!(bad(&|m| m.0.default_name = "a/b".into()).contains("default_name"));
-        assert!(bad(&|m| m.0.port = 80).contains("17100-17199"));
+        assert!(bad(&|m| m.0.port = 80).contains(&format!("{}-{}", PORT_RANGE.start(), PORT_RANGE.end())));
         assert!(bad(&|m| m.0.compose = m.0.compose.replace("@sha256:", "@x:")).contains("not pinned"));
         assert!(bad(&|m| m.0.env.insert("A".into(), "x
 y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
