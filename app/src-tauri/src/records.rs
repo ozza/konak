@@ -571,11 +571,11 @@ pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
             .cloned()
             .and_then(|d| serde_json::from_value::<Serve>(d).ok())
             .ok_or_else(|| unreadable(paths, id, "newer record without a readable definition"))?;
-        return Ok(Loaded::Newer { format: format as u32, serve });
+        return Ok(Loaded::Newer { format: u32::try_from(format).unwrap_or(u32::MAX), serve });
     }
     if legacy(format) {
         let secrets = value.get("definition").and_then(|d| d.get("secrets")).cloned().and_then(|s| serde_json::from_value(s).ok()).unwrap_or_default();
-        return Ok(Loaded::Legacy { format: format as u32, secrets });
+        return Ok(Loaded::Legacy { format: u32::try_from(format).unwrap_or(u32::MAX), secrets });
     }
     // A definition of a newer format may carry what this Konak cannot read: served, never rewritten.
     let def_format = value.get("definition").map_or(1, crate::catalog::definition_format);
@@ -597,11 +597,11 @@ pub fn backfill_due(paths: &Paths) -> bool {
     crate::installer::State::load(paths).apps.iter().any(|a| matches!(load(paths, &a.id), Ok(Loaded::Missing)))
 }
 
-/// Logs why a record is unreadable once per process and record; the supervisor tick, the app list
-/// and the redactor load records again and again, and the log has no rotation.
+/// Logs why a record is unreadable once per process, record and reason; the supervisor tick, the
+/// app list and the redactor load records again and again, and the log has no rotation.
 fn unreadable(paths: &Paths, id: &str, why: &str) -> String {
-    static LOGGED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
-    let key = (paths.home.clone(), id.to_string());
+    static LOGGED: std::sync::Mutex<Vec<(PathBuf, String, String)>> = std::sync::Mutex::new(Vec::new());
+    let key = (paths.home.clone(), id.to_string(), why.to_string());
     let first = {
         let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
         let first = !seen.contains(&key);
@@ -625,8 +625,10 @@ pub fn save(paths: &Paths, rec: &InstallRecord) -> Result<(), String> {
     match load(paths, rec.definition.id())? {
         Loaded::Newer { .. } => return Err("record_newer".into()),
         // A legacy record is replaced too (a restore into the new layout), kept as `.prev`.
+        // Written whole (a temp file renamed), so a crash never leaves a cut `.prev`.
         Loaded::Known(_) | Loaded::Legacy { .. } => {
-            std::fs::copy(&path, prev_file(&path)).map_err(|e| e.to_string())?;
+            let old = std::fs::read(&path).map_err(|e| e.to_string())?;
+            write_atomic(&prev_file(&path), &old).map_err(|e| e.to_string())?;
         }
         Loaded::Missing => {}
     }
@@ -1473,5 +1475,51 @@ KONAK_PORT=
             assert_eq!(file.file_stem().and_then(|n| n.to_str()), Some(rec.definition.id()), "file name is the app id");
             assert_eq!(rec.revision, Some(rec.definition.revision()), "{}", file.display());
         }
+    }
+
+    /// The unreadable-record line is logged once per record and reason: a record that turns
+    /// unreadable for another reason gets its own line, the same reason none again.
+    #[test]
+    fn an_unreadable_record_is_logged_once_per_reason() {
+        let paths = temp_paths("rec-unreadable-reasons");
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(path(&paths), "not json").unwrap();
+        let _ = load(&paths, &id());
+        let _ = load(&paths, &id());
+        std::fs::write(path(&paths), r#"{"definition":{}}"#).unwrap();
+        let _ = load(&paths, &id());
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("unreadable")).collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[1].contains("no format"), "{log}");
+    }
+
+    /// A format above `u32::MAX` is not cut to its low bits (which could read as a known format).
+    #[test]
+    fn a_huge_record_format_is_not_truncated() {
+        let paths = temp_paths("rec-huge-format");
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        let huge = (1u64 << 32) + u64::from(FORMAT);
+        std::fs::write(path(&paths), format!(r#"{{"format":{huge},"definition":{{"port":17150,"health_path":"/"}}}}"#)).unwrap();
+        let got = load(&paths, &id());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(matches!(got, Ok(Loaded::Newer { format: u32::MAX, .. })), "{got:?}");
+    }
+
+    /// `save` keeps the record it replaces as `.prev`, written whole (a temp file renamed), and
+    /// leaves no temp file behind.
+    #[test]
+    fn save_keeps_the_replaced_record_as_prev() {
+        let paths = temp_paths("rec-prev-atomic");
+        save(&paths, &rec(1)).unwrap();
+        let first = std::fs::read(path(&paths)).unwrap();
+        save(&paths, &rec(2)).unwrap();
+        let prev = std::fs::read(prev_file(&path(&paths))).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(paths.records_dir()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        names.sort();
+        assert_eq!(prev, first);
+        assert_eq!(names, [format!("{}.json", id()), format!("{}.json.prev", id())]);
     }
 }
