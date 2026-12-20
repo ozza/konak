@@ -274,12 +274,16 @@ fn write_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: 
         (Ok(r), result) => tool_reply(&r, result),
         // `reply_result`'s value names only the outcome and the request.
         (Err(_), Ok(v)) => tool_reply(&Redactor::new(vec![]), Ok(v)),
-        // `<outcome>: <error>`: the outcome and the error's code stay, its details go.
-        (Err(_), Err(e)) => {
-            let (outcome, error) = e.split_once(": ").unwrap_or((e.as_str(), ""));
-            let (code, _) = crate::redact::code_and_detail(error, "operation_failed");
-            Err(format!("{outcome}: {code} (details withheld: Konak's Linux environment did not answer in time, so they could not be checked for secrets)"))
-        }
+        // `<outcome>: <error>` (`reply_result`): the outcome and the error's code stay, its details go.
+        (Err(_), Err(e)) => match e.split_once(": ").filter(|(o, _)| ["failed", "busy", "invalid", "denied"].contains(o)) {
+            Some((outcome, error)) => {
+                let (code, _) = crate::redact::code_and_detail(error, "operation_failed");
+                Err(format!("{outcome}: {code} (details withheld: Konak's Linux environment did not answer in time, so they could not be checked for secrets)"))
+            }
+            // Not Konak's reply but the pipe's own error (Konak not running, a refused server):
+            // Konak's text, never the distro's.
+            None => Err(without_windows_paths(&e)),
+        },
     }
 }
 
@@ -899,6 +903,10 @@ mod tests {
             let done = write_reply(&paths, &d, Ok(json!({"outcome": "done", "request": {"op": "start", "app": "immich"}})), limit);
             let coded = write_reply(&paths, &d, Err("failed: install_no_port: secret-from-the-distro".into()), limit);
             let plain = write_reply(&paths, &d, Err("failed: start of immich failed: secret-from-the-distro".into()), limit);
+            // Item 42.17: an error that is no `<outcome>: <error>` reply (the pipe's own, such as
+            // Konak not running) holds no distro text and is not split into a made-up outcome.
+            let pipe_error = write_reply(&paths, &d, Err(pipe::NOT_RUNNING.into()), limit);
+            assert_eq!(pipe_error.unwrap_err(), pipe::NOT_RUNNING);
             (done, coded, plain)
         });
         while !replies.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {
