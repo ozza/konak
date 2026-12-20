@@ -353,7 +353,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         let _ = mark(paths, &m);
         return Err(roll_back(paths, host, t, &m, &app, fail("commit", e)));
     }
-    record_last_update(paths, t, id, old.revision, req.to, &snapshot, &m.old_record);
+    record_last_update(paths, t, id, old.revision, req.to, &snapshot, &m.old_record, now());
     t.resume_route(id);
     unmark(paths);
     crate::log(paths, &format!("update {id}: {:?} -> {} done; snapshot {snapshot} kept", old.revision, req.to));
@@ -467,15 +467,17 @@ pub(crate) fn update_snapshot_unix(name: &str) -> Option<u64> {
 }
 
 /// Keeps the new snapshot and the record from before the update for Undo; the app's previous
-/// snapshot goes (its Undo would rewind past this update).
-fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value) {
+/// snapshot goes (its Undo would rewind past this update). `unix`: when the update committed,
+/// where the Undo window starts.
+#[allow(clippy::too_many_arguments)]
+fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value, unix: u64) {
     let mut previous = None;
     let saved = crate::apps::update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
             if a.skipped_revision.is_some_and(|r| r <= to) {
                 a.skipped_revision = None;
             }
-            let last = LastUpdate { from, to, unix: now(), snapshot: snapshot.to_string(), old_record: old_record.clone() };
+            let last = LastUpdate { from, to, unix, snapshot: snapshot.to_string(), old_record: old_record.clone() };
             previous = a.last_update.replace(last).map(|l| l.snapshot);
         }
     });
@@ -821,7 +823,9 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
             match &saved {
                 Ok(()) => {
                     if let Some(snapshot) = &m.snapshot {
-                        record_last_update(paths, t, &id, m.from, m.to, snapshot, &m.old_record);
+                        // The update committed before this start: the window runs from its snapshot.
+                        let unix = update_snapshot_unix(snapshot).unwrap_or_else(now);
+                        record_last_update(paths, t, &id, m.from, m.to, snapshot, &m.old_record, unix);
                     }
                     crate::log(paths, &format!("update {id}: an update had reached its commit; the record of revision {} is saved now", m.to));
                 }
@@ -2440,7 +2444,7 @@ mod tests {
     }
 
     /// Konak ended at the commit: the next start keeps the snapshot for Undo, with the record from
-    /// before the update the operation record holds.
+    /// before the update the operation record holds, and the time of its snapshot.
     #[test]
     fn recover_at_commit_records_the_snapshot() {
         let defs = chain();
@@ -2454,6 +2458,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let last = last.expect("kept for Undo");
         assert_eq!((last.from, last.to, last.snapshot.as_str()), (Some(1), 3, "update-1"));
+        assert_eq!(last.unix, 1, "the Undo window runs from the update, not from this start");
         assert_eq!(records::decode(last.old_record).unwrap(), old_record());
         assert_eq!(t.dropped(), s(&["jellyfin update-0"]), "the previous update's snapshot goes");
     }
