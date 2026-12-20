@@ -104,11 +104,11 @@ fn log(paths: &Paths, msg: &str) {
 
 // ---- Request, progress, result ---------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Request {
     pub path: String,
-    /// Empty: the stored backup password.
-    pub password: String,
+    /// Empty: the stored backup password. A secret: wiped when dropped, `[REDACTED]` when shown.
+    pub password: SecretString,
     pub apps: Vec<String>,
     /// The apps the user agreed to restore over what is here (an installed app, or data a removal
     /// kept), each named in the dialog's Replace box. Any other app with data here is refused.
@@ -128,6 +128,23 @@ pub struct Request {
     pub content_folders: BTreeMap<String, BTreeMap<String, String>>,
     /// Restore the backup's root CA too (an explicit choice; only on a Konak with no apps).
     pub ca: bool,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Request {
+            path: String::new(),
+            password: SecretString::from(String::new()),
+            apps: vec![],
+            replace: vec![],
+            libraries: vec![],
+            content: vec![],
+            replace_libraries: vec![],
+            replace_content: vec![],
+            content_folders: BTreeMap::new(),
+            ca: false,
+        }
+    }
 }
 
 /// `restore-progress` event payload: the contract's fields, plus `summary` on the final event.
@@ -1330,11 +1347,12 @@ pub fn precheck(paths: &Paths, req: &Request) -> Result<(), String> {
     Ok(())
 }
 
-fn password(paths: &Paths, given: &str) -> Result<SecretString, String> {
-    if given.is_empty() {
+fn password(paths: &Paths, given: &SecretString) -> Result<SecretString, String> {
+    use age::secrecy::ExposeSecret;
+    if given.expose_secret().is_empty() {
         settings::password(paths)?.ok_or_else(|| "backup_no_password".to_string())
     } else {
-        Ok(SecretString::from(given.to_string()))
+        Ok(given.clone())
     }
 }
 
@@ -5087,6 +5105,14 @@ mod tests {
         let (gone, left) = (stale.iter().all(|f| !f.exists()), kept.iter().all(|f| f.exists()));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(gone && left, "gone {gone}, left {left}");
+    }
+
+    /// A restore request never shows its password, in a log line or a panic message.
+    #[test]
+    fn a_request_does_not_show_its_password() {
+        let req = Request { password: "hunter22-the-password".to_string().into(), ..Request::default() };
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("hunter22"), "{shown}");
     }
 
     /// install.log says where a library's files go and how its step ended.
