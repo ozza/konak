@@ -213,6 +213,8 @@ export type BackupManifest = {
   ca_valid: boolean;
   /** App -> content variable -> the folder suggested for each app new to this PC; the user may choose another. */
   folders: Record<string, Record<string, string>>;
+  /** Made by this Konak install; else the restore dialog says apps restored from it run its data. */
+  own: boolean;
 };
 
 /** The other app in `folders` (app -> variable -> folder) with a folder that is `path`, lies inside it

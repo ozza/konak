@@ -1400,9 +1400,11 @@ fn chosen_folders(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> (App
 }
 
 /// For `inspect_backup`: the folder the restore dialog suggests for each content entry of each app
-/// of `m` new to this PC (`new_here`): the backup's recorded folder when it is a folder on this
-/// PC, else the default. An app with a record here keeps its folders and is not named, nor is one
-/// without content entries or whose definition cannot be used.
+/// of `m` new to this PC (`new_here`): for this PC's own backup (`own_backup`) the recorded folder
+/// when it is a folder on this PC, else the default. A backup made elsewhere gets the default
+/// only: its record could name any folder here, which the app would then run on with that
+/// backup's data. An app with a record here keeps its folders and is not named, nor is one without
+/// content entries or whose definition cannot be used.
 pub(crate) fn suggested_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String, BTreeMap<String, String>> {
     let own = own_backup(paths, m);
     m.apps
@@ -1410,10 +1412,9 @@ pub(crate) fn suggested_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String,
         .filter(|am| new_here(paths, &am.id))
         .filter_map(|am| {
             let (def, _) = restore_definition(am, own, m.format).ok()?;
-            // The backup's record as it is, of this PC or another: its folder is suggested when
-            // it is a folder here (the restore checks it again). `restore_definition` gives
-            // another PC's record as the catalog's, which names no folder.
-            let recorded: BTreeMap<String, String> = am.record.as_ref().and_then(|r| serde_json::from_value(r.get("storage_paths")?.clone()).ok()).unwrap_or_default();
+            // This PC's own record as it is: its folder is suggested when it is a folder here (the
+            // restore checks it again).
+            let recorded: BTreeMap<String, String> = am.record.as_ref().filter(|_| own).and_then(|r| serde_json::from_value(r.get("storage_paths")?.clone()).ok()).unwrap_or_default();
             let here: BTreeMap<String, String> = recorded.into_iter().filter(|(_, f)| records::windows_folder_ok(f) && Path::new(f).is_dir()).collect();
             let folders = records::content_folders(paths, &def, &here);
             (!folders.is_empty()).then(|| (am.id.clone(), folders))
@@ -2339,7 +2340,7 @@ fn local_record_blocks(paths: &Paths, id: &str) -> Option<String> {
 /// Whether the backup was made by this Konak install: its `own_proof` verifies with this PC's
 /// install key over its install id, time and apps' records (`backup::proves_own`). The install
 /// id alone is not enough (it is copied with the Konak home), so backups made before proofs are not own.
-fn own_backup(paths: &Paths, m: &Manifest) -> bool {
+pub(crate) fn own_backup(paths: &Paths, m: &Manifest) -> bool {
     crate::backup::proves_own(paths, m)
 }
 
@@ -5228,6 +5229,28 @@ mod tests {
         assert!(has_record.is_empty(), "{has_record:?}");
     }
 
+    /// A backup made elsewhere does not choose where its app's files go on this PC: the dialog
+    /// suggests the default, not the folder its record names (which could be any folder here, such
+    /// as Documents, that the app would then run on with that backup's data).
+    #[test]
+    fn a_backup_made_elsewhere_suggests_the_default_folder() {
+        let (paths, _) = setup("suggested-foreign", &[]);
+        let there = chosen_dir("suggested-foreign").join("Files");
+        std::fs::create_dir_all(&there).unwrap();
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
+        let var = rec.definition.storage().iter().find(|(_, s)| matches!(s, catalog::Storage::Content { .. })).map(|(v, _)| v.clone()).unwrap();
+        rec.storage_paths.insert(var.clone(), there.to_string_lossy().into_owned());
+        let mut a = app("nextcloud", "cloud", false, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, own_proof: None, created_unix: 1, apps: vec![a], libraries: BTreeMap::new(), content: BTreeMap::new(), konak_files: vec![] };
+        let got = suggested_folders(&paths, &m);
+        let default = records::content_folders(&paths, &rec.definition, &BTreeMap::new());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(there.parent().unwrap());
+        assert!(!default.is_empty());
+        assert_eq!(got.get("nextcloud"), Some(&default), "not {}", there.display());
+    }
+
     /// A file of format 1 (Photos and Media named in the manifest as `photos_bytes` / `media_bytes`)
     /// still brings Photos back.
     #[test]
@@ -5443,6 +5466,20 @@ mod tests {
         assert!(proven, "the file has a proof");
         assert_eq!(inspected.manifest.own_proof, None);
         assert!(serde_json::to_value(&inspected).unwrap().get("own_proof").is_none());
+    }
+
+    /// The dialog is told whether the backup is this PC's own, so it can say that apps from a
+    /// backup made elsewhere run that backup's data.
+    #[test]
+    fn inspect_tells_this_pcs_own_backup_from_one_made_elsewhere() {
+        let (paths, file) = setup("inspect-own", &[]);
+        write_own_backup(&paths, &file, &[app("nextcloud", "git-own", false, &[])]);
+        let own = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| i.own);
+        write_backup(&file, &[app("nextcloud", "git-own", false, &[])], None, &[]);
+        let elsewhere = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| serde_json::to_value(&i).unwrap()["own"].clone());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(own, Ok(true));
+        assert_eq!(elsewhere, Ok(serde_json::Value::Bool(false)));
     }
 
     fn demo_catalog() -> catalog::Catalog {

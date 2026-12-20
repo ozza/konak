@@ -830,6 +830,9 @@ pub struct Inspected {
     /// App -> content variable -> the folder the restore suggests, for each app new to this PC
     /// (`restore::suggested_folders`); the user may choose others.
     pub folders: BTreeMap<String, BTreeMap<String, String>>,
+    /// Made by this Konak install (`restore::own_backup`); else the dialog says that apps restored
+    /// from it run that backup's data.
+    pub own: bool,
 }
 
 /// The manifest of a backup file and its root CA. An empty `password` uses the stored one. The CA
@@ -852,6 +855,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     let mut manifest = b.manifest.clone();
     // Before the proof is taken out: it tells this PC's own backup, whose records are used as they are.
     let mut folders = crate::restore::suggested_folders(paths, &b.manifest);
+    let own = crate::restore::own_backup(paths, &b.manifest);
     // The proof stays in the file: nothing shown to the panel or an agent needs it.
     manifest.own_proof = None;
     // The manifest is written before the apps: one this PC left out of the file (busy, could not be
@@ -892,7 +896,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     let ca_fingerprint = crt.as_deref().and_then(crate::ca::restored_fingerprint);
     let ca_valid = matches!((&crt, &key), (Some(c), Some(k)) if crate::ca::check_restored_root(c, k).is_ok());
     folders.retain(|id, _| manifest.apps.iter().any(|a| &a.id == id));
-    Ok(Inspected { manifest, ca_fingerprint, ca_valid, folders })
+    Ok(Inspected { manifest, ca_fingerprint, ca_valid, folders, own })
 }
 
 // ---- Retention -------------------------------------------------------------------------------------
