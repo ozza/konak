@@ -2302,12 +2302,11 @@ impl Walk<'_> {
                 }
             };
             // From here a crash redoes the commit instead of rolling back.
-            mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }).map(|()| note).map_err(|e| {
+            mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }).map(|()| note).inspect_err(|_| {
                 // `complete` wrote the app's entry; the rollback below puts the old data back.
                 if let Err(s) = put_back_entry(paths, &id, t.old.clone()) {
                     log(paths, &format!("restore {id}: its previous state.json entry was not put back: {s}"));
                 }
-                e
             })
         });
         match result {

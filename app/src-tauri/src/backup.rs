@@ -3916,7 +3916,9 @@ pub(crate) mod tests {
         let (paths, out) = konak_with_apps("run-killed", &["nextcloud"]);
         let mut apps = FakeApps::new(true);
         apps.sizes = vec![size("nextcloud", &[])];
-        let during: std::rc::Rc<RefCell<Option<(Vec<String>, usize)>>> = Default::default();
+        // The history file's statuses and how many rows `list` shows, while the app is read.
+        type During = std::rc::Rc<RefCell<Option<(Vec<String>, usize)>>>;
+        let during: During = Default::default();
         let (seen, p) = (during.clone(), paths.clone());
         apps.on_read = Some(Box::new(move |_| {
             let file: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(history_file(&p)).unwrap_or_default()).unwrap_or_default();
