@@ -67,7 +67,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **Files with long non-English names are restored.** A file whose name has many accented or Turkish letters
   was refused although Windows accepts the name.
 - **Restored photos and files keep their dates.** Files a restore writes into Photos, Media or an app's folder
-  get the date they had when they were backed up, instead of the day of the restore.
+  get the date they had when they were backed up, instead of the day of the restore. A file whose date the
+  target cannot hold (a USB drive refuses dates before 1980) is still restored, with the day of the restore.
 - **A restore says when a file may be incomplete.** A file that was being changed while the backup read it is
   still restored, but the restore now says its copy may be incomplete instead of passing it off as whole.
 - **No leftover temporary files from a cut-short restore.** The hidden temporary files a restore leaves when

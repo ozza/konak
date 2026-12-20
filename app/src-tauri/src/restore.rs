@@ -1046,10 +1046,22 @@ pub fn merge_file(root: &Path, rel: &str, data: &mut dyn Read, mtime: u64) -> Re
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Every backed-up time fails to be set, as on a FAT drive for a time before 1980.
+    static MTIME_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Gives the written file `f` the backed-up modification time `mtime` (Unix seconds; 0: unknown).
+/// A time that cannot be set (a FAT drive refuses one before 1980, a share refuses the attribute)
+/// leaves the time of writing: the time is not worth the file, so the caller goes on (`keep_going`).
 fn set_mtime(f: &std::fs::File, mtime: u64) -> io::Result<()> {
     if mtime == 0 {
         return Ok(());
+    }
+    #[cfg(test)]
+    if MTIME_FAULT.get() {
+        return Err(io::Error::from_raw_os_error(87));
     }
     f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
 }
@@ -1065,6 +1077,9 @@ fn set_mtime_at(path: &Path, mtime: u64) -> io::Result<()> {
     set_mtime(&std::fs::OpenOptions::new().access_mode(WRITE_ATTRIBUTES).open(path)?, mtime)
 }
 
+/// A backed-up time that could not be set is dropped, not the file (`set_mtime`).
+fn keep_going(_time_set: io::Result<()>) {}
+
 fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
     let io_err = |e: io::Error| format!("{}: {e}", dest.display());
     let existing = match std::fs::symlink_metadata(dest) {
@@ -1076,7 +1091,7 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read, mtime: u64) -> Resu
         None => {
             let mut out = std::fs::File::create_new(temp).map_err(io_err)?;
             io::copy(data, &mut out).map_err(io_err)?;
-            set_mtime(&out, mtime).map_err(io_err)?;
+            keep_going(set_mtime(&out, mtime));
             out.sync_all().map_err(io_err)?;
             drop(out);
             match move_new(temp, dest) {
@@ -1090,13 +1105,13 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read, mtime: u64) -> Resu
             if write_if_different(dest, temp, data).map_err(io_err)? {
                 return Ok(Merged::Identical);
             }
-            set_mtime_at(temp, mtime).map_err(io_err)?;
+            keep_going(set_mtime_at(temp, mtime));
         }
         // A folder, a link: never written through; the backed-up file goes next to it.
         Some(_) => {
             let mut out = std::fs::File::create_new(temp).map_err(io_err)?;
             io::copy(data, &mut out).map_err(io_err)?;
-            set_mtime(&out, mtime).map_err(io_err)?;
+            keep_going(set_mtime(&out, mtime));
         }
     }
     for n in 1..=1000 {
@@ -1134,7 +1149,7 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read, mtime: u64) -> 
         if write_if_different(dest, &temp, data).map_err(io_err)? {
             return Ok(Merged::Identical);
         }
-        set_mtime_at(&temp, mtime).map_err(io_err)?;
+        keep_going(set_mtime_at(&temp, mtime));
         for n in 1..=1000 {
             match move_new(dest, &tagged_name(dest, "before restore", n)) {
                 Ok(()) => {
@@ -5248,6 +5263,28 @@ mod tests {
         assert_eq!((a, b2), (backed_up, backed_up));
         assert_ne!(b, backed_up, "the file that was here keeps its time");
         assert_eq!(c, today, "an identical file is left alone");
+    }
+
+    /// Audit X6: a backed-up time that cannot be set (a FAT drive refuses one before 1980, a share
+    /// refuses the attribute) leaves the file with the time of writing; the file is still restored,
+    /// on each path that sets a time (new, kept both, replaced).
+    #[test]
+    fn a_time_that_cannot_be_set_does_not_cost_the_file() {
+        let root = std::env::temp_dir().join(format!("konak-mtime-fault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("kept.txt"), b"other").unwrap();
+        std::fs::write(root.join("replaced.txt"), b"other").unwrap();
+        MTIME_FAULT.set(true);
+        let new = merge_file(&root, "new.txt", &mut &b"new"[..], 5);
+        let kept = merge_file(&root, "kept.txt", &mut &b"kept"[..], 5);
+        let replaced = replace_file(&root, "replaced.txt", &mut &b"replaced"[..], 5);
+        MTIME_FAULT.set(false);
+        let read = |n: &str| std::fs::read(root.join(n)).ok();
+        let got = (read("new.txt"), read("kept (restored).txt"), read("replaced.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((new, kept, replaced), (Ok(Merged::Written), Ok(Merged::KeptBoth), Ok(Merged::Replaced)));
+        assert_eq!(got, (Some(b"new".to_vec()), Some(b"kept".to_vec()), Some(b"replaced".to_vec())));
     }
 
     /// A file the backup flagged as changed while it was read (`checksums.json`'s `skipped`: it
