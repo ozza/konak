@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -436,5 +436,13 @@ describe("networkKey", () => {
     expect(networkKey("Private")).toBe("panel.header.network_private");
     expect(networkKey("DomainAuthenticated")).toBe("panel.header.network_domain");
     expect(networkKey("Unknown"), "no connection profile: no label").toBeNull();
+  });
+});
+
+describe("formatBytes", () => {
+  it("shows nothing as 0 KB and a few bytes as 1 KB", () => {
+    expect(formatBytes(0)).toBe("0 KB");
+    expect(formatBytes(10)).toBe("1 KB");
+    expect(formatBytes(1536 * 1_048_576)).toBe("1.5 GB");
   });
 });

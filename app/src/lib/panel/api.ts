@@ -352,7 +352,7 @@ export const tileColor = (id: string) => appMeta[id]?.color ?? "#475569";
 
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */
 export function formatBytes(bytes: number): string {
-  if (bytes < 1_048_576) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1_048_576) return `${bytes > 0 ? Math.max(1, Math.round(bytes / 1024)) : 0} KB`;
   const mb = bytes / 1_048_576;
   if (mb < 1024) return `${Math.round(mb)} MB`;
   const gb = mb / 1024;
