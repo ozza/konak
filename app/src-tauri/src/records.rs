@@ -781,8 +781,30 @@ pub(crate) mod tests {
         );
     }
 
-    /// A real format-1 record of the app `id()` names, captured on the clean-PC VM (see testdata/records/format1).
-    const FORMAT1: &str = include_str!("testdata/records/format1/jellyfin.json");
+    /// Real install records of format 1, captured on the clean-PC VM (see testdata/records/format1);
+    /// shared by every test that reads them.
+    pub(crate) const FORMAT1_FIXTURES: [(&str, &str); 4] = [
+        ("jellyfin", include_str!("testdata/records/format1/jellyfin.json")),
+        ("nextcloud", include_str!("testdata/records/format1/nextcloud.json")),
+        ("immich", include_str!("testdata/records/format1/immich.json")),
+        ("forgejo", include_str!("testdata/records/format1/forgejo.json")),
+    ];
+
+    /// A real format-1 record of the app `id()` names.
+    const FORMAT1: &str = FORMAT1_FIXTURES[0].1;
+
+    /// `FORMAT1_FIXTURES` lists every record in testdata/records/format1, and `FORMAT1` is the one of
+    /// the app `id()` names.
+    #[test]
+    fn the_format_1_fixture_list_is_the_folder() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/records/format1");
+        let mut files: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".json")).collect();
+        files.sort();
+        let mut listed: Vec<String> = FORMAT1_FIXTURES.iter().map(|(id, _)| format!("{id}.json")).collect();
+        listed.sort();
+        assert_eq!(files, listed);
+        assert_eq!(FORMAT1_FIXTURES[0].0, id());
+    }
 
     /// Records of the storage layout before roles (formats 1 and 2) are not converted: the app they
     /// describe lives in a layout this Konak refuses. Loading leaves the file as it is; saving over it

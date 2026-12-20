@@ -4047,13 +4047,7 @@ pub(crate) mod tests {
         assert_eq!(only, ["ghost"]);
     }
 
-    // Real install records captured on the clean-PC VM (see testdata/records/format1).
-    const FIXTURES: [(&str, &str); 4] = [
-        ("jellyfin", include_str!("testdata/records/format1/jellyfin.json")),
-        ("nextcloud", include_str!("testdata/records/format1/nextcloud.json")),
-        ("immich", include_str!("testdata/records/format1/immich.json")),
-        ("forgejo", include_str!("testdata/records/format1/forgejo.json")),
-    ];
+    use crate::records::tests::FORMAT1_FIXTURES as FIXTURES;
 
     fn app(id: &str) -> InstalledApp {
         InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }
