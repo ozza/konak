@@ -442,7 +442,7 @@ pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Setti
         check_new_location(paths, loc)?;
     }
     if old.autostart != new.autostart {
-        apply_autostart(new.autostart)?;
+        apply_autostart(paths, new.autostart)?;
     }
     new.backup.password_set = false;
     write_atomic(&file(paths), serde_json::to_string_pretty(&new).unwrap().as_bytes()).map_err(|e| format!("cannot save settings.json: {e}"))?;
@@ -454,15 +454,29 @@ pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Setti
 
 /// Adds or removes Konak's Run value. Dev runs (`KONAK_SKIP_ELEVATION=1`) never touch it, as
 /// `installer::register_autostart`.
-fn apply_autostart(on: bool) -> Result<(), String> {
-    if skip_elevation() {
-        return Ok(());
-    }
+fn apply_autostart(paths: &Paths, on: bool) -> Result<(), String> {
+    let outcome = if skip_elevation() {
+        Ok("skipped (KONAK_SKIP_ELEVATION=1)".to_string())
+    } else if on {
+        crate::installer::register_autostart().map(|()| "Run value written".to_string())
+    } else {
+        std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::uninstall::remove_run_value(&exe))
+    };
+    autostart_result(paths, on, outcome)
+}
+
+/// The settings' answer to a change of "start with Windows", whose outcome (with its details, which
+/// the answer's code drops) goes to Konak's log.
+fn autostart_result(paths: &Paths, on: bool, outcome: Result<String, String>) -> Result<(), String> {
+    let detail = match &outcome {
+        Ok(s) => s.clone(),
+        Err(e) => format!("failed: {e}"),
+    };
+    crate::log(paths, &format!("autostart {}: {detail}", if on { "on" } else { "off" }));
     if on {
-        return crate::installer::register_autostart().map_err(|_| "autostart_failed".to_string());
+        return outcome.map(|_| ()).map_err(|_| "autostart_failed".to_string());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    autostart_off_result(crate::uninstall::remove_run_value(&exe))
+    autostart_off_result(outcome)
 }
 
 /// Turning autostart off succeeded only when no Run value starts Konak any more: one that points at
@@ -1063,6 +1077,21 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(loaded.iter().all(|s| s.language == "system"), "the defaults");
         assert_eq!(log.matches("settings.json unreadable").count(), 1, "{log}");
+    }
+
+    /// Item 42.12: each change of "start with Windows" is logged with its outcome and details.
+    #[test]
+    fn autostart_changes_are_logged() {
+        let paths = temp_paths("autostart-log");
+        let on = autostart_result(&paths, true, Ok("Run value written".into()));
+        let on_failed = autostart_result(&paths, true, Err("reg add failed: access denied".into()));
+        let off = autostart_result(&paths, false, Ok("removed".into()));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((on, on_failed.unwrap_err().as_str(), off), (Ok(()), "autostart_failed", Ok(())));
+        assert!(log.contains("autostart on: Run value written"), "{log}");
+        assert!(log.contains("autostart on: failed: reg add failed: access denied"), "{log}");
+        assert!(log.contains("autostart off: removed"), "{log}");
     }
 
     #[test]
