@@ -210,10 +210,16 @@ pub fn log_lines(lines: Option<u32>) -> u32 {
 }
 
 /// The installed app's id for an id or a name. An id is matched first: an app may be named after
-/// another app's id.
+/// another app's id. A host name (`<name>.local`) is matched by name first: that is the app it reaches.
 pub fn resolve_app(state: &State, app: &str) -> Result<String, String> {
-    let app = app.trim().trim_end_matches(".local");
-    match state.apps.iter().find(|a| a.id == app).or_else(|| state.apps.iter().find(|a| a.name == app)) {
+    let app = app.trim();
+    let by_id = |id: &str| state.apps.iter().find(|a| a.id == id);
+    let by_name = |name: &str| state.apps.iter().find(|a| a.name == name);
+    let (app, found) = match app.strip_suffix(".local") {
+        Some(host) => (host, by_name(host).or_else(|| by_id(host))),
+        None => (app, by_id(app).or_else(|| by_name(app))),
+    };
+    match found {
         Some(a) => Ok(a.id.clone()),
         None if catalog::get(app).is_some() => Err(format!("not_installed: {app}")),
         None => Err(format!("unknown_app: {app}")),
@@ -742,7 +748,8 @@ mod tests {
         assert!(resolve_app(&s, "nope; rm -rf /").unwrap_err().starts_with("unknown_app"));
     }
 
-    /// An app's name may be another app's id: the id wins, whatever the order of the apps.
+    /// An app's name may be another app's id: the id wins, whatever the order of the apps. A host name
+    /// (`<name>.local`) is the address the name points to, so there the name wins.
     #[test]
     fn an_id_is_matched_before_a_name() {
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
@@ -750,10 +757,14 @@ mod tests {
         s.apps.push(app("jellyfin", "immich"));
         s.apps.push(app("immich", "photos"));
         assert_eq!(resolve_app(&s, "immich").unwrap(), "immich");
-        assert_eq!(resolve_app(&s, "immich.local").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "immich.local").unwrap(), "jellyfin");
         assert_eq!(resolve_app(&s, "photos").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "photos.local").unwrap(), "immich");
+        // No app has that name: the id still finds the app, as without the suffix.
+        assert_eq!(resolve_app(&s, "jellyfin.local").unwrap(), "jellyfin");
         s.apps.reverse();
         assert_eq!(resolve_app(&s, "immich").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "immich.local").unwrap(), "jellyfin");
     }
 
     /// A tool whose own thread panicked replies with a fixed text: the panic's message could quote

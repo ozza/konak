@@ -85,6 +85,8 @@ Every change goes under **Unreleased** until the release that ships it.
   approve a restart that then started the app; the agent is now told to start it instead.
 - **A new app gets a port no other program uses on any address of the PC**, not only on 127.0.0.1, so it
   cannot clash with a program that listens on all addresses.
+- **An AI agent that names an app by its address reaches that app.** When an app was renamed to another
+  app's id, `<name>.local` led the agent's tools to the other app.
 - **A backup folder on a network share can be written with forward slashes** (`//nas/backups`); it was
   refused as not a full path. The share must still be on the local network.
 - **The network check gives up after 30 seconds** when Windows does not answer, instead of waiting
