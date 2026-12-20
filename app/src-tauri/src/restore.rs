@@ -908,10 +908,34 @@ pub enum Merged {
     Replaced,
 }
 
+const TEMP_SUFFIX: &str = ".konak-restore.partial";
+
+/// Whether `name` is one `temp_for` makes: `.<name>.<pid>.konak-restore.partial`.
+fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix('.').and_then(|n| n.strip_suffix(TEMP_SUFFIX)).and_then(|n| n.rsplit_once('.')).is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Removes the temporary files (`temp_for`) a restore that ended in the middle left under `dir`, at
+/// any depth; links and junctions are not followed. Only one restore runs at a time, so at its
+/// start every such file is a leftover. Returns how many were removed.
+fn sweep_temps(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for e in entries.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            n += sweep_temps(&e.path());
+        } else if t.is_file() && e.file_name().to_str().is_some_and(is_temp_name) && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Temporary name next to `dest`; `.partial` at the end, so a backup running meanwhile skips it.
 fn temp_for(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    dest.with_file_name(format!(".{name}.{}.konak-restore.partial", std::process::id()))
+    dest.with_file_name(format!(".{name}.{}{TEMP_SUFFIX}", std::process::id()))
 }
 
 /// Writes one backed-up file into `root` at `rel` without ever deleting or overwriting a file:
@@ -1627,6 +1651,15 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     );
     let sizes: Vec<(String, u64)> = v.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
     check_space(paths, target, req, &roots, &sizes).map_err(|e| fail(CHECK, e))?;
+
+    // What an earlier restore that ended in the middle left in the folders this one writes to.
+    let folders = req.libraries.iter().filter_map(|l| paths.library(l).cloned()).chain(roots.values().filter_map(|r| r.as_ref().ok()).flat_map(|r| r.values().map(PathBuf::from)));
+    for dir in folders {
+        let n = sweep_temps(&dir);
+        if n > 0 {
+            log(paths, &format!("restore: removed {n} temporary files an earlier restore left in {}", dir.display()));
+        }
+    }
 
     ctx.step(KONAK, None, 0);
     restore_ca(paths, ctx.host, target, &v, req.ca, state.apps.is_empty(), summary);
@@ -5035,6 +5068,25 @@ mod tests {
         assert!(written);
         assert!(summary.notes.contains(&"restore_files_incomplete"), "{:?}", summary.notes);
         assert!(log.contains("2026/shrank.jpg"), "{log}");
+    }
+
+    /// The temporary files a restore that ended in the middle left in a folder it writes to are
+    /// removed by the next restore of that folder; other files are not touched.
+    #[test]
+    fn a_restore_sweeps_the_temporary_files_an_earlier_one_left() {
+        let (paths, file) = setup("photos-sweep", &[]);
+        write_backup(&file, &[], None, &[("a.jpg", b"aaa")]);
+        let sub = paths.photos.join("2026");
+        std::fs::create_dir_all(&sub).unwrap();
+        let stale = [paths.photos.join(".a.jpg.4242.konak-restore.partial"), sub.join(".b c.jpg.7.konak-restore.partial")];
+        let kept = [sub.join("b.jpg"), sub.join(".b.jpg.x7.konak-restore.partial"), sub.join("a.konak-restore.partial")];
+        for f in stale.iter().chain(&kept) {
+            std::fs::write(f, b"x").unwrap();
+        }
+        restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let (gone, left) = (stale.iter().all(|f| !f.exists()), kept.iter().all(|f| f.exists()));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(gone && left, "gone {gone}, left {left}");
     }
 
     /// install.log says where a library's files go and how its step ended.

@@ -29,6 +29,8 @@ Every change goes under **Unreleased** until the release that ships it.
   get the date they had when they were backed up, instead of the day of the restore.
 - **A restore says when a file may be incomplete.** A file that was being changed while the backup read it is
   still restored, but the restore now says its copy may be incomplete instead of passing it off as whole.
+- **No leftover temporary files from a cut-short restore.** The hidden temporary files a restore leaves when
+  Konak ends in the middle of it are removed by the next restore into the same folders.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
