@@ -24,6 +24,8 @@ Every change goes under **Unreleased** until the release that ships it.
   cannot clash with a program that listens on all addresses.
 - **A backup folder on a network share can be written with forward slashes** (`//nas/backups`); it was
   refused as not a full path. The share must still be on the local network.
+- **The network check gives up after 30 seconds** when Windows does not answer, instead of waiting
+  forever; this also covers Konak's lookup of the program that holds port 80.
 
 ### Security
 - **A restore accepts only Konak's own local certificate authority.** A certificate in a backup is now

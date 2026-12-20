@@ -222,7 +222,8 @@ fn feed(child: &mut Child, input: &str) {
     }
 }
 
-fn collect(output: std::io::Result<std::process::Output>) -> Out {
+/// A finished process's `Out`; a failure to start it is one too.
+pub(crate) fn collect(output: std::io::Result<std::process::Output>) -> Out {
     match output {
         Ok(o) => Out {
             ok: o.status.success(),

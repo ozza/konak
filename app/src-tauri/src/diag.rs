@@ -368,13 +368,26 @@ pub struct NetFacts {
     pub fallback_http: Vec<Listener>,
 }
 
+/// How long the network facts' PowerShell run may take (a broken CIM provider can stall it).
+pub const NET_FACTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Adapter, firewall rules, and port 80 and fallback port listeners, through one read-only
-/// PowerShell run.
+/// PowerShell run of at most `NET_FACTS_LIMIT`.
 pub fn net_facts(paths: &Paths, ip: Option<&str>) -> Result<NetFacts, String> {
+    let powershell = |cmd: String| {
+        let mut c = shell::hidden("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd]);
+        c
+    };
+    net_facts_within(paths, ip, &powershell, NET_FACTS_LIMIT)
+}
+
+/// `net_facts` with the command that runs the PowerShell text and the time limit passed in.
+fn net_facts_within(paths: &Paths, ip: Option<&str>, command: &dyn Fn(String) -> std::process::Command, limit: std::time::Duration) -> Result<NetFacts, String> {
     let progs = [paths.caddy(), paths.mdns()].map(|p| shell::ps_quote(&p.to_string_lossy())).join(",");
     let fallback = heartbeat(paths).map(|h| h.web_ports).filter(|p| p.is_fallback()).map_or(0, |p| p.http);
     let cmd = format!("& {{\n{NET_PS1}\n}} -Ip {} -Programs {progs} -FallbackPort {fallback}", shell::ps_quote(ip.unwrap_or("")));
-    let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &cmd]);
+    let out = shell::collect(shell::output_within(&mut command(cmd), limit).ok_or_else(|| format!("network facts: PowerShell did not answer within {} s", limit.as_secs()))?);
     let json = out.text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
     let mut facts: NetFacts = serde_json::from_str(json).map_err(|e| format!("network facts unreadable: {e}: {}", tail(&out.text, 3)))?;
     for l in facts.port80.iter_mut().chain(facts.fallback_http.iter_mut()) {
@@ -1793,6 +1806,30 @@ port nextcloud-app-1 17103
     /// Item 42.16: an install made before 2026-11-27 keeps its port of the old 47100-47199 block
     /// (`catalog::OLD_PORT_RANGE`), so the published-port probe and the stale and foreign forward
     /// checks know that block too.
+    /// Item 48.1: the network facts (also the supervisor's port 80 owner lookup) end within their
+    /// limit when PowerShell stalls; the stand-in runs for a minute and is killed.
+    #[test]
+    fn network_facts_have_a_time_limit() {
+        let paths = crate::settings::tests::temp_paths("net-facts-limit");
+        let address = shell::fake::hang_address("net-facts");
+        let stalls = move |_: String| {
+            let mut c = std::process::Command::new("ping.exe");
+            c.args(["-n", "61", &address]);
+            c
+        };
+        let started = std::time::Instant::now();
+        let p = paths.clone();
+        let facts = std::thread::spawn(move || net_facts_within(&p, None, &stalls, std::time::Duration::from_secs(1)));
+        while !facts.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let finished = facts.is_finished();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(finished, "still runs after {:?}", started.elapsed());
+        let e = facts.join().unwrap().unwrap_err();
+        assert!(e.contains("did not answer"), "{e}");
+    }
+
     #[test]
     fn diagnose_knows_the_old_port_block() {
         assert_eq!(published_ports("port cloud 47103\nport web 8080\n"), vec![("cloud".to_string(), 47103)]);
