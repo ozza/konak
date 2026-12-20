@@ -65,7 +65,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **A restore that stops at its first checks says when it changed something.** If it first had to undo or
   complete an earlier restore that had not finished, it now says so instead of reading as if nothing changed.
 - **Files with long non-English names are restored.** A file whose name has many accented or Turkish letters
-  was refused although Windows accepts the name.
+  was refused although Windows accepts the name. A file name too close to Windows' limit of 255 characters
+  for the restore to write it safely is reported as a name the restore refused, instead of a system error.
 - **Restored photos and files keep their dates.** Files a restore writes into Photos, Media or an app's folder
   get the date they had when they were backed up, instead of the day of the restore. A file whose date the
   target cannot hold (a USB drive refuses dates before 1980) is still restored, with the day of the restore.
