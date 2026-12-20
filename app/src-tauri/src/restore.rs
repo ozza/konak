@@ -676,7 +676,7 @@ fn unmark(paths: &Paths) {
 /// committed turn whose install record cannot be saved leaves the panel's notice (`restore_notice`):
 /// no run summary says it here. Returns the app's id.
 pub fn recover(paths: &Paths, target: &dyn Target) -> Option<String> {
-    let (id, done) = recover_turn(paths, target)?;
+    let (id, done) = recover_turn(paths, target, true)?;
     if done == Ok("restore_earlier_record_not_saved") {
         if let Err(e) = settings::write_atomic(&record_not_saved_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
             log(paths, &format!("restore {id}: cannot save the notice that its install record was not saved: {e}"));
@@ -685,9 +685,16 @@ pub fn recover(paths: &Paths, target: &dyn Target) -> Option<String> {
     Some(id)
 }
 
+/// After a restore run panicked: `recover` without a panel notice, as the failed run's own
+/// message says it; a notice an earlier start left stays.
+pub fn recover_after_panic(paths: &Paths, target: &dyn Target) {
+    recover_turn(paths, target, false);
+}
+
 /// `recover`, with what it did (a summary note: `restore_earlier_completed`,
 /// `restore_earlier_record_not_saved`, `restore_earlier_rolled_back`) or why the marker stays.
-fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'static str, String>)> {
+/// `notice`: a rollback leaves the panel's notice (`rolled_back_app`).
+fn recover_turn(paths: &Paths, target: &dyn Target, notice: bool) -> Option<(String, Result<&'static str, String>)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     load_redactor(target, &[]);
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
@@ -746,8 +753,10 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'
     };
     log(paths, &format!("restore {id}: an unfinished restore was rolled back to the previous data; {entry}; {start}"));
     // For the panel's notice (`rolled_back_app`), so the user does not take the restore as done.
-    if let Err(e) = settings::write_atomic(&rolled_back_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
-        log(paths, &format!("restore {id}: cannot save the rollback notice: {e}"));
+    if notice {
+        if let Err(e) = settings::write_atomic(&rolled_back_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
+            log(paths, &format!("restore {id}: cannot save the rollback notice: {e}"));
+        }
     }
     unmark(paths);
     Some((id, Ok("restore_earlier_rolled_back")))
@@ -814,10 +823,15 @@ pub fn restore_notice(paths: &Paths) -> Option<RestoreNotice> {
     Some(RestoreNotice { app, kind: "record_not_saved" })
 }
 
-/// The user dismissed the restore notice.
+/// The user dismissed the restore notice: the one shown (`restore_notice`) is cleared, so the
+/// other kind, when there is one, is shown next.
 pub fn clear_restore_notice(paths: &Paths) {
-    clear_rolled_back(paths);
-    let _ = std::fs::remove_file(record_not_saved_file(paths));
+    match restore_notice(paths) {
+        Some(RestoreNotice { kind: "rolled_back", .. }) => clear_rolled_back(paths),
+        _ => {
+            let _ = std::fs::remove_file(record_not_saved_file(paths));
+        }
+    }
 }
 
 // ---- Rules ---------------------------------------------------------------------------------------
@@ -1692,7 +1706,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     // An earlier turn that did not finish (its rollback failed at the last start): tried again
     // now; while it stays, no restore runs, so its record is never overwritten.
     if inflight_file(paths).is_file() {
-        let left = recover_turn(paths, target);
+        let left = recover_turn(paths, target, true);
         if inflight_file(paths).is_file() {
             let why = match left {
                 Some((id, Err(e))) => format!("{id}: {e}"),
@@ -4772,6 +4786,47 @@ mod tests {
         assert_eq!(notice, Some(RestoreNotice { app: "vaultwarden".into(), kind: "record_not_saved" }));
         assert_eq!(dismissed, None);
         assert_eq!(saved, None, "a saved record needs no notice");
+    }
+
+    /// Audit X8 (R-F3 a, T-F2, T-F11): with both notices waiting, the rollback is shown first and
+    /// Dismiss clears only it; the record-not-saved notice is shown next.
+    #[test]
+    fn dismiss_clears_only_the_notice_shown() {
+        let (paths, _) = setup("notice-both", &[]);
+        settings::write_atomic(&rolled_back_file(&paths), br#"{"app":"nextcloud"}"#).unwrap();
+        settings::write_atomic(&record_not_saved_file(&paths), br#"{"app":"vaultwarden"}"#).unwrap();
+        let first = restore_notice(&paths);
+        clear_restore_notice(&paths);
+        let second = restore_notice(&paths);
+        clear_restore_notice(&paths);
+        let last = restore_notice(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(first, Some(RestoreNotice { app: "nextcloud".into(), kind: "rolled_back" }));
+        assert_eq!(second, Some(RestoreNotice { app: "vaultwarden".into(), kind: "record_not_saved" }));
+        assert_eq!(last, None);
+    }
+
+    /// Audit X8 (R-F3 b): after a restore run panicked, its cut-off turn is recovered without a
+    /// panel notice (the failed run's own message says it): no "Konak closed" record-not-saved
+    /// notice, and a notice an earlier start left for another app stays.
+    #[test]
+    fn a_recovery_after_a_panic_leaves_no_notice_of_its_own() {
+        let (paths, _) = setup("panic-notice", &[("vaultwarden", "vault-pn", false)]);
+        let rec = frozen_record("vaultwarden");
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        recover_after_panic(&paths, &FakeTarget::default());
+        let after_commit = restore_notice(&paths);
+        settings::write_atomic(&rolled_back_file(&paths), br#"{"app":"nextcloud"}"#).unwrap();
+        let old = State::load(&paths).apps.first().cloned();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old, phase: "restore".into(), record: None }).unwrap();
+        recover_after_panic(&paths, &FakeTarget::default());
+        let after_rollback = restore_notice(&paths);
+        let marked = inflight_file(&paths).exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(after_commit, None);
+        assert_eq!(after_rollback, Some(RestoreNotice { app: "nextcloud".into(), kind: "rolled_back" }), "the earlier notice stays");
+        assert!(!marked);
     }
 
     /// The rollback line in install.log is plain words, not Rust's `Ok(())` / `Some(..)`.

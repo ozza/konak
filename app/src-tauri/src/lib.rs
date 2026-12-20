@@ -1662,10 +1662,9 @@ async fn restore_backup(
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| restore::run(&k.paths, &host, &target, &guard, &req)));
             if r.is_err() {
                 log(&k.paths, "restore: the run panicked");
-                // The app whose turn was cut short goes back to its previous data, as at the next start.
-                restore::recover(&k.paths, &target);
-                // The failed run's own message says it; no second notice.
-                restore::clear_rolled_back(&k.paths);
+                // The app whose turn was cut short goes back to its previous data, as at the next
+                // start; the failed run's own message says it, so no notice.
+                restore::recover_after_panic(&k.paths, &target);
                 let held = host.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 for id in held {
                     restore::Host::release(&host, &id, &Err("internal error".into()));
