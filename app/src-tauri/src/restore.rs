@@ -917,18 +917,38 @@ fn temp_for(dest: &Path) -> PathBuf {
 ///   `name (restored).ext` (or `name (restored 2).ext`, ...; one of those with the same content
 ///   counts as `Identical`).
 ///
-/// The existing file is compared while the entry is read, so an identical file costs no write.
-pub fn merge_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
+/// The existing file is compared while the entry is read, so an identical file costs no write. A
+/// file written gets `mtime` (Unix seconds; 0: unknown, the time of writing stays).
+pub fn merge_file(root: &Path, rel: &str, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
     let placed = safe_target(root, rel)?;
     let temp = temp_for(&placed.path);
-    let result = merge_into(&placed.path, &temp, data);
+    let result = merge_into(&placed.path, &temp, data, mtime);
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     result
 }
 
-fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, String> {
+/// Gives the written file `f` the backed-up modification time `mtime` (Unix seconds; 0: unknown).
+fn set_mtime(f: &std::fs::File, mtime: u64) -> io::Result<()> {
+    if mtime == 0 {
+        return Ok(());
+    }
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
+}
+
+/// `set_mtime` for the file at `path`, opened for its attributes only.
+fn set_mtime_at(path: &Path, mtime: u64) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// FILE_WRITE_ATTRIBUTES
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+    if mtime == 0 {
+        return Ok(());
+    }
+    set_mtime(&std::fs::OpenOptions::new().access_mode(WRITE_ATTRIBUTES).open(path)?, mtime)
+}
+
+fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
     let io_err = |e: io::Error| format!("{}: {e}", dest.display());
     let existing = match std::fs::symlink_metadata(dest) {
         Ok(m) => Some(m),
@@ -939,6 +959,7 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
         None => {
             let mut out = std::fs::File::create_new(temp).map_err(io_err)?;
             io::copy(data, &mut out).map_err(io_err)?;
+            set_mtime(&out, mtime).map_err(io_err)?;
             out.sync_all().map_err(io_err)?;
             drop(out);
             match move_new(temp, dest) {
@@ -952,11 +973,13 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
             if write_if_different(dest, temp, data).map_err(io_err)? {
                 return Ok(Merged::Identical);
             }
+            set_mtime_at(temp, mtime).map_err(io_err)?;
         }
         // A folder, a link: never written through; the backed-up file goes next to it.
         Some(_) => {
             let mut out = std::fs::File::create_new(temp).map_err(io_err)?;
             io::copy(data, &mut out).map_err(io_err)?;
+            set_mtime(&out, mtime).map_err(io_err)?;
         }
     }
     for n in 1..=1000 {
@@ -981,12 +1004,12 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
 /// there: written; the same content: left alone; a file with other content: renamed to
 /// `name (before restore).ext` (the first free one) and the backed-up file written in its place.
 /// Never deletes or overwrites a file; a folder or link at `rel` is merged as `merge_file` does.
-pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
+pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
     let placed = safe_target(root, rel)?;
     let dest = &placed.path;
     let is_file = std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
     if !is_file {
-        return merge_file(root, rel, data);
+        return merge_file(root, rel, data, mtime);
     }
     let temp = temp_for(dest);
     let io_err = |e: io::Error| format!("{}: {e}", dest.display());
@@ -994,6 +1017,7 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merge
         if write_if_different(dest, &temp, data).map_err(io_err)? {
             return Ok(Merged::Identical);
         }
+        set_mtime_at(&temp, mtime).map_err(io_err)?;
         for n in 1..=1000 {
             match move_new(dest, &tagged_name(dest, "before restore", n)) {
                 Ok(()) => {
@@ -1023,8 +1047,8 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merge
 /// A library file Explorer acts on (`disarmed`), written as `inert`: by `replace_file` with
 /// `replace`, else by `merge_file`. When the file is here under its own name with the same content,
 /// nothing is written (`Identical`): a `.disabled` copy beside it would only be a twin.
-fn disarmed_file(root: &Path, rel: &str, inert: &str, replace: bool, data: &mut dyn Read) -> Result<Merged, String> {
-    let put = |data: &mut dyn Read| if replace { replace_file(root, inert, data) } else { merge_file(root, inert, data) };
+fn disarmed_file(root: &Path, rel: &str, inert: &str, replace: bool, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
+    let put = |data: &mut dyn Read| if replace { replace_file(root, inert, data, mtime) } else { merge_file(root, inert, data, mtime) };
     let placed = safe_target(root, rel)?;
     let active = &placed.path;
     if !std::fs::symlink_metadata(active).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
@@ -1622,7 +1646,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         // Each entry is checked against the verified one as it is read, before the next is handed
         // out (so before the app it ends is committed): a share that serves other bytes the
         // second time fails the run as `restore_file_changed`.
-        walked = backup.for_each_entry_again(&v.entries, |e, _, r| walk.entry(e, r)).map(|_| ());
+        walked = backup.for_each_entry_again(&v.entries, |e, _, mtime, r| walk.entry(e, mtime, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
             Err(e) => {
@@ -1884,7 +1908,8 @@ impl Walk<'_> {
 
     /// One archive entry. An error is the archive's (it cannot be read further); an app's own
     /// failure is recorded and the walk goes on.
-    fn entry(&mut self, e: &Entry, r: &mut dyn Read) -> Result<(), String> {
+    /// `mtime`: the entry's modification time (Unix seconds), given to a user file written.
+    fn entry(&mut self, e: &Entry, mtime: u64, r: &mut dyn Read) -> Result<(), String> {
         let mut t = Tracked { inner: r, count: self.count, error: None };
         match e {
             Entry::AppFolder { app, index } | Entry::AppVolume { app, index, .. } => {
@@ -1909,9 +1934,9 @@ impl Walk<'_> {
                     let replace = self.req.replace_libraries.contains(library);
                     let inert = disarmed(rel);
                     let result = root.and_then(|root| match &inert {
-                        Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
-                        None if replace => replace_file(&root, rel, &mut t),
-                        None => merge_file(&root, rel, &mut t),
+                        Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t, mtime),
+                        None if replace => replace_file(&root, rel, &mut t, mtime),
+                        None => merge_file(&root, rel, &mut t, mtime),
                     });
                     if let Some(read) = t.error.take() {
                         return Err(read);
@@ -1940,9 +1965,9 @@ impl Walk<'_> {
                     let result = root.and_then(|root| {
                         let root = PathBuf::from(root);
                         match &inert {
-                            Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
-                            None if replace => replace_file(&root, rel, &mut t),
-                            None => merge_file(&root, rel, &mut t),
+                            Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t, mtime),
+                            None if replace => replace_file(&root, rel, &mut t, mtime),
+                            None => merge_file(&root, rel, &mut t, mtime),
                         }
                     });
                     if let Some(read) = t.error.take() {
@@ -4716,7 +4741,7 @@ mod tests {
         let root = base.join("cloud");
         let _ = crate::paths::take_private_failure();
         crate::paths::set_volume_hook(Some(crate::paths::Volume::NoAcls));
-        let r = merge_file(&root, "user/files/Report.pdf", &mut &b"x"[..]);
+        let r = merge_file(&root, "user/files/Report.pdf", &mut &b"x"[..], 0);
         crate::paths::set_volume_hook(None);
         let failure = crate::paths::take_private_failure();
         let _ = std::fs::remove_dir_all(&base);
@@ -4733,9 +4758,9 @@ mod tests {
         let base = temp_dir("case-restore");
         let root = base.join("cloud");
         let _ = crate::paths::take_case_flag_failure();
-        let upper = merge_file(&root, "user/files/Report.pdf", &mut &b"upper"[..]);
+        let upper = merge_file(&root, "user/files/Report.pdf", &mut &b"upper"[..], 0);
         let failure = crate::paths::take_case_flag_failure();
-        let lower = merge_file(&root, "user/files/report.pdf", &mut &b"lower"[..]);
+        let lower = merge_file(&root, "user/files/report.pdf", &mut &b"lower"[..], 0);
         let names = names_in(&root.join("user").join("files"));
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(upper, Ok(Merged::Written));
@@ -4762,7 +4787,7 @@ mod tests {
         let mut big_changed = big.clone();
         big_changed[200_000] ^= 1;
         std::fs::write(root.join("big.raw"), &big_changed).unwrap();
-        let m = |rel: &str, data: &[u8]| merge_file(&root, rel, &mut &data[..]).unwrap();
+        let m = |rel: &str, data: &[u8]| merge_file(&root, rel, &mut &data[..], 0).unwrap();
         assert_eq!(m("2026/same.jpg", b"same bytes"), Merged::Identical);
         assert_eq!(m("2026/new.jpg", b"new"), Merged::Written);
         assert_eq!(m("deep/er/new.png", b"png"), Merged::Written);
@@ -4800,9 +4825,9 @@ mod tests {
         // A junction inside the target pointing out of it (no admin needed).
         let out = shell::run("cmd.exe", &["/c", "mklink", "/J", &root.join("link").to_string_lossy(), &outside.to_string_lossy()]);
         assert!(out.ok, "{}", out.text);
-        let refused = |rel: &str| merge_file(&root, rel, &mut &b"x"[..]).err().unwrap_or_default();
+        let refused = |rel: &str| merge_file(&root, rel, &mut &b"x"[..], 0).err().unwrap_or_default();
         let results: Vec<String> = ["link/evil.jpg", "link/sub/evil.jpg", "NUL", "con.txt", "dir/COM1.jpg", "trailing.", "space ", "a:b", "a|b", "../x", "a/../../x"].iter().map(|r| refused(r)).collect();
-        let ok = merge_file(&root, "fine/ok.jpg", &mut &b"x"[..]);
+        let ok = merge_file(&root, "fine/ok.jpg", &mut &b"x"[..], 0);
         let leaked = names_in(&outside);
         let _ = std::fs::remove_dir(root.join("link"));
         let _ = std::fs::remove_dir_all(&base);
@@ -4848,7 +4873,7 @@ mod tests {
             }
         }
         BEFORE_HOLD.with(|h| h.set(Some(swap)));
-        let r = merge_file(&root, "a/evil.jpg", &mut &b"x"[..]);
+        let r = merge_file(&root, "a/evil.jpg", &mut &b"x"[..], 0);
         BEFORE_HOLD.with(|h| h.set(None));
         let leaked = names_in(&outside);
         let _ = std::fs::remove_dir(root.join("a"));
@@ -4888,8 +4913,8 @@ mod tests {
         let deep: Vec<String> = (0..12).map(|i| format!("folder-{i:02}-{}", "x".repeat(20))).collect();
         let rel = format!("{}/report.txt", deep.join("/"));
         assert!(root.join(&rel).as_os_str().len() > 300);
-        let merged = merge_file(&root, &rel, &mut &b"deep"[..]);
-        let again = replace_file(&root, &rel, &mut &b"other"[..]);
+        let merged = merge_file(&root, &rel, &mut &b"deep"[..], 0);
+        let again = replace_file(&root, &rel, &mut &b"other"[..], 0);
         let body = std::fs::read(root.join(&rel));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(merged, Ok(Merged::Written));
@@ -4914,6 +4939,28 @@ mod tests {
         assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
+    }
+
+    /// A restored file keeps the time it had when it was backed up (the archive's), not the time
+    /// of the restore: the photo library sorts by it. Kept-both and replaced copies too; a file
+    /// left alone keeps its own.
+    #[test]
+    fn restored_files_keep_their_backed_up_time() {
+        let (paths, file) = setup("photos-time", &[]);
+        // `write_backup` stamps every file with second 1 of 1970.
+        write_backup(&file, &[], None, &[("a.jpg", b"aaa"), ("b.jpg", b"bbb"), ("c.jpg", b"ccc")]);
+        std::fs::create_dir_all(&paths.photos).unwrap();
+        std::fs::write(paths.photos.join("b.jpg"), b"other").unwrap();
+        std::fs::write(paths.photos.join("c.jpg"), b"ccc").unwrap();
+        let today = std::fs::metadata(paths.photos.join("c.jpg")).unwrap().modified().unwrap();
+        restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let time = |n: &str| std::fs::metadata(paths.photos.join(n)).unwrap().modified().unwrap();
+        let (a, b2, b, c) = (time("a.jpg"), time("b (restored).jpg"), time("b.jpg"), time("c.jpg"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let backed_up = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        assert_eq!((a, b2), (backed_up, backed_up));
+        assert_ne!(b, backed_up, "the file that was here keeps its time");
+        assert_eq!(c, today, "an identical file is left alone");
     }
 
     /// install.log says where a library's files go and how its step ended.

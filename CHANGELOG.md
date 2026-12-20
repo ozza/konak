@@ -25,6 +25,8 @@ Every change goes under **Unreleased** until the release that ships it.
   complete an earlier restore that had not finished, it now says so instead of reading as if nothing changed.
 - **Files with long non-English names are restored.** A file whose name has many accented or Turkish letters
   was refused although Windows accepts the name.
+- **Restored photos and files keep their dates.** Files a restore writes into Photos, Media or an app's folder
+  get the date they had when they were backed up, instead of the day of the restore.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
