@@ -235,11 +235,22 @@ mod tests {
     #[test]
     fn only_generated_values_are_taken_from_env_files() {
         let (a, b) = ("0123456789abcdef".repeat(4), "feedfacecafebeef".repeat(4));
-        let env = format!("DB_PASSWORD={a}\nADMIN_TOKEN={b}\nPLANTED=failed\nLONG=nextcloud-db-1-container\nUPPER={}\n", a.to_uppercase());
-        let values = env_values(&env, &["DB_PASSWORD", "ADMIN_TOKEN", "PLANTED", "LONG", "UPPER"]);
+        let env = format!("DB_PASSWORD={a}\nADMIN_TOKEN={b}\nPLANTED=failed\nLONG=nextcloud-db-1-container\nUPPER={}\nHEXWORD=deadbeef\n", a.to_uppercase());
+        // `HEXWORD`: lower-case hex but not 64 long, so a planted `cafe` cannot mask every "cafe" in a reply.
+        let values = env_values(&env, &["DB_PASSWORD", "ADMIN_TOKEN", "PLANTED", "LONG", "UPPER", "HEXWORD"]);
         assert_eq!(values, [a.clone(), b.clone()]);
         let r = Redactor::new(values);
         assert_eq!(r.apply(&format!("install failed: nextcloud-db-1-container exited ({a})")), "install failed: nextcloud-db-1-container exited ([redacted])");
+    }
+
+    /// The redactor takes its names from the whole catalog (old revisions included, 12-04-update F8),
+    /// not only from the current definitions.
+    #[test]
+    fn the_redactor_knows_every_catalog_secret_name() {
+        let paths = crate::settings::tests::temp_paths("redact-names");
+        let names = secret_names(&paths);
+        let missing: Vec<_> = catalog::secret_names().into_iter().filter(|n| !names.contains(n)).collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]
