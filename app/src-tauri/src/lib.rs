@@ -2364,6 +2364,27 @@ mod tests {
         assert!(ready.is_some() && ready < refresh && refresh < rerender, "{ready:?} {refresh:?} {rerender:?}");
     }
 
+    /// Item 45.10 (R11b): with an unfinished run (the guard taken), the start's last step marks the
+    /// run and recovers a backup, then a restore, then an update; it does nothing without the guard.
+    /// The order of the steps around it is `startup_starts_the_web_stack_before_the_recovery`.
+    #[test]
+    fn the_startup_recovery_recovers_backup_restore_and_update() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let step = &body[body.find("if guard.is_none() {").expect("the recovery needs the guard")..];
+        let at = |s: &str| step.find(s).unwrap_or_else(|| panic!("{s} missing from the recovery step"));
+        let order = [
+            at("return;"),
+            at(r#"let _marker = backup::RunMarker::new(&paths, "recover");"#),
+            at("backup::recover(&paths, &backup::DistroApps(&paths));"),
+            at("restore::recover(&paths, &restore::DistroTarget(&paths));"),
+            at("update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone()));"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert!(order[4] < at("},"), "all inside the step");
+    }
+
     /// Every start brings konak-boot's script and unit up to date before the services start.
     #[test]
     fn the_boot_files_are_refreshed_at_every_start() {
