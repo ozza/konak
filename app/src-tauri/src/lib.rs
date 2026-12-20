@@ -1707,6 +1707,21 @@ fn has_unfinished_run(paths: &Paths) -> bool {
     ["backup-inflight.json", "restore-inflight.json", "update-inflight.json"].iter().any(|f| paths.home.join(f).exists())
 }
 
+/// The apps held busy, sorted, each with what the panel shows for it after a reload (when it missed
+/// the `app-progress` event that started the hold): `recover` while the startup recovery holds the
+/// run guard, else `busy`.
+fn busy_list(busy: &Mutex<HashSet<String>>, recovering: bool) -> Vec<(String, &'static str)> {
+    let mut ids: Vec<String> = busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect();
+    ids.sort();
+    ids.into_iter().map(|id| (id, if recovering { "recover" } else { "busy" })).collect()
+}
+
+/// `busy_list` for the panel.
+#[tauri::command]
+fn busy_apps(app: AppHandle) -> Vec<(String, &'static str)> {
+    busy_list(&app.state::<Konak>().busy, backup::running_op().as_deref() == Some("recover"))
+}
+
 /// Marks `ids` busy; returns those it marked (an id already busy is left to its holder).
 fn hold_busy(busy: &Mutex<HashSet<String>>, ids: &[(String, &'static str)]) -> Vec<(String, &'static str)> {
     let mut set = busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2084,6 +2099,7 @@ pub fn run() {
             firewall_programs,
             repair_network,
             retry_storage,
+            busy_apps,
             restart_pc,
             list_catalog,
             list_apps,
@@ -2138,6 +2154,16 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panel reads the busy apps after a reload (or when it opens late) and shows each as working,
+    /// or as finishing an interrupted run while the startup recovery holds the run guard.
+    #[test]
+    fn busy_apps_lists_every_held_app_in_order() {
+        let busy = Mutex::new(HashSet::from(["vikunja".to_string(), "audiobookshelf".to_string()]));
+        assert_eq!(busy_list(&busy, false), vec![("audiobookshelf".to_string(), "busy"), ("vikunja".to_string(), "busy")]);
+        assert_eq!(busy_list(&busy, true), vec![("audiobookshelf".to_string(), "recover"), ("vikunja".to_string(), "recover")]);
+        assert!(busy_list(&Mutex::new(HashSet::new()), true).is_empty());
+    }
 
     #[test]
     fn a_busy_app_is_released_even_when_its_operation_panics() {

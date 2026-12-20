@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "$lib/i18n";
-  import { advance, appName, errorText, failureOp, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type KonakUpdate, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, mergeBusy, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HeldOp, type HostInfo, type KeptApp, type KonakUpdate, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -203,6 +203,18 @@
     heading?.focus({ preventScroll: true });
   }
 
+  /** Apps Konak holds busy that no `app-progress` event told the panel about: after a reload, or held before
+   *  the window listened (the startup recovery, a mount refresh). Read at the start and with each poll. */
+  const syncBusy = () =>
+    invoke<[string, HeldOp][]>("busy_apps")
+      .then((held) => {
+        const { next, ended } = mergeBusy(busy, held);
+        busy = next;
+        for (const id of ended) versions = { ...versions, [id]: (versions[id] ?? 0) + 1 };
+        if (ended.length) (refresh(), loadUpdates());
+      })
+      .catch(() => {});
+
   onMount(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c));
     loadKept();
@@ -222,7 +234,8 @@
     // Poll only while the window is visible; the tray keeps Konak running when it is hidden.
     const visible = () => document.visibilityState === "visible";
     // A poll still waiting for its answer (a hung distro) is not started again.
-    const pollApps = oneAtATime(refresh);
+    syncBusy();
+    const pollApps = oneAtATime(() => Promise.all([refresh(), syncBusy()]));
     const pollHost = oneAtATime(refreshHost);
     const timer = setInterval(() => visible() && pollApps(), POLL_MS);
     const hostTimer = setInterval(() => visible() && pollHost(), HOST_POLL_MS);

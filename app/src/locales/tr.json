@@ -267,6 +267,8 @@
       "restore": "Geri yükleniyor…",
       "update": "Güncelleniyor…",
       "undo": "Güncelleme geri alınıyor…",
+      "busy": "İşlem sürüyor…",
+      "recover": "Yarım kalan işlem tamamlanıyor…",
       "forget_kept": "Saklanan veriler siliniyor…"
     },
     "failed": {

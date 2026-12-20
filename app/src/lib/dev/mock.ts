@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?storage (storage failed, Try again clears it), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error. ?showcase: eight apps set up and running (the README's screenshots).
+// ?empty (no apps installed), ?storage (storage failed, Try again clears it), ?held (an app held busy by the startup recovery for 6 s), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error. ?showcase: eight apps set up and running (the README's screenshots).
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped, and it stays stopped) can undo theirs, Vaultwarden has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
@@ -279,6 +279,9 @@ export function installMock() {
           firewallMissing = false;
           emit("status", status());
           return null;
+        case "busy_apps":
+          // ?held: Jellyfin is held by the startup recovery for 6 s, with no app-progress event.
+          return q.has("held") && performance.now() < 6000 ? [["jellyfin", "recover"]] : [];
         case "retry_storage":
           if (storageError === null) return null;
           storageError = null;

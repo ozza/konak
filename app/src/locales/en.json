@@ -267,6 +267,8 @@
       "restore": "Restoring…",
       "update": "Updating…",
       "undo": "Undoing the update…",
+      "busy": "Working…",
+      "recover": "Finishing an interrupted run…",
       "forget_kept": "Deleting kept data…"
     },
     "failed": {

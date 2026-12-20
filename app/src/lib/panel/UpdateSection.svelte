@@ -45,8 +45,9 @@
   });
   let undoable = $derived(canUndo(last, now));
   let skipped = $derived(!!steps && info?.skipped_revision === steps[steps.length - 1].to);
-  // While its own update or Undo runs, the app is offline on purpose; the notice is for what is left after.
-  let offline = $derived(info?.offline && run?.state !== "running" && busy !== "update" && busy !== "undo" ? (info.offline_cause ?? "no_snapshot") : null);
+  // While an operation runs on the app (its own update or Undo, or one the panel learned of only after a
+  // reload), it may be offline on purpose; the notice is for what is left after.
+  let offline = $derived(info?.offline && run?.state !== "running" && !busy ? (info.offline_cause ?? "no_snapshot") : null);
   let shown = $derived(!!offline || !!run || pending.kind !== "up_to_date" || undoable);
   let confirming = $state<PendingApp | null>(null);
   let undoing = $state(false);

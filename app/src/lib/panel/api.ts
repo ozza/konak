@@ -88,7 +88,24 @@ export type KeptApp = { id: string; folders: string[]; default_folders: string[]
 /** The app keeps everything the user made in it inside Konak (no content folder in Windows), so
  *  deleting its kept data deletes that too. An app the catalog does not know is told as this worst case. */
 export const dataOnlyInKonak = (m: Manifest | undefined): boolean => !m?.storage.some((s) => s.role === "content");
-export type Op = "install" | "remove" | "forget_kept" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
+export type Op = "install" | "remove" | "forget_kept" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo" | HeldOp;
+/** What `busy_apps` says of an app the panel saw no `app-progress` event for: working, or finishing an interrupted run. */
+export type HeldOp = "busy" | "recover";
+
+/** `busy` with the apps Konak holds (`busy_apps`) that it missed (a reload, a window opened late) added, and
+ *  those it added that are no longer held dropped (`ended`: their result came as no event). Operations
+ *  followed by their events stay as they are. */
+export function mergeBusy(busy: Record<string, Op>, held: [string, HeldOp][]): { next: Record<string, Op>; ended: string[] } {
+  const ids = new Set(held.map(([id]) => id));
+  const next: Record<string, Op> = {};
+  const ended: string[] = [];
+  for (const [id, op] of Object.entries(busy)) {
+    if ((op === "busy" || op === "recover") && !ids.has(id)) ended.push(id);
+    else next[id] = op;
+  }
+  for (const [id, op] of held) next[id] ??= op;
+  return { next, ended };
+}
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */

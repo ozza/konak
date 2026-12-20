@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, mergeBusy, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -459,5 +459,16 @@ describe("within", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("mergeBusy", () => {
+  it("adds the apps Konak holds that the panel missed, and drops only those it added once they end", () => {
+    const { next, ended } = mergeBusy({ a: "update", b: "busy", c: "recover" }, [["a", "busy"], ["c", "recover"], ["d", "recover"]]);
+    expect(next).toEqual({ a: "update", c: "recover", d: "recover" });
+    expect(ended).toEqual(["b"]);
+  });
+  it("keeps an operation the panel follows by its events, even when it is not held yet", () => {
+    expect(mergeBusy({ a: "install" }, []).next).toEqual({ a: "install" });
   });
 });
