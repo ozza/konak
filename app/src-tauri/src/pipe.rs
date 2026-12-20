@@ -1189,7 +1189,8 @@ mod tests {
     #[test]
     fn descriptor_grants_only_the_current_user() {
         let sid = current_user_sid().unwrap();
-        assert!(sid.starts_with("S-1-5-"), "{sid}");
+        // Any user SID: S-1-5-21-... for a local or domain account, S-1-12-1-... for an Entra ID one.
+        assert!(sid.strip_prefix("S-1-").is_some_and(|r| !r.is_empty() && r.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))), "{sid}");
         assert_eq!(ACCESS, 0x12018b);
         assert_eq!(ACCESS & (FILE_CREATE_PIPE_INSTANCE | WRITE_DAC), 0);
         assert_eq!(sddl(&sid), format!("D:P(A;;0x12018b;;;{sid})(A;;0x20000;;;OW)S:(ML;;NWNRNX;;;ME)"));
