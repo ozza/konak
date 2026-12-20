@@ -3735,12 +3735,17 @@ pub(crate) mod tests {
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = claim(&paths, "immich").unwrap_err();
-        // The distro does not exist, so the re-render with claimed_env fails.
+        // Item 45.5: its install record with its port (without one the claim fails before any
+        // render, `install_no_port`), and a fake distro whose every script fails with a known text,
+        // so the re-render with claimed_env fails for that reason (no wsl.exe runs).
+        records::save(&paths, &records::from_catalog(&catalog::get("nextcloud").unwrap().with_port(17110))).unwrap();
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: false, code: Some(1), text: "fake distro refused".into() });
         let failed = claim(&paths, "nextcloud");
+        drop(fake);
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
-        assert!(failed.is_err());
+        assert_eq!(failed, Err("storage_mounts_failed: fake distro refused".to_string()));
         assert!(!after.apps[0].claimed, "claimed only after a successful re-render");
     }
 
@@ -4199,16 +4204,27 @@ backup-2
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = stop(&paths, "immich").unwrap_err();
-        // The distro does not exist, so `down` and `up -d` fail.
-        let stop_failed = stop(&paths, "nextcloud").is_err();
-        let start_failed = start(&paths, "jellyfin").is_err();
+        // Item 45.5: a fake distro whose every script fails with a known text, so `down` and
+        // `up -d` fail for that reason (no wsl.exe runs).
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: false, code: Some(1), text: "fake distro refused".into() });
+        let stop_failed = stop(&paths, "nextcloud");
+        let start_failed = start(&paths, "jellyfin");
         let restart_failed = restart(&paths, "jellyfin").unwrap_err();
+        let failed_state = State::load(&paths);
+        drop(fake);
+        let fake = shell::fake::distro(|_, _| ran_ok());
+        let stop_ok = stop(&paths, "nextcloud");
+        let start_ok = start(&paths, "jellyfin");
+        drop(fake);
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
-        assert!(stop_failed && start_failed);
-        assert!(restart_failed.starts_with("start of jellyfin failed"), "restart of a stopped app starts it: {restart_failed}");
-        assert!(!after.apps[0].stopped && after.apps[1].stopped);
+        assert_eq!(stop_failed, Err("stop of nextcloud failed: fake distro refused".to_string()));
+        assert_eq!(start_failed, Err("start of jellyfin failed: storage_mounts_failed: fake distro refused".to_string()));
+        assert_eq!(restart_failed, "start of jellyfin failed: storage_mounts_failed: fake distro refused", "restart of a stopped app starts it");
+        assert!(!failed_state.apps[0].stopped && failed_state.apps[1].stopped, "a failure changes no flag");
+        assert_eq!((stop_ok, start_ok), (Ok(()), Ok(())));
+        assert!(after.apps[0].stopped && !after.apps[1].stopped, "a success changes it");
     }
 
     /// The reservations are process-wide: the test's own ids and names, which no other test uses,
