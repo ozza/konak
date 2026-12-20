@@ -1698,7 +1698,7 @@ pub struct Installed {
 /// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`).
 /// `restore_unfinished` while a restore of the app did not finish (`restore-inflight.json` names
 /// it; its rollback failed): the next start's rollback would replace whatever the app wrote
-/// meanwhile. Panel and MCP both come through here (install, start, restart, rename, claim).
+/// meanwhile. Panel and MCP both come through here (install, start, stop, restart, rename, claim).
 fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
     if crate::update::inflight_app(paths).as_deref() == Some(id) {
         return Err("update_unfinished".into());
@@ -2171,6 +2171,8 @@ fn set_stopped(paths: &Paths, id: &str, stopped: bool) -> Result<(), String> {
 /// is merely stopped would come back after a distro restart or a reboot. With none left there is
 /// nothing to start, and this needs no change to the boot unit already written into existing distros.
 pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
+    // Another app's update may be running this app's recovery outside the busy set.
+    refuse_unfinished(paths, id)?;
     installed(paths, id)?;
     let out = shell::distro_script(&paths.distro, REMOVE_SH, &[id, "keep"]);
     crate::log(paths, &format!("stop {id}: {}", redacted(paths, &tail(&out.text, 2))));
@@ -2631,6 +2633,28 @@ pub(crate) mod tests {
         for r in refused {
             assert_eq!(r.unwrap_err(), "restore_unfinished");
         }
+    }
+
+    /// Stop is refused too while an update of the app did not finish: another app's update runs
+    /// that recovery outside the busy set, and a stop would take the containers down under its
+    /// render or rewind. Other apps are not affected (their stop reaches the distro).
+    #[test]
+    fn an_unfinished_update_refuses_the_apps_stop() {
+        let paths = crate::settings::tests::temp_paths("unfinished-update-stop");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "snapshot": "update-1", "old_record": null});
+        std::fs::write(paths.home.join("update-inflight.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+        let refused = stop(&paths, "jellyfin");
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        std::fs::remove_file(paths.home.join("update-inflight.json")).unwrap();
+        let refused_restore = stop(&paths, "jellyfin");
+        let stopped = State::load(&paths).apps[0].stopped;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused.unwrap_err(), "update_unfinished");
+        assert_eq!(refused_restore.unwrap_err(), "restore_unfinished");
+        assert!(!stopped);
     }
 
     /// Removing an app with its data (the way out of a restore whose rollback failed) cancels that
