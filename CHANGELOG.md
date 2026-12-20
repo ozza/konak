@@ -28,7 +28,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **An update finished at start never puts the old settings back over the updated data.** When Konak
   ended at the very end of an app update and could not save the new install record at the next start,
   the app could be set up again from its old revision, or restarted on its old revision's folders; it now
-  keeps running as updated, on the updated folders, until the record is saved.
+  keeps running as updated, on the updated folders, until the record is saved. The next Stop, Start or other
+  action on the app tries the save again, so it no longer waits for Konak to be restarted.
 - **Undo keeps its full time after an interrupted update.** An update that Konak finished at its next
   start counted the Undo days from that start instead of from the update.
 - **Stop waits for an unfinished update or restore.** Stopping an app whose update or restore Konak had

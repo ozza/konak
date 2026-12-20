@@ -1725,7 +1725,9 @@ pub struct Installed {
 /// it; its rollback failed): the next start's rollback would replace whatever the app wrote
 /// meanwhile. Panel and MCP both come through here (install, start, stop, restart, rename, claim).
 fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
-    if crate::update::inflight_app(paths).as_deref() == Some(id) {
+    // An update at its commit whose record could not be saved at start is finished first, when
+    // the save works now (`retry_commit`).
+    if crate::update::inflight_app(paths).as_deref() == Some(id) && !crate::update::retry_commit(paths, id) {
         return Err("update_unfinished".into());
     }
     if crate::restore::inflight_app(paths).as_deref() == Some(id) {
@@ -2680,6 +2682,25 @@ pub(crate) mod tests {
         assert_eq!(refused.unwrap_err(), "update_unfinished");
         assert_eq!(refused_restore.unwrap_err(), "restore_unfinished");
         assert!(!stopped);
+    }
+
+    /// Audit X4: an update of the app at its commit, whose record could not be saved at start, is
+    /// finished by the next operation on the app when the save works now; it is not refused.
+    #[test]
+    fn an_operation_finishes_an_update_whose_commit_record_was_not_saved() {
+        let paths = crate::settings::tests::temp_paths("unfinished-commit-retried");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let def = catalog::get("jellyfin").unwrap();
+        let old = serde_json::to_value(crate::records::from_catalog(def)).unwrap();
+        let body = serde_json::json!({"id": "jellyfin", "from": def.revision(), "to": def.revision(), "steps_done": [], "phase": "commit", "snapshot": null, "old_record": old});
+        std::fs::write(paths.home.join("update-inflight.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+        let allowed = refuse_unfinished(&paths, "jellyfin");
+        let left = paths.home.join("update-inflight.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(allowed, Ok(()));
+        assert!(!left);
     }
 
     /// Removing an app with its data (the way out of a restore whose rollback failed) cancels that
