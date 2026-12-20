@@ -694,6 +694,41 @@ pub(crate) mod tests {
         d
     }
 
+    /// A backup written by Konak 0.1.2 (age 0.11), kept so an encryption library update cannot stop old
+    /// backups from opening. Rewrite it only on purpose: `KONAK_WRITE_FIXTURE=1 cargo test --lib write_old_backup_fixture -- --ignored`.
+    const OLD_BACKUP: &str = "src/testdata/backups/v0.1.2.konakbackup";
+
+    #[test]
+    #[ignore = "writes the fixture"]
+    fn write_old_backup_fixture() {
+        if std::env::var("KONAK_WRITE_FIXTURE").as_deref() == Ok("1") {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(OLD_BACKUP);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_sample(&path, "an old backup password", &manifest(42), b"volume bytes");
+        }
+    }
+
+    #[test]
+    fn a_backup_written_by_an_earlier_konak_opens() {
+        let dir = temp("old");
+        let expected = write_sample(&dir.join("now.konakbackup"), "x", &manifest(42), b"volume bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = open(&Path::new(env!("CARGO_MANIFEST_DIR")).join(OLD_BACKUP), &pw("an old backup password")).unwrap();
+        assert_eq!(b.manifest, manifest(42));
+        let mut volume = vec![];
+        let sums = b
+            .for_each_entry(|e, _, r| {
+                if let Entry::AppVolume { .. } = e {
+                    r.read_to_end(&mut volume).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(volume, b"volume bytes");
+        assert_eq!(sums, expected);
+        assert!(matches!(open(&Path::new(env!("CARGO_MANIFEST_DIR")).join(OLD_BACKUP), &pw("wrong")), Err(e) if e.code == "backup_wrong_password"));
+    }
+
     #[test]
     fn round_trip() {
         let dir = temp("round");
