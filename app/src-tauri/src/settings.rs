@@ -188,8 +188,10 @@ pub fn inside(inner: &Path, outer: &Path) -> bool {
     i == o || i.starts_with(&format!("{o}\\"))
 }
 
-/// A drive path (`D:\...`) or a UNC share (`\\server\share\...`).
+/// A drive path (`D:\...`) or a UNC share (`\\server\share\...`, also written `//server/share/...`,
+/// which Windows opens the same way).
 fn absolute_windows_path(p: &str) -> bool {
+    let p = &p.replace('/', "\\");
     let b = p.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
     let unc = p.starts_with(r"\\") && !p.starts_with(r"\\?\") && !p.starts_with(r"\\.\") && p[2..].split('\\').filter(|s| !s.is_empty()).count() >= 2;
@@ -859,7 +861,7 @@ pub(crate) mod tests {
             (with(&|s| s.backup.location = Some(r"\\wsl.localhost\konak\var\lib\konak\apps\jellyfin\config".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(r"\\WSL$\konak\tmp".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(r"\\203.0.113.9\backups".into())), Some("settings_location_not_lan")),
-            (with(&|s| s.backup.location = Some("//wsl.localhost/konak/tmp".into())), Some("settings_location_relative")),
+            (with(&|s| s.backup.location = Some("//wsl.localhost/konak/tmp".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(out.join("missing").to_string_lossy().into())), Some("settings_location_missing")),
             (with(&|s| s.backup.location = Some(paths.home.to_string_lossy().into())), Some("settings_location_in_konak")),
             (with(&|s| s.backup.location = Some(paths.photos.join("sub").to_string_lossy().into())), Some("settings_location_in_library")),
@@ -873,6 +875,9 @@ pub(crate) mod tests {
         }
         assert_eq!(leftovers, 0, "the write probe is removed");
         assert!(absolute_windows_path(r"\\nas\share\konak") && !absolute_windows_path(r"\\nas"));
+        // Item 44.12: a share written with forward slashes is a share, and the LAN rule applies to it.
+        assert!(absolute_windows_path("//nas/share/konak") && !absolute_windows_path("//nas"));
+        assert_eq!(check_location(&paths, "//8.8.8.8/share/konak").unwrap_err(), "settings_location_not_lan");
         assert!(wsl_path(r"\\wsl$\konak\x") && wsl_path("//wsl.localhost/konak/x") && wsl_path(r"\\wsl.localhost"));
         // Local paths only here: resolving a UNC path would ask that host.
         assert!(!wsl_path(r"C:\wsl.localhost\x") && !wsl_path(r"D:\wsl$\x"));

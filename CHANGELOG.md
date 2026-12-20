@@ -22,6 +22,8 @@ Every change goes under **Unreleased** until the release that ships it.
   approve a restart that then started the app; the agent is now told to start it instead.
 - **A new app gets a port no other program uses on any address of the PC**, not only on 127.0.0.1, so it
   cannot clash with a program that listens on all addresses.
+- **A backup folder on a network share can be written with forward slashes** (`//nas/backups`); it was
+  refused as not a full path. The share must still be on the local network.
 
 ### Security
 - **A restore accepts only Konak's own local certificate authority.** A certificate in a backup is now
