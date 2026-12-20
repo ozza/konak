@@ -1264,10 +1264,34 @@ pub(crate) fn free_space(dir: &Path) -> Result<u64, String> {
 }
 
 /// Every regular file under `root` in name order, with its `/`-separated relative path. Links and
-/// junctions are not followed. Entries that cannot be read go to `skipped`.
+/// junctions are not followed. Each folder is held open while its files are handed to `f` and
+/// until its subfolders are opened (`paths::hold_folder`: no delete sharing, checked on the handle
+/// to be a plain folder), so no folder on the way can be swapped for a junction meanwhile. The root
+/// is followed (it may be a junction the user made) and walked by its real path. Entries that
+/// cannot be read go to `skipped`.
 fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&str, &Path, &std::fs::Metadata) -> Result<(), String>) -> Result<(), String> {
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
+    let (start, mut top) = match crate::paths::hold_folder(root, true) {
+        Ok(Some(h)) => (crate::paths::final_path(&h).unwrap_or_else(|_| root.to_path_buf()), Some(h)),
+        Ok(None) => (root.to_path_buf(), None),
+        Err(e) => {
+            skipped.push(format!("{label}/ (unreadable: {e})"));
+            return Ok(());
+        }
+    };
+    // Each entry keeps its parent folder held until it is opened itself.
+    let mut stack: Vec<(std::path::PathBuf, String, Option<std::rc::Rc<std::fs::File>>)> = vec![(start, String::new(), None)];
+    while let Some((dir, rel, _parent)) = stack.pop() {
+        let held = match if rel.is_empty() { Ok(top.take()) } else { crate::paths::hold_folder(&dir, false) } {
+            Ok(Some(h)) => std::rc::Rc::new(h),
+            Ok(None) => {
+                skipped.push(format!("{label}/{rel} (not a plain folder: left out)"));
+                continue;
+            }
+            Err(e) => {
+                skipped.push(format!("{label}/{rel} (unreadable: {e})"));
+                continue;
+            }
+        };
         let mut entries: Vec<_> = match std::fs::read_dir(&dir) {
             Ok(rd) => rd.flatten().collect(),
             Err(e) => {
@@ -1289,7 +1313,7 @@ fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&
             if meta.file_type().is_symlink() {
                 continue;
             } else if meta.is_dir() {
-                stack.push((e.path(), child));
+                stack.push((e.path(), child, Some(held.clone())));
             } else if meta.is_file() && !name.ends_with(PARTIAL) {
                 f(&child, &e.path(), &meta)?;
             }
@@ -2090,8 +2114,10 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
                 return Err(CANCELLED.into());
             }
             let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            match std::fs::File::open(abs) {
-                Ok(f) => {
+            // Never through a link swapped in since the folder was listed.
+            match crate::paths::open_plain_file(abs) {
+                Ok(None) => w.skip(format!("{label}/{rel} (not a plain file: left out)")),
+                Ok(Some(f)) => {
                     let r = std::io::BufReader::with_capacity(1 << 20, Cancellable(f, ctx.cancel));
                     let whole = w.add_reader(&format!("{label}/{rel}"), meta.len(), r, 0o644, mtime).map_err(write_error)?;
                     // A file still being written (an upload) grew or changed after its size was
@@ -2470,6 +2496,70 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A folder of a user folder swapped for a junction after its parent was listed is left out,
+    /// not followed: the walk opens each folder never through a link and checks it on the handle.
+    #[test]
+    fn a_folder_swapped_for_a_junction_during_the_walk_is_not_followed() {
+        let base = temp_dir("walk-swap");
+        let (root, outside) = (base.join("Photos"), base.join("outside"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("sub").join("a.jpg"), b"a").unwrap();
+        std::fs::write(root.join("z.txt"), b"z").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"s").unwrap();
+        let (mut seen, mut skipped) = (vec![], vec![]);
+        let r = walk(&root, &mut skipped, "photos", &mut |rel, _, _| {
+            // Files are taken while their folder is listed; `sub` comes after `z.txt`.
+            if rel == "z.txt" {
+                std::fs::rename(root.join("sub"), root.join("sub-real")).unwrap();
+                let out = shell::run("cmd.exe", &["/c", "mklink", "/J", &root.join("sub").to_string_lossy(), &outside.to_string_lossy()]);
+                assert!(out.ok, "{}", out.text);
+            }
+            seen.push(rel.to_string());
+            Ok(())
+        });
+        let _ = std::fs::remove_dir(root.join("sub"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(r, Ok(()));
+        assert_eq!(seen, ["z.txt"], "skipped: {skipped:?}");
+    }
+
+    /// While the files of a folder are read, the folder (and every one above it) cannot be renamed
+    /// or replaced: the walk holds it open without delete sharing.
+    #[test]
+    fn the_folder_being_read_is_held() {
+        let base = temp_dir("walk-held");
+        let root = base.join("Photos");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("a.jpg"), b"a").unwrap();
+        let mut moved = None;
+        let r = walk(&root, &mut vec![], "photos", &mut |_, _, _| {
+            moved = Some(std::fs::rename(root.join("sub"), root.join("sub-moved")).is_ok());
+            Ok(())
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((r, moved), (Ok(()), Some(false)));
+    }
+
+    /// A file of a user folder that is a link is never read through it, even when it was swapped
+    /// in after the folder was listed: it is opened without following links and checked.
+    #[test]
+    fn a_link_in_place_of_a_file_is_not_read() {
+        let base = temp_dir("walk-file-link");
+        let dir = base.join("Photos");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(base.join("secret.txt"), b"s").unwrap();
+        // A file symlink needs Developer Mode or admin rights; without them there is nothing to test.
+        if std::os::windows::fs::symlink_file(base.join("secret.txt"), dir.join("a.jpg")).is_err() {
+            let _ = std::fs::remove_dir_all(&base);
+            eprintln!("no symlink rights here");
+            return;
+        }
+        let opened = crate::paths::open_plain_file(&dir.join("a.jpg")).map(|f| f.is_some());
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(opened.ok(), Some(false));
     }
 
     #[test]
