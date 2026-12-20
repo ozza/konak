@@ -3164,6 +3164,47 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         }
     }
 
+    /// The app-id test the scripts make (`[[ "$id" =~ <this> ]]`), copied into every script that takes
+    /// an app id.
+    const SCRIPT_ID_RE: &str = "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$";
+
+    /// Item 45.19: every app-id test in the scripts (the files in `scripts/` and the scripts inside
+    /// the Rust files) is the same text, and that text accepts exactly what `valid_label` accepts.
+    #[test]
+    fn every_scripts_app_id_test_is_valid_label() {
+        let root = manifest_dir();
+        let mut found = 0;
+        for dir in ["scripts", "src"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = e.unwrap().path();
+                if !matches!(path.extension().and_then(|x| x.to_str()), Some("sh" | "rs")) || path.ends_with("catalog.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    for (at, _) in line.match_indices("=~ ^[a-z0-9]") {
+                        let re = line[at + 3..].split_whitespace().next().unwrap();
+                        assert_eq!(re, SCRIPT_ID_RE, "{}:{}", path.display(), n + 1);
+                        found += 1;
+                    }
+                }
+            }
+        }
+        // 5 script files and 8 scripts in the Rust files (2026-12-20).
+        assert!(found >= 13, "{found}");
+        let Some(bash) = crate::restore::script_tests::git_bash() else {
+            eprintln!("Git for Windows' bash not found: the bash half skipped");
+            return;
+        };
+        // No newline in a sample: Windows' command line does not carry one to Git's bash intact.
+        let samples = ["a", "jellyfin", "my-app2", "0", &"a".repeat(63), "", "-a", "a-", "A", "a_b", "a.b", "a b", &"a".repeat(64), "ü", "a/b"];
+        let script = format!("for id in \"$@\"; do if [[ \"$id\" =~ {SCRIPT_ID_RE} ]]; then echo 1; else echo 0; fi; done");
+        let out = std::process::Command::new(bash).env("LC_ALL", "C.UTF-8").arg("-c").arg(&script).arg("bash").args(samples).output().unwrap();
+        let got: Vec<bool> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l == "1").collect();
+        let want: Vec<bool> = samples.iter().map(|s| valid_label(s)).collect();
+        assert_eq!(got, want, "{samples:?}");
+    }
+
     #[test]
     fn default_names_are_unique_and_not_library_names() {
         let mut seen = std::collections::HashSet::new();
