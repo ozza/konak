@@ -20,15 +20,21 @@ Every change goes under **Unreleased** until the release that ships it.
   same word.
 - **An approval Konak refuses says why.** Approving an update with a breaking change left unticked now
   says the change must be ticked, instead of saying the approval came too late.
+- **Deeply nested files are restored.** A backed-up file whose full path on Windows is longer than 260
+  characters failed to restore; it now comes back like any other.
+- **Files with reserved Windows names get a clear message.** A backed-up file named like a Windows device
+  (for example `COM¹` or `CONIN$`, possible on other systems) is refused as such instead of failing
+  with a confusing error.
 
 ### Security
 - **AI agent replies stay redacted when an action starts Konak's Linux side.** When an approved start,
   install or backup started Konak's stopped Linux environment, its reply was masked with known secret
   patterns only; it is now checked against the apps' real secret values.
 - **Restored shortcuts cannot reach out on their own.** Shortcuts, internet links, theme files and `desktop.ini` files
-  restored into the Photos, Media or an app's files folder get `.disabled` added to their names, so Windows
-  Explorer does not act on them (one in a tampered backup could make the PC sign in to another computer).
-  The restore summary says when this happened.
+  restored into the Photos or Media folder get `.disabled` added to their names, so Windows Explorer does
+  not act on them (one in a tampered backup could make the PC sign in to another computer). The restore
+  summary says when this happened. An app's own files keep their names, because the app keeps track of
+  them by name, and a file already there unchanged is not written again beside it.
 - **Backups stay on your own network.** Konak no longer opens a backup folder, or a backup file to restore,
   on a network share whose computer is not on the local network (or cannot be found), because opening a
   share sends your Windows sign-in to that computer. A NAS at home still works, also one your router gives
@@ -51,6 +57,15 @@ Every change goes under **Unreleased** until the release that ships it.
   a new unguessable name each time Konak opens it, kept where only your account can read it, so another
   account on the PC cannot take the name first. A program that slips in beside Konak's connection is
   skipped: the agent's request goes to Konak itself.
+- **Restores and backups cannot be redirected by another account on the PC.** While a restore puts a file
+  in place, and while a backup reads a folder, the folders on the way are held so they cannot be renamed
+  or swapped for a link to somewhere else.
+- **A restore uses only what it checked, even from a network share.** Each part of the backup file is
+  compared with what the check read, as it is restored; a share that serves something else the second
+  time stops the restore before that part is used.
+- **Backups made elsewhere are marked.** When a backup was made on another PC or another Konak install,
+  the restore dialog says that apps restored from it run with its data as whoever made it left them, and
+  it suggests Konak's default folders instead of the folders that backup names.
 
 ## [0.1.1] - 2026-12-12
 

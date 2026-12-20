@@ -139,6 +139,52 @@ pub fn set_case_sensitive(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Folder `p` opened and held: others may read and write in it but not rename or delete it (no
+/// delete sharing), and while it is open NTFS renames none of the folders above it either. With
+/// `follow`, a link or junction at `p` is followed (a top the user chose may be one); without, `p`
+/// must be a plain folder, told from the handle (`FILE_FLAG_OPEN_REPARSE_POINT`), so a junction
+/// swapped in after a look by path is caught. `None`: not a folder, or not a plain one.
+pub fn hold_folder(p: &std::path::Path, follow: bool) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
+    // FILE_LIST_DIRECTORY (a data access) makes the share mode count against later opens.
+    let f = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).custom_flags(flags).open(p)?;
+    let m = f.metadata()?;
+    Ok((m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(f))
+}
+
+/// File `p` opened for reading, never through a link at `p` (`FILE_FLAG_OPEN_REPARSE_POINT`).
+/// `None`: what is there is not a plain file (a link, a junction, a folder), told from the handle.
+pub fn open_plain_file(p: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+    let m = f.metadata()?;
+    Ok((m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(f))
+}
+
+/// The path of what `f` is open on, as Windows names it now (links resolved), in the plain form.
+pub fn final_path(f: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: `buf` is writable for the length passed; flags 0: normalized, with a drive letter.
+        let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Too small: `n` is the length needed, with the NUL.
+        if n >= buf.len() {
+            buf.resize(n, 0);
+            continue;
+        }
+        return Ok(plain(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))));
+    }
+}
+
 thread_local! {
     static CASE_FLAG_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static PRIVATE_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -222,7 +268,7 @@ fn create_dir_with(p: &std::path::Path, sd: &crate::pipe::Descriptor) -> std::io
 
 /// `p` as CreateDirectoryW takes it: a path of 248 characters or more (its plain limit) as a full
 /// `\\?\` path, as std::fs passes it; a shorter one as it is.
-fn long_path(p: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn long_path(p: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     if p.as_os_str().len() < 248 {
         return Ok(p.to_path_buf());
     }
