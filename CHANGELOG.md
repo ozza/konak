@@ -12,6 +12,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **An interrupted backup no longer blocks an uninstall.** When Konak ended in the middle of a backup or
   restore and Windows later gave its process number to another Konak process, the uninstall could wait
   for a backup that was not running and then refuse.
+- **An AI agent is told when Konak's settings file is damaged.** The status, logs and name check tools
+  reported a damaged file as "setup not done, no apps"; they now say the file cannot be read.
 
 ## [0.1.2] - 2026-12-20
 

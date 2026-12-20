@@ -319,8 +319,14 @@ fn apps_json(list: Vec<apps::AppInfo>) -> Value {
     v
 }
 
-fn status(paths: &Paths, d: &Distro) -> Value {
-    let s = State::load(paths);
+/// `State::try_load` for the read-only tools: a damaged state.json is reported, not read as a fresh
+/// "setup not done" with no apps.
+fn state(paths: &Paths) -> Result<State, String> {
+    State::try_load(paths).map_err(|_| "state_unreadable: Konak's settings file (state.json in the Konak folder) is damaged; the Konak window and its log tell more".to_string())
+}
+
+fn status(paths: &Paths, d: &Distro) -> Result<Value, String> {
+    let s = state(paths)?;
     let steps: Vec<Value> = STEPS
         .iter()
         .map(|&id| {
@@ -346,11 +352,11 @@ fn status(paths: &Paths, d: &Distro) -> Value {
             .collect()
     };
     let catalog: Vec<Value> = crate::catalog::all().iter().map(|m| json!({"id": m.id(), "installed": s.apps.iter().any(|a| a.id == m.id())})).collect();
-    json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "catalog": catalog, "heartbeat": heartbeat_json(paths)})
+    Ok(json!({"setup": {"done": s.done, "steps": steps}, "distro": d, "apps": apps, "catalog": catalog, "heartbeat": heartbeat_json(paths)}))
 }
 
 fn logs(paths: &Paths, d: &Distro, args: LogsArgs) -> Result<Value, String> {
-    let id = resolve_app(&State::load(paths), &args.app)?;
+    let id = resolve_app(&state(paths)?, &args.app)?;
     if !d.running {
         return Err(diag::not_running(d));
     }
@@ -391,7 +397,7 @@ fn mdns(paths: &Paths, name: &str) -> Result<Value, String> {
     if !catalog::valid_label(name) {
         return Err(format!("invalid_name: {name:?} (lowercase letters, digits and inner hyphens, at most 63)"));
     }
-    let state = State::load(paths);
+    let state = state(paths)?;
     let konak_use = if name == HOME_NAME { Some(HOME_NAME.to_string()) } else { state.apps.iter().find(|a| a.name == name).map(|a| a.id.clone()) };
     let announced = diag::heartbeat(paths).is_some_and(|h| !h.stale(now()) && h.names.iter().any(|n| n == name));
     let ip = lan_ip().ok_or("no_lan_ip")?;
@@ -473,7 +479,7 @@ impl Server {
 
     #[tool(description = "Konak overview: setup steps and whether setup is done, the distro state, installed apps with live status, URL, the IP address URL while the app is served by the PC's LAN IP (lan_url, for devices that cannot open .local names), containers and whether they are claimed (unclaimed apps are reachable only from this PC until their admin account exists, and have no .local name yet), and the supervisor heartbeat age (stale after 60 s).")]
     async fn konak_status(&self) -> Result<String, String> {
-        self.run(|p, d| Ok(status(p, d))).await
+        self.run(|p, d| status(p, d)).await
     }
 
     #[tool(description = "Last log lines of an installed app's containers (default 200, at most 1000), with secrets redacted.")]
@@ -927,7 +933,7 @@ mod tests {
             crate::records::save(&paths, &crate::records::from_catalog(&crate::catalog::get(id).unwrap().with_port(port))).unwrap();
         }
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
-        let v = status(&paths, &d);
+        let v = status(&paths, &d).unwrap();
         let logs_err = logs(&paths, &d, LogsArgs { app: "jellyfin".into(), lines: None }).unwrap_err();
         let _ = std::fs::remove_dir_all(&home);
         assert!(logs_err.starts_with("distro not running"), "{logs_err}");
@@ -942,6 +948,23 @@ mod tests {
         assert_eq!(listed, want);
     }
 
+    /// A damaged state.json is reported as unreadable, not read as a fresh "setup not done" with no
+    /// apps (item 40.1).
+    #[test]
+    fn a_damaged_state_is_reported_as_unreadable() {
+        let paths = crate::settings::tests::temp_paths("mcp-state-damaged");
+        std::fs::write(paths.state_file(), "{ not json").unwrap();
+        let d = Distro { name: paths.distro.clone(), ..Default::default() };
+        let status = status(&paths, &d);
+        let logs = logs(&paths, &d, LogsArgs { app: "jellyfin".into(), lines: None });
+        let mdns = mdns(&paths, "movies");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for (tool, r) in [("status", status.map(|v| v.to_string())), ("logs", logs.map(|v| v.to_string())), ("mdns", mdns.map(|v| v.to_string()))] {
+            let e = r.expect_err(tool);
+            assert!(e.starts_with("state_unreadable"), "{tool}: {e}");
+        }
+    }
+
     #[test]
     fn status_urls_follow_the_fallback_ports() {
         let home = std::env::temp_dir().join(format!("konak-mcp-ports-test-{}", std::process::id()));
@@ -952,7 +975,7 @@ mod tests {
         crate::records::save(&paths, &crate::records::from_catalog(&crate::catalog::get("vaultwarden").unwrap().with_port(17104))).unwrap();
         std::fs::write(paths.supervisor_file(), r#"{"last_tick_unix":1,"lan_ip":"10.0.0.2","web_ports":{"http":18080,"https":18443},"port80_owner":"httpd.exe (pid 7)"}"#).unwrap();
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
-        let v = status(&paths, &d);
+        let v = status(&paths, &d).unwrap();
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(v["apps"][0]["url"], "https://vault.local:18443");
         assert_eq!(v["heartbeat"]["web_ports"], json!({"http": 18080, "https": 18443}));
@@ -976,7 +999,7 @@ mod tests {
         }
         std::fs::write(paths.supervisor_file(), r#"{"last_tick_unix":1,"lan_ip":"192.168.1.5","ip_sites_dropped":["immich"]}"#).unwrap();
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
-        let v = status(&paths, &d);
+        let v = status(&paths, &d).unwrap();
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(v["apps"][0]["lan_url"], "http://192.168.1.5:17201");
         assert_eq!(v["apps"][1]["lan_url"], Value::Null, "dropped by Caddy");
@@ -1020,7 +1043,7 @@ mod tests {
             shell::Out { ok: true, code: Some(0), text }
         });
         let d = Distro { name: paths.distro.clone(), exists: true, running: true, ..Default::default() };
-        let raw = status(&paths, &d);
+        let raw = status(&paths, &d).unwrap();
         let reply = redacted_reply(&paths, &d, Ok(raw.clone()), shell::STATUS_LIMIT).unwrap();
         let tool_logs = |lines: Option<u32>| redacted_reply(&paths, &d, logs(&paths, &d, LogsArgs { app: "memos".into(), lines }), shell::STATUS_LIMIT);
         let (log, tail) = (tool_logs(None).unwrap(), tool_logs(Some(1)).unwrap());
@@ -1047,7 +1070,7 @@ mod tests {
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let d = Distro { name: paths.distro.clone(), ..Default::default() };
-        let v = status(&paths, &d);
+        let v = status(&paths, &d).unwrap();
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(v["apps"][0], json!({"id": "nextcloud", "name": "git", "url": null, "lan_url": null, "claimed": true, "status": "distro_not_running"}));
     }
