@@ -205,7 +205,8 @@ const status = () => ({
   repairing,
   repair_error: null,
   storage_error: null,
-  mcp_pipe_off: q.has("pipeoff"),
+  // `?pipeoff` (another program holds the name) or `?pipeoff=failed`.
+  mcp_pipe_off: q.has("pipeoff") ? (q.get("pipeoff") === "failed" ? "failed" : "taken") : null,
   summary: q.has("setup") ? null : { minutes: 11.4, uac_prompts: 1, reboots: 1, download_mb: 612 },
 });
 

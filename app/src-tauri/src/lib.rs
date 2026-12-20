@@ -437,9 +437,9 @@ impl Drop for ReleaseBusy<'_> {
 /// an operation already running on one of them postpones the whole re-render (the supervisor
 /// retries a minute later), so two renders of one app never overlap.
 fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), String> {
+    let k = app.try_state::<Konak>().ok_or("not ready")?;
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
-    let k = app.try_state::<Konak>().ok_or("not ready")?;
     let state = State::try_load(&k.paths)?;
     if state.rendered_ports == ports {
         return Ok(());
@@ -858,7 +858,7 @@ impl confirm::Host for PipeHost<'_> {
 
     fn paused(&self, until_unix: u64) {
         log(&self.k.paths, &format!("mcp requests: {} denials in {} minutes; every request is denied without a dialog until {until_unix}", confirm::PAUSE_AFTER_DENIALS, confirm::PAUSE_S / 60));
-        let _ = self.app.emit("mcp-paused", serde_json::json!({ "until_unix": until_unix }));
+        let _ = self.app.emit("mcp-paused", paused_event(until_unix));
     }
 
     fn approved(&self, payload: &confirm::Payload) {
@@ -872,6 +872,11 @@ impl confirm::Host for PipeHost<'_> {
     fn run(&self, action: &pipe::Action) -> pipe::Reply {
         execute(self.app, action)
     }
+}
+
+/// The `mcp-paused` event: the pause's end, and the numbers the panel's text names.
+fn paused_event(until_unix: u64) -> serde_json::Value {
+    serde_json::json!({ "until_unix": until_unix, "count": confirm::PAUSE_AFTER_DENIALS, "minutes": confirm::PAUSE_S / 60 })
 }
 
 /// Why a pipe request's action cannot start now, before any dialog: a backup while the run guard is
@@ -2226,6 +2231,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(seen, [Some("taken"), Some("failed"), None]);
         assert!(log.contains("mcp pipe: GetTokenInformation failed (8); the MCP write tools are off") && log.contains("mcp pipe: created"), "{log}");
+        // Both notice texts say how often Konak tries again.
+        for l in [LOCALE_EN, LOCALE_TR] {
+            let l: serde_json::Value = serde_json::from_str(l).unwrap();
+            for kind in ["body", "failed"] {
+                let text = l["panel"]["mcp_pipe_off"][kind].as_str().unwrap();
+                assert!(text.contains(&PIPE_RETRY.as_secs().to_string()), "{kind}: {text}");
+            }
+        }
+    }
+
+    /// The supervisor's re-renders may run before Konak's state is managed: each asks `try_state`
+    /// before anything that would panic without it (audit 12-20 B-F1).
+    #[test]
+    fn the_rerenders_check_the_state_before_using_it() {
+        let src = include_str!("lib.rs");
+        for f in ["fn rerender_for_ports(", "fn rerender_for_lan_ip(", "fn rerender_as_ops("] {
+            let body = &src[src.find(f).unwrap_or_else(|| panic!("{f}"))..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let (guard, used) = (body.find("app.try_state::<Konak>()"), body.find("app.state::<Konak>()"));
+            assert!(guard.is_some() && (used.is_none() || guard < used), "{f}: try_state at {guard:?}, state at {used:?}");
+        }
+    }
+
+    /// The panel's pause notice says how many requests within how many minutes from the numbers
+    /// the pause is made of, sent with the event, not from numbers copied into the texts (audit
+    /// 12-20 TQ section 3).
+    #[test]
+    fn the_pause_notice_carries_the_pause_numbers() {
+        let v = paused_event(1234);
+        assert_eq!(v, serde_json::json!({"until_unix": 1234, "count": confirm::PAUSE_AFTER_DENIALS, "minutes": confirm::PAUSE_S / 60}));
+        for l in [LOCALE_EN, LOCALE_TR] {
+            let l: serde_json::Value = serde_json::from_str(l).unwrap();
+            let text = l["panel"]["mcp"]["paused"].as_str().unwrap();
+            assert!(["{count}", "{minutes}", "{time}"].iter().all(|p| text.contains(p)), "{text}");
+            assert!(!text.chars().any(|c| c.is_ascii_digit()), "a number copied into the text: {text}");
+        }
     }
 
     /// The setup program shows Konak's own icon, not NSIS's default.
@@ -2350,6 +2391,7 @@ mod tests {
             include_str!("records.rs"),
             include_str!("folder_check.rs"),
             include_str!("mcp.rs"),
+            include_str!("confirm.rs"),
         ];
         let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let has_text = |code: &str| {
@@ -2357,7 +2399,7 @@ mod tests {
                 [&l["errors"][code], &l["panel"]["restore"]["note"][code], &l["panel"]["backup"]["step"][code]].iter().any(|v| v.is_string())
             })
         };
-        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
+        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove|breaking)_[a-z_]+)""#).unwrap();
         // Literals of that shape that are not codes (a settings field in tests, a record field, MCP tool names and
         // fields).
         const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app", "backup_now", "backup_info"];

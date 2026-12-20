@@ -43,7 +43,7 @@
     summary: Summary | null;
     homeUrl: string;
     webPorts: WebPorts | null;
-    mcpPipeOff: boolean;
+    mcpPipeOff: "taken" | "failed" | null;
   } = $props();
 
   let apps = $state<AppInfo[] | null>(null);

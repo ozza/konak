@@ -40,6 +40,12 @@ describe("errorText", () => {
     expect(errorText("something broke")).toEqual({ message: null, details: "something broke" });
     expect(errorText("unknown_code: x")).toEqual({ message: null, details: "unknown_code: x" });
   });
+  it("an approval refused for an unticked breaking step has its own text; a late one has none", () => {
+    // McpConfirm shows the text when there is one, and its "too late" text otherwise.
+    expect(errorText("breaking_not_ticked").message).toBe(t("errors.breaking_not_ticked"));
+    expect(errorText("expired").message).toBeNull();
+    expect(errorText("no_such_request").message).toBeNull();
+  });
   it("uses the Turkish text when the panel is in Turkish", () => {
     setLanguage("tr");
     expect(errorText("folder_conflict").message).toBe(tr.errors.folder_conflict);
