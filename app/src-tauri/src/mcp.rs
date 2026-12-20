@@ -547,7 +547,7 @@ impl Server {
         self.write(Op::Stop, args.app, None, None).await
     }
 
-    #[tool(description = "Restarts an installed app's containers. A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the restart. Fails if Konak is not running.")]
+    #[tool(description = "Restarts a running app's containers; a stopped app is refused with not_running (start_app starts it). A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the restart. Fails if Konak is not running.")]
     async fn restart_app(&self, Parameters(args): Parameters<AppArgs>) -> Result<String, String> {
         self.write(Op::Restart, args.app, None, None).await
     }

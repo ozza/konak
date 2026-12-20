@@ -338,6 +338,8 @@ pub fn validate(state: &State, req: &Request, revision: &dyn Fn(&str) -> Result<
             Op::Rename if req.name.as_deref() == Some(app.name.as_str()) => return Err(format!("same_name: {id} is already called {}", app.name)),
             Op::Start if !app.stopped => return Err(format!("not_stopped: {id} is not stopped (restart_app restarts it)")),
             Op::Stop if app.stopped => return Err(format!("already_stopped: {id}")),
+            // As the panel's Restart, which is off for a stopped app: `apps::restart` would start it.
+            Op::Restart if app.stopped => return Err(format!("not_running: {id} is stopped (start_app starts it)")),
             Op::Claim if app.claimed => return Err(format!("already_claimed: {id}")),
             Op::Update if app.stopped => return Err(format!("update_app_stopped: {id} is stopped; an update starts it to check it, so start it first")),
             _ => {}
@@ -1006,7 +1008,10 @@ mod tests {
         let v2 = |j: &str| validate(&stopped, &req(j).unwrap(), &NO_REV);
         assert!(v2(r#"{"op":"stop","app":"movies"}"#).unwrap_err().starts_with("already_stopped"));
         assert_eq!(v2(r#"{"op":"start","app":"movies"}"#).unwrap().id, "jellyfin");
-        assert_eq!(v2(r#"{"op":"restart","app":"movies"}"#).unwrap().id, "jellyfin");
+        // Item 40.4: a stopped app is not restarted (the panel's Restart is off for it too): the
+        // agent is told to start it, so the person never approves a "restart" that starts it.
+        assert!(v2(r#"{"op":"restart","app":"movies"}"#).unwrap_err().starts_with("not_running"));
+        assert_eq!(v(r#"{"op":"restart","app":"movies"}"#).unwrap().id, "jellyfin");
         // Nothing before setup is done.
         let mut early = state();
         early.done = false;

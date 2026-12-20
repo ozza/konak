@@ -18,6 +18,8 @@ Every change goes under **Unreleased** until the release that ships it.
   restart could make it think the PC had restarted, or miss that it had.
 - **Apps stay off after an uninstall that keeps the data.** Their containers no longer start again when
   Konak's Linux environment is started later; reinstalling Konak starts them as before.
+- **An AI agent's restart of a stopped app is refused, as in the Konak window.** It used to ask you to
+  approve a restart that then started the app; the agent is now told to start it instead.
 
 ## [0.1.2] - 2026-12-20
 
