@@ -263,17 +263,19 @@ pub struct AppFailure {
     pub log: Option<String>,
 }
 
+/// The detail is masked with the secret values the restore knows (`REDACTOR`) besides the patterns.
 fn app_failure(id: &str, error: &str, log: Option<String>) -> AppFailure {
+    let known = |d: String| REDACTOR.with(|c| c.borrow().apply(&d));
     if error.starts_with(apps::FOLDER_MISSING) {
         // What the failure handling added after it goes to the details. Split on those suffixes
         // only: a Windows folder may hold "; " itself.
         let cut = ["; rolling back failed: ", "; the previous "].iter().filter_map(|m| error.find(m)).min().unwrap_or(error.len());
         let (missing, rest) = (&error[..cut], error[cut..].trim_start_matches("; "));
-        let detail = Some(rest).filter(|r| !r.is_empty()).map(|r| crate::redact::Redactor::new(vec![]).apply(r));
+        let detail = Some(rest).filter(|r| !r.is_empty()).map(|r| known(r.to_string()));
         return AppFailure { id: id.to_string(), error: missing.to_string(), detail, log };
     }
     let (error, detail) = crate::redact::code_and_detail(error, "restore_app_failed");
-    AppFailure { id: id.to_string(), error, detail, log }
+    AppFailure { id: id.to_string(), error, detail: detail.map(known), log }
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
@@ -1272,7 +1274,7 @@ pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, 
     let result = run_steps(&ctx, target, req, &mut summary);
     let (error, detail) = match &result {
         Err(f) => {
-            let (code, detail) = crate::redact::code_and_detail(&f.error, "backup_restore_failed");
+            let (code, detail) = crate::redact::code_and_detail(&REDACTOR.with(|c| c.borrow().apply(&f.error)), "backup_restore_failed");
             (Some(code), detail)
         }
         Ok(()) if !summary.failed.is_empty() || summary.libraries.values().chain(summary.content.values()).any(|f| f.failed > 0) => (Some("restore_some_failed".to_string()), None),
@@ -2573,6 +2575,8 @@ mod tests {
         distro_free: Option<u64>,
         windows_free: Option<u64>,
         fail_rollback: bool,
+        /// The text a failing rollback gives (default `rollback failed`).
+        rollback_error: Option<String>,
         panic_up: bool,
         /// A file whose presence `bring_up` records (`seen <name> true|false`).
         watch: Option<PathBuf>,
@@ -2667,7 +2671,7 @@ mod tests {
         fn roll_back(&self, id: &str, had_old: bool) -> Result<(), String> {
             self.call(format!("rollback {id} {had_old}"));
             if self.fail_rollback {
-                return Err("rollback failed".into());
+                return Err(self.rollback_error.clone().unwrap_or_else(|| "rollback failed".into()));
             }
             Ok(())
         }
@@ -4282,7 +4286,20 @@ mod tests {
         assert!(log.contains("restore vaultwarden failed") && log.contains("DB_PASSWORD=[redacted]"), "{log}");
         assert!(!log.contains("hunter22") && !log.contains(FAKE_SECRET), "{log}");
         let detail = summary.failed[0].detail.clone().unwrap_or_default();
-        assert!(!detail.contains("hunter22"), "{detail}");
+        assert!(!detail.contains("hunter22") && !detail.contains(FAKE_SECRET), "{detail}");
+    }
+
+    /// An app's failure detail is masked with the secret values the restore knows, not only by the
+    /// patterns: also when its error names a missing folder.
+    #[test]
+    fn a_failure_detail_is_masked_with_the_known_secrets() {
+        load_redactor(&FakeTarget::default(), &[]);
+        let folder = app_failure("vaultwarden", &format!("{}C:\\Data\\x; rolling back failed: key {FAKE_SECRET} rejected", apps::FOLDER_MISSING), None);
+        let other = app_failure("vaultwarden", &format!("compose said {FAKE_SECRET}"), None);
+        for f in [folder, other] {
+            let detail = f.detail.clone().unwrap_or_default();
+            assert!(detail.contains(crate::redact::MASK) && !detail.contains(FAKE_SECRET), "{f:?}");
+        }
     }
 
     #[test]
@@ -4340,6 +4357,21 @@ mod tests {
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!(last.error.as_deref(), Some("restore_aside_exists"));
         assert_eq!(last.detail.as_deref(), Some("vaultwarden: rolling back failed: rollback failed"));
+    }
+
+    /// A run's failure detail is masked with the secret values the restore knows, not only by the
+    /// patterns.
+    #[test]
+    fn a_run_failure_detail_is_masked_with_the_known_secrets() {
+        let (paths, file) = setup("leftover-secret", &[]);
+        write_backup(&file, &[app("nextcloud", "git-s", false, &[])], None, &[]);
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
+        let host = FakeHost::default();
+        let failing = FakeTarget { fail_rollback: true, rollback_error: Some(format!("mv said {FAKE_SECRET}")), ..Default::default() };
+        let _ = restore(&paths, &host, &failing, &request(&file, &["nextcloud"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let detail = host.events.borrow().last().cloned().unwrap().detail.unwrap_or_default();
+        assert!(detail.contains(crate::redact::MASK) && !detail.contains(FAKE_SECRET), "{detail}");
     }
 
     #[test]

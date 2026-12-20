@@ -1885,7 +1885,7 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
         }
         Err(f) => {
             crate::log(paths, &format!("backup failed at {}{}: {}", f.step, f.app.as_deref().map(|a| format!(" ({a})")).unwrap_or_default(), redact(&f.error)));
-            let (error, detail) = crate::redact::code_and_detail(&f.error, if f.step == "app" { "backup_app_failed" } else { "backup_failed" });
+            let (error, detail) = crate::redact::code_and_detail(&redact(&f.error), if f.step == "app" { "backup_app_failed" } else { "backup_failed" });
             record(paths, entry("failed", 0, Some(error.clone()), detail.clone(), Some(f.step.into()), 0, vec![]));
             host.progress(&Progress { state: "failed", step: f.step, app: f.app.clone(), done_bytes: None, total_bytes: None, error: Some(error), detail, skipped: None, notes: None });
         }
@@ -2420,6 +2420,8 @@ pub(crate) mod tests {
         fail_snapshot: bool,
         /// How many `drop_snapshot` calls fail first.
         drop_fails: std::cell::Cell<u32>,
+        /// `sizes` fails with this text.
+        sizes_error: Option<String>,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -2428,7 +2430,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false, drop_fails: std::cell::Cell::new(0) }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false, drop_fails: std::cell::Cell::new(0), sizes_error: None }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -2453,6 +2455,9 @@ pub(crate) mod tests {
             if self.fail_start { Err("start failed".into()) } else { Ok(()) }
         }
         fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
+            if let Some(e) = &self.sizes_error {
+                return Err(e.clone());
+            }
             Ok(self.sizes.iter().filter(|s| ids.contains(&s.id.as_str())).cloned().collect())
         }
         fn snapshot(&self, id: &str) -> Result<String, String> {
@@ -3874,6 +3879,28 @@ pub(crate) mod tests {
         let row = listed.iter().find(|e| e.created_unix == 5).expect("the interrupted run is listed");
         assert_eq!((row.status, row.error.as_deref(), row.file.as_str()), ("failed", Some(INTERRUPTED), ""));
         assert_eq!(runs.iter().map(|r| r.result.as_str()).collect::<Vec<_>>(), ["finished", "failed"]);
+    }
+
+    /// A failed run's detail (history and event) is masked with the apps' secret values, not only
+    /// by the patterns: the distro's output can carry them.
+    #[test]
+    fn a_failed_run_detail_is_masked_with_the_known_secrets() {
+        let (paths, out) = konak_with_apps("run-fail-secret", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.sizes_error = Some(format!("du said {FAKE_SECRET}"));
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
+        drop(guard);
+        let history = load_history(&paths);
+        let event = host.events.borrow().last().cloned().unwrap();
+        cleanup(&paths, &out);
+        assert!(r.is_err());
+        for detail in [history[0].detail.clone(), event.detail.clone()] {
+            let detail = detail.unwrap_or_default();
+            assert!(detail.contains(crate::redact::MASK) && !detail.contains(FAKE_SECRET), "{detail}");
+        }
     }
 
     #[test]

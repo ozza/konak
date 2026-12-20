@@ -20,6 +20,10 @@ Every change goes under **Unreleased** until the release that ships it.
 - **A backup cut short is in the backup history.** When Konak was closed or the PC turned off during a
   backup, the run left no trace; it is now listed as a backup that did not finish.
 
+### Security
+- **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
+  backup, restore or app restore are masked with the app's own secret values, not only by common patterns.
+
 ## [0.1.2] - 2026-12-20
 
 ### Fixed
