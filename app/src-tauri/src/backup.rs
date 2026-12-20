@@ -195,6 +195,8 @@ impl Drop for InstallMarker {
 static CANCEL: AtomicBool = AtomicBool::new(false);
 /// The error (and history/event code) of a backup the user cancelled.
 pub const CANCELLED: &str = "backup_cancelled";
+/// The history's error code of a run that never ended (Konak was closed or the PC went off).
+pub const INTERRUPTED: &str = "backup_interrupted";
 
 /// Asks the running backup to stop: it ends at the next file or chunk, the app being archived is
 /// started again, and the partial file is deleted. `backup_not_running` when no backup runs (a
@@ -366,7 +368,12 @@ impl Apps for DistroApps<'_> {
         out.ok.then_some(()).ok_or_else(|| format!("stop of {id} failed: {}", shell::tail(&out.text, 4)))
     }
     fn start(&self, id: &str) -> Result<(), String> {
-        crate::apps::compose_start(self.0, id, "start", "start")
+        crate::apps::compose_start(self.0, id, "start", "start")?;
+        // Back only once it answers on its port, as after an install (the same probe Caddy's path takes).
+        match definition_of(self.0, id).filter(|d| d.port() != 0) {
+            Some(d) => answering(id, d.port(), Duration::from_secs(u64::from(d.health_timeout_s())), Duration::from_secs(2), &|p| crate::diag::port_answers(p, Duration::from_secs(3))),
+            None => Ok(()),
+        }
     }
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
         let out = shell::distro_script(&self.0.distro, SIZES_SH, ids);
@@ -394,11 +401,32 @@ impl Apps for DistroApps<'_> {
     }
 }
 
+/// Waits until `answers(port)` holds, trying every `every` for up to `window` (at least once).
+fn answering(id: &str, port: u16, window: Duration, every: Duration, answers: &dyn Fn(u16) -> bool) -> Result<(), String> {
+    let deadline = Instant::now() + window;
+    loop {
+        if answers(port) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{id} did not answer on 127.0.0.1:{port} within {} s after it was started", window.as_secs()));
+        }
+        std::thread::sleep(every);
+    }
+}
+
 /// Runs `f` with app `id` stopped, and starts it again afterwards only if it was running, whether
 /// `f` succeeded or not. A stop that fails is undone with a start.
 pub fn with_stopped<T>(apps: &dyn Apps, id: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_stopped_then(apps, id, || Ok(()), f)
+}
+
+/// `with_stopped`, with `before_stop` run first when the app runs (and only then); when it fails,
+/// the app is not stopped and its error is the result.
+fn with_stopped_then<T>(apps: &dyn Apps, id: &str, before_stop: impl FnOnce() -> Result<(), String>, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let was_running = apps.running(id)?;
     if was_running {
+        before_stop()?;
         if let Err(e) = apps.stop(id) {
             let back = apps.start(id).err().map(|b| format!("; starting it again failed too: {b}")).unwrap_or_default();
             return Err(format!("{e}{back}"));
@@ -705,19 +733,66 @@ fn history_file(paths: &Paths) -> PathBuf {
     paths.home.join("backup-history.json")
 }
 
-fn load_history(paths: &Paths) -> Vec<HistoryEntry> {
+fn load_file(paths: &Paths) -> Vec<HistoryEntry> {
     std::fs::read(history_file(paths)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The run going on in this process (its Konak home and `created_unix`): its `running` row is not
+/// part of the history until it ends.
+static LIVE_RUN: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
+/// The history as it is shown: a run's `running` row (written at its start) is left out while that
+/// run goes on, and is a failed run (`INTERRUPTED`) once it is not, as when Konak ended in the middle.
+fn load_history(paths: &Paths) -> Vec<HistoryEntry> {
+    let live = LIVE_RUN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    load_file(paths)
+        .into_iter()
+        .filter(|h| h.status != "running" || live.as_ref() != Some(&(paths.home.clone(), h.created_unix)))
+        .map(|mut h| {
+            if h.status == "running" {
+                h.status = "failed".into();
+                h.error = Some(INTERRUPTED.into());
+            }
+            h
+        })
+        .collect()
 }
 
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
+/// Adds `e` as the newest row; the history's own `running` row of the run going on is replaced.
 fn record(paths: &Paths, e: HistoryEntry) {
     let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = load_history(paths);
     h.insert(0, e);
+    save_history(paths, h);
+}
+
+fn save_history(paths: &Paths, mut h: Vec<HistoryEntry>) {
     h.truncate(HISTORY_MAX);
     if let Err(e) = settings::write_atomic(&history_file(paths), &serde_json::to_vec_pretty(&h).unwrap()) {
         crate::log(paths, &format!("backup history not saved: {e}"));
+    }
+}
+
+/// While it lives, the run `e` (a `running` row, written now) goes on; its end's `record` replaces
+/// the row. A Konak that ends first leaves the row, shown as interrupted (`load_history`).
+struct LiveRun;
+
+impl LiveRun {
+    fn start(paths: &Paths, e: HistoryEntry) -> LiveRun {
+        *LIVE_RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some((paths.home.clone(), e.created_unix));
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = load_file(paths);
+        h.insert(0, e);
+        save_history(paths, h);
+        LiveRun
+    }
+}
+
+impl Drop for LiveRun {
+    fn drop(&mut self) {
+        *LIVE_RUN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -893,29 +968,49 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
         };
         a.older_than_installed = matches!((backed_up, here), (Some(b), Some(h)) if b < h);
     }
-    let (mut crt, mut key) = (None, None);
-    if manifest.konak_files.iter().any(|f| f == "ca/root.crt") {
-        // Stopped with an error once both are read, or at the first user file.
-        let _ = b.for_each_entry(|e, _, r| {
-            let slot = match e {
-                fmt::Entry::Konak(p) if p == "ca/root.crt" => &mut crt,
-                fmt::Entry::Konak(p) if p == "ca/root.key" => &mut key,
-                fmt::Entry::Content { .. } | fmt::Entry::Library { .. } => return Err("past the CA".into()),
-                _ => return Ok(()),
-            };
-            let mut body = String::new();
-            std::io::Read::read_to_string(&mut std::io::Read::take(r, 1 << 20), &mut body).map_err(|e| e.to_string())?;
-            *slot = Some(body);
-            if crt.is_some() && key.is_some() {
-                return Err("both read".into());
-            }
-            Ok(())
-        });
-    }
+    let (crt, key) = if manifest.konak_files.iter().any(|f| f == "ca/root.crt") { ca_files(b, INSPECT_SCAN_MAX) } else { (None, None) };
     let ca_fingerprint = crt.as_deref().and_then(crate::ca::restored_fingerprint);
     let ca_valid = matches!((&crt, &key), (Some(c), Some(k)) if crate::ca::check_restored_root(c, k).is_ok());
     folders.retain(|id, _| manifest.apps.iter().any(|a| &a.id == id));
     Ok(Inspected { manifest, ca_fingerprint, ca_valid, folders, own })
+}
+
+/// How much of a backup `inspect` decompresses while it looks for the CA files. They come right
+/// after the manifest in this build's files; files of some earlier builds have them after the apps.
+const INSPECT_SCAN_MAX: u64 = 1 << 30;
+
+/// The root CA files of an opened backup (`ca/root.crt`, `ca/root.key`), read in archive order.
+/// The walk stops once both are read, at the first user file, or once `scan_max` bytes of other
+/// entries were read past: a file whose CA lies further in is shown without its CA.
+fn ca_files(b: fmt::Backup, scan_max: u64) -> (Option<String>, Option<String>) {
+    let (mut crt, mut key) = (None, None);
+    let mut left = scan_max;
+    let _ = b.for_each_entry(|e, _, r| {
+        let slot = match e {
+            fmt::Entry::Konak(p) if p == "ca/root.crt" => &mut crt,
+            fmt::Entry::Konak(p) if p == "ca/root.key" => &mut key,
+            fmt::Entry::Content { .. } | fmt::Entry::Library { .. } => return Err("past the CA".into()),
+            // Read past here, within what is left to read.
+            _ => {
+                let read = std::io::copy(&mut std::io::Read::take(r, left + 1), &mut std::io::sink()).map_err(|e| e.to_string())?;
+                return match left.checked_sub(read) {
+                    Some(l) => {
+                        left = l;
+                        Ok(())
+                    }
+                    None => Err("past the scan limit".into()),
+                };
+            }
+        };
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(r, 1 << 20), &mut body).map_err(|e| e.to_string())?;
+        *slot = Some(body);
+        if crt.is_some() && key.is_some() {
+            return Err("both read".into());
+        }
+        Ok(())
+    });
+    (crt, key)
 }
 
 // ---- Retention -------------------------------------------------------------------------------------
@@ -1763,10 +1858,11 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
     let created = now();
     // Before the run reads the password: a change during the run does not mark its file as new.
     let stamp = password_stamp(paths);
+    let _live = LiveRun::start(paths, HistoryEntry { file: String::new(), created_unix: created, size_bytes: 0, apps: vec![], status: "running".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled, password: None });
     let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
-    let mut ids = vec![];
-    let result = run_steps(paths, &ctx, apps, created, log_n, include, &mut partial, &mut ids);
+    let (mut ids, mut done) = (vec![], vec![]);
+    let result = run_steps(paths, &ctx, apps, created, log_n, include, &mut partial, &mut ids, &mut done);
     let was_cancelled = result.is_err() && cancelled();
     CANCEL.store(false, Ordering::SeqCst);
     let file_for_history = match (&result, &partial) {
@@ -1812,12 +1908,13 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
         }
         Err(f) if was_cancelled => {
             crate::log(paths, &format!("backup cancelled at {}{}", f.step, f.app.as_deref().map(|a| format!(" ({a})")).unwrap_or_default()));
-            record(paths, entry("cancelled", 0, Some(CANCELLED.into()), None, Some(f.step.into()), 0, vec![]));
+            // The apps archived before the cancel, not every app chosen.
+            record(paths, HistoryEntry { apps: done.clone(), ..entry("cancelled", 0, Some(CANCELLED.into()), None, Some(f.step.into()), 0, vec![]) });
             host.progress(&Progress { state: "cancelled", step: f.step, app: f.app.clone(), done_bytes: None, total_bytes: None, error: Some(CANCELLED.into()), detail: None, skipped: None, notes: None });
         }
         Err(f) => {
             crate::log(paths, &format!("backup failed at {}{}: {}", f.step, f.app.as_deref().map(|a| format!(" ({a})")).unwrap_or_default(), redact(&f.error)));
-            let (error, detail) = crate::redact::code_and_detail(&f.error, if f.step == "app" { "backup_app_failed" } else { "backup_failed" });
+            let (error, detail) = crate::redact::code_and_detail(&redact(&f.error), if f.step == "app" { "backup_app_failed" } else { "backup_failed" });
             record(paths, entry("failed", 0, Some(error.clone()), detail.clone(), Some(f.step.into()), 0, vec![]));
             host.progress(&Progress { state: "failed", step: f.step, app: f.app.clone(), done_bytes: None, total_bytes: None, error: Some(error), detail, skipped: None, notes: None });
         }
@@ -1850,7 +1947,7 @@ pub struct CopySpec {
 /// The run; on success the backup file and what it left out (from `checksums.json`, plus apps that
 /// were archived but did not start again).
 #[allow(clippy::too_many_arguments)]
-fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8, include: Option<&settings::Include>, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
+fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8, include: Option<&settings::Include>, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>, done_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
     ctx.step("prepare", None, 0);
     let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
     if !state.done {
@@ -1873,7 +1970,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
         content: chosen.content.clone(),
         log_n,
     };
-    let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out)?;
+    let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out, done_out)?;
     prune(paths, &spec.dir, s.backup.keep as usize, &spec.passphrase, &final_path, ids_out);
     Ok((final_path, left_out))
 }
@@ -1889,7 +1986,7 @@ pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -
     let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
     let s = settings::load(paths);
     let (mut partial, mut ids) = (None, vec![]);
-    let result = write_steps(paths, &ctx, apps, spec, &state, &s, created, &mut partial, &mut ids);
+    let result = write_steps(paths, &ctx, apps, spec, &state, &s, created, &mut partial, &mut ids, &mut vec![]);
     let remove = |p: &Path| {
         if let Err(e) = std::fs::remove_file(p) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -1910,8 +2007,9 @@ pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -
 }
 
 /// The file of `spec`, from the size check to its verified final name; with what it left out.
+/// `done_out` gets each app once it is archived (a cancelled run's history names those).
 #[allow(clippy::too_many_arguments)]
-fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state: &State, s: &settings::Settings, created: u64, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
+fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state: &State, s: &settings::Settings, created: u64, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>, done_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
     let dir = &spec.dir;
     let pw = &spec.passphrase;
     let log_n = spec.log_n;
@@ -2047,13 +2145,6 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             absent.push(id.to_string());
             continue;
         }
-        // Without the marker, a Konak that ended now would leave the app stopped: it is not stopped then.
-        if let Err(e) = settings::write_atomic(&inflight_file(paths), serde_json::json!({ "app": id }).to_string().as_bytes()) {
-            let e = format!("cannot record the backup in progress: {e}");
-            ctx.host.release(id, &Err(e.clone()));
-            left_out(&mut w, &e);
-            continue;
-        }
         let before = w.bytes();
         // Stopped only while its snapshot is taken; its state is then read from the snapshot while
         // it runs again, and the snapshot goes whatever the read did (a Konak that ends first leaves
@@ -2062,7 +2153,10 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         // with any is archived whole while it is stopped, as before snapshots.
         let mut snapshot = None;
         let mut read_stopped = None;
-        let stopped = with_stopped(apps, id, || {
+        // Only an app the run stops gets the marker that has the next start start it again (a
+        // Konak that ends while it is stopped would leave it so); without the marker it is not stopped.
+        let mark = || settings::write_atomic(&inflight_file(paths), serde_json::json!({ "app": id }).to_string().as_bytes()).map_err(|e| format!("cannot record the backup in progress: {e}"));
+        let stopped = with_stopped_then(apps, id, mark, || {
             let name = apps.snapshot(id)?;
             if !z.volumes.is_empty() {
                 read_stopped = Some(archive_app(apps, ctx, &mut w, z, &name, created));
@@ -2094,6 +2188,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         // A cancel is not the app's failure; one whose restart failed too (text after the code) is.
         let user_cancel = matches!(&result, Err(e) if e.ends_with(CANCELLED));
         ctx.host.release(id, if user_cancel { &Ok(()) } else { &result });
+        if result.is_ok() || archived {
+            done_out.push(id.to_string());
+        }
         match result {
             Ok(()) => {}
             Err(e) if ctx.cancelled() => return Err(app_fail(e)),
@@ -2352,6 +2449,8 @@ pub(crate) mod tests {
         fail_snapshot: bool,
         /// How many `drop_snapshot` calls fail first.
         drop_fails: std::cell::Cell<u32>,
+        /// `sizes` fails with this text.
+        sizes_error: Option<String>,
     }
 
     type ReadHook = Box<dyn Fn(&str)>;
@@ -2360,7 +2459,7 @@ pub(crate) mod tests {
 
     impl FakeApps {
         fn new(running: bool) -> Self {
-            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false, drop_fails: std::cell::Cell::new(0) }
+            FakeApps { running, fail_stop: false, fail_stop_of: None, fail_start: false, stop_detail: "", calls: RefCell::new(vec![]), sizes: vec![], data: b"tar".to_vec(), on_read: None, not_files: vec![], fail_read: false, fail_snapshot: false, drop_fails: std::cell::Cell::new(0), sizes_error: None }
         }
         fn read(&self, what: String, read: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), String>) -> Result<(), String> {
             if let Some(f) = &self.on_read {
@@ -2385,6 +2484,9 @@ pub(crate) mod tests {
             if self.fail_start { Err("start failed".into()) } else { Ok(()) }
         }
         fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
+            if let Some(e) = &self.sizes_error {
+                return Err(e.clone());
+            }
             Ok(self.sizes.iter().filter(|s| ids.contains(&s.id.as_str())).cloned().collect())
         }
         fn snapshot(&self, id: &str) -> Result<String, String> {
@@ -2449,6 +2551,21 @@ pub(crate) mod tests {
         let a = FakeApps { fail_start: true, ..FakeApps::new(true) };
         let e = with_stopped(&a, "vaultwarden", || Ok(())).unwrap_err();
         assert!(e.contains("did not start again") && e.contains("start failed"), "{e}");
+    }
+
+    /// An app started again after its snapshot counts as started once its port answers within its
+    /// health time, as after an install; one that never answers is a start that failed.
+    #[test]
+    fn a_restarted_app_must_answer_on_its_port() {
+        let tries = Cell::new(0);
+        let third = |_: u16| {
+            tries.set(tries.get() + 1);
+            tries.get() >= 3
+        };
+        assert_eq!(answering("nextcloud", 17100, Duration::from_secs(30), Duration::ZERO, &third), Ok(()));
+        assert_eq!(tries.get(), 3);
+        let e = answering("nextcloud", 17100, Duration::ZERO, Duration::ZERO, &|_| false).unwrap_err();
+        assert!(e.contains("did not answer") && e.contains("17100"), "{e}");
     }
 
     fn sched(kind: &str, time: &str, weekday: u8) -> Schedule {
@@ -3082,6 +3199,27 @@ pub(crate) mod tests {
 
     fn files_in(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()
+    }
+
+    /// The marker that has the next start start an app again is written only for an app the run
+    /// stops: one that was not running (it crashed, or never came up) is not started by a Konak that
+    /// ends while it is read.
+    #[test]
+    fn an_app_that_was_not_running_gets_no_restart_marker() {
+        let (paths, out) = konak_with_apps("run-not-running", &["nextcloud"]);
+        let seen: Seen = Default::default();
+        let mut apps = FakeApps::new(false);
+        // With a named volume it is read inside the stop window, where the marker would be.
+        apps.sizes = vec![size("nextcloud", &["db"])];
+        let (log, p2) = (seen.clone(), paths.clone());
+        apps.on_read = Some(Box::new(move |what| log.borrow_mut().push((what.to_string(), inflight_app(&p2)))));
+        let guard = test_guard();
+        let r = run(&paths, &fake_host(), &apps, &guard, 10, false, None);
+        drop(guard);
+        cleanup(&paths, &out);
+        assert!(r.is_ok(), "{r:?}");
+        let seen = seen.borrow().clone();
+        assert!(!seen.is_empty() && seen.iter().all(|(_, marker)| marker.is_none()), "{seen:?}");
     }
 
     #[test]
@@ -3753,6 +3891,105 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(running_op(), None);
+    }
+
+    /// `inspect` decompresses at most `scan_max` bytes of other entries while it looks for the CA:
+    /// a file whose CA lies after more app data (a file of an earlier build, or a crafted one that
+    /// expands to terabytes) is shown without its CA instead of being read to its end.
+    #[test]
+    fn the_ca_scan_stops_after_its_limit() {
+        let dir = temp_dir("ca-scan-cap");
+        let file = dir.join("b.konakbackup");
+        // Its apps come before the CA: 16 bytes of folder, then the volume stream.
+        fmt::tests::write_sample(&file, "pw", &fmt::tests::manifest(1), &[7u8; 4096]);
+        let open = || fmt::open(&file, &fmt::tests::pw("pw")).unwrap();
+        let (within, _) = ca_files(open(), 1 << 20);
+        let (past, _) = ca_files(open(), 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(within.as_deref(), Some("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(past, None, "the scan stopped in the volume stream");
+    }
+
+    /// A run leaves a row from its start: a Konak that ends in the middle of it (killed, the PC
+    /// switched off) still has the run in the history, shown as interrupted. While the run goes on
+    /// the row is not listed, and its end replaces it.
+    #[test]
+    fn a_run_that_never_ends_is_listed_as_interrupted() {
+        let (paths, out) = konak_with_apps("run-killed", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        // The history file's statuses and how many rows `list` shows, while the app is read.
+        type During = std::rc::Rc<RefCell<Option<(Vec<String>, usize)>>>;
+        let during: During = Default::default();
+        let (seen, p) = (during.clone(), paths.clone());
+        apps.on_read = Some(Box::new(move |_| {
+            let file: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(history_file(&p)).unwrap_or_default()).unwrap_or_default();
+            *seen.borrow_mut() = Some((file.iter().map(|h| h["status"].as_str().unwrap_or("").to_string()).collect(), list(&p).len()));
+        }));
+        let guard = test_guard();
+        let r = run(&paths, &fake_host(), &apps, &guard, 10, true, None);
+        drop(guard);
+        let after = load_history(&paths);
+        // What a Konak that ended there leaves: the run's start row, and no run going on.
+        let mut killed = after[0].clone();
+        killed.status = "running".into();
+        killed.created_unix = 5;
+        let mut h = after.clone();
+        h.push(killed);
+        settings::write_atomic(&history_file(&paths), &serde_json::to_vec(&h).unwrap()).unwrap();
+        let listed = list(&paths);
+        let runs = recent_runs(&paths, 5);
+        cleanup(&paths, &out);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(during.borrow().clone(), Some((vec!["running".to_string()], 0)), "written at the start, not listed meanwhile");
+        assert_eq!(after.iter().map(|h| h.status.as_str()).collect::<Vec<_>>(), ["ok"], "the end replaced it");
+        let row = listed.iter().find(|e| e.created_unix == 5).expect("the interrupted run is listed");
+        assert_eq!((row.status, row.error.as_deref(), row.file.as_str()), ("failed", Some(INTERRUPTED), ""));
+        assert_eq!(runs.iter().map(|r| r.result.as_str()).collect::<Vec<_>>(), ["finished", "failed"]);
+    }
+
+    /// A failed run's detail (history and event) is masked with the apps' secret values, not only
+    /// by the patterns: the distro's output can carry them.
+    #[test]
+    fn a_failed_run_detail_is_masked_with_the_known_secrets() {
+        let (paths, out) = konak_with_apps("run-fail-secret", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        apps.sizes_error = Some(format!("du said {FAKE_SECRET}"));
+        let host = fake_host();
+        let guard = test_guard();
+        let r = run(&paths, &host, &apps, &guard, 10, false, None);
+        drop(guard);
+        let history = load_history(&paths);
+        let event = host.events.borrow().last().cloned().unwrap();
+        cleanup(&paths, &out);
+        assert!(r.is_err());
+        for detail in [history[0].detail.clone(), event.detail.clone()] {
+            let detail = detail.unwrap_or_default();
+            assert!(detail.contains(crate::redact::MASK) && !detail.contains(FAKE_SECRET), "{detail}");
+        }
+    }
+
+    /// A cancelled run's row names the apps it had archived before the cancel, not every app chosen.
+    #[test]
+    fn a_cancelled_row_lists_only_the_apps_done() {
+        let (paths, out) = konak_with_apps("run-cancel-apps", &["nextcloud", "jellyfin"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[]), size("jellyfin", &[])];
+        apps.on_read = Some(Box::new(|what| {
+            if what.starts_with("folder jellyfin") {
+                cancel().unwrap();
+            }
+        }));
+        let guard = test_guard();
+        let r = run(&paths, &fake_host(), &apps, &guard, 10, false, None);
+        drop(guard);
+        let history = load_history(&paths);
+        let listed = list(&paths);
+        cleanup(&paths, &out);
+        assert!(r.is_err());
+        assert_eq!((history[0].status.as_str(), history[0].apps.clone()), ("cancelled", vec!["nextcloud".to_string()]));
+        assert_eq!(listed[0].apps, ["nextcloud"]);
     }
 
     #[test]

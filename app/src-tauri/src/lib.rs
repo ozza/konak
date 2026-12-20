@@ -1638,7 +1638,7 @@ async fn restore_backup(
     ca: Option<bool>,
     content_folders: Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
 ) -> Result<(), String> {
-    let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), content_folders: content_folders.unwrap_or_default() };
+    let req = restore::Request { path, password: password.into(), apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), content_folders: content_folders.unwrap_or_default() };
     // Off the UI thread: the share check resolves a name, and the storage check may set the store up.
     tauri::async_runtime::spawn_blocking(move || {
         // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.

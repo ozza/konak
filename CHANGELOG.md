@@ -46,10 +46,39 @@ Every change goes under **Unreleased** until the release that ships it.
   record.
 - **Leftover temporary files are cleaned up.** Files a crash left while Konak saved an install record
   or its backup key are removed at the next start.
+- **A restore never half-finishes an app.** When Konak could not note that an app's restore was about to be
+  completed, it went on anyway, and a Konak closed right then could later undo that app to data already deleted.
+  The app's restore now fails instead, and the app keeps the data it had.
+- **Opening a backup file in the restore dialog stays quick.** Looking for the backup's certificate no longer
+  reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
+- **A backup cut short is in the backup history.** When Konak was closed or the PC turned off during a
+  backup, the run left no trace; it is now listed as a backup that did not finish.
+- **A cancelled backup lists only the apps it got to.** Its row in the backup history named every app chosen,
+  also those it never reached.
+- **A restore that stops at its first checks says when it changed something.** If it first had to undo or
+  complete an earlier restore that had not finished, it now says so instead of reading as if nothing changed.
+- **Files with long non-English names are restored.** A file whose name has many accented or Turkish letters
+  was refused although Windows accepts the name.
+- **Restored photos and files keep their dates.** Files a restore writes into Photos, Media or an app's folder
+  get the date they had when they were backed up, instead of the day of the restore.
+- **A restore says when a file may be incomplete.** A file that was being changed while the backup read it is
+  still restored, but the restore now says its copy may be incomplete instead of passing it off as whole.
+- **No leftover temporary files from a cut-short restore.** The hidden temporary files a restore leaves when
+  Konak ends in the middle of it are removed by the next restore into the same folders.
+- **A stopped app stays stopped after an interrupted backup.** An app that was not running when a backup reached
+  it was started by Konak's next start if the backup had been cut short.
+- **A backup says when an app did not come back.** After its snapshot, an app counts as running again only once
+  it answers, as after an install; one that does not is reported instead of being taken as fine.
+- **An uninstall waits for a backup that starts at the last moment.** A backup, restore or app install that
+  started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off.
 
 ### Security
 - **Image download errors are masked in the log.** What the image download printed during an update
   is checked for secrets before it is written to the log or shown.
+- **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
+  backup, restore or app restore are masked with the app's own secret values, not only by common patterns.
+- **A restore's backup password is kept as a secret in memory.** It is wiped once the restore is done and never
+  shown in any technical output.
 
 ## [0.1.2] - 2026-12-20
 

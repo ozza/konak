@@ -120,7 +120,9 @@ pub fn owned_processes(procs: &[Proc], me: u32, exe: &Path, paths: &Paths, wsl: 
 /// Stops the processes this install owns (see `owned_processes`). With `with_konak` false, only the
 /// children (caddy, mdns-responder, keepalive): a starting Konak clears leftovers of an earlier run
 /// that way, without touching `--mcp` servers started from the same exe.
-fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool) -> Result<String, String> {
+/// `idle`: checked once the processes are listed, right before the first is killed; false (a run
+/// started since the caller waited for one) kills nothing and is `RUN_STARTED`.
+fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool, idle: &dyn Fn() -> bool) -> Result<String, String> {
     let out = shell::run(
         "powershell.exe",
         &["-NoProfile", "-NonInteractive", "-Command", "@(Get-CimInstance Win32_Process | Select-Object ProcessId, ExecutablePath, CommandLine) | ConvertTo-Json -Compress"],
@@ -129,8 +131,19 @@ fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool) -> Result<Stri
     let wsl = shell::system_tool("wsl.exe");
     let mut targets = owned_processes(&procs, std::process::id(), exe, paths, &wsl);
     targets.retain(|(_, what)| with_konak || !what.starts_with("konak"));
+    kill_targets(targets, idle, &kill)
+}
+
+/// What `stop_processes_of` returns when a run started before the kill (nothing was killed).
+const RUN_STARTED: &str = "a backup, restore, app install or update started just now";
+
+/// Kills `targets` (`kill`), once `idle` says no run started meanwhile.
+fn kill_targets(targets: Vec<(u32, &str)>, idle: &dyn Fn() -> bool, kill: &dyn Fn(u32) -> Result<bool, String>) -> Result<String, String> {
     if targets.is_empty() {
         return Ok("nothing running".into());
+    }
+    if !idle() {
+        return Err(RUN_STARTED.into());
     }
     let mut stopped = vec![];
     let mut gone = vec![];
@@ -171,13 +184,13 @@ fn kill(pid: u32) -> Result<bool, String> {
 }
 
 fn stop_processes(paths: &Paths, exe: &Path) -> Result<String, String> {
-    stop_processes_of(paths, exe, true)
+    stop_processes_of(paths, exe, true, &|| true)
 }
 
 /// At startup, before the supervisor runs: children of an earlier Konak run of this install that
 /// are still alive (from a build without the job object, or a run killed before it existed).
 pub fn stop_leftovers(paths: &Paths) -> Result<String, String> {
-    stop_processes_of(paths, &std::env::current_exe().map_err(|e| e.to_string())?, false)
+    stop_processes_of(paths, &std::env::current_exe().map_err(|e| e.to_string())?, false, &|| true)
 }
 
 /// `konak.exe --stop [<installed konak.exe>]`: stops that install's running Konak and its children,
@@ -534,12 +547,21 @@ pub fn run(opts: Opts) -> i32 {
     let mut r = Report { file, log_path, summary: vec![], failed: false };
     r.log(&format!("uninstall: purge={} silent={} exe={} home={} distro={}", opts.purge, opts.silent, exe.display(), paths.home.display(), paths.distro));
 
-    if let Some(code) = refuse_while_busy(&paths, &exe, BACKUP_WAIT, &mut r) {
-        return code;
-    }
     // Read before a purge deletes the home, which holds the install records.
     let kept = kept_folders(&paths);
-    let o = stop_processes(&paths, &exe);
+    // A run that starts between the wait and the kill is not cut: the stop finds it and the wait
+    // starts again (a few times at most).
+    let mut tries = 0;
+    let o = loop {
+        if let Some(code) = refuse_while_busy(&paths, &exe, BACKUP_WAIT, &mut r) {
+            return code;
+        }
+        tries += 1;
+        match stop_processes_of(&paths, &exe, true, &|| crate::backup::running_elsewhere(&paths, &exe).is_none()) {
+            Err(e) if e == RUN_STARTED && tries < 3 => r.log(&format!("processes: {e}; waiting for it")),
+            o => break o,
+        }
+    };
     r.step("processes", o);
     let o = stop_containers(&paths);
     r.step("containers", o);
@@ -595,6 +617,23 @@ pub fn run(opts: Opts) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The processes are killed only if no backup, restore, install or update started since the
+    /// uninstall stopped waiting (the process list takes a while): one that did is not cut, and the
+    /// uninstall waits for it again.
+    #[test]
+    fn processes_are_not_killed_once_a_run_started() {
+        let killed = std::cell::RefCell::new(vec![]);
+        let kill = |pid: u32| {
+            killed.borrow_mut().push(pid);
+            Ok(true)
+        };
+        let targets = || vec![(7, "konak"), (8, "caddy")];
+        assert_eq!(kill_targets(targets(), &|| false, &kill), Err(RUN_STARTED.to_string()));
+        assert!(killed.borrow().is_empty());
+        assert_eq!(kill_targets(targets(), &|| true, &kill), Ok("stopped konak (7), caddy (8)".to_string()));
+        assert_eq!(*killed.borrow(), [7, 8]);
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
