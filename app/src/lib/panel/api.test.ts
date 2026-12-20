@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setLanguage, t } from "#lib/i18n.ts";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "#lib/catalog.ts";
-import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, mergeBusy, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, mergeBusy, busyClock, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -499,5 +499,25 @@ describe("mergeBusy", () => {
   });
   it("keeps an operation the panel follows by its events, even when it is not held yet", () => {
     expect(mergeBusy({ a: "install" }, []).next).toEqual({ a: "install" });
+  });});
+
+describe("busyClock", () => {
+  it("an answer asked for before an app's own event does not make it busy again", () => {
+    const clock = busyClock();
+    const merge = clock.ask();
+    // The app's done event came (and cleared it) while the answer was on its way.
+    clock.event("a");
+    expect(merge({}, [["a", "busy"], ["b", "recover"]])).toEqual({ next: { b: "recover" }, ended: [] });
+  });
+  it("an answer asked for after the event counts", () => {
+    const clock = busyClock();
+    clock.event("a");
+    expect(clock.ask()({}, [["a", "busy"]]).next).toEqual({ a: "busy" });
+  });
+  it("a stale answer still ends an app it no longer holds", () => {
+    const clock = busyClock();
+    const merge = clock.ask();
+    clock.event("b");
+    expect(merge({ a: "busy", b: "install" }, [])).toEqual({ next: { b: "install" }, ended: ["a"] });
   });
 });

@@ -133,6 +133,19 @@ export function mergeBusy(busy: Record<string, Op>, held: [string, HeldOp][]): {
   for (const [id, op] of held) next[id] ??= op;
   return { next, ended };
 }
+/** Orders `busy_apps` answers against `app-progress` events. `ask()` when the request is sent; its merge
+ *  (`mergeBusy`) leaves alone an app whose own event came since: the answer may predate the event's end. */
+export function busyClock() {
+  let now = 0;
+  const seen = new Map<string, number>();
+  return {
+    event: (id: string) => void seen.set(id, ++now),
+    ask: () => {
+      const asked = now;
+      return (busy: Record<string, Op>, held: [string, HeldOp][]) => mergeBusy(busy, held.filter(([id]) => (seen.get(id) ?? 0) <= asked));
+    },
+  };
+}
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */

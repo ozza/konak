@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { t } from "#lib/i18n.ts";
-  import { advance, appName, errorText, failureOp, mergeBusy, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HeldOp, type HostInfo, type KeptApp, type KonakUpdate, type Manifest, type Op, type PendingApp, type RestoreNotice, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { advance, appName, errorText, failureOp, busyClock, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HeldOp, type HostInfo, type KeptApp, type KonakUpdate, type Manifest, type Op, type PendingApp, type RestoreNotice, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -206,15 +206,18 @@
 
   /** Apps Konak holds busy that no `app-progress` event told the panel about: after a reload, or held before
    *  the window listened (the startup recovery, a mount refresh). Read at the start and with each poll. */
-  const syncBusy = () =>
-    invoke<[string, HeldOp][]>("busy_apps")
+  const clock = busyClock();
+  const syncBusy = () => {
+    const merge = clock.ask();
+    return invoke<[string, HeldOp][]>("busy_apps")
       .then((held) => {
-        const { next, ended } = mergeBusy(busy, held);
+        const { next, ended } = merge(busy, held);
         busy = next;
         for (const id of ended) versions = { ...versions, [id]: (versions[id] ?? 0) + 1 };
         if (ended.length) (refresh(), loadUpdates());
       })
       .catch(() => {});
+  };
 
   onMount(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c));
@@ -236,7 +239,10 @@
     const visible = () => document.visibilityState === "visible";
     // A poll still waiting for its answer (a hung distro) is not started again.
     syncBusy();
-    const pollApps = oneAtATime(() => Promise.all([refresh(), syncBusy()]));
+    // Each on its own: a list that hangs (a distro that does not answer) does not hold back the busy sync.
+    const pollList = oneAtATime(refresh);
+    const pollBusy = oneAtATime(syncBusy);
+    const pollApps = () => (pollList(), pollBusy());
     const pollHost = oneAtATime(refreshHost);
     const timer = setInterval(() => visible() && pollApps(), POLL_MS);
     const hostTimer = setInterval(() => visible() && pollHost(), HOST_POLL_MS);
@@ -248,6 +254,7 @@
         if (apps?.some((a) => a.id === p.id)) repairs.add(p.id);
         else repairs.delete(p.id);
       }
+      clock.event(p.id);
       busy = patch(busy, p.id, p.state === "running" ? p.op : null);
       // An update or Undo is followed from the steps the app's chain takes (also when an AI agent
       // started it); its failure comes from `update-progress`, whose text is redacted.
