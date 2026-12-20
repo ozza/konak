@@ -490,9 +490,9 @@ pub fn backfill_all(paths: &Paths, read_compose: &ReadCompose) {
                     },
                 },
             }),
-            // An app that already has a record needs no line, on every start.
-            Ok(_) => None,
-            Err(_) => Some("kept existing (unreadable)".to_string()),
+            // An app that already has a record needs no line, on every start; nor one whose record
+            // cannot be read (its loader logs why, once).
+            Ok(_) | Err(_) => None,
         };
         if let Some(line) = line {
             crate::log(paths, &format!("record backfill {id}: {line}"));
@@ -671,6 +671,35 @@ pub fn remove(paths: &Paths, id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Removes the temp files a save (`save`, `save_new`, `.prev`) or the install key's creation
+/// (`backup::install_key`) leaves when Konak ends between the write and its rename or link:
+/// `<name>.new<pid>-<n>` and `<name>.tmp<pid>-<n>` of another process. Only the window process
+/// writes them; called at its start.
+pub fn sweep_temp_files(paths: &Paths) {
+    let own = std::process::id().to_string();
+    let temp = |name: &str| -> bool {
+        let Some((_, ext)) = name.rsplit_once('.') else { return false };
+        let Some(rest) = ext.strip_prefix("new").or_else(|| ext.strip_prefix("tmp")) else { return false };
+        let Some((pid, n)) = rest.split_once('-') else { return false };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        digits(pid) && digits(n) && pid != own
+    };
+    let sweep = |dir: &Path, wanted: &dyn Fn(&str) -> bool| {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if wanted(&name) && e.file_type().is_ok_and(|t| t.is_file()) {
+                match std::fs::remove_file(e.path()) {
+                    Ok(()) => crate::log(paths, &format!("removed {name}, a temp file an earlier run left")),
+                    Err(err) => crate::log(paths, &format!("cannot remove {name}, a temp file an earlier run left: {err}")),
+                }
+            }
+        }
+    };
+    sweep(&paths.records_dir(), &|n| temp(n));
+    sweep(&paths.home, &|n| n.starts_with("install-key.") && temp(n));
 }
 
 /// An earlier build kept where each app's content folders led (`folder-places.json`) and refused a
@@ -1521,5 +1550,60 @@ KONAK_PORT=
         names.sort();
         assert_eq!(prev, first);
         assert_eq!(names, [format!("{}.json", id()), format!("{}.json.prev", id())]);
+    }
+
+    /// An unreadable record is logged once by its loader with the reason; the backfill at each start
+    /// adds no line of its own for it.
+    #[test]
+    fn backfill_all_adds_no_line_for_an_unreadable_record() {
+        let paths = temp_paths("rec-backfill-unreadable");
+        let id = id();
+        installed(&paths, &[&id]);
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(path(&paths), "not json").unwrap();
+        backfill_all(&paths, &|_| Err("not asked".into()));
+        backfill_all(&paths, &|_| Err("not asked".into()));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!log.contains("kept existing"), "{log}");
+        assert_eq!(log.matches("unreadable").count(), 1, "{log}");
+    }
+
+    /// The temp files a save or the install key's creation leaves when Konak ends between the write
+    /// and the rename (or the link) are removed at start; this process's own, records, `.prev`
+    /// files and other files stay.
+    #[test]
+    fn sweep_temp_files_removes_what_a_crash_left() {
+        let paths = temp_paths("rec-sweep");
+        let dir = paths.records_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let own = std::process::id();
+        let left = ["a.new4000000001-0", "a.tmp4000000001-3", "a.json.tmp4000000001-1"];
+        let kept = ["a.json".to_string(), "a.json.prev".to_string(), format!("b.new{own}-0"), "notes.txt".into(), "c.newer".into(), "d.tmp1-x".into()];
+        for n in left.iter().map(|s| s.to_string()).chain(kept.iter().cloned()) {
+            std::fs::write(dir.join(n), "x").unwrap();
+        }
+        let home_left = ["install-key.new4000000001-0", "install-key.tmp4000000001-2"];
+        let home_kept = ["install-key.dpapi", "state.tmp4000000001-0"];
+        for n in home_left.iter().chain(&home_kept) {
+            std::fs::write(paths.home.join(n), "x").unwrap();
+        }
+        sweep_temp_files(&paths);
+        let names = |d: &std::path::Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let (in_dir, in_home) = (names(&dir), names(&paths.home));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let mut want = kept.to_vec();
+        want.sort();
+        assert_eq!(in_dir, want);
+        for n in home_left {
+            assert!(!in_home.iter().any(|h| h == n), "{n}: {in_home:?}");
+        }
+        for n in home_kept {
+            assert!(in_home.iter().any(|h| h == n), "{n}: {in_home:?}");
+        }
     }
 }
