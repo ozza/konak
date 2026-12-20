@@ -6,15 +6,40 @@ use super::*;
 use std::process::{Command, Stdio};
 
 /// Git for Windows' bash, never System32's bash.exe (that one is WSL); `None` when Git is not
-/// installed, and the script tests then skip. `KONAK_TEST_BASH` overrides the path; with
-/// `KONAK_REQUIRE_SCRIPT_TESTS=1` a missing bash fails the test instead of skipping it.
+/// installed, and the script tests then skip (`skip_or_fail`: in CI, or with
+/// `KONAK_REQUIRE_SCRIPT_TESTS=1`, a missing bash fails the test instead). `KONAK_TEST_BASH`
+/// overrides the path.
 pub(crate) fn git_bash() -> Option<PathBuf> {
     let p = std::env::var_os("KONAK_TEST_BASH").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"));
     let low = p.to_string_lossy().to_lowercase();
     assert!(!low.contains("system32") && !low.contains("windowsapps"), "{low} is WSL's bash");
     let found = p.is_file();
-    assert!(found || std::env::var("KONAK_REQUIRE_SCRIPT_TESTS").as_deref() != Ok("1"), "KONAK_REQUIRE_SCRIPT_TESTS=1 and no bash at {low}");
+    if !found {
+        skip_or_fail(&format!("no Git for Windows bash at {low}"));
+    }
     found.then_some(p)
+}
+
+/// Whether a test that misses a tool (Git's bash, a LAN IP) must fail instead of skipping:
+/// `KONAK_REQUIRE_SCRIPT_TESTS=1`, or any CI (`CI` set and not "false"), where a skip would let a
+/// mutation the test kills survive with the suite green.
+fn tool_required(require: Option<&str>, ci: Option<&str>) -> bool {
+    require == Some("1") || ci.is_some_and(|v| !v.is_empty() && v != "false")
+}
+
+/// A test that misses `what` skips, loudly; fails where it must run (`tool_required`).
+pub(crate) fn skip_or_fail(what: &str) {
+    let required = tool_required(std::env::var("KONAK_REQUIRE_SCRIPT_TESTS").ok().as_deref(), std::env::var("CI").ok().as_deref());
+    assert!(!required, "{what}, and this test must run here (CI or KONAK_REQUIRE_SCRIPT_TESTS=1)");
+    eprintln!("SKIPPED: {what}");
+}
+
+#[test]
+fn a_missing_test_tool_fails_in_ci() {
+    assert!(!tool_required(None, None));
+    assert!(tool_required(Some("1"), None));
+    assert!(tool_required(None, Some("true")) && tool_required(None, Some("1")));
+    assert!(!tool_required(None, Some("false")) && !tool_required(None, Some("")) && !tool_required(Some("0"), None));
 }
 
 pub(crate) fn slash(p: &Path) -> String {

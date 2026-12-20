@@ -3998,7 +3998,7 @@ pub(crate) mod tests {
     #[test]
     fn the_ip_port_must_be_free_on_the_lan_ip() {
         let Some(ip) = crate::services::lan_ip() else {
-            eprintln!("skipped: this PC has no non-loopback IPv4 address");
+            crate::restore::script_tests::skip_or_fail("this PC has no non-loopback IPv4 address");
             return;
         };
         let (held, ip_port) = hold_ip_port(&ip);
