@@ -620,7 +620,21 @@ pub fn inflight_app(paths: &Paths) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["app"].as_str().map(String::from))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A `commit` mark that cannot be written, with `state.json` made read-only at that moment:
+    /// what a full drive does to both.
+    static COMMIT_MARK_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
+    #[cfg(test)]
+    if m.phase == "commit" && COMMIT_MARK_FAULT.get() {
+        let mut p = std::fs::metadata(paths.state_file()).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(paths.state_file(), p).unwrap();
+        return Err("cannot record the restore in progress: the drive is full".into());
+    }
     settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(m).unwrap()).map_err(|e| format!("cannot record the restore in progress: {e}"))
 }
 
@@ -1958,6 +1972,9 @@ struct Turn {
     ignored_volumes: Vec<String>,
     /// `bring_up` was called: a failure from here on saves the containers' logs.
     up_tried: bool,
+    /// Its old `state.json` entry could not be put back after `complete` wrote the new one: the
+    /// rollback keeps the restore-phase mark, so the next start's `recover` puts the entry back.
+    keep_mark: bool,
     /// Its user folders this run left empty, told at its folder step (`files_missing`); in the
     /// summary whether the turn commits or fails.
     files_missing: Vec<FilesMissing>,
@@ -2264,7 +2281,7 @@ impl Walk<'_> {
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, port: Some(port), chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, port: Some(port), chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, keep_mark: false, files_missing: vec![] }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -2341,6 +2358,7 @@ impl Walk<'_> {
         // record, so a crash from here on still ends with it (`recover`). A mark that cannot be
         // written fails the turn: without it a crash would roll back an app whose set-aside copy the
         // commit deleted.
+        let mut not_put_back = false;
         let result = complete(self.ctx, self.target, &mut t).and_then(|note| {
             let record = match serde_json::to_value(&t.record) {
                 Ok(v) => Some(v),
@@ -2353,7 +2371,8 @@ impl Walk<'_> {
             mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }).map(|()| note).inspect_err(|_| {
                 // `complete` wrote the app's entry; the rollback below puts the old data back.
                 if let Err(s) = put_back_entry(paths, &id, t.old.clone()) {
-                    log(paths, &format!("restore {id}: its previous state.json entry was not put back: {s}"));
+                    log(paths, &format!("restore {id}: its previous state.json entry was not put back: {s}; the next start puts it back"));
+                    not_put_back = true;
                 }
             })
         });
@@ -2403,6 +2422,7 @@ impl Walk<'_> {
                 self.summary.restored.push(Restored { id, name: t.name.clone(), renamed_from: t.renamed_from.clone() });
             }
             Err(e) => {
+                t.keep_mark = not_put_back;
                 self.current = Current::Turn(t);
                 self.fail_current(e);
                 self.current = Current::None;
@@ -2431,7 +2451,13 @@ impl Walk<'_> {
             log(self.ctx.paths, &format!("restore {id}: rolling back failed, the set-aside data stays in the distro: {e}"));
             error = format!("{error}; rolling back failed: {e}");
         } else {
-            unmark(self.ctx.paths);
+            if t.keep_mark {
+                // The restore-phase mark is what puts the entry back at the next start; a later
+                // app's turn would replace it, so none begins.
+                self.rollback_failed = true;
+            } else {
+                unmark(self.ctx.paths);
+            }
             if t.old.as_ref().is_some_and(|a| !a.stopped) {
                 if let Err(e) = self.target.start_old(&id) {
                     error = format!("{error}; the previous {id} did not start again: {e}");
@@ -3911,6 +3937,36 @@ mod tests {
             assert!(calls.contains(&format!("rollback vaultwarden {installed}")), "{calls:?}");
             assert!(!record_saved, "no record of a turn that did not commit");
             // The entry from before the turn: the installed app as it was (stopped), or none.
+            assert_eq!(state, if installed { vec![("vaultwarden".to_string(), true)] } else { vec![] }, "installed={installed}");
+        }
+    }
+
+    /// Audit X1: the commit mark and the put-back of the old `state.json` entry both fail (a full
+    /// drive). The rollback puts the old data back, so the restore-phase mark must stay: the next
+    /// start puts the entry back, instead of leaving `state.json` out of step with the data.
+    #[test]
+    fn a_failed_commit_mark_whose_entry_is_not_put_back_keeps_the_mark_for_the_next_start() {
+        for installed in [true, false] {
+            let here: &[(&str, &str, bool)] = if installed { &[("vaultwarden", "vault-pb", true)] } else { &[] };
+            let (paths, file) = setup(&format!("put-back-fails-{installed}"), here);
+            // A later app would replace the mark with its own: it does not begin.
+            write_backup(&file, &[app("vaultwarden", "vault-pb", false, &[]), app("nextcloud", "cloud-pb", false, &[])], None, &[]);
+            let target = FakeTarget::default();
+            COMMIT_MARK_FAULT.set(true);
+            let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden", "nextcloud"], installed, false)).unwrap();
+            COMMIT_MARK_FAULT.set(false);
+            let kept = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok());
+            let mut p = std::fs::metadata(paths.state_file()).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            std::fs::set_permissions(paths.state_file(), p).unwrap();
+            let recovered = recover(&paths, &target);
+            let state: Vec<(String, bool)> = State::load(&paths).apps.iter().map(|a| (a.id.clone(), a.stopped)).collect();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(summary.failed.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["vaultwarden", "nextcloud"], "{summary:?}");
+            assert_eq!(summary.failed[1].error, "restore_rollback_pending", "{summary:?}");
+            assert_eq!(kept.map(|m| (m.app, m.phase)), Some(("vaultwarden".to_string(), "restore".to_string())), "installed={installed}");
+            assert_eq!(recovered.as_deref(), Some("vaultwarden"));
             assert_eq!(state, if installed { vec![("vaultwarden".to_string(), true)] } else { vec![] }, "installed={installed}");
         }
     }
