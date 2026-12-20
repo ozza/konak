@@ -1098,9 +1098,11 @@ fn render_app(paths: &Paths, m: &Manifest, name: &str, claimed: bool, hook: Opti
     let env = env_lines(m, name, claimed, ports, lan_ip.as_deref());
     let args = [m.id(), port_arg.as_str(), m.health_path(), &b64(m.compose()), &b64(&env), &secrets, &b64(&storage), &b64(hook), mode, &timeout, &b64(probe)];
     let out = shell::distro_script(&paths.distro, INSTALL_SH, &args);
-    crate::log(paths, &format!("install {} as {name}: {}", m.id(), redacted(paths, &tail(&out.text, 2))));
+    // With this definition's own secret names: a restore saves its record only after the install.
+    let redactor = Redactor::load_with(paths, m.secrets());
+    crate::log(paths, &format!("install {} as {name}: {}", m.id(), redactor.apply(&tail(&out.text, 2))));
     if !out.ok {
-        let failure = redacted(paths, &format!("install of {} failed: {}", m.id(), tail(&out.text, 6)));
+        let failure = redactor.apply(&format!("install of {} failed: {}", m.id(), tail(&out.text, 6)));
         return Err(if rate_limited(&out.text) { format!("registry_rate_limited: {failure}") } else { failure });
     }
     if up {
@@ -1152,7 +1154,8 @@ pub(crate) const HOOK_TIMEOUT: &str = "hook_timeout";
 pub(crate) fn run_hook(paths: &Paths, m: &Manifest, hook: &str) -> Result<String, String> {
     let id = m.id();
     let out = shell::distro_script(&paths.distro, HOOK_SH, &[id, &b64(hook), &m.after_state_rewind_timeout_s().to_string()]);
-    let text = redacted(paths, &tail(&out.text, 6));
+    // With the definition's own secret names: a restore runs the hook before it saves the record.
+    let text = Redactor::load_with(paths, m.secrets()).apply(&tail(&out.text, 6));
     match out.code {
         _ if out.ok => Ok(text),
         Some(124) => Err(format!("{HOOK_TIMEOUT}: the hook of {id}: {text}")),
@@ -2430,9 +2433,9 @@ pub(crate) mod tests {
     fn distro_output_is_redacted_before_it_is_logged() {
         let src = include_str!("apps.rs");
         let src = &src[..src.find("#[cfg(test)]").unwrap()];
-        let raw: Vec<&str> = src.lines().filter(|l| l.contains("crate::log(") && l.contains("tail(&out.text") && !l.contains("redacted(") && !l.contains("Redactor::")).collect();
+        let raw: Vec<&str> = src.lines().filter(|l| l.contains("crate::log(") && l.contains("tail(&out.text") && !l.contains("redacted(") && !l.contains("Redactor::") && !l.contains("redactor.apply(")).collect();
         assert!(raw.is_empty(), "{raw:#?}");
-        assert!(src.contains("let text = redacted(paths, &tail(&out.text, 6));"), "run_hook redacts its output");
+        assert!(src.contains("let text = Redactor::load_with(paths, m.secrets()).apply(&tail(&out.text, 6));"), "run_hook redacts its output");
     }
 
     #[test]
@@ -5682,6 +5685,49 @@ time="2026-11-24" level=warning msg="something""#;
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((render, rollback), (Ok(()), Ok(())));
         assert_eq!(*seen.borrow(), ["47101", "47101"]);
+    }
+
+    /// The definition being installed can declare a secret no record on disk has yet (a restore
+    /// writes the record after the install): its value is masked in the failure text too.
+    #[test]
+    fn an_install_failure_masks_the_definitions_own_secrets() {
+        let paths = set_up("install-own-secret");
+        let mut m = catalog::get("jellyfin").unwrap().with_port(17101);
+        m.definition_mut().secrets.push("ONLY_IN_THIS_DEFINITION".into());
+        let value = "0123456789abcdef".repeat(4);
+        let v = value.clone();
+        let _fake = shell::fake::distro(move |script, _| {
+            if script == INSTALL_SH {
+                shell::Out { ok: false, code: Some(1), text: format!("db refused password {v}") }
+            } else {
+                shell::Out { ok: true, code: Some(0), text: format!("ONLY_IN_THIS_DEFINITION={v}\n") }
+            }
+        });
+        let r = run_install(&paths, &m, "movies", true, None, WebPorts::STANDARD, false);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let e = r.unwrap_err();
+        assert!(!e.contains(&value) && e.contains("[redacted]"), "{e}");
+    }
+
+    /// The same for a hook's output: a restore runs the app's hook before it saves the record.
+    #[test]
+    fn a_hook_output_masks_the_definitions_own_secrets() {
+        let paths = set_up("hook-own-secret");
+        let mut m = catalog::get("jellyfin").unwrap().with_port(17101);
+        m.definition_mut().secrets.push("ONLY_IN_THIS_DEFINITION".into());
+        let value = "fedcba9876543210".repeat(4);
+        let v = value.clone();
+        let _fake = shell::fake::distro(move |script, _| {
+            if script == HOOK_SH {
+                shell::Out { ok: true, code: Some(0), text: format!("rescan with {v}") }
+            } else {
+                shell::Out { ok: true, code: Some(0), text: format!("ONLY_IN_THIS_DEFINITION={v}\n") }
+            }
+        });
+        let out = run_hook(&paths, &m, "echo x");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let out = out.unwrap();
+        assert!(!out.contains(&value) && out.contains("[redacted]"), "{out}");
     }
 
     /// The app's own record port outside the block is kept by `port_for` (an update with an
