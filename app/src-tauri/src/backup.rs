@@ -893,29 +893,49 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
         };
         a.older_than_installed = matches!((backed_up, here), (Some(b), Some(h)) if b < h);
     }
-    let (mut crt, mut key) = (None, None);
-    if manifest.konak_files.iter().any(|f| f == "ca/root.crt") {
-        // Stopped with an error once both are read, or at the first user file.
-        let _ = b.for_each_entry(|e, _, r| {
-            let slot = match e {
-                fmt::Entry::Konak(p) if p == "ca/root.crt" => &mut crt,
-                fmt::Entry::Konak(p) if p == "ca/root.key" => &mut key,
-                fmt::Entry::Content { .. } | fmt::Entry::Library { .. } => return Err("past the CA".into()),
-                _ => return Ok(()),
-            };
-            let mut body = String::new();
-            std::io::Read::read_to_string(&mut std::io::Read::take(r, 1 << 20), &mut body).map_err(|e| e.to_string())?;
-            *slot = Some(body);
-            if crt.is_some() && key.is_some() {
-                return Err("both read".into());
-            }
-            Ok(())
-        });
-    }
+    let (crt, key) = if manifest.konak_files.iter().any(|f| f == "ca/root.crt") { ca_files(b, INSPECT_SCAN_MAX) } else { (None, None) };
     let ca_fingerprint = crt.as_deref().and_then(crate::ca::restored_fingerprint);
     let ca_valid = matches!((&crt, &key), (Some(c), Some(k)) if crate::ca::check_restored_root(c, k).is_ok());
     folders.retain(|id, _| manifest.apps.iter().any(|a| &a.id == id));
     Ok(Inspected { manifest, ca_fingerprint, ca_valid, folders, own })
+}
+
+/// How much of a backup `inspect` decompresses while it looks for the CA files. They come right
+/// after the manifest in this build's files; files of some earlier builds have them after the apps.
+const INSPECT_SCAN_MAX: u64 = 1 << 30;
+
+/// The root CA files of an opened backup (`ca/root.crt`, `ca/root.key`), read in archive order.
+/// The walk stops once both are read, at the first user file, or once `scan_max` bytes of other
+/// entries were read past: a file whose CA lies further in is shown without its CA.
+fn ca_files(b: fmt::Backup, scan_max: u64) -> (Option<String>, Option<String>) {
+    let (mut crt, mut key) = (None, None);
+    let mut left = scan_max;
+    let _ = b.for_each_entry(|e, _, r| {
+        let slot = match e {
+            fmt::Entry::Konak(p) if p == "ca/root.crt" => &mut crt,
+            fmt::Entry::Konak(p) if p == "ca/root.key" => &mut key,
+            fmt::Entry::Content { .. } | fmt::Entry::Library { .. } => return Err("past the CA".into()),
+            // Read past here, within what is left to read.
+            _ => {
+                let read = std::io::copy(&mut std::io::Read::take(r, left + 1), &mut std::io::sink()).map_err(|e| e.to_string())?;
+                return match left.checked_sub(read) {
+                    Some(l) => {
+                        left = l;
+                        Ok(())
+                    }
+                    None => Err("past the scan limit".into()),
+                };
+            }
+        };
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(r, 1 << 20), &mut body).map_err(|e| e.to_string())?;
+        *slot = Some(body);
+        if crt.is_some() && key.is_some() {
+            return Err("both read".into());
+        }
+        Ok(())
+    });
+    (crt, key)
 }
 
 // ---- Retention -------------------------------------------------------------------------------------
@@ -3751,6 +3771,23 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(running_op(), None);
+    }
+
+    /// `inspect` decompresses at most `scan_max` bytes of other entries while it looks for the CA:
+    /// a file whose CA lies after more app data (a file of an earlier build, or a crafted one that
+    /// expands to terabytes) is shown without its CA instead of being read to its end.
+    #[test]
+    fn the_ca_scan_stops_after_its_limit() {
+        let dir = temp_dir("ca-scan-cap");
+        let file = dir.join("b.konakbackup");
+        // Its apps come before the CA: 16 bytes of folder, then the volume stream.
+        fmt::tests::write_sample(&file, "pw", &fmt::tests::manifest(1), &[7u8; 4096]);
+        let open = || fmt::open(&file, &fmt::tests::pw("pw")).unwrap();
+        let (within, _) = ca_files(open(), 1 << 20);
+        let (past, _) = ca_files(open(), 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(within.as_deref(), Some("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(past, None, "the scan stopped in the volume stream");
     }
 
     #[test]

@@ -15,6 +15,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **A restore never half-finishes an app.** When Konak could not note that an app's restore was about to be
   completed, it went on anyway, and a Konak closed right then could later undo that app to data already deleted.
   The app's restore now fails instead, and the app keeps the data it had.
+- **Opening a backup file in the restore dialog stays quick.** Looking for the backup's certificate no longer
+  reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
 
 ## [0.1.2] - 2026-12-20
 
