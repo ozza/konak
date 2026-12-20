@@ -3615,7 +3615,7 @@ mod tests {
         let other = own_record(&|v| v["definition"]["id"] = "nextcloud".into()).unwrap_err();
         assert!(other.starts_with("backup_damaged") && other.contains("another app"), "{other}");
         let low = own_record(&|v| v["format"] = 0.into()).unwrap_err();
-        assert!(low.starts_with("backup_damaged") && low.contains("unknown format"), "{low}");
+        assert_eq!(low, "backup_damaged: the record of vaultwarden has an unknown format");
     }
 
     /// A backup of an older Konak holds records of the layout before storage roles (format 1, 2), or
