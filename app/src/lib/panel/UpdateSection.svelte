@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { t, locale } from "#lib/i18n.ts";
   import StepList from "#lib/StepList.svelte";
-  import { appName, asBefore, canUndo, formatBytes, releaseNotes, rowStates, undoDeadline, updateSteps, type AppInfo, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
+  import { appName, asBefore, canUndo, formatBytes, offlineCause, releaseNotes, rowStates, undoDeadline, updateSteps, type AppInfo, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
   import UpdateDialog from "./UpdateDialog.svelte";
@@ -47,7 +47,7 @@
   let skipped = $derived(!!steps && info?.skipped_revision === steps[steps.length - 1].to);
   // While an operation runs on the app (its own update or Undo, or one the panel learned of only after a
   // reload), it may be offline on purpose; the notice is for what is left after.
-  let offline = $derived(info?.offline && run?.state !== "running" && !busy ? (info.offline_cause ?? "no_snapshot") : null);
+  let offline = $derived(offlineCause(info, run, busy));
   let shown = $derived(!!offline || !!run || pending.kind !== "up_to_date" || undoable);
   let confirming = $state<PendingApp | null>(null);
   let undoing = $state(false);

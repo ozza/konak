@@ -133,6 +133,19 @@ export function mergeBusy(busy: Record<string, Op>, held: [string, HeldOp][]): {
   for (const [id, op] of held) next[id] ??= op;
   return { next, ended };
 }
+/** Orders `busy_apps` answers against `app-progress` events. `ask()` when the request is sent; its merge
+ *  (`mergeBusy`) leaves alone an app whose own event came since: the answer may predate the event's end. */
+export function busyClock() {
+  let now = 0;
+  const seen = new Map<string, number>();
+  return {
+    event: (id: string) => void seen.set(id, ++now),
+    ask: () => {
+      const asked = now;
+      return (busy: Record<string, Op>, held: [string, HeldOp][]) => mergeBusy(busy, held.filter(([id]) => (seen.get(id) ?? 0) <= asked));
+    },
+  };
+}
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */
@@ -402,6 +415,30 @@ export const tileColor = (id: string) => appMeta[id]?.color ?? "#475569";
 /** `p`'s value, or `fallback` when it fails or takes longer than `ms` (a call the panel must not wait on forever). */
 export function within<T, F>(p: Promise<T>, ms: number, fallback: F): Promise<T | F> {
   return Promise.race([p.catch(() => fallback), new Promise<F>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+}
+
+/** `get_settings`' answer, or the text to show when it fails or does not come within `ms` (a hang would
+ *  leave the Settings page loading, with no theme control). */
+export function settingsWithin(p: Promise<Settings>, ms: number): Promise<{ settings: Settings } | { error: string | null }> {
+  const answer = p.then(
+    (settings) => ({ settings }),
+    (e) => ({ error: errorText(e).message ?? errorText(e).details }),
+  );
+  return within(answer, ms, { error: t("panel.settings.not_answering") });
+}
+
+/** Why an app's update section says it is offline, or null. Not while its update runs or Konak holds it (after a
+ *  reload): it may be offline on purpose then; the notice is for what is left after. */
+export function offlineCause(info: PendingApp | undefined, run: UpdateRun | undefined, busy: Op | undefined): NonNullable<PendingApp["offline_cause"]> | null {
+  return info?.offline && run?.state !== "running" && !busy ? (info.offline_cause ?? "no_snapshot") : null;
+}
+
+/** The restore's note for a shared folder (Photos, Media) the apps `needing` it keep files in: "needs" when the
+ *  backup holds it but it is not chosen, "absent" when the backup does not hold it, null otherwise. */
+export function libraryWarning(needing: string[], inBackup: boolean, chosen: boolean): "needs" | "absent" | null {
+  if (!needing.length) return null;
+  if (!inBackup) return "absent";
+  return chosen ? null : "needs";
 }
 
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */

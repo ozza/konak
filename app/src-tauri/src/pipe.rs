@@ -153,6 +153,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// Every outcome, in declaration order (pinned by `every_op_is_listed_and_spelled_as_on_the_wire`).
+    pub const ALL: [Outcome; 6] = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Busy, Outcome::Invalid, Outcome::Running];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Outcome::Done => "done",
@@ -1249,12 +1252,19 @@ mod tests {
             assert_eq!(serde_json::to_value(op).unwrap(), op.as_str(), "{op:?}");
             assert_eq!(serde_json::from_value::<Op>(op.as_str().into()).unwrap(), op);
         }
-        for outcome in [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Busy, Outcome::Invalid, Outcome::Running] {
-            // A new outcome makes this match non-exhaustive: add it to the list above.
-            match outcome {
-                Outcome::Done | Outcome::Failed | Outcome::Denied | Outcome::Busy | Outcome::Invalid | Outcome::Running => {}
-            }
+        let next = |o: Outcome| match o {
+            Outcome::Done => Some(Outcome::Failed),
+            Outcome::Failed => Some(Outcome::Denied),
+            Outcome::Denied => Some(Outcome::Busy),
+            Outcome::Busy => Some(Outcome::Invalid),
+            Outcome::Invalid => Some(Outcome::Running),
+            Outcome::Running => None,
+        };
+        let walked: Vec<Outcome> = std::iter::successors(Some(Outcome::Done), |o| next(*o)).collect();
+        assert_eq!(walked, Outcome::ALL);
+        for outcome in Outcome::ALL {
             assert_eq!(serde_json::to_value(outcome).unwrap(), outcome.as_str(), "{outcome:?}");
+            assert_eq!(serde_json::from_value::<Outcome>(outcome.as_str().into()).unwrap(), outcome);
         }
     }
 

@@ -184,7 +184,7 @@ fn reply_result(what: Value, reply: pipe::Reply) -> Result<Value, String> {
         Outcome::Running => Ok(json!({"outcome": "running", "request": what, "note": "approved and still running after 15 minutes; konak_status shows the result"})),
         // Konak says why: not approved, or declined moments ago (the cooldown).
         Outcome::Denied => Err(format!("denied: {}", reply.error.as_deref().map_or("the person did not approve this in the Konak window; nothing was changed".into(), without_windows_paths))),
-        o => Err(format!("{}: {}", format!("{o:?}").to_lowercase(), without_windows_paths(&reply.error.unwrap_or_default()))),
+        o => Err(format!("{}: {}", o.as_str(), without_windows_paths(&reply.error.unwrap_or_default()))),
     }
 }
 
@@ -210,10 +210,16 @@ pub fn log_lines(lines: Option<u32>) -> u32 {
 }
 
 /// The installed app's id for an id or a name. An id is matched first: an app may be named after
-/// another app's id.
+/// another app's id. A host name (`<name>.local`) is matched by name first: that is the app it reaches.
 pub fn resolve_app(state: &State, app: &str) -> Result<String, String> {
-    let app = app.trim().trim_end_matches(".local");
-    match state.apps.iter().find(|a| a.id == app).or_else(|| state.apps.iter().find(|a| a.name == app)) {
+    let app = app.trim();
+    let by_id = |id: &str| state.apps.iter().find(|a| a.id == id);
+    let by_name = |name: &str| state.apps.iter().find(|a| a.name == name);
+    let (app, found) = match app.strip_suffix(".local") {
+        Some(host) => (host, by_name(host).or_else(|| by_id(host))),
+        None => (app, by_id(app).or_else(|| by_name(app))),
+    };
+    match found {
         Some(a) => Ok(a.id.clone()),
         None if catalog::get(app).is_some() => Err(format!("not_installed: {app}")),
         None => Err(format!("unknown_app: {app}")),
@@ -275,7 +281,7 @@ fn write_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: 
         // `reply_result`'s value names only the outcome and the request.
         (Err(_), Ok(v)) => tool_reply(&Redactor::new(vec![]), Ok(v)),
         // `<outcome>: <error>` (`reply_result`): the outcome and the error's code stay, its details go.
-        (Err(_), Err(e)) => match e.split_once(": ").filter(|(o, _)| ["failed", "busy", "invalid", "denied"].contains(o)) {
+        (Err(_), Err(e)) => match e.split_once(": ").filter(|(o, _)| Outcome::ALL.iter().any(|x| !matches!(x, Outcome::Done | Outcome::Running) && x.as_str() == *o)) {
             Some((outcome, error)) => {
                 let (code, _) = crate::redact::code_and_detail(error, "operation_failed");
                 Err(format!("{outcome}: {code} (details withheld: Konak's Linux environment did not answer in time, so they could not be checked for secrets)"))
@@ -742,7 +748,8 @@ mod tests {
         assert!(resolve_app(&s, "nope; rm -rf /").unwrap_err().starts_with("unknown_app"));
     }
 
-    /// An app's name may be another app's id: the id wins, whatever the order of the apps.
+    /// An app's name may be another app's id: the id wins, whatever the order of the apps. A host name
+    /// (`<name>.local`) is the address the name points to, so there the name wins.
     #[test]
     fn an_id_is_matched_before_a_name() {
         let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
@@ -750,10 +757,14 @@ mod tests {
         s.apps.push(app("jellyfin", "immich"));
         s.apps.push(app("immich", "photos"));
         assert_eq!(resolve_app(&s, "immich").unwrap(), "immich");
-        assert_eq!(resolve_app(&s, "immich.local").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "immich.local").unwrap(), "jellyfin");
         assert_eq!(resolve_app(&s, "photos").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "photos.local").unwrap(), "immich");
+        // No app has that name: the id still finds the app, as without the suffix.
+        assert_eq!(resolve_app(&s, "jellyfin.local").unwrap(), "jellyfin");
         s.apps.reverse();
         assert_eq!(resolve_app(&s, "immich").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "immich.local").unwrap(), "jellyfin");
     }
 
     /// A tool whose own thread panicked replies with a fixed text: the panic's message could quote
@@ -917,6 +928,12 @@ mod tests {
             // Konak not running) holds no distro text and is not split into a made-up outcome.
             let pipe_error = write_reply(&paths, &d, Err(pipe::NOT_RUNNING.into()), limit);
             assert_eq!(pipe_error.unwrap_err(), pipe::NOT_RUNNING);
+            // Audit T-F6: every outcome Konak can fail with, as `reply_result` spells it, keeps only its code.
+            for o in Outcome::ALL {
+                let Err(e) = reply_result(json!({}), pipe::Reply::new(o, Some("install_no_port: secret-from-the-distro".into()))) else { continue };
+                let r = write_reply(&paths, &d, Err(e), limit).unwrap_err();
+                assert!(r.starts_with(&format!("{}: install_no_port (details withheld", o.as_str())) && !r.contains("secret-from"), "{r}");
+            }
             (done, coded, plain)
         });
         while !replies.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {

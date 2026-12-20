@@ -17,7 +17,8 @@ Every change goes under **Unreleased** until the release that ships it.
   update) now shows as busy until it is done, and its update section no longer warns that it is offline
   meanwhile.
 - **The window opens even when Konak's settings do not answer.** It waits at most a few seconds for them,
-  and the theme can be changed when the settings cannot be read.
+  and the theme can be changed when the settings cannot be read. The Settings page also stops waiting after a
+  few seconds and says so, instead of showing "Loading" for as long as they do not answer.
 - **Backup and restore details are easier to follow.** The backup history shows the details of a failed
   run and writes out "Not checked" for a backup this PC has no record of; the restore summary says why a
   folder could not be restored; after opening a backup the keyboard focus moves to what it holds; and the
@@ -72,7 +73,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **A backup says when an app did not come back.** After its snapshot, an app counts as running again only once
   it answers, as after an install; one that does not is reported instead of being taken as fine.
 - **An uninstall waits for a backup that starts at the last moment.** A backup, restore or app install that
-  started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off.
+  started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off. If
+  one keeps starting, the uninstall stops without changing anything, as it does while a long backup runs.
 - **An AI agent is told when Konak's settings file is damaged.** The status, logs and name check tools
   reported a damaged file as "setup not done, no apps"; they now say the file cannot be read. The backup
   info tool says so too, instead of estimating a backup of no apps.
@@ -84,6 +86,8 @@ Every change goes under **Unreleased** until the release that ships it.
   approve a restart that then started the app; the agent is now told to start it instead.
 - **A new app gets a port no other program uses on any address of the PC**, not only on 127.0.0.1, so it
   cannot clash with a program that listens on all addresses.
+- **An AI agent that names an app by its address reaches that app.** When an app was renamed to another
+  app's id, `<name>.local` led the agent's tools to the other app.
 - **A backup folder on a network share can be written with forward slashes** (`//nas/backups`); it was
   refused as not a full path. The share must still be on the local network.
 - **The network check gives up after 30 seconds** when Windows does not answer, instead of waiting

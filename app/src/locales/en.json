@@ -707,6 +707,7 @@
     },
     "settings": {
       "title": "Settings",
+      "not_answering": "Konak's settings did not answer. Open Settings again in a moment.",
       "saved": "Saved",
       "general": "General",
       "language": "Language",

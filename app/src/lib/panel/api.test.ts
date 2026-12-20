@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setLanguage, t } from "#lib/i18n.ts";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "#lib/catalog.ts";
-import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, mergeBusy, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, settingsWithin, mergeBusy, busyClock, offlineCause, libraryWarning, UNDO_DAYS, type AppInfo, type Manifest, type PendingApp, type Settings, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -476,6 +476,22 @@ describe("formatBytes", () => {
   });
 });
 
+describe("settingsWithin", () => {
+  it("settings that do not answer in time give a text, not a page left loading", async () => {
+    vi.useFakeTimers();
+    try {
+      const hung = settingsWithin(new Promise(() => {}), 5000);
+      vi.advanceTimersByTime(5000);
+      expect(await hung).toEqual({ error: t("panel.settings.not_answering") });
+      const settings = { language: null } as unknown as Settings;
+      expect(await settingsWithin(Promise.resolve(settings), 5000)).toEqual({ settings });
+      expect(await settingsWithin(Promise.reject("settings_unreadable"), 5000)).toEqual({ error: errorText("settings_unreadable").message ?? errorText("settings_unreadable").details });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("within", () => {
   it("gives the fallback when the promise takes too long, else its value", async () => {
     vi.useFakeTimers();
@@ -499,5 +515,48 @@ describe("mergeBusy", () => {
   });
   it("keeps an operation the panel follows by its events, even when it is not held yet", () => {
     expect(mergeBusy({ a: "install" }, []).next).toEqual({ a: "install" });
+  });});
+
+describe("busyClock", () => {
+  it("an answer asked for before an app's own event does not make it busy again", () => {
+    const clock = busyClock();
+    const merge = clock.ask();
+    // The app's done event came (and cleared it) while the answer was on its way.
+    clock.event("a");
+    expect(merge({}, [["a", "busy"], ["b", "recover"]])).toEqual({ next: { b: "recover" }, ended: [] });
+  });
+  it("an answer asked for after the event counts", () => {
+    const clock = busyClock();
+    clock.event("a");
+    expect(clock.ask()({}, [["a", "busy"]]).next).toEqual({ a: "busy" });
+  });
+  it("a stale answer still ends an app it no longer holds", () => {
+    const clock = busyClock();
+    const merge = clock.ask();
+    clock.event("b");
+    expect(merge({ a: "busy", b: "install" }, [])).toEqual({ next: { b: "install" }, ended: ["a"] });
+  });
+});
+
+describe("offlineCause (item 47.4)", () => {
+  const info = (offline_cause: PendingApp["offline_cause"]) => ({ offline: true, offline_cause }) as PendingApp;
+  it("names why an app is offline after an unfinished update", () => {
+    expect(offlineCause(info("update"), undefined, undefined)).toBe("update");
+    expect(offlineCause(info(null), undefined, undefined)).toBe("no_snapshot");
+    expect(offlineCause({ offline: false, offline_cause: null } as PendingApp, undefined, undefined)).toBeNull();
+  });
+  it("says nothing while an update runs or Konak holds the app: it may be offline on purpose", () => {
+    expect(offlineCause(info("update"), { state: "running" } as UpdateRun, undefined)).toBeNull();
+    expect(offlineCause(info("update"), undefined, "busy")).toBeNull();
+    expect(offlineCause(info("stuck"), undefined, "recover")).toBeNull();
+  });
+});
+
+describe("libraryWarning (item 42.9)", () => {
+  it("warns when apps need a shared folder the restore leaves out, or the backup does not hold", () => {
+    expect(libraryWarning(["a"], true, false)).toBe("needs");
+    expect(libraryWarning(["a"], false, false)).toBe("absent");
+    expect(libraryWarning(["a"], true, true)).toBeNull();
+    expect(libraryWarning([], false, false)).toBeNull();
   });
 });
