@@ -4353,7 +4353,10 @@ pub(crate) mod tests {
             assert_eq!(routed_port(&state, &paths, id), Some(port), "{id}: route");
             assert_eq!(included(&paths, &state, &[]).len(), 1, "{id}: backup");
             assert_eq!(crate::apps::definition(&paths, id), Err("record_newer".to_string()), "{id}: definition");
+            // Item 45.15: none of them rewrote the newer record.
+            let after = std::fs::read_to_string(paths.records_dir().join(format!("{id}.json")));
             let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(after.ok(), Some(v.to_string()), "{id}: the record is left as it is");
         }
     }
 

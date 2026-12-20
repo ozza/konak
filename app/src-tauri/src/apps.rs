@@ -3589,6 +3589,46 @@ pub(crate) mod tests {
         assert_eq!(definition(&paths, "nextcloud"), Err("record_unreadable".to_string()));
     }
 
+    /// Item 45.15 (T6-b): an app whose record a newer Konak wrote can still be stopped, started,
+    /// read (logs) and removed, offline (a fake distro): none of them needs its definition. Keep
+    /// data leaves the record byte for byte; delete data removes it.
+    #[test]
+    fn a_newer_record_can_be_stopped_started_read_and_removed() {
+        let paths = crate::settings::tests::temp_paths("newer-ops");
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        write_newer_record(&paths, "jellyfin");
+        let file = paths.records_dir().join("jellyfin.json");
+        let before = std::fs::read(&file).unwrap();
+        let calls: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let c = calls.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            if script != REMOVE_SH && script != crate::installer::STORAGE_SH && !args.is_empty() {
+                c.borrow_mut().push(format!("compose {}", args.join(" ")));
+            } else if !args.is_empty() {
+                c.borrow_mut().push(format!("{} {}", script_name(script), args.join(" ")));
+            }
+            shell::Out { ok: true, code: Some(0), text: "web-1  | 2026-11-22T10:00:00Z hello\n".into() }
+        });
+        let stopped = stop(&paths, "jellyfin").map(|()| State::load(&paths).apps[0].stopped);
+        let started = start(&paths, "jellyfin").map(|()| State::load(&paths).apps[0].stopped);
+        let log = logs(&paths, "jellyfin", 10);
+        let kept = remove(&paths, "jellyfin", false).map(|()| (State::load(&paths).apps.len(), std::fs::read(&file).ok()));
+        let ran_before_delete = calls.borrow().len();
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        let deleted = remove(&paths, "jellyfin", true).map(|()| file.exists());
+        drop(fake);
+        let calls = calls.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(stopped, Ok(true));
+        assert_eq!(started, Ok(false));
+        assert_eq!(log, Ok("web-1  | 2026-11-22T10:00:00Z hello".to_string()));
+        assert_eq!(kept, Ok((0, Some(before))), "keep data keeps the newer record as it is");
+        assert_eq!(deleted, Ok(false), "delete data removes it");
+        assert_eq!(&calls[..2], ["remove jellyfin keep", "storage mounts-start jellyfin"], "{calls:?}");
+        assert!(calls[..ran_before_delete].iter().any(|c| c.starts_with("compose jellyfin")), "{calls:?}");
+        assert_eq!(&calls[ran_before_delete..], ["remove jellyfin --delete-data", "storage mounts-remove jellyfin", "storage app-delete jellyfin"], "{calls:?}");
+    }
+
     #[test]
     fn serve_survives_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("serve-survive");
