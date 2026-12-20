@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { has, locale, t } from "$lib/i18n";
-  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, restoreFolderChoices, sharedFolderOwner, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
+  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreFolder from "./RestoreFolder.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
@@ -56,9 +56,12 @@
   let progress = $state<BackupProgress | null>(null);
   const id = $props.id();
   let catalog = $state<Manifest[]>([]);
+  // What each app in the backup mounts: its record in the file (so an app the catalog no longer has
+  // counts too), else its catalog entry.
+  let known = $derived(withStorage(catalog, (manifest?.apps ?? []).flatMap((a) => { const s = recordStorage(a.record); return s ? [{ id: a.id, storage: s }] : []; })));
   // Chosen apps whose files are in the backup but not chosen: their files stay as they are here.
   // An app whose backup holds no files has no such choice, so it is not named.
-  let withoutFiles = $derived(contentApps(chosen, catalog).filter((a) => !content.includes(a) && manifest?.content[a] !== undefined));
+  let withoutFiles = $derived(contentApps(chosen, known).filter((a) => !content.includes(a) && manifest?.content[a] !== undefined));
   $effect(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c), () => {});
   });
@@ -271,7 +274,7 @@
       {/each}
       <!-- Apps that mount a shared folder keep files there their data refers to (some will not even start without them). -->
       {#each LIBRARIES as kind (kind)}
-        {@const needing = folderUsers(kind as FolderKind, chosen, catalog)}
+        {@const needing = folderUsers(kind as FolderKind, chosen, known)}
         {#if needing.length && manifest.libraries[kind] !== undefined && !libraries.includes(kind)}
           <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.needs_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
         {/if}

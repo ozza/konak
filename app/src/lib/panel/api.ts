@@ -51,6 +51,33 @@ export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: n
 export type FolderKind = "photos" | "media";
 export const LIBRARIES: FolderKind[] = ["photos", "media"];
 
+/** `catalog` with each app of `own` described by its own storage (its install record's, or the
+ *  record in a backup), so an app the catalog lacks, or whose record differs from the catalog, is
+ *  told by what it really mounts. Catalog order first; apps the catalog lacks after it. */
+export function withStorage(catalog: Manifest[], own: { id: string; storage: Storage[] }[]): Manifest[] {
+  const mine = (id: string) => own.find((o) => o.id === id)?.storage;
+  const listed = catalog.map((m) => ({ ...m, storage: mine(m.id) ?? m.storage }));
+  const extra = own.filter((o) => !catalog.some((m) => m.id === o.id)).map((o) => ({ id: o.id, default_name: o.id, https: false, min_ram_mb: 0, claim_at_install: false, storage: o.storage }));
+  return [...listed, ...extra];
+}
+
+/** An installed app's storage from its Windows folders (`AppInfo.folders`, from its install record). */
+export const folderStorage = (folders: AppFolder[]): Storage[] =>
+  folders.map((f) => (f.role === "library" ? { var: f.var, role: "library", library: f.library ?? undefined, access: f.access ?? undefined } : { var: f.var, role: "content" }));
+
+/** The content and library entries of a backup's install record (`definition.storage`, read
+ *  leniently: any format); null when the record has none. */
+export function recordStorage(record: unknown): Storage[] | null {
+  const storage = (record as { definition?: { storage?: unknown } } | null | undefined)?.definition?.storage;
+  if (!storage || typeof storage !== "object") return null;
+  const out: Storage[] = [];
+  for (const [v, e] of Object.entries(storage as Record<string, { role?: unknown; library?: unknown; access?: unknown }>)) {
+    if (e?.role === "content") out.push({ var: v, role: "content" });
+    else if (e?.role === "library" && typeof e.library === "string") out.push({ var: v, role: "library", library: e.library, access: e.access === "ro" || e.access === "rw" ? e.access : undefined });
+  }
+  return out;
+}
+
 /** The apps among `ids` whose catalog entry writes to the `kind` folder (their files there cannot be had again). */
 export function folderWriters(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
   return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind && s.access === "rw")).map((m) => m.id);
@@ -202,8 +229,9 @@ export type BackupManifest = {
   format: number;
   konak_version: string;
   created_unix: number;
-  /** `older_than_installed`: the app's revision in the backup is older than the one installed here (absent: false). */
-  apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number; older_than_installed?: boolean }[];
+  /** `older_than_installed`: the app's revision in the backup is older than the one installed here (absent: false).
+   *  `record`: the app's install record in the file (any format; absent in older files). */
+  apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number; older_than_installed?: boolean; record?: unknown }[];
   /** The user files in the backup and their sizes: libraries by name, content by app id. */
   libraries: Record<string, number>;
   content: Record<string, number>;

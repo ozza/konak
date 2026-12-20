@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -99,6 +99,35 @@ describe("folderWriters, folderUsers, contentApps", () => {
   });
   it("contentApps: apps with a content folder of their own", () => {
     expect(contentApps(["writer", "reader"], catalog)).toEqual(["writer"]);
+  });
+});
+
+describe("withStorage: what an app's own record says about its folders", () => {
+  const m = (id: string, storage: Manifest["storage"]): Manifest => ({ id, default_name: id, https: false, min_ram_mb: 0, claim_at_install: false, storage });
+  const catalog = [m("writer", [{ var: "P", role: "library", library: "photos", access: "rw" }]), m("other", [])];
+  it("an app the catalog lacks counts by its own storage; an app's own storage wins over its catalog entry", () => {
+    const own = [
+      { id: "ghost", storage: [{ var: "D", role: "content" as const }, { var: "P", role: "library" as const, library: "photos", access: "rw" as const }] },
+      { id: "writer", storage: [] },
+    ];
+    const known = withStorage(catalog, own);
+    expect(folderUsers("photos", ["writer", "ghost"], known)).toEqual(["ghost"]);
+    expect(folderWriters("photos", ["ghost"], known)).toEqual(["ghost"]);
+    expect(contentApps(["ghost", "other"], known)).toEqual(["ghost"]);
+    expect(folderUsers("photos", ["writer"], withStorage(catalog, []))).toEqual(["writer"]);
+  });
+  it("folderStorage reads an installed app's folders; recordStorage a backup's record", () => {
+    expect(folderStorage([{ var: "D", role: "content", library: null, access: null, path: "C:\\x" }, { var: "P", role: "library", library: "photos", access: "ro", path: "C:\\p" }])).toEqual([
+      { var: "D", role: "content" },
+      { var: "P", role: "library", library: "photos", access: "ro" },
+    ]);
+    const record = { definition: { storage: { D: { role: "content", owner: 1, mode: "0750" }, S: { role: "state", path: "db" }, P: { role: "library", library: "media", access: "rw", owner: 1, mode: "0750" } } } };
+    expect(recordStorage(record)).toEqual([
+      { var: "D", role: "content" },
+      { var: "P", role: "library", library: "media", access: "rw" },
+    ]);
+    expect(recordStorage(undefined)).toBeNull();
+    expect(recordStorage({ definition: {} })).toBeNull();
   });
 });
 
