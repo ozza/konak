@@ -556,6 +556,13 @@ pub fn ports_in_use(paths: &Paths) -> Vec<(String, u16)> {
         .collect()
 }
 
+/// The serve part of a record `load` cannot use, read leniently from its `definition` (as a newer
+/// record's is); None when the file or its JSON cannot be read.
+pub(crate) fn serve_lenient(paths: &Paths, id: &str) -> Option<Serve> {
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(file(paths, id).ok()?).ok()?).ok()?;
+    serde_json::from_value(value.get("definition")?.clone()).ok()
+}
+
 pub fn load(paths: &Paths, id: &str) -> Result<Loaded, String> {
     let path = file(paths, id)?;
     let bytes = match std::fs::read(&path) {
