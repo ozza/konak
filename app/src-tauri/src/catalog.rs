@@ -159,7 +159,9 @@ mod fields {
         pub format: u32,
         /// The name the app announces on the LAN until the user renames it: a DNS label other than `konak`.
         pub default_name: String,
-        /// Bumped whenever this definition changes in a way an installed app must be able to tell.
+        /// Bumped whenever this definition changes in a way an installed app must be able to tell;
+        /// starts at 1.
+        #[schemars(range(min = 1))]
         pub revision: u32,
         /// The host port on 127.0.0.1. 0 (left out of the JSON) in a published definition: Konak assigns it
         /// at install (`apps::port_for`) and the install record keeps it.
@@ -625,6 +627,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         }
     }
     match (m.0.revision, m.0.from) {
+        (0, _) => return err("revision must be 1 or above"),
         (1, Some(_)) => return err("from must be empty for revision 1"),
         (r, Some(f)) if f == 0 || f >= r => return err("from must be a revision below this one"),
         _ => {}
@@ -1895,6 +1898,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(parse("other", GOOD, COMPOSE).is_err(), "id must match folder");
         assert!(bad(r#""default_name":"demo""#, r#""default_name":"konak""#));
         assert!(bad(r#""health_path":"/""#, r#""health_path":"health""#));
+        assert!(bad(r#""revision":1"#, r#""revision":0"#), "revision 0 (`from` and the lock start at 1)");
         for path in ["/a b", "/x?y=1", "/x&y", "/$(id)", "/a;b", "/a'b", "/a\\\"b", "/ü"] {
             assert!(bad(r#""health_path":"/""#, &format!(r#""health_path":"{path}""#)), "{path}");
         }
@@ -2448,6 +2452,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let schema = app_json_schema();
         assert_eq!(schema["additionalProperties"], false);
         let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties["revision"]["minimum"], 1);
         for removed in ["port", "compose", "after_state_rewind", "post_rename", "migration_probe"] {
             assert!(!properties.contains_key(removed), "{removed}");
         }

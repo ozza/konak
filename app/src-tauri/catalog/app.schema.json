@@ -235,9 +235,9 @@
       "type": "integer"
     },
     "revision": {
-      "description": "Bumped whenever this definition changes in a way an installed app must be able to tell.",
+      "description": "Bumped whenever this definition changes in a way an installed app must be able to tell;\nstarts at 1.",
       "format": "uint32",
-      "minimum": 0,
+      "minimum": 1,
       "type": "integer"
     },
     "runs_as": {
