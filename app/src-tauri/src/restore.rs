@@ -666,15 +666,7 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
         log(paths, &format!("restore {id}: rolling back an unfinished restore failed, the set-aside data stays in the distro: {e}"));
         return Some((id, Err(format!("rolling back failed: {e}"))));
     }
-    let old = m.old.clone();
-    let put_back = apps::update_state(paths, |s| match (s.apps.iter().position(|a| a.id == id), old) {
-        (Some(i), Some(o)) => s.apps[i] = o,
-        (Some(i), None) => {
-            s.apps.remove(i);
-        }
-        (None, Some(o)) => s.apps.push(o),
-        (None, None) => {}
-    });
+    let put_back = put_back_entry(paths, &id, m.old.clone());
     let started = match &m.old {
         Some(o) if !o.stopped => Some(target.start_old(&id)),
         _ => None,
@@ -686,6 +678,18 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
     }
     unmark(paths);
     Some((id, Ok(())))
+}
+
+/// Puts app `id`'s `state.json` entry from before its restore turn back (`None`: it had none).
+fn put_back_entry(paths: &Paths, id: &str, old: Option<InstalledApp>) -> Result<(), String> {
+    apps::update_state(paths, |s| match (s.apps.iter().position(|a| a.id == id), old) {
+        (Some(i), Some(o)) => s.apps[i] = o,
+        (Some(i), None) => {
+            s.apps.remove(i);
+        }
+        (None, Some(o)) => s.apps.push(o),
+        (None, None) => {}
+    })
 }
 
 fn rolled_back_file(paths: &Paths) -> PathBuf {
@@ -2125,35 +2129,44 @@ impl Walk<'_> {
     fn end_current(&mut self) {
         let Current::Turn(mut t) = std::mem::replace(&mut self.current, Current::None) else { return };
         let id = t.am.id.clone();
-        let result = complete(self.ctx, self.target, &mut t);
+        let paths = self.ctx.paths;
+        // The record is written only once the turn can no longer be rolled back, so a crash never
+        // leaves the backup's record next to rolled-back data. The mark that says so carries the
+        // record, so a crash from here on still ends with it (`recover`). A mark that cannot be
+        // written fails the turn: without it a crash would roll back an app whose set-aside copy the
+        // commit deleted.
+        let result = complete(self.ctx, self.target, &mut t).and_then(|note| {
+            let record = match serde_json::to_value(&t.record) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    log(paths, &format!("restore {id}: the install record cannot be put in the restore's mark: {e}"));
+                    None
+                }
+            };
+            // From here a crash redoes the commit instead of rolling back.
+            mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }).map(|()| note).map_err(|e| {
+                // `complete` wrote the app's entry; the rollback below puts the old data back.
+                if let Err(s) = put_back_entry(paths, &id, t.old.clone()) {
+                    log(paths, &format!("restore {id}: its previous state.json entry was not put back: {s}"));
+                }
+                e
+            })
+        });
         match result {
             Ok(note) => {
-                let paths = self.ctx.paths;
                 if let Some(note) = note.filter(|n| !self.summary.notes.contains(n)) {
                     self.summary.notes.push(note);
                 }
-                // The record is written only once the turn can no longer be rolled back, so a crash
-                // never leaves the backup's record next to rolled-back data. The mark that says so
-                // carries the record, so a crash from here on still ends with it (`recover`). A save
-                // that fails is logged and noted: the app runs, but no record holds its port (or the
-                // record already here keeps its own), so it is unrouted until the next start backfills
-                // the record from its `.env`; its port stays reserved until then.
-                let record = match serde_json::to_value(&t.record) {
-                    Ok(v) => Some(v),
+                // A save that fails is logged and noted: the app runs, but no record holds its port
+                // (or the record already here keeps its own), so it is unrouted until the next start
+                // backfills the record from its `.env`; its port stays reserved until then.
+                let saved = match records::save(paths, &t.record) {
+                    Ok(()) => true,
                     Err(e) => {
-                        log(paths, &format!("restore {id}: the install record cannot be put in the restore's mark: {e}"));
-                        None
+                        log(paths, &format!("restore {id}: the install record was not saved: {e}"));
+                        false
                     }
                 };
-                let mut saved = false;
-                // From here a crash redoes the commit instead of rolling back.
-                match mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }) {
-                    Ok(()) => match records::save(paths, &t.record) {
-                        Ok(()) => saved = true,
-                        Err(e) => log(paths, &format!("restore {id}: the install record was not saved: {e}")),
-                    },
-                    Err(e) => log(paths, &format!("restore {id}: {e}; the install record is not saved")),
-                }
                 // A failed save is final for this run: the mark (and the record in it) is dropped below
                 // instead of kept for `recover`. A refusal (a newer or unreadable record file) would
                 // repeat at every start, and a mark that stays blocks every later restore.
@@ -2590,6 +2603,9 @@ mod tests {
         commit_view: Option<(PathBuf, PathBuf)>,
         /// `bring_up` makes a directory here (a record save that then fails).
         block_record: Option<PathBuf>,
+        /// `bring_up` puts a directory in place of this file (`restore-inflight.json`): the turn's
+        /// commit mark then cannot be written.
+        block_mark: Option<PathBuf>,
         /// `after_state_rewind` fails with this text.
         rewind_error: Option<String>,
         /// `(id, dirs)` of each `folder` call: what the extract is told the state folders are.
@@ -2684,6 +2700,10 @@ mod tests {
             assert!(!self.panic_up, "a bug in the middle of a restore");
             if let Some(p) = &self.block_record {
                 std::fs::create_dir_all(p).unwrap();
+            }
+            if let Some(p) = &self.block_mark {
+                std::fs::remove_file(p).unwrap();
+                std::fs::create_dir_all(p.join("held")).unwrap();
             }
             if let Some(w) = &self.watch {
                 self.call(format!("seen {} {}", w.file_name().unwrap().to_string_lossy(), w.exists()));
@@ -3658,6 +3678,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1);
         assert!(saved && !marker_after);
+    }
+
+    /// A turn whose commit mark cannot be written does not commit: a crash after it would find the
+    /// mark of the `restore` phase and roll back an app whose set-aside copy is already deleted. The
+    /// turn fails and is rolled back now instead, its old data put back.
+    #[test]
+    fn a_turn_whose_commit_mark_cannot_be_written_fails_and_rolls_back() {
+        for installed in [true, false] {
+            let here: &[(&str, &str, bool)] = if installed { &[("vaultwarden", "vault-cm", true)] } else { &[] };
+            let (paths, file) = setup(&format!("commit-mark-fails-{installed}"), here);
+            write_backup(&file, &[app("vaultwarden", "vault-cm", false, &[])], None, &[]);
+            let target = FakeTarget { block_mark: Some(inflight_file(&paths)), ..Default::default() };
+            let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], installed, false)).unwrap();
+            let calls = target.calls.borrow().clone();
+            let record_saved = paths.records_dir().join("vaultwarden.json").is_file();
+            let state: Vec<(String, bool)> = State::load(&paths).apps.iter().map(|a| (a.id.clone(), a.stopped)).collect();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(summary.restored.is_empty(), "{summary:?}");
+            assert_eq!(summary.failed.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["vaultwarden"], "{summary:?}");
+            assert!(!calls.contains(&"commit vaultwarden".to_string()), "{calls:?}");
+            assert!(calls.contains(&format!("rollback vaultwarden {installed}")), "{calls:?}");
+            assert!(!record_saved, "no record of a turn that did not commit");
+            // The entry from before the turn: the installed app as it was (stopped), or none.
+            assert_eq!(state, if installed { vec![("vaultwarden".to_string(), true)] } else { vec![] }, "installed={installed}");
+        }
     }
 
     #[test]

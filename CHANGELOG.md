@@ -12,6 +12,9 @@ Every change goes under **Unreleased** until the release that ships it.
 - **An interrupted backup no longer blocks an uninstall.** When Konak ended in the middle of a backup or
   restore and Windows later gave its process number to another Konak process, the uninstall could wait
   for a backup that was not running and then refuse.
+- **A restore never half-finishes an app.** When Konak could not note that an app's restore was about to be
+  completed, it went on anyway, and a Konak closed right then could later undo that app to data already deleted.
+  The app's restore now fails instead, and the app keeps the data it had.
 
 ## [0.1.2] - 2026-12-20
 
