@@ -50,6 +50,10 @@ jobs:
         shell: powershell
         run: ./app/scripts/prepare-bins.ps1
 
+      - name: Release script self-test
+        shell: powershell
+        run: ./app/scripts/release-selftest.ps1
+
       - name: Panel type check
         working-directory: app
         run: npm run check
