@@ -399,8 +399,15 @@ impl Apps for DistroApps<'_> {
 /// Runs `f` with app `id` stopped, and starts it again afterwards only if it was running, whether
 /// `f` succeeded or not. A stop that fails is undone with a start.
 pub fn with_stopped<T>(apps: &dyn Apps, id: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_stopped_then(apps, id, || Ok(()), f)
+}
+
+/// `with_stopped`, with `before_stop` run first when the app runs (and only then); when it fails,
+/// the app is not stopped and its error is the result.
+fn with_stopped_then<T>(apps: &dyn Apps, id: &str, before_stop: impl FnOnce() -> Result<(), String>, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let was_running = apps.running(id)?;
     if was_running {
+        before_stop()?;
         if let Err(e) = apps.stop(id) {
             let back = apps.start(id).err().map(|b| format!("; starting it again failed too: {b}")).unwrap_or_default();
             return Err(format!("{e}{back}"));
@@ -2117,13 +2124,6 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
             absent.push(id.to_string());
             continue;
         }
-        // Without the marker, a Konak that ended now would leave the app stopped: it is not stopped then.
-        if let Err(e) = settings::write_atomic(&inflight_file(paths), serde_json::json!({ "app": id }).to_string().as_bytes()) {
-            let e = format!("cannot record the backup in progress: {e}");
-            ctx.host.release(id, &Err(e.clone()));
-            left_out(&mut w, &e);
-            continue;
-        }
         let before = w.bytes();
         // Stopped only while its snapshot is taken; its state is then read from the snapshot while
         // it runs again, and the snapshot goes whatever the read did (a Konak that ends first leaves
@@ -2132,7 +2132,10 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         // with any is archived whole while it is stopped, as before snapshots.
         let mut snapshot = None;
         let mut read_stopped = None;
-        let stopped = with_stopped(apps, id, || {
+        // Only an app the run stops gets the marker that has the next start start it again (a
+        // Konak that ends while it is stopped would leave it so); without the marker it is not stopped.
+        let mark = || settings::write_atomic(&inflight_file(paths), serde_json::json!({ "app": id }).to_string().as_bytes()).map_err(|e| format!("cannot record the backup in progress: {e}"));
+        let stopped = with_stopped_then(apps, id, mark, || {
             let name = apps.snapshot(id)?;
             if !z.volumes.is_empty() {
                 read_stopped = Some(archive_app(apps, ctx, &mut w, z, &name, created));
@@ -3160,6 +3163,27 @@ pub(crate) mod tests {
 
     fn files_in(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()
+    }
+
+    /// The marker that has the next start start an app again is written only for an app the run
+    /// stops: one that was not running (it crashed, or never came up) is not started by a Konak that
+    /// ends while it is read.
+    #[test]
+    fn an_app_that_was_not_running_gets_no_restart_marker() {
+        let (paths, out) = konak_with_apps("run-not-running", &["nextcloud"]);
+        let seen: Seen = Default::default();
+        let mut apps = FakeApps::new(false);
+        // With a named volume it is read inside the stop window, where the marker would be.
+        apps.sizes = vec![size("nextcloud", &["db"])];
+        let (log, p2) = (seen.clone(), paths.clone());
+        apps.on_read = Some(Box::new(move |what| log.borrow_mut().push((what.to_string(), inflight_app(&p2)))));
+        let guard = test_guard();
+        let r = run(&paths, &fake_host(), &apps, &guard, 10, false, None);
+        drop(guard);
+        cleanup(&paths, &out);
+        assert!(r.is_ok(), "{r:?}");
+        let seen = seen.borrow().clone();
+        assert!(!seen.is_empty() && seen.iter().all(|(_, marker)| marker.is_none()), "{seen:?}");
     }
 
     #[test]

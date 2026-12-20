@@ -31,6 +31,8 @@ Every change goes under **Unreleased** until the release that ships it.
   still restored, but the restore now says its copy may be incomplete instead of passing it off as whole.
 - **No leftover temporary files from a cut-short restore.** The hidden temporary files a restore leaves when
   Konak ends in the middle of it are removed by the next restore into the same folders.
+- **A stopped app stays stopped after an interrupted backup.** An app that was not running when a backup reached
+  it was started by Konak's next start if the backup had been cut short.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
