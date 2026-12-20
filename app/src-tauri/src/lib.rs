@@ -1136,11 +1136,14 @@ fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     Menu::with_items(app, &[&open, &quit])
 }
 
-/// `current` is required once a password is set. The password is never logged or returned.
+/// `current` is required once a password is set. The password is never logged or returned; it is
+/// kept as a secret (wiped when dropped) from the command's first step.
 #[tauri::command]
 async fn set_backup_password(app: AppHandle, current: Option<String>, new: String) -> Result<(), String> {
+    let (current, new) = (current.map(age::secrecy::SecretString::from), age::secrecy::SecretString::from(new));
     blocking(app, move |p| {
-        let r = settings::set_password(p, current.as_deref(), &new);
+        use age::secrecy::ExposeSecret;
+        let r = settings::set_password(p, current.as_ref().map(|c| c.expose_secret()), new.expose_secret());
         log(p, &format!("backup password {}", if r.is_ok() { "set" } else { "not changed" }));
         r
     })
@@ -1574,6 +1577,7 @@ async fn list_backups(app: AppHandle) -> Result<Vec<backup::BackupEntry>, String
 /// The manifest of a backup file; an empty `password` uses the stored one.
 #[tauri::command]
 async fn inspect_backup(app: AppHandle, path: String, password: String) -> Result<backup::Inspected, String> {
+    let password = age::secrecy::SecretString::from(password);
     blocking(app, move |p| backup::inspect(p, &path, &password)).await?
 }
 
@@ -2383,6 +2387,21 @@ mod tests {
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
         assert!(order[4] < at("},"), "all inside the step");
+    }
+
+    /// Audit X9: the backup password the panel sends to open a backup or to set it is moved into a
+    /// secret (wiped when dropped) as the command's first step; no plain `String` copy stays in
+    /// Konak. What Tauri's IPC parsing held before the command runs is out of Konak's reach.
+    #[test]
+    fn the_password_commands_keep_the_password_as_a_secret() {
+        let src = include_str!("lib.rs");
+        let first_line = |sig: &str| {
+            let body = &src[src.find(sig).unwrap_or_else(|| panic!("{sig} missing"))..];
+            body.lines().nth(1).unwrap().trim_start().to_string()
+        };
+        assert_eq!(first_line("async fn inspect_backup(app: AppHandle, path: String, password: String)"), "let password = age::secrecy::SecretString::from(password);");
+        assert_eq!(first_line("async fn set_backup_password(app: AppHandle, current: Option<String>, new: String)"), "let (current, new) = (current.map(age::secrecy::SecretString::from), age::secrecy::SecretString::from(new));");
+        let _: fn(&Paths, &str, &age::secrecy::SecretString) -> Result<backup::Inspected, String> = backup::inspect;
     }
 
     /// Every start brings konak-boot's script and unit up to date before the services start.

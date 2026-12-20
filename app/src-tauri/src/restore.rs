@@ -4945,11 +4945,11 @@ mod tests {
         let missing = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
         std::fs::write(&file, b"not a backup").unwrap();
         let not_konak = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
-        let inspect_wsl = crate::backup::inspect(&paths, r"\\wsl$\konak\b.konakbackup", "pw").err();
+        let inspect_wsl = crate::backup::inspect(&paths, r"\\wsl$\konak\b.konakbackup", &SecretString::from("pw".to_string())).err();
         // A share on a host off the local network is refused before it is opened (an address of
         // the documentation range: nothing is asked).
         let remote = precheck(&paths, &req(r"\\203.0.113.9\b\b.konakbackup", &["nextcloud"]));
-        let inspect_remote = crate::backup::inspect(&paths, "//203.0.113.9/b/b.konakbackup", "pw").err();
+        let inspect_remote = crate::backup::inspect(&paths, "//203.0.113.9/b/b.konakbackup", &SecretString::from("pw".to_string())).err();
         let running = {
             let _guard = crate::backup::tests::test_guard();
             super::precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]))
@@ -6076,11 +6076,11 @@ mod tests {
         let (paths, file) = setup("inspect-ca", &[]);
         let pw = "the backup password";
         write_backup(&file, &[app("nextcloud", "git-i", false, &[])], Some((&root.cert_pem, &root.key_pem)), &[("p.jpg", b"p")]);
-        let good = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
+        let good = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from(pw.to_string())).unwrap();
         write_backup(&file, &[], Some((&root.cert_pem, &other.key_pem)), &[]);
-        let mismatched = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
+        let mismatched = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from(pw.to_string())).unwrap();
         write_backup(&file, &[], None, &[]);
-        let none = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
+        let none = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from(pw.to_string())).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let fp = crate::ca::check_restored_root(&root.cert_pem, &root.key_pem).unwrap().fingerprint;
         assert_eq!((good.ca_fingerprint.as_deref(), good.ca_valid), (Some(fp.as_str()), true));
@@ -6110,7 +6110,7 @@ mod tests {
         }
         let apps = [with_record("vaultwarden", Some(1)), with_record("nextcloud", Some(1)), with_record("jellyfin", None), app("immich", "photos-io", false, &[])];
         write_backup(&file, &apps, None, &[]);
-        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
+        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let older: Vec<(&str, bool)> = inspected.manifest.apps.iter().map(|a| (a.id.as_str(), a.older_than_installed)).collect();
         assert_eq!(older, [("vaultwarden", true), ("nextcloud", false), ("jellyfin", false), ("immich", false)]);
@@ -6206,7 +6206,7 @@ mod tests {
         let (paths, file) = setup("inspect-no-proof", &[]);
         write_own_backup(&paths, &file, &[app("nextcloud", "git-np", false, &[])]);
         let proven = fmt::open(&file, &pw("the backup password")).unwrap().manifest.own_proof.is_some();
-        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
+        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(proven, "the file has a proof");
         assert_eq!(inspected.manifest.own_proof, None);
@@ -6219,9 +6219,9 @@ mod tests {
     fn inspect_tells_this_pcs_own_backup_from_one_made_elsewhere() {
         let (paths, file) = setup("inspect-own", &[]);
         write_own_backup(&paths, &file, &[app("nextcloud", "git-own", false, &[])]);
-        let own = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| i.own);
+        let own = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).map(|i| i.own);
         write_backup(&file, &[app("nextcloud", "git-own", false, &[])], None, &[]);
-        let elsewhere = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| serde_json::to_value(&i).unwrap()["own"].clone());
+        let elsewhere = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).map(|i| serde_json::to_value(&i).unwrap()["own"].clone());
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(own, Ok(true));
         assert_eq!(elsewhere, Ok(serde_json::Value::Bool(false)));

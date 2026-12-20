@@ -953,7 +953,7 @@ pub struct Inspected {
 /// files come right after the manifest (after the apps in files written before Photos and Media
 /// came first), so this reads (and decrypts) up to them; the rest of the file is not checked here,
 /// a restore verifies all of it first.
-pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, String> {
+pub fn inspect(paths: &Paths, path: &str, password: &SecretString) -> Result<Inspected, String> {
     // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
     if settings::remote_unc(path) {
         return Err("backup_path_not_lan".into());
@@ -961,7 +961,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     if settings::wsl_path(path) {
         return Err("backup_path_refused".into());
     }
-    let pw = if password.is_empty() { settings::password(paths)?.ok_or("backup_no_password")? } else { SecretString::from(password.to_string()) };
+    let pw = if password.expose_secret().is_empty() { settings::password(paths)?.ok_or("backup_no_password")? } else { password.clone() };
     let b = fmt::open(Path::new(path), &pw).map_err(|e| {
         crate::log(paths, &format!("inspect backup: {e}"));
         e.code.to_string()
@@ -3121,8 +3121,8 @@ pub(crate) mod tests {
         let file = r.unwrap();
         let (m, sums) = fmt::verify(&file, &SecretString::from("a long enough secret".to_string())).unwrap();
         let listed = list(&paths);
-        let inspected = inspect(&paths, &file.to_string_lossy(), "").unwrap();
-        let wrong = inspect(&paths, &file.to_string_lossy(), "wrong password!");
+        let inspected = inspect(&paths, &file.to_string_lossy(), &SecretString::from(String::new())).unwrap();
+        let wrong = inspect(&paths, &file.to_string_lossy(), &SecretString::from("wrong password!".to_string()));
         let names: Vec<String> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         // Files this PC has no record of: one the stored password opens (copied from another
         // install), one it does not.
@@ -3675,7 +3675,7 @@ pub(crate) mod tests {
         let (_, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
         let listed = list(&paths);
         let history = load_history(&paths);
-        let inspected = inspect(&paths, &file.to_string_lossy(), PW).unwrap().manifest;
+        let inspected = inspect(&paths, &file.to_string_lossy(), &SecretString::from(PW.to_string())).unwrap().manifest;
         let offered: Vec<String> = inspected.apps.iter().map(|a| a.id.clone()).collect();
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         cleanup(&paths, &out);

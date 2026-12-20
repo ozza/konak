@@ -105,7 +105,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
   backup, restore or app restore are masked with the app's own secret values, not only by common patterns.
 - **A restore's backup password is kept as a secret in memory.** It is wiped once the restore is done and never
-  shown in any technical output.
+  shown in any technical output. The same holds for the password typed to open a backup and for a new or
+  current password in the backup settings.
 - **A restore accepts only Konak's own local certificate authority.** A certificate in a backup is now
   also refused when it is valid for longer than Konak's ten years or names another owner.
 
