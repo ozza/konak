@@ -17,6 +17,8 @@ Every change goes under **Unreleased** until the release that ships it.
   The app's restore now fails instead, and the app keeps the data it had.
 - **Opening a backup file in the restore dialog stays quick.** Looking for the backup's certificate no longer
   reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
+- **A backup cut short is in the backup history.** When Konak was closed or the PC turned off during a
+  backup, the run left no trace; it is now listed as a backup that did not finish.
 
 ## [0.1.2] - 2026-12-20
 

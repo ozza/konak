@@ -161,6 +161,7 @@
     "backup_path_not_lan": "Konak yedekleri yalnızca bu bilgisayardan ya da yerel ağınızdaki bir bilgisayardan açar. Bu paylaşımın bilgisayarı yerel ağınızda değil ve Windows oturum bilgilerinizi ona gönderirdi. Dosyayı önce bu bilgisayara kopyalayın.",
     "autostart_other_value": "Bu bilgisayardaki başka bir Konak kopyası hâlâ Windows ile başlayacak şekilde ayarlı. Konak o ayarı olduğu gibi bıraktı.",
     "backup_cancelled": "Yedekleme iptal edildi. Dosya tutulmadı.",
+    "backup_interrupted": "Yedekleme bitmedi: çalışırken Konak kapatıldı ya da bilgisayar kapandı. Dosya tutulmadı.",
     "backup_not_running": "Çalışan bir yedekleme yok.",
     "restore_app_data_left": "Bu uygulamanın önceki bir kopyasının verileri hâlâ bu bilgisayarda. Üzerine geri yüklemek için yukarıda adının geçtiği kutuyu işaretleyip geri yüklemeyi yeniden başlatın; o veriler o zaman silinir.",
     "restore_app_newer": "Bu yedek, uygulamanın bu Konak'takinden daha yeni bir sürümüyle alınmış. Konak'ı güncelleyin, sonra geri yükleyin.",

@@ -195,6 +195,8 @@ impl Drop for InstallMarker {
 static CANCEL: AtomicBool = AtomicBool::new(false);
 /// The error (and history/event code) of a backup the user cancelled.
 pub const CANCELLED: &str = "backup_cancelled";
+/// The history's error code of a run that never ended (Konak was closed or the PC went off).
+pub const INTERRUPTED: &str = "backup_interrupted";
 
 /// Asks the running backup to stop: it ends at the next file or chunk, the app being archived is
 /// started again, and the partial file is deleted. `backup_not_running` when no backup runs (a
@@ -705,19 +707,66 @@ fn history_file(paths: &Paths) -> PathBuf {
     paths.home.join("backup-history.json")
 }
 
-fn load_history(paths: &Paths) -> Vec<HistoryEntry> {
+fn load_file(paths: &Paths) -> Vec<HistoryEntry> {
     std::fs::read(history_file(paths)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The run going on in this process (its Konak home and `created_unix`): its `running` row is not
+/// part of the history until it ends.
+static LIVE_RUN: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
+/// The history as it is shown: a run's `running` row (written at its start) is left out while that
+/// run goes on, and is a failed run (`INTERRUPTED`) once it is not, as when Konak ended in the middle.
+fn load_history(paths: &Paths) -> Vec<HistoryEntry> {
+    let live = LIVE_RUN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    load_file(paths)
+        .into_iter()
+        .filter(|h| h.status != "running" || live.as_ref() != Some(&(paths.home.clone(), h.created_unix)))
+        .map(|mut h| {
+            if h.status == "running" {
+                h.status = "failed".into();
+                h.error = Some(INTERRUPTED.into());
+            }
+            h
+        })
+        .collect()
 }
 
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
+/// Adds `e` as the newest row; the history's own `running` row of the run going on is replaced.
 fn record(paths: &Paths, e: HistoryEntry) {
     let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = load_history(paths);
     h.insert(0, e);
+    save_history(paths, h);
+}
+
+fn save_history(paths: &Paths, mut h: Vec<HistoryEntry>) {
     h.truncate(HISTORY_MAX);
     if let Err(e) = settings::write_atomic(&history_file(paths), &serde_json::to_vec_pretty(&h).unwrap()) {
         crate::log(paths, &format!("backup history not saved: {e}"));
+    }
+}
+
+/// While it lives, the run `e` (a `running` row, written now) goes on; its end's `record` replaces
+/// the row. A Konak that ends first leaves the row, shown as interrupted (`load_history`).
+struct LiveRun;
+
+impl LiveRun {
+    fn start(paths: &Paths, e: HistoryEntry) -> LiveRun {
+        *LIVE_RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some((paths.home.clone(), e.created_unix));
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = load_file(paths);
+        h.insert(0, e);
+        save_history(paths, h);
+        LiveRun
+    }
+}
+
+impl Drop for LiveRun {
+    fn drop(&mut self) {
+        *LIVE_RUN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1781,6 +1830,7 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
     let created = now();
     // Before the run reads the password: a change during the run does not mark its file as new.
     let stamp = password_stamp(paths);
+    let _live = LiveRun::start(paths, HistoryEntry { file: String::new(), created_unix: created, size_bytes: 0, apps: vec![], status: "running".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled, password: None });
     let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
     let mut ids = vec![];
@@ -3788,6 +3838,42 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(within.as_deref(), Some("-----BEGIN CERTIFICATE-----"));
         assert_eq!(past, None, "the scan stopped in the volume stream");
+    }
+
+    /// A run leaves a row from its start: a Konak that ends in the middle of it (killed, the PC
+    /// switched off) still has the run in the history, shown as interrupted. While the run goes on
+    /// the row is not listed, and its end replaces it.
+    #[test]
+    fn a_run_that_never_ends_is_listed_as_interrupted() {
+        let (paths, out) = konak_with_apps("run-killed", &["nextcloud"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[])];
+        let during: std::rc::Rc<RefCell<Option<(Vec<String>, usize)>>> = Default::default();
+        let (seen, p) = (during.clone(), paths.clone());
+        apps.on_read = Some(Box::new(move |_| {
+            let file: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(history_file(&p)).unwrap_or_default()).unwrap_or_default();
+            *seen.borrow_mut() = Some((file.iter().map(|h| h["status"].as_str().unwrap_or("").to_string()).collect(), list(&p).len()));
+        }));
+        let guard = test_guard();
+        let r = run(&paths, &fake_host(), &apps, &guard, 10, true, None);
+        drop(guard);
+        let after = load_history(&paths);
+        // What a Konak that ended there leaves: the run's start row, and no run going on.
+        let mut killed = after[0].clone();
+        killed.status = "running".into();
+        killed.created_unix = 5;
+        let mut h = after.clone();
+        h.push(killed);
+        settings::write_atomic(&history_file(&paths), &serde_json::to_vec(&h).unwrap()).unwrap();
+        let listed = list(&paths);
+        let runs = recent_runs(&paths, 5);
+        cleanup(&paths, &out);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(during.borrow().clone(), Some((vec!["running".to_string()], 0)), "written at the start, not listed meanwhile");
+        assert_eq!(after.iter().map(|h| h.status.as_str()).collect::<Vec<_>>(), ["ok"], "the end replaced it");
+        let row = listed.iter().find(|e| e.created_unix == 5).expect("the interrupted run is listed");
+        assert_eq!((row.status, row.error.as_deref(), row.file.as_str()), ("failed", Some(INTERRUPTED), ""));
+        assert_eq!(runs.iter().map(|r| r.result.as_str()).collect::<Vec<_>>(), ["finished", "failed"]);
     }
 
     #[test]
