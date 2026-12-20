@@ -427,6 +427,20 @@ export function settingsWithin(p: Promise<Settings>, ms: number): Promise<{ sett
   return within(answer, ms, { error: t("panel.settings.not_answering") });
 }
 
+/** Why an app's update section says it is offline, or null. Not while its update runs or Konak holds it (after a
+ *  reload): it may be offline on purpose then; the notice is for what is left after. */
+export function offlineCause(info: PendingApp | undefined, run: UpdateRun | undefined, busy: Op | undefined): NonNullable<PendingApp["offline_cause"]> | null {
+  return info?.offline && run?.state !== "running" && !busy ? (info.offline_cause ?? "no_snapshot") : null;
+}
+
+/** The restore's note for a shared folder (Photos, Media) the apps `needing` it keep files in: "needs" when the
+ *  backup holds it but it is not chosen, "absent" when the backup does not hold it, null otherwise. */
+export function libraryWarning(needing: string[], inBackup: boolean, chosen: boolean): "needs" | "absent" | null {
+  if (!needing.length) return null;
+  if (!inBackup) return "absent";
+  return chosen ? null : "needs";
+}
+
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */
 export function formatBytes(bytes: number): string {
   if (bytes < 1_048_576) return `${bytes > 0 ? Math.max(1, Math.round(bytes / 1024)) : 0} KB`;

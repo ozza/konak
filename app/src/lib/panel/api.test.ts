@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setLanguage, t } from "#lib/i18n.ts";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "#lib/catalog.ts";
-import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, settingsWithin, mergeBusy, busyClock, UNDO_DAYS, type AppInfo, type Manifest, type Settings, type UpdateRun } from "./api";
+import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, settingsWithin, mergeBusy, busyClock, offlineCause, libraryWarning, UNDO_DAYS, type AppInfo, type Manifest, type PendingApp, type Settings, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -535,5 +535,28 @@ describe("busyClock", () => {
     const merge = clock.ask();
     clock.event("b");
     expect(merge({ a: "busy", b: "install" }, [])).toEqual({ next: { b: "install" }, ended: ["a"] });
+  });
+});
+
+describe("offlineCause (item 47.4)", () => {
+  const info = (offline_cause: PendingApp["offline_cause"]) => ({ offline: true, offline_cause }) as PendingApp;
+  it("names why an app is offline after an unfinished update", () => {
+    expect(offlineCause(info("update"), undefined, undefined)).toBe("update");
+    expect(offlineCause(info(null), undefined, undefined)).toBe("no_snapshot");
+    expect(offlineCause({ offline: false, offline_cause: null } as PendingApp, undefined, undefined)).toBeNull();
+  });
+  it("says nothing while an update runs or Konak holds the app: it may be offline on purpose", () => {
+    expect(offlineCause(info("update"), { state: "running" } as UpdateRun, undefined)).toBeNull();
+    expect(offlineCause(info("update"), undefined, "busy")).toBeNull();
+    expect(offlineCause(info("stuck"), undefined, "recover")).toBeNull();
+  });
+});
+
+describe("libraryWarning (item 42.9)", () => {
+  it("warns when apps need a shared folder the restore leaves out, or the backup does not hold", () => {
+    expect(libraryWarning(["a"], true, false)).toBe("needs");
+    expect(libraryWarning(["a"], false, false)).toBe("absent");
+    expect(libraryWarning(["a"], true, true)).toBeNull();
+    expect(libraryWarning([], false, false)).toBeNull();
   });
 });

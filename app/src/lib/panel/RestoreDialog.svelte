@@ -4,7 +4,7 @@
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { tick } from "svelte";
   import { has, locale, t } from "#lib/i18n.ts";
-  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
+  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, libraryWarning, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreFolder from "./RestoreFolder.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
@@ -281,10 +281,9 @@
       <!-- Apps that mount a shared folder keep files there their data refers to (some will not even start without them). -->
       {#each LIBRARIES as kind (kind)}
         {const needing = $derived(folderUsers(kind as FolderKind, chosen, known))}
-        {#if needing.length && manifest.libraries[kind] !== undefined && !libraries.includes(kind)}
-          <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.needs_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
-        {:else if needing.length && manifest.libraries[kind] === undefined}
-          <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.absent_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
+        {const warning = $derived(libraryWarning(needing, manifest.libraries[kind] !== undefined, libraries.includes(kind)))}
+        {#if warning}
+          <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.${warning}_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
         {/if}
       {/each}
       {#if withoutFiles.length}
