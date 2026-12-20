@@ -20,6 +20,8 @@ Every change goes under **Unreleased** until the release that ships it.
   Konak's Linux environment is started later; reinstalling Konak starts them as before.
 - **An AI agent's restart of a stopped app is refused, as in the Konak window.** It used to ask you to
   approve a restart that then started the app; the agent is now told to start it instead.
+- **A new app gets a port no other program uses on any address of the PC**, not only on 127.0.0.1, so it
+  cannot clash with a program that listens on all addresses.
 
 ## [0.1.2] - 2026-12-20
 
