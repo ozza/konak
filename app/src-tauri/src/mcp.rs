@@ -111,19 +111,19 @@ fn backup_request(args: BackupArgs) -> Request {
 
 /// What a backup would hold and whether one can run, for `backup_info`. No path: not the location,
 /// not a folder, not a backup file. Never starts the distro.
-fn backup_info(paths: &Paths) -> Value {
+fn backup_info(paths: &Paths) -> Result<Value, String> {
     backup_info_with(paths, &diag::is_network_drive)
 }
 
 /// `backup_info`, with `network` telling a mapped network drive (`diag::on_network`): a location on
 /// the network is not asked for its free room (`free_bytes` null), so an offline server cannot hold
 /// the tool up.
-fn backup_info_with(paths: &Paths, network: &dyn Fn(&str) -> bool) -> Value {
+fn backup_info_with(paths: &Paths, network: &dyn Fn(&str) -> bool) -> Result<Value, String> {
     let b = settings::load(paths).backup;
-    let chosen = backup::resolve(paths, &State::load(paths), &b.include, true);
+    let chosen = backup::resolve(paths, &state(paths)?, &b.include, true);
     // A run of the Konak window holds the run marker; an install's marker is not a run.
     let running = std::env::current_exe().ok().and_then(|exe| backup::running_elsewhere(paths, &exe)).is_some_and(|(_, op)| op != "install");
-    json!({
+    Ok(json!({
         "location_set": b.location.is_some(),
         "free_bytes": b.location.as_deref().filter(|l| !diag::on_network(l, network)).and_then(|l| backup::free_space(std::path::Path::new(l)).ok()),
         "password_set": b.password_set,
@@ -136,7 +136,7 @@ fn backup_info_with(paths: &Paths, network: &dyn Fn(&str) -> bool) -> Value {
         "schedule": {"kind": b.schedule.kind, "time": b.schedule.time, "weekday": b.schedule.weekday},
         "running": running,
         "last": backup::recent_runs(paths, 5),
-    })
+    }))
 }
 
 /// Konak's reply to a `backup_now` request as a tool result. A run that ended (`done`, which a run
@@ -568,7 +568,7 @@ impl Server {
 
     #[tool(description = "What a backup would hold and whether one can run: whether a backup location is set and its free space (never its path), whether a backup password is set (never the password), the backup settings' choice (apps: \"all\" or the listed ids; libraries: photos, media; content: the apps whose own files are copied), estimate_bytes (what the chosen user files add now; the apps' own data comes on top), the schedule, whether a backup, restore or update runs now, and the last 5 backups (result finished, finished_with_items_left_out, failed or cancelled; left_out: a reason code per item left out). Read-only; never starts the distro.")]
     async fn backup_info(&self) -> Result<String, String> {
-        self.run(|p, _| Ok(backup_info(p))).await
+        self.run(|p, _| backup_info(p)).await
     }
 
     #[tool(description = "Takes a backup now into the backup location, with the backup settings' choice or with changes for this backup only; the saved settings never change. Each omitted argument takes the settings' value. Ask the person what to back up first (backup_info shows the settings' choice). A backup location and password must be set in the Konak window; the password is never given to agents. A person must approve this in the Konak window, which lists what the backup holds; the call waits for that answer (up to 5 minutes) and then for the backup (up to 15 minutes; a longer one keeps running and backup_info shows its result). The reply: result (finished, or finished_with_items_left_out: the file was written without some items), size_bytes, and left_out (a reason code per item left out). Fails if Konak is not running, or a backup, restore or update runs.")]
@@ -967,7 +967,7 @@ mod tests {
     }
 
     /// A damaged state.json is reported as unreadable, not read as a fresh "setup not done" with no
-    /// apps (item 40.1).
+    /// apps (item 40.1); `backup_info` too, not as an estimate over no apps.
     #[test]
     fn a_damaged_state_is_reported_as_unreadable() {
         let paths = crate::settings::tests::temp_paths("mcp-state-damaged");
@@ -976,8 +976,9 @@ mod tests {
         let status = status(&paths, &d);
         let logs = logs(&paths, &d, LogsArgs { app: "jellyfin".into(), lines: None });
         let mdns = mdns(&paths, "movies");
+        let backup = backup_info(&paths);
         let _ = std::fs::remove_dir_all(&paths.home);
-        for (tool, r) in [("status", status.map(|v| v.to_string())), ("logs", logs.map(|v| v.to_string())), ("mdns", mdns.map(|v| v.to_string()))] {
+        for (tool, r) in [("status", status.map(|v| v.to_string())), ("logs", logs.map(|v| v.to_string())), ("mdns", mdns.map(|v| v.to_string())), ("backup_info", backup.map(|v| v.to_string()))] {
             let e = r.expect_err(tool);
             assert!(e.starts_with("state_unreadable"), "{tool}: {e}");
         }
@@ -1164,20 +1165,20 @@ mod tests {
             {"file": "", "created_unix": 10, "size_bytes": 0, "apps": [], "status": "failed", "error": "backup_no_space", "detail": r"\\nas\Jane Doe", "step": "prepare"},
         ]);
         std::fs::write(paths.home.join("backup-history.json"), history.to_string()).unwrap();
-        let v = backup_info(&paths);
+        let v = backup_info(&paths).unwrap();
         let mut all = settings::Settings::default();
         let location = std::env::temp_dir().join(format!("konak-mcp-backup-info-out-{}", std::process::id()));
         std::fs::create_dir_all(&location).unwrap();
         all.backup.location = Some(location.to_string_lossy().into_owned());
         settings::save(&paths, &all).unwrap();
-        let every = backup_info(&paths);
+        let every = backup_info(&paths).unwrap();
         // On the network (a mapped drive, a share): never asked for its free room.
-        let mapped = backup_info_with(&paths, &|_| true);
+        let mapped = backup_info_with(&paths, &|_| true).unwrap();
         let mut share = settings::Settings::default();
         share.backup.location = Some(r"\\konak-offline-test.invalid\Backups".into());
         std::fs::write(paths.home.join("settings.json"), serde_json::to_vec(&share).unwrap()).unwrap();
         let started = std::time::Instant::now();
-        let unc = backup_info_with(&paths, &|_| panic!("a share has no drive letter"));
+        let unc = backup_info_with(&paths, &|_| panic!("a share has no drive letter")).unwrap();
         let unc_took = started.elapsed();
         let _ = std::fs::remove_dir_all(&location);
         let _ = std::fs::remove_dir_all(&paths.home);

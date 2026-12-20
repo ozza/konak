@@ -89,7 +89,8 @@ pub struct Entry<'a> {
 /// and from ports other software commonly holds (3000, 8080, 8096, ...).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 /// The app port block before 2026-11-27. Records made then hold one of its ports, and keep it: only a
-/// port Konak assigns comes from `PORT_RANGE`.
+/// port Konak assigns comes from `PORT_RANGE`. konak-boot.sh's stale-forward pattern names both blocks
+/// (test `boot_prunes_stale_forwards_of_both_port_blocks_only`).
 pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
 /// An app served by the LAN IP (`lan_access`) is served there on its app port plus this, so
 /// `PORT_RANGE` maps to 17200-17299 (`lan_port`). Not on the app port itself: in mirrored WSL mode a
@@ -586,7 +587,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     // 0: a published definition, whose port is assigned at install. A record made before 2026-11-27
     // holds a port of the old block (`OLD_PORT_RANGE`), which the app keeps.
     if m.0.port != 0 && !PORT_RANGE.contains(&m.0.port) && !OLD_PORT_RANGE.contains(&m.0.port) {
-        return err("port must be inside 17100-17199 (or 47100-47199, before 2026-11-27)");
+        return Err(format!("port must be inside {}-{} (or {}-{}, before 2026-11-27)", PORT_RANGE.start(), PORT_RANGE.end(), OLD_PORT_RANGE.start(), OLD_PORT_RANGE.end()));
     }
     // It ends up in a curl URL inside the distro: no query strings, quotes or shell characters.
     let path_char = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
@@ -1633,6 +1634,23 @@ mod tests {
         assert_eq!(names, HOOK_FILES);
     }
 
+    /// Item 45.20: build.rs keeps its own copy of the hook file list (`HOOKS`, the files a `hooks/`
+    /// folder may hold) and embeds each by name (`hook("<name>")`), and the tests name the hooks in
+    /// `HOOK_NAMES`: all three are `HOOK_FILES`. A name only build.rs knows would be allowed and
+    /// then never embedded.
+    #[test]
+    fn build_rs_and_the_tests_list_the_same_hook_files() {
+        let build = include_str!("../build.rs");
+        let line = build.lines().find(|l| l.starts_with("const HOOKS:")).expect("build.rs has HOOKS");
+        let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        assert_eq!(listed, HOOK_FILES, "{line}");
+        let names: Vec<&str> = HOOK_FILES.iter().map(|f| f.trim_end_matches(".sh")).collect();
+        assert_eq!(names, HOOK_NAMES);
+        for name in names {
+            assert!(build.contains(&format!("hook(\"{name}\")")), "build.rs embeds {name}");
+        }
+    }
+
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
         let skipping: Vec<&str> = all().iter().filter(|m| m.0.claim_at_install).map(|m| m.0.id.as_str()).collect();
@@ -1810,8 +1828,10 @@ mod tests {
         for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end(), *OLD_PORT_RANGE.start(), 47150, *OLD_PORT_RANGE.end()] {
             assert_eq!(validate(&m.with_port(port)), Ok(()), "{port}");
         }
-        for port in [80, 8096, 17099, 17200, 47099, 47200] {
-            assert!(validate(&m.with_port(port)).unwrap_err().contains("17100-17199"), "{port}");
+        // Item 45.21: the message names the blocks as the constants hold them.
+        let blocks = format!("{}-{} (or {}-{}, ", PORT_RANGE.start(), PORT_RANGE.end(), OLD_PORT_RANGE.start(), OLD_PORT_RANGE.end());
+        for port in [80, 8096, PORT_RANGE.start() - 1, PORT_RANGE.end() + 1, OLD_PORT_RANGE.start() - 1, OLD_PORT_RANGE.end() + 1] {
+            assert!(validate(&m.with_port(port)).unwrap_err().contains(&blocks), "{port}");
         }
     }
 
@@ -1851,7 +1871,7 @@ mod tests {
         };
         assert!(bad(&|m| m.0.id = "../x".into()).contains("DNS label"));
         assert!(bad(&|m| m.0.default_name = "a/b".into()).contains("default_name"));
-        assert!(bad(&|m| m.0.port = 80).contains("17100-17199"));
+        assert!(bad(&|m| m.0.port = 80).contains(&format!("{}-{}", PORT_RANGE.start(), PORT_RANGE.end())));
         assert!(bad(&|m| m.0.compose = m.0.compose.replace("@sha256:", "@x:")).contains("not pinned"));
         assert!(bad(&|m| m.0.env.insert("A".into(), "x
 y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
@@ -3142,6 +3162,47 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for bad in ["", "-a", "a-", "A", "a_b", "a.b", &"a".repeat(64), "ü"] {
             assert!(!valid_label(bad), "{bad}");
         }
+    }
+
+    /// The app-id test the scripts make (`[[ "$id" =~ <this> ]]`), copied into every script that takes
+    /// an app id.
+    const SCRIPT_ID_RE: &str = "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$";
+
+    /// Item 45.19: every app-id test in the scripts (the files in `scripts/` and the scripts inside
+    /// the Rust files) is the same text, and that text accepts exactly what `valid_label` accepts.
+    #[test]
+    fn every_scripts_app_id_test_is_valid_label() {
+        let root = manifest_dir();
+        let mut found = 0;
+        for dir in ["scripts", "src"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = e.unwrap().path();
+                if !matches!(path.extension().and_then(|x| x.to_str()), Some("sh" | "rs")) || path.ends_with("catalog.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    for (at, _) in line.match_indices("=~ ^[a-z0-9]") {
+                        let re = line[at + 3..].split_whitespace().next().unwrap();
+                        assert_eq!(re, SCRIPT_ID_RE, "{}:{}", path.display(), n + 1);
+                        found += 1;
+                    }
+                }
+            }
+        }
+        // 5 script files and 8 scripts in the Rust files (2026-12-20).
+        assert!(found >= 13, "{found}");
+        let Some(bash) = crate::restore::script_tests::git_bash() else {
+            eprintln!("Git for Windows' bash not found: the bash half skipped");
+            return;
+        };
+        // No newline in a sample: Windows' command line does not carry one to Git's bash intact.
+        let samples = ["a", "jellyfin", "my-app2", "0", &"a".repeat(63), "", "-a", "a-", "A", "a_b", "a.b", "a b", &"a".repeat(64), "ü", "a/b"];
+        let script = format!("for id in \"$@\"; do if [[ \"$id\" =~ {SCRIPT_ID_RE} ]]; then echo 1; else echo 0; fi; done");
+        let out = std::process::Command::new(bash).env("LC_ALL", "C.UTF-8").arg("-c").arg(&script).arg("bash").args(samples).output().unwrap();
+        let got: Vec<bool> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l == "1").collect();
+        let want: Vec<bool> = samples.iter().map(|s| valid_label(s)).collect();
+        assert_eq!(got, want, "{samples:?}");
     }
 
     #[test]

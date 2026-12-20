@@ -485,6 +485,9 @@ mod tests {
         assert!(rx.try_recv().is_err());
         // The handler withdraws on timeout; a late answer then finds nothing.
         assert!(!s.withdraw("other", 101, true), "only its own id");
+        // Deliberate (item 45.4): the wall clock stepped back to 50 shows the expired request again
+        // until it is withdrawn; harmless, because the handler's own deadline is monotonic and
+        // withdraws it.
         assert!(s.current(50).is_some());
         assert!(s.withdraw("a1", 101, true));
         assert!(!s.withdraw("a1", 101, true));

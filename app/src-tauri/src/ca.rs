@@ -459,6 +459,9 @@ mod tests {
         assert!(KeyPair::from_pem(&ok.key_pem).is_ok());
         // Surrounding whitespace is fine; anything else in the file is not.
         assert!(check_restored_root(&format!("\n{}\n\n", root.cert_pem), &root.key_pem).is_ok());
+        // Item 45.11 (C11): what is written is re-encoded from the DER, never the archive's text.
+        let respelled = check_restored_root(&format!("\n{}\n", root.cert_pem.replace("\r\n", "\n")), &root.key_pem).unwrap();
+        assert_eq!(respelled.cert_pem, root.cert_pem);
 
         let other = generate_root("Konak Other CA").unwrap();
         let refused = |cert: &str, key: &str| check_restored_root(cert, key).unwrap_err();
@@ -478,7 +481,7 @@ mod tests {
         let key_pem = key.serialize_pem();
         assert!(check_restored_root(&make(&|_| {}), &key_pem).is_ok());
         type Change<'a> = &'a dyn Fn(&mut CertificateParams);
-        let cases: [(&str, Change); 12] = [
+        let cases: [(&str, Change); 18] = [
             ("no name constraints", &|p| p.name_constraints = None),
             ("another permitted name", &|p| p.name_constraints.as_mut().unwrap().permitted_subtrees = vec![GeneralSubtree::DnsName("com".into())]),
             ("IPs allowed", &|p| p.name_constraints.as_mut().unwrap().excluded_subtrees.clear()),
@@ -495,6 +498,15 @@ mod tests {
             ("another organization", &|p| p.distinguished_name.push(DnType::OrganizationName, "Example Bank")),
             ("an extra name part", &|p| p.distinguished_name.push(DnType::OrganizationalUnitName, "IT")),
             ("not a Konak name", &|p| p.distinguished_name.push(DnType::CommonName, "Example Bank Root")),
+            // Item 45.11: C3b, C3c, C5b, C5c, C7, C1b.
+            ("client auth EKU", &|p| p.extended_key_usages.push(ExtendedKeyUsagePurpose::ClientAuth)),
+            ("code signing EKU", &|p| p.extended_key_usages.push(ExtendedKeyUsagePurpose::CodeSigning)),
+            ("another EKU", &|p| p.extended_key_usages.push(ExtendedKeyUsagePurpose::Other(vec![1, 3, 6, 1, 4, 1, 311, 10, 3, 4]))),
+            ("only IPv4 excluded", &|p| p.name_constraints.as_mut().unwrap().excluded_subtrees.truncate(1)),
+            ("only IPv6 excluded", &|p| {
+                p.name_constraints.as_mut().unwrap().excluded_subtrees.remove(0);
+            }),
+            ("an unknown extension", &|p| p.custom_extensions.push(rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 99999, 1], vec![0x05, 0x00]))),
         ];
         for (what, f) in cases {
             assert!(check_restored_root(&make(f), &key_pem).is_err(), "{what} must be refused");
@@ -505,6 +517,18 @@ mod tests {
         let issuer = rcgen::Issuer::from_params(&params, &other_key);
         let forged = params.signed_by(&key, &issuer).unwrap().pem();
         assert!(refused(&forged, &key_pem).contains("self-signed"));
+        // Item 45.11 (C9b): signed by its own key, but naming another issuer: not self-signed.
+        let mut other_name = root_params("Konak Test CA");
+        other_name.distinguished_name.push(DnType::OrganizationalUnitName, "Issuer");
+        let named = params.signed_by(&key, &rcgen::Issuer::from_params(&other_name, &key)).unwrap().pem();
+        assert!(refused(&named, &key_pem).contains("self-signed"));
+        // Item 45.11 (C1b): basic constraints with pathLen 1 but cA false (critical) is not a CA.
+        let mut not_ca = root_params("Konak Test CA");
+        not_ca.is_ca = IsCa::NoCa;
+        let mut bc = rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 19], vec![0x30, 0x03, 0x02, 0x01, 0x01]);
+        bc.set_criticality(true);
+        not_ca.custom_extensions.push(bc);
+        assert!(check_restored_root(&not_ca.self_signed(&key).unwrap().pem(), &key_pem).is_err(), "cA false");
     }
 
     #[test]

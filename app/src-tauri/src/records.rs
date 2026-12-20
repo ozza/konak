@@ -1324,6 +1324,17 @@ KONAK_PORT=
 ".to_string()));
     }
 
+    /// Item 45.16 (M16): markers and base64 lines padded with spaces or tabs, and a base64 body split
+    /// over lines (as a console relay may wrap it), still decode to the compose file.
+    #[test]
+    fn marked_compose_with_padded_lines_decodes() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode("services:\n  app: {}\n");
+        let (head, tail) = b64.split_at(8);
+        let text = format!("  {COMPOSE_BEGIN} \r\n\t{head}  \r\n {tail}\t\n   {COMPOSE_END}  \n");
+        assert_eq!(decode_marked(&text), Ok("services:\n  app: {}\n".to_string()));
+    }
+
     #[test]
     fn marked_compose_without_end_marker_is_an_error() {
         let text = marked("a: 1
@@ -1596,6 +1607,35 @@ KONAK_PORT=
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(!log.contains("kept existing"), "{log}");
         assert_eq!(log.matches("unreadable").count(), 1, "{log}");
+    }
+
+    /// Item 45.14 (T5-a): a record of a newer Konak, one of the layout before storage roles and an
+    /// unreadable one are each left as they are: the installed compose is not read, nothing is
+    /// written, and the backfill logs no line of its own.
+    #[test]
+    fn backfill_all_leaves_a_newer_legacy_or_unreadable_record_untouched() {
+        let newer = format!(r#"{{"format":{},"definition":{{"port":17101,"health_path":"/"}}}}"#, FORMAT + 1);
+        let legacy = r#"{"format":2,"revision":1,"definition":{"id":"jellyfin","port":17101,"health_path":"/health","secrets":["A"],"mounts":{"MEDIA_DIR":"media"}}}"#;
+        for (what, text) in [("newer", newer.as_str()), ("legacy", legacy), ("unreadable", "not json")] {
+            let paths = temp_paths(&format!("rec-backfill-keep-{what}"));
+            installed(&paths, &[&id()]);
+            std::fs::create_dir_all(paths.records_dir()).unwrap();
+            std::fs::write(path(&paths), text).unwrap();
+            let asked = std::cell::Cell::new(false);
+            let compose = crate::catalog::all()[0].compose().to_string();
+            backfill_all(&paths, &|_| {
+                asked.set(true);
+                Ok((compose.clone(), Some(17150)))
+            });
+            let after = std::fs::read_to_string(path(&paths)).unwrap();
+            let files = std::fs::read_dir(paths.records_dir()).unwrap().count();
+            let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(!asked.get(), "{what}: the installed compose is not read");
+            assert_eq!(after, text, "{what}");
+            assert_eq!(files, 1, "{what}: no other file");
+            assert!(!log.contains("record backfill"), "{what}: {log}");
+        }
     }
 
     /// The temp files a save or the install key's creation leaves when Konak ends between the write

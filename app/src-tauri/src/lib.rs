@@ -935,9 +935,14 @@ fn clear_attention(app: &AppHandle) {
 
 /// The notification's title and body: the dialog's own title ("Install Jellyfin?") and intro.
 fn attention_text(op: &str, app: &str) -> (String, String) {
+    attention_text_in(op, app, ui_turkish())
+}
+
+/// `attention_text` in Turkish (`turkish`) or English.
+fn attention_text_in(op: &str, app: &str, turkish: bool) -> (String, String) {
     let key = format!("apps.{app}.name");
-    let name = Some(ui_text(&key)).filter(|n| *n != key).unwrap_or_else(|| app.to_string());
-    (ui_text(&format!("panel.mcp.title.{op}")).replace("{app}", &name), ui_text("panel.mcp.notify"))
+    let name = Some(ui_text_in(&key, turkish)).filter(|n| *n != key).unwrap_or_else(|| app.to_string());
+    (ui_text_in(&format!("panel.mcp.title.{op}"), turkish).replace("{app}", &name), ui_text_in("panel.mcp.notify", turkish))
 }
 
 /// Flashes the window's caption and taskbar button until the window comes to the foreground.
@@ -1248,16 +1253,17 @@ async fn last_scheduled_backup(app: AppHandle) -> Result<Option<backup::Schedule
     blocking(app, backup::last_scheduled).await
 }
 
-/// The app a restore Konak's end cut off was rolled back for (null when none), for the panel's notice.
+/// What Konak's start did to a restore its end cut off (null when nothing), for the panel's notice:
+/// the app rolled back, or completed without its install record saved.
 #[tauri::command]
-async fn restore_rolled_back(app: AppHandle) -> Result<Option<String>, String> {
-    blocking(app, restore::rolled_back_app).await
+async fn restore_notice(app: AppHandle) -> Result<Option<restore::RestoreNotice>, String> {
+    blocking(app, restore::restore_notice).await
 }
 
-/// The user dismissed the rolled-back restore notice.
+/// The user dismissed the restore notice.
 #[tauri::command]
-async fn dismiss_restore_rollback(app: AppHandle) -> Result<(), String> {
-    blocking(app, restore::clear_rolled_back).await
+async fn dismiss_restore_notice(app: AppHandle) -> Result<(), String> {
+    blocking(app, restore::clear_restore_notice).await
 }
 
 /// The tray's Quit: refused, with a dialog of Konak's own, while a backup, restore or startup
@@ -1889,8 +1895,17 @@ fn turkish_for(language: &str, windows_turkish: bool) -> bool {
 /// Language setting like the UI, from the same locale files. `key` is dotted, e.g. `tray.open`;
 /// `apps.<id>.<rest>` is read from the app's catalog folder (`catalog::text`).
 pub fn ui_text(key: &str) -> String {
+    ui_text_in(key, ui_turkish())
+}
+
+/// Whether text outside the webview is Turkish now: Konak's Language setting, else Windows'.
+fn ui_turkish() -> bool {
     let language = UI_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let turkish = turkish_for(&language, unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f);
+    turkish_for(&language, unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f)
+}
+
+/// `ui_text` in Turkish (`turkish`) or English.
+fn ui_text_in(key: &str, turkish: bool) -> String {
     if let Some((id, rest)) = key.strip_prefix("apps.").and_then(|k| k.split_once('.')) {
         return catalog::text(id, turkish, rest).unwrap_or_else(|| key.to_string());
     }
@@ -2136,8 +2151,8 @@ pub fn run() {
             cancel_backup,
             backup_status,
             last_scheduled_backup,
-            restore_rolled_back,
-            dismiss_restore_rollback,
+            restore_notice,
+            dismiss_restore_notice,
             list_backups,
             inspect_backup,
             user_file_sizes,
@@ -2350,6 +2365,27 @@ mod tests {
         assert!(ready.is_some() && ready < refresh && refresh < rerender, "{ready:?} {refresh:?} {rerender:?}");
     }
 
+    /// Item 45.10 (R11b): with an unfinished run (the guard taken), the start's last step marks the
+    /// run and recovers a backup, then a restore, then an update; it does nothing without the guard.
+    /// The order of the steps around it is `startup_starts_the_web_stack_before_the_recovery`.
+    #[test]
+    fn the_startup_recovery_recovers_backup_restore_and_update() {
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let step = &body[body.find("if guard.is_none() {").expect("the recovery needs the guard")..];
+        let at = |s: &str| step.find(s).unwrap_or_else(|| panic!("{s} missing from the recovery step"));
+        let order = [
+            at("return;"),
+            at(r#"let _marker = backup::RunMarker::new(&paths, "recover");"#),
+            at("backup::recover(&paths, &backup::DistroApps(&paths));"),
+            at("restore::recover(&paths, &restore::DistroTarget(&paths));"),
+            at("update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone()));"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert!(order[4] < at("},"), "all inside the step");
+    }
+
     /// Every start brings konak-boot's script and unit up to date before the services start.
     #[test]
     fn the_boot_files_are_refreshed_at_every_start() {
@@ -2531,18 +2567,39 @@ mod tests {
         assert_eq!(clear_toasts_script("a'b"), clear_toasts_script("ab"), "no quote can leave the string");
     }
 
+    /// Item 45.1: hiding the window (its close button) denies the pending MCP request, and the
+    /// panel's answer reaches the slot with its own approve and ticked values. Tauri's handlers do
+    /// not run in a unit test, so their source is checked; the slot itself is tested in confirm.rs
+    /// (`hiding_the_window_denies_the_pending_request`, `a_denied_request_never_runs`, ...).
+    #[test]
+    fn the_window_close_denies_and_the_answer_is_forwarded() {
+        let src = include_str!("lib.rs");
+        let close = &src[src.find("if let WindowEvent::CloseRequested").unwrap()..];
+        let close = &close[..close.find("\n        })").unwrap()];
+        for line in ["api.prevent_close();", "let _ = window.hide();", "confirm::lock(&k.confirm).deny_current(installer::now());"] {
+            assert!(close.contains(line), "{line}: {close}");
+        }
+        let answer = &src[src.find("fn mcp_answer(").unwrap()..];
+        let answer = &answer[..answer.find("\n}\n").unwrap()];
+        assert!(answer.contains("confirm::lock(&k.confirm).answer(&id, approve, &ticked.unwrap_or_default(), installer::now())"), "{answer}");
+        assert_eq!(answer.matches("approve").count(), 2, "approve is passed as given: {answer}");
+    }
+
     #[test]
     fn attention_text_names_the_action_and_the_app() {
-        for op in [pipe::Op::Install, pipe::Op::Remove, pipe::Op::Start, pipe::Op::Stop, pipe::Op::Restart, pipe::Op::Rename, pipe::Op::Claim, pipe::Op::Update] {
-            let (title, body) = attention_text(op.as_str(), "jellyfin");
-            assert!(title.contains("Jellyfin") && !title.contains('{') && !title.starts_with("panel."), "{op:?}: {title}");
-            assert!(!body.is_empty() && !body.starts_with("panel."), "{body}");
+        // Every op (item 45.6), in both languages whatever Windows' is (item 45.8); a backup names no app.
+        for op in pipe::Op::ALL {
+            let app = if op == pipe::Op::Backup { "" } else { "jellyfin" };
+            let texts = [false, true].map(|turkish| attention_text_in(op.as_str(), app, turkish));
+            for (title, body) in &texts {
+                assert!((app.is_empty() || title.contains("Jellyfin")) && !title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{op:?}: {title}");
+                assert!(!body.is_empty() && !body.starts_with("panel."), "{body}");
+            }
+            assert!(texts[0].0 != texts[1].0 && texts[0].1 != texts[1].1, "{op:?}: one text for both languages: {texts:?}");
         }
+        assert_eq!(attention_text("install", "jellyfin"), attention_text_in("install", "jellyfin", ui_turkish()));
         // An id without a display name is shown as it is.
         assert!(attention_text("install", "nosuchapp").0.contains("nosuchapp"));
-        // A backup names no app.
-        let (title, _) = attention_text(pipe::Op::Backup.as_str(), "");
-        assert!(!title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{title}");
     }
 
     /// The tray's Quit and the panel name an update as what runs, not a restore.

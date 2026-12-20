@@ -835,6 +835,7 @@ pub(crate) mod tests {
         let out = std::env::temp_dir().join(format!("konak-settings-out-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();
         std::fs::create_dir_all(paths.photos.join("sub")).unwrap();
+        std::fs::create_dir_all(paths.media.join("sub")).unwrap();
         let ok = Settings::default();
         let with = |f: &dyn Fn(&mut Settings)| {
             let mut s = ok.clone();
@@ -865,6 +866,8 @@ pub(crate) mod tests {
             (with(&|s| s.backup.location = Some(out.join("missing").to_string_lossy().into())), Some("settings_location_missing")),
             (with(&|s| s.backup.location = Some(paths.home.to_string_lossy().into())), Some("settings_location_in_konak")),
             (with(&|s| s.backup.location = Some(paths.photos.join("sub").to_string_lossy().into())), Some("settings_location_in_library")),
+            // Item 45.13 (S1c): the Media folder too, not only Photos.
+            (with(&|s| s.backup.location = Some(paths.media.join("sub").to_string_lossy().into())), Some("settings_location_in_library")),
             (with(&|s| s.backup.location = Some(out.to_string_lossy().into())), None),
         ];
         let leftovers = std::fs::read_dir(&out).unwrap().count();
@@ -1106,6 +1109,52 @@ pub(crate) mod tests {
         let other = format!("{}: Konak REG_SZ \"D:\\Other\\konak.exe\" --autostart", crate::uninstall::KEPT_ELSEWHERE);
         assert_eq!(autostart_off_result(Ok(other)).unwrap_err(), "autostart_other_value");
         assert_eq!(autostart_off_result(Err("access denied".into())).unwrap_err(), "autostart_failed");
+    }
+
+    /// Item 45.13 (S5): the password's blob carries Konak's own entropy: a blob of the same user's
+    /// data without it (another program's) is not taken for the password, and the install key's
+    /// entropy does not open the password's blob.
+    #[test]
+    fn dpapi_needs_konaks_entropy() {
+        let foreign = dpapi::protect_with(b"another program's secret", b"").unwrap();
+        assert!(dpapi::unprotect(&foreign).is_err());
+        let ours = dpapi::protect(b"a long enough secret").unwrap();
+        assert!(dpapi::unprotect_bytes(&ours, dpapi::KEY_ENTROPY).is_err());
+        assert!(dpapi::unprotect_bytes(&ours, b"").is_err());
+    }
+
+    /// Item 45.13 (S4): the length limits are counted in characters, and both ends are inclusive.
+    #[test]
+    fn the_password_length_limits_are_inclusive_characters() {
+        let set = |tag: &str, pw: &str| {
+            let paths = temp_paths(tag);
+            let r = set_password(&paths, None, pw);
+            let _ = std::fs::remove_dir_all(&paths.home);
+            r
+        };
+        assert_eq!(set("pw-11", &"a".repeat(MIN_PASSWORD_CHARS - 1)).unwrap_err(), "password_too_short");
+        assert_eq!(set("pw-12", &"a".repeat(MIN_PASSWORD_CHARS)), Ok(()));
+        // 12 Turkish letters are 24 bytes: still 12 characters.
+        assert_eq!(set("pw-12-tr", &"ş".repeat(MIN_PASSWORD_CHARS)), Ok(()));
+        assert_eq!(set("pw-11-tr", &"ş".repeat(MIN_PASSWORD_CHARS - 1)).unwrap_err(), "password_too_short");
+        assert_eq!(set("pw-max", &"a".repeat(MAX_PASSWORD_CHARS)), Ok(()));
+        assert_eq!(set("pw-max-1", &"a".repeat(MAX_PASSWORD_CHARS + 1)).unwrap_err(), "password_too_long");
+    }
+
+    /// Item 45.13 (S6): a change of the schedule makes it count from now (a slot passed under the
+    /// old schedule does not start a backup at once); any other change leaves its starting point.
+    #[test]
+    fn a_schedule_change_resets_the_schedules_starting_point() {
+        let paths = temp_paths("schedule-reset");
+        let baseline = |p: &Paths| std::fs::read_to_string(p.home.join("backup-schedule.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["baseline_unix"].as_u64());
+        std::fs::write(paths.home.join("backup-schedule.json"), r#"{"baseline_unix":1000}"#).unwrap();
+        update(&paths, |s| s.backup.keep = 3).unwrap();
+        let other_change = baseline(&paths);
+        update(&paths, |s| s.backup.schedule.time = "04:30".into()).unwrap();
+        let schedule_change = baseline(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(other_change, Some(1000));
+        assert!(schedule_change.is_some_and(|b| b + 60 > crate::installer::now()), "{schedule_change:?}");
     }
 
     #[test]

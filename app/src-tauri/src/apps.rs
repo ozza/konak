@@ -3589,6 +3589,46 @@ pub(crate) mod tests {
         assert_eq!(definition(&paths, "nextcloud"), Err("record_unreadable".to_string()));
     }
 
+    /// Item 45.15 (T6-b): an app whose record a newer Konak wrote can still be stopped, started,
+    /// read (logs) and removed, offline (a fake distro): none of them needs its definition. Keep
+    /// data leaves the record byte for byte; delete data removes it.
+    #[test]
+    fn a_newer_record_can_be_stopped_started_read_and_removed() {
+        let paths = crate::settings::tests::temp_paths("newer-ops");
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        write_newer_record(&paths, "jellyfin");
+        let file = paths.records_dir().join("jellyfin.json");
+        let before = std::fs::read(&file).unwrap();
+        let calls: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let c = calls.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            if script != REMOVE_SH && script != crate::installer::STORAGE_SH && !args.is_empty() {
+                c.borrow_mut().push(format!("compose {}", args.join(" ")));
+            } else if !args.is_empty() {
+                c.borrow_mut().push(format!("{} {}", script_name(script), args.join(" ")));
+            }
+            shell::Out { ok: true, code: Some(0), text: "web-1  | 2026-11-22T10:00:00Z hello\n".into() }
+        });
+        let stopped = stop(&paths, "jellyfin").map(|()| State::load(&paths).apps[0].stopped);
+        let started = start(&paths, "jellyfin").map(|()| State::load(&paths).apps[0].stopped);
+        let log = logs(&paths, "jellyfin", 10);
+        let kept = remove(&paths, "jellyfin", false).map(|()| (State::load(&paths).apps.len(), std::fs::read(&file).ok()));
+        let ran_before_delete = calls.borrow().len();
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        let deleted = remove(&paths, "jellyfin", true).map(|()| file.exists());
+        drop(fake);
+        let calls = calls.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(stopped, Ok(true));
+        assert_eq!(started, Ok(false));
+        assert_eq!(log, Ok("web-1  | 2026-11-22T10:00:00Z hello".to_string()));
+        assert_eq!(kept, Ok((0, Some(before))), "keep data keeps the newer record as it is");
+        assert_eq!(deleted, Ok(false), "delete data removes it");
+        assert_eq!(&calls[..2], ["remove jellyfin keep", "storage mounts-start jellyfin"], "{calls:?}");
+        assert!(calls[..ran_before_delete].iter().any(|c| c.starts_with("compose jellyfin")), "{calls:?}");
+        assert_eq!(&calls[ran_before_delete..], ["remove jellyfin --delete-data", "storage mounts-remove jellyfin", "storage app-delete jellyfin"], "{calls:?}");
+    }
+
     #[test]
     fn serve_survives_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("serve-survive");
@@ -3695,12 +3735,17 @@ pub(crate) mod tests {
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = claim(&paths, "immich").unwrap_err();
-        // The distro does not exist, so the re-render with claimed_env fails.
+        // Item 45.5: its install record with its port (without one the claim fails before any
+        // render, `install_no_port`), and a fake distro whose every script fails with a known text,
+        // so the re-render with claimed_env fails for that reason (no wsl.exe runs).
+        records::save(&paths, &records::from_catalog(&catalog::get("nextcloud").unwrap().with_port(17110))).unwrap();
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: false, code: Some(1), text: "fake distro refused".into() });
         let failed = claim(&paths, "nextcloud");
+        drop(fake);
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
-        assert!(failed.is_err());
+        assert_eq!(failed, Err("storage_mounts_failed: fake distro refused".to_string()));
         assert!(!after.apps[0].claimed, "claimed only after a successful re-render");
     }
 
@@ -4159,16 +4204,27 @@ backup-2
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = stop(&paths, "immich").unwrap_err();
-        // The distro does not exist, so `down` and `up -d` fail.
-        let stop_failed = stop(&paths, "nextcloud").is_err();
-        let start_failed = start(&paths, "jellyfin").is_err();
+        // Item 45.5: a fake distro whose every script fails with a known text, so `down` and
+        // `up -d` fail for that reason (no wsl.exe runs).
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: false, code: Some(1), text: "fake distro refused".into() });
+        let stop_failed = stop(&paths, "nextcloud");
+        let start_failed = start(&paths, "jellyfin");
         let restart_failed = restart(&paths, "jellyfin").unwrap_err();
+        let failed_state = State::load(&paths);
+        drop(fake);
+        let fake = shell::fake::distro(|_, _| ran_ok());
+        let stop_ok = stop(&paths, "nextcloud");
+        let start_ok = start(&paths, "jellyfin");
+        drop(fake);
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
-        assert!(stop_failed && start_failed);
-        assert!(restart_failed.starts_with("start of jellyfin failed"), "restart of a stopped app starts it: {restart_failed}");
-        assert!(!after.apps[0].stopped && after.apps[1].stopped);
+        assert_eq!(stop_failed, Err("stop of nextcloud failed: fake distro refused".to_string()));
+        assert_eq!(start_failed, Err("start of jellyfin failed: storage_mounts_failed: fake distro refused".to_string()));
+        assert_eq!(restart_failed, "start of jellyfin failed: storage_mounts_failed: fake distro refused", "restart of a stopped app starts it");
+        assert!(!failed_state.apps[0].stopped && failed_state.apps[1].stopped, "a failure changes no flag");
+        assert_eq!((stop_ok, start_ok), (Ok(()), Ok(())));
+        assert!(after.apps[0].stopped && !after.apps[1].stopped, "a success changes it");
     }
 
     /// The reservations are process-wide: the test's own ids and names, which no other test uses,
@@ -5530,6 +5586,14 @@ time="2026-11-24" level=warning msg="something""#;
     /// (which probe for real and take ports from the bottom) never meet these.
     fn high(port: u16) -> bool {
         port >= 17180
+    }
+
+    /// Item 45.22: `high` and the `port_for_*` tests name ports of this block (17101, 17180-17191),
+    /// so a changed block fails here, with the reason, rather than in those tests or not at all.
+    #[test]
+    fn the_port_tests_hold_for_this_block() {
+        assert_eq!(catalog::PORT_RANGE, 17100..=17199, "the port_for_* tests name ports of the block: move them with it");
+        assert!((17180..=17199).all(|p| high(p) && catalog::PORT_RANGE.contains(&p)) && !high(17179));
     }
 
     fn save_with_port(paths: &Paths, id: &str, port: u16) {

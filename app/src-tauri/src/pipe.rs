@@ -85,6 +85,9 @@ pub enum Op {
 }
 
 impl Op {
+    /// Every op, in declaration order (pinned by `every_op_is_listed_and_spelled_as_on_the_wire`).
+    pub const ALL: [Op; 9] = [Op::Install, Op::Remove, Op::Start, Op::Stop, Op::Restart, Op::Rename, Op::Claim, Op::Update, Op::Backup];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Op::Install => "install",
@@ -771,8 +774,9 @@ impl Drop for Pass<'_> {
     }
 }
 
-/// The op and app a request line names, as sent, for the audit line. Read loosely, so a request
-/// that `parse` or `validate` refuses is still described; a field that is missing stays `None`.
+/// The op and app a request line names, as sent, for the audit line: a string debug-quoted, anything
+/// else as its JSON (so `7` and `"7"` read apart; JSON escapes a line break too). Read loosely, so a
+/// request that `parse` or `validate` refuses is still described; a field that is missing stays `None`.
 #[derive(Default, Debug, PartialEq)]
 pub struct Sent {
     pub op: Option<String>,
@@ -781,20 +785,20 @@ pub struct Sent {
 
 pub fn sent(line: &[u8]) -> Sent {
     let v: serde_json::Value = serde_json::from_slice(line).unwrap_or_default();
-    let field = |k: &str| v.get(k).map(|x| x.as_str().map_or_else(|| x.to_string(), String::from));
+    let field = |k: &str| v.get(k).map(|x| x.as_str().map_or_else(|| x.to_string(), |s| format!("{s:?}")));
     Sent { op: field("op"), app: field("app") }
 }
 
 /// The `install.log` line for a finished pipe request: its confirmation id when it got one, who
-/// sent it, the outcome, the op and app it named, and the reason. The op, app and reason are
-/// debug-quoted, so a client cannot start a new log line.
+/// sent it, the outcome, the op and app it named (as `sent` renders them), and the reason. Each is
+/// quoted or JSON, so a client cannot start a new log line.
 pub fn audit_line(id: Option<&str>, requester: Option<&str>, sent: &Sent, reply: &Reply) -> String {
     let mut line = format!("mcp request {} from {}: {}", id.unwrap_or("-"), requester.unwrap_or("unknown"), reply.outcome.as_str());
     if let Some(op) = &sent.op {
-        line.push_str(&format!(" op={op:?}"));
+        line.push_str(&format!(" op={op}"));
     }
     if let Some(app) = &sent.app {
-        line.push_str(&format!(" app={app:?}"));
+        line.push_str(&format!(" app={app}"));
     }
     if let Some(e) = &reply.error {
         line.push_str(&format!(" {e:?}"));
@@ -1223,17 +1227,52 @@ mod tests {
         assert!(g.enter().is_some());
     }
 
+    /// Item 45.6: `Op::ALL` holds every op: a new op needs an arm in `next` (the compiler asks for
+    /// it), and the walk it makes must equal `ALL`. `as_str` is the spelling serde puts on the wire,
+    /// for every op and outcome.
+    #[test]
+    fn every_op_is_listed_and_spelled_as_on_the_wire() {
+        let next = |op: Op| match op {
+            Op::Install => Some(Op::Remove),
+            Op::Remove => Some(Op::Start),
+            Op::Start => Some(Op::Stop),
+            Op::Stop => Some(Op::Restart),
+            Op::Restart => Some(Op::Rename),
+            Op::Rename => Some(Op::Claim),
+            Op::Claim => Some(Op::Update),
+            Op::Update => Some(Op::Backup),
+            Op::Backup => None,
+        };
+        let walked: Vec<Op> = std::iter::successors(Some(Op::Install), |op| next(*op)).collect();
+        assert_eq!(walked, Op::ALL);
+        for op in Op::ALL {
+            assert_eq!(serde_json::to_value(op).unwrap(), op.as_str(), "{op:?}");
+            assert_eq!(serde_json::from_value::<Op>(op.as_str().into()).unwrap(), op);
+        }
+        for outcome in [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Busy, Outcome::Invalid, Outcome::Running] {
+            // A new outcome makes this match non-exhaustive: add it to the list above.
+            match outcome {
+                Outcome::Done | Outcome::Failed | Outcome::Denied | Outcome::Busy | Outcome::Invalid | Outcome::Running => {}
+            }
+            assert_eq!(serde_json::to_value(outcome).unwrap(), outcome.as_str(), "{outcome:?}");
+        }
+    }
+
     #[test]
     fn audit_lines() {
         let r = Reply::new(Outcome::Invalid, Some("unknown_app: x\nfake line".into()));
         let s = sent(br#"{"op":"install","app":"x\nfake line"}"#);
         assert_eq!(audit_line(None, Some(r"C:\a\node.exe"), &s, &r), r#"mcp request - from C:\a\node.exe: invalid op="install" app="x\nfake line" "unknown_app: x\nfake line""#);
         assert_eq!(audit_line(Some("ab12"), None, &Sent::default(), &Reply::new(Outcome::Done, None)), "mcp request ab12 from unknown: done");
-        // Refused before parsing: whatever the line named is still shown; a non-string as its JSON.
-        let busy = Reply::new(Outcome::Busy, Some("jellyfin has an operation in progress".into()));
-        assert_eq!(audit_line(None, None, &sent(br#"{"op":"zap","app":7,"extra":1}"#), &busy), r#"mcp request - from unknown: busy op="zap" app="7" "jellyfin has an operation in progress""#);
+        // Refused at parsing: whatever the line named is still shown; a non-string as its JSON, unquoted,
+        // so a number 7 and a string "7" read apart (item 45.4).
+        let invalid = Reply::new(Outcome::Invalid, Some("unknown variant `zap`".into()));
+        assert_eq!(audit_line(None, None, &sent(br#"{"op":"zap","app":7,"extra":1}"#), &invalid), r#"mcp request - from unknown: invalid op="zap" app=7 "unknown variant `zap`""#);
+        assert_eq!(audit_line(None, None, &sent(br#"{"op":"zap","app":"7"}"#), &invalid), r#"mcp request - from unknown: invalid op="zap" app="7" "unknown variant `zap`""#);
+        // A non-string with a line break in it stays on one line (JSON escapes it).
+        assert_eq!(audit_line(None, None, &sent(br#"{"op":["a\nb"]}"#), &invalid), r#"mcp request - from unknown: invalid op=["a\nb"] "unknown variant `zap`""#);
         assert_eq!(sent(b"not json"), Sent::default());
-        assert_eq!(sent(br#"{"op":"stop"}"#), Sent { op: Some("stop".into()), app: None });
+        assert_eq!(sent(br#"{"op":"stop"}"#), Sent { op: Some(r#""stop""#.into()), app: None });
     }
 
     fn test_name(tag: &str) -> String {

@@ -647,10 +647,17 @@ fn unmark(paths: &Paths) {
 /// At start (before the supervisor), and after a restore run panicked: an app whose turn did not
 /// finish is rolled back to its previous data and `state.json` entry, and started again if it was
 /// running; a turn that had reached its commit is committed. The marker stays when that fails, so
-/// the next start tries again (and a new restore of the app meets `restore_aside_exists`). Returns
-/// the app's id.
+/// the next start tries again (and a new restore of the app meets `restore_aside_exists`). A
+/// committed turn whose install record cannot be saved leaves the panel's notice (`restore_notice`):
+/// no run summary says it here. Returns the app's id.
 pub fn recover(paths: &Paths, target: &dyn Target) -> Option<String> {
-    recover_turn(paths, target).map(|(id, _)| id)
+    let (id, done) = recover_turn(paths, target)?;
+    if done == Ok("restore_earlier_record_not_saved") {
+        if let Err(e) = settings::write_atomic(&record_not_saved_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
+            log(paths, &format!("restore {id}: cannot save the notice that its install record was not saved: {e}"));
+        }
+    }
+    Some(id)
 }
 
 /// `recover`, with what it did (a summary note: `restore_earlier_completed`,
@@ -746,6 +753,35 @@ pub fn rolled_back_app(paths: &Paths) -> Option<String> {
 /// The notice was read (dismissed, or the run's own failure already said it).
 pub fn clear_rolled_back(paths: &Paths) {
     let _ = std::fs::remove_file(rolled_back_file(paths));
+}
+
+fn record_not_saved_file(paths: &Paths) -> PathBuf {
+    paths.home.join("restore-record-not-saved.json")
+}
+
+/// What Konak's start did to a restore its end cut off, for the panel's notice: `kind`
+/// `rolled_back` (the app is back to its earlier data) or `record_not_saved` (the restore was
+/// completed, but the app's install record could not be saved).
+#[derive(Serialize, Debug, PartialEq)]
+pub struct RestoreNotice {
+    pub app: String,
+    pub kind: &'static str,
+}
+
+/// The restore notice the panel shows until the user dismisses it; a rollback first.
+pub fn restore_notice(paths: &Paths) -> Option<RestoreNotice> {
+    if let Some(app) = rolled_back_app(paths) {
+        return Some(RestoreNotice { app, kind: "rolled_back" });
+    }
+    let body = std::fs::read(record_not_saved_file(paths)).ok()?;
+    let app = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["app"].as_str().map(String::from))?;
+    Some(RestoreNotice { app, kind: "record_not_saved" })
+}
+
+/// The user dismissed the restore notice.
+pub fn clear_restore_notice(paths: &Paths) {
+    clear_rolled_back(paths);
+    let _ = std::fs::remove_file(record_not_saved_file(paths));
 }
 
 // ---- Rules ---------------------------------------------------------------------------------------
@@ -4580,6 +4616,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!(last.summary.map(|s| s.notes), Some(vec!["restore_earlier_record_not_saved"]));
+    }
+
+    /// Item 41.5 (start-up half): the start's recovery completes an earlier turn but cannot save the
+    /// app's install record: the panel gets a notice (no run summary says it then); one whose record
+    /// is saved gets none. Dismissing clears it.
+    #[test]
+    fn a_recovered_commit_whose_record_is_not_saved_leaves_a_notice() {
+        let (paths, _) = setup("recover-record-notice", &[("vaultwarden", "vault-rn", false)]);
+        let rec = frozen_record("vaultwarden");
+        let marked = |p: &Paths| mark(p, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        marked(&paths);
+        // A folder where the record file goes: the save fails.
+        std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        let recovered = recover(&paths, &FakeTarget::default());
+        let notice = restore_notice(&paths);
+        clear_restore_notice(&paths);
+        let dismissed = restore_notice(&paths);
+        std::fs::remove_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        marked(&paths);
+        recover(&paths, &FakeTarget::default());
+        let saved = restore_notice(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(recovered.as_deref(), Some("vaultwarden"));
+        assert_eq!(notice, Some(RestoreNotice { app: "vaultwarden".into(), kind: "record_not_saved" }));
+        assert_eq!(dismissed, None);
+        assert_eq!(saved, None, "a saved record needs no notice");
     }
 
     /// The rollback line in install.log is plain words, not Rust's `Ok(())` / `Some(..)`.

@@ -448,9 +448,9 @@ pub fn port80_owner(net: &NetFacts, ip: &str, konak: KonakCaddy) -> Option<Strin
     Some(format!("{image} (pid {})", other.pid))
 }
 
-/// Whether Konak's Caddy listens on port 80 of the LAN IP or on all addresses.
+/// Whether Konak's Caddy listens on port 80 of the LAN IP or on all addresses (IPv4 or IPv6).
 pub fn konak_owns_port80(net: &NetFacts, ip: Option<&str>, konak: KonakCaddy) -> bool {
-    ip.is_some_and(|ip| net.port80.iter().any(|l| (l.address == ip || l.address == "0.0.0.0") && konak.is(l)))
+    ip.is_some_and(|ip| net.port80.iter().any(|l| konak_listener(l, ip, konak)))
 }
 
 /// LAN networking: the MCP `network_check` tool and the panel's host view.
@@ -1736,6 +1736,8 @@ port nextcloud-app-1 17103
         assert!(!konak_owns_port80(&net("192.168.1.5", 4, Some(r"C:\Windows\System32\httpd.exe")), ip, pid));
         assert!(!konak_owns_port80(&net("10.0.0.2", 22, None), ip, pid), "another address");
         assert!(!konak_owns_port80(&net("192.168.1.5", 22, None), None, pid), "no LAN IP");
+        // Item 45.2: all addresses of IPv6 (dual-stack) too, as `konak_listener` and `port80_owner` count it.
+        assert!(konak_owns_port80(&net("::", 22, None), ip, pid), "::");
     }
 
     #[test]
@@ -1779,6 +1781,10 @@ port nextcloud-app-1 17103
         assert!(c.fix.contains("returns to port 80 by itself"), "{c:?}");
         assert_eq!(port80_owner(f.net.as_ref().unwrap(), "192.168.1.5", KonakCaddy::new(f.heartbeat.as_ref(), f.now, &f.caddy)).as_deref(), Some("httpd.exe (pid 4242)"));
 
+        // Item 45.2 (T8): Konak's Caddy on the fallback port of another address (an old LAN IP) does
+        // not serve this LAN IP: a failure.
+        f.net.as_mut().unwrap().fallback_http = vec![Listener { address: "10.0.0.9".into(), pid: 22, image: Some(r"C:\Konak\bin\caddy.exe".into()) }];
+        assert_eq!(port80(&f).status, "fail");
         // Caddy runs on neither port: still a failure.
         f.net.as_mut().unwrap().fallback_http.clear();
         assert_eq!(port80(&f).status, "fail");

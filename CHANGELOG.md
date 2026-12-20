@@ -51,6 +51,8 @@ Every change goes under **Unreleased** until the release that ships it.
   The app's restore now fails instead, and the app keeps the data it had.
 - **Opening a backup file in the restore dialog stays quick.** Looking for the backup's certificate no longer
   reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
+- **A restore that Konak finished at its start says when the app's install record could not be saved.**
+  The window shows a notice naming the app, instead of only a line in the log.
 - **A backup cut short is in the backup history.** When Konak was closed or the PC turned off during a
   backup, the run left no trace; it is now listed as a backup that did not finish.
 - **A cancelled backup lists only the apps it got to.** Its row in the backup history named every app chosen,
@@ -72,7 +74,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **An uninstall waits for a backup that starts at the last moment.** A backup, restore or app install that
   started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off.
 - **An AI agent is told when Konak's settings file is damaged.** The status, logs and name check tools
-  reported a damaged file as "setup not done, no apps"; they now say the file cannot be read.
+  reported a damaged file as "setup not done, no apps"; they now say the file cannot be read. The backup
+  info tool says so too, instead of estimating a backup of no apps.
 - **The setup tells a restart by Windows' boot counter.** A clock change while the setup waited for its
   restart could make it think the PC had restarted, or miss that it had.
 - **Apps stay off after an uninstall that keeps the data.** Their containers no longer start again when

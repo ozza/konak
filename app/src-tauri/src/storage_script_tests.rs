@@ -1614,9 +1614,14 @@ const NFT_AFTER_TERMINATE: &str = include_str!("testdata/nft-after-terminate.txt
 /// konak-boot with `NFT_AFTER_TERMINATE` in the kernel and 10.234.0.5 and 10.234.1.3 as the
 /// addresses of the running containers: exit code, output, fake log.
 fn boot_with_rules(tag: &str, extra: &[(&'static str, &str)]) -> (i32, String, String) {
+    boot_with_these_rules(tag, NFT_AFTER_TERMINATE, extra)
+}
+
+/// `boot_with_rules` with `rules` as the kernel's netavark table.
+fn boot_with_these_rules(tag: &str, rules: &str, extra: &[(&'static str, &str)]) -> (i32, String, String) {
     let bash = git_bash().unwrap();
     let (base, mut env) = setup(&bash, tag);
-    std::fs::write(base.join("fake").join("nft"), NFT_AFTER_TERMINATE).unwrap();
+    std::fs::write(base.join("fake").join("nft"), rules).unwrap();
     std::fs::write(base.join("fake").join("inspect"), "10.234.0.5 \n10.234.1.3 \n").unwrap();
     std::fs::write(base.join("fake").join("ps"), "c1 nextcloud\nc2 immich\n").unwrap();
     env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
@@ -1668,6 +1673,32 @@ fn boot_keeps_every_forward_when_the_addresses_are_unknown() {
     let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
     assert_eq!(deleted(&log), [31, 32, 33, 40, 41].map(|h| format!("{chain} {h}")), "{log}");
     assert!(!log.contains("podman inspect"), "{log}");
+}
+
+/// Item 45.23: the ports konak-boot prunes are the app port block (`catalog::PORT_RANGE`) and the old
+/// 47100-47199 block (`catalog::OLD_PORT_RANGE`) an install made before 2026-11-27 keeps, so a PC
+/// upgraded from then still loses its stale forwards; the ports just outside each block are never
+/// touched. The rules are built from the two ranges, so a changed range fails here until the
+/// script's pattern follows it.
+#[test]
+fn boot_prunes_stale_forwards_of_both_port_blocks_only() {
+    if git_bash().is_none() {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    }
+    let blocks = [crate::catalog::PORT_RANGE, crate::catalog::OLD_PORT_RANGE];
+    let inside: Vec<u16> = blocks.iter().flat_map(|r| [*r.start(), *r.end()]).collect();
+    let outside: Vec<u16> = blocks.iter().flat_map(|r| [r.start() - 1, r.end() + 1]).collect();
+    let mut rules = String::from("table inet netavark { # handle 7\n\tchain nv_a3e980c3_10_234_0_0_nm24_dnat { # handle 30\n");
+    for (i, port) in inside.iter().chain(&outside).enumerate() {
+        rules.push_str(&format!("\t\ttcp dport {port} dnat ip to 10.234.0.9:80 # handle {}\n", 100 + i));
+    }
+    rules.push_str("\t}\n}\n");
+    let (code, text, log) = boot_with_these_rules("boot-stale-dnat-blocks", &rules, &[]);
+    assert_eq!(code, 0, "{text}");
+    let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+    let want: Vec<String> = (0..inside.len()).map(|i| format!("{chain} {}", 100 + i)).collect();
+    assert_eq!(deleted(&log), want, "inside {inside:?}, outside {outside:?}: {log}");
 }
 
 /// VM16 review I-2: the boot script and its unit are written again at every Konak start, each only

@@ -459,9 +459,11 @@ export function installMock() {
           return { running: null };
         case "cancel_backup":
           throw "backup_not_running";
-        case "restore_rolled_back":
-          return new URLSearchParams(location.search).has("rolledback") ? "nextcloud" : null;
-        case "dismiss_restore_rollback":
+        case "restore_notice": {
+          const q = new URLSearchParams(location.search);
+          return q.has("rolledback") ? { app: "nextcloud", kind: "rolled_back" } : q.has("recordnotsaved") ? { app: "nextcloud", kind: "record_not_saved" } : null;
+        }
+        case "dismiss_restore_notice":
           return null;
         case "last_scheduled_backup":
           return new URLSearchParams(location.search).has("backupfail")
