@@ -1833,8 +1833,8 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
     let _live = LiveRun::start(paths, HistoryEntry { file: String::new(), created_unix: created, size_bytes: 0, apps: vec![], status: "running".into(), error: None, detail: None, step: None, skipped: 0, notes: vec![], scheduled, password: None });
     let ctx = Ctx { host, cancel: &CANCEL, total: Cell::new(0), last: Cell::new(None) };
     let mut partial = None;
-    let mut ids = vec![];
-    let result = run_steps(paths, &ctx, apps, created, log_n, include, &mut partial, &mut ids);
+    let (mut ids, mut done) = (vec![], vec![]);
+    let result = run_steps(paths, &ctx, apps, created, log_n, include, &mut partial, &mut ids, &mut done);
     let was_cancelled = result.is_err() && cancelled();
     CANCEL.store(false, Ordering::SeqCst);
     let file_for_history = match (&result, &partial) {
@@ -1880,7 +1880,8 @@ pub fn run(paths: &Paths, host: &dyn Host, apps: &dyn Apps, _guard: &Guard, log_
         }
         Err(f) if was_cancelled => {
             crate::log(paths, &format!("backup cancelled at {}{}", f.step, f.app.as_deref().map(|a| format!(" ({a})")).unwrap_or_default()));
-            record(paths, entry("cancelled", 0, Some(CANCELLED.into()), None, Some(f.step.into()), 0, vec![]));
+            // The apps archived before the cancel, not every app chosen.
+            record(paths, HistoryEntry { apps: done.clone(), ..entry("cancelled", 0, Some(CANCELLED.into()), None, Some(f.step.into()), 0, vec![]) });
             host.progress(&Progress { state: "cancelled", step: f.step, app: f.app.clone(), done_bytes: None, total_bytes: None, error: Some(CANCELLED.into()), detail: None, skipped: None, notes: None });
         }
         Err(f) => {
@@ -1918,7 +1919,7 @@ pub struct CopySpec {
 /// The run; on success the backup file and what it left out (from `checksums.json`, plus apps that
 /// were archived but did not start again).
 #[allow(clippy::too_many_arguments)]
-fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8, include: Option<&settings::Include>, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
+fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8, include: Option<&settings::Include>, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>, done_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
     ctx.step("prepare", None, 0);
     let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
     if !state.done {
@@ -1941,7 +1942,7 @@ fn run_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, created: u64, log_n: u8,
         content: chosen.content.clone(),
         log_n,
     };
-    let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out)?;
+    let (final_path, left_out) = write_steps(paths, ctx, apps, &spec, &state, &s, created, partial_out, ids_out, done_out)?;
     prune(paths, &spec.dir, s.backup.keep as usize, &spec.passphrase, &final_path, ids_out);
     Ok((final_path, left_out))
 }
@@ -1957,7 +1958,7 @@ pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -
     let state = State::try_load(paths).map_err(|e| fail("prepare", e))?;
     let s = settings::load(paths);
     let (mut partial, mut ids) = (None, vec![]);
-    let result = write_steps(paths, &ctx, apps, spec, &state, &s, created, &mut partial, &mut ids);
+    let result = write_steps(paths, &ctx, apps, spec, &state, &s, created, &mut partial, &mut ids, &mut vec![]);
     let remove = |p: &Path| {
         if let Err(e) = std::fs::remove_file(p) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -1978,8 +1979,9 @@ pub fn write(paths: &Paths, host: &dyn Host, apps: &dyn Apps, spec: &CopySpec) -
 }
 
 /// The file of `spec`, from the size check to its verified final name; with what it left out.
+/// `done_out` gets each app once it is archived (a cancelled run's history names those).
 #[allow(clippy::too_many_arguments)]
-fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state: &State, s: &settings::Settings, created: u64, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
+fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state: &State, s: &settings::Settings, created: u64, partial_out: &mut Option<PathBuf>, ids_out: &mut Vec<String>, done_out: &mut Vec<String>) -> Result<(PathBuf, Vec<String>), Failed> {
     let dir = &spec.dir;
     let pw = &spec.passphrase;
     let log_n = spec.log_n;
@@ -2162,6 +2164,9 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
         // A cancel is not the app's failure; one whose restart failed too (text after the code) is.
         let user_cancel = matches!(&result, Err(e) if e.ends_with(CANCELLED));
         ctx.host.release(id, if user_cancel { &Ok(()) } else { &result });
+        if result.is_ok() || archived {
+            done_out.push(id.to_string());
+        }
         match result {
             Ok(()) => {}
             Err(e) if ctx.cancelled() => return Err(app_fail(e)),
@@ -3901,6 +3906,28 @@ pub(crate) mod tests {
             let detail = detail.unwrap_or_default();
             assert!(detail.contains(crate::redact::MASK) && !detail.contains(FAKE_SECRET), "{detail}");
         }
+    }
+
+    /// A cancelled run's row names the apps it had archived before the cancel, not every app chosen.
+    #[test]
+    fn a_cancelled_row_lists_only_the_apps_done() {
+        let (paths, out) = konak_with_apps("run-cancel-apps", &["nextcloud", "jellyfin"]);
+        let mut apps = FakeApps::new(true);
+        apps.sizes = vec![size("nextcloud", &[]), size("jellyfin", &[])];
+        apps.on_read = Some(Box::new(|what| {
+            if what.starts_with("folder jellyfin") {
+                cancel().unwrap();
+            }
+        }));
+        let guard = test_guard();
+        let r = run(&paths, &fake_host(), &apps, &guard, 10, false, None);
+        drop(guard);
+        let history = load_history(&paths);
+        let listed = list(&paths);
+        cleanup(&paths, &out);
+        assert!(r.is_err());
+        assert_eq!((history[0].status.as_str(), history[0].apps.clone()), ("cancelled", vec!["nextcloud".to_string()]));
+        assert_eq!(listed[0].apps, ["nextcloud"]);
     }
 
     #[test]

@@ -19,6 +19,8 @@ Every change goes under **Unreleased** until the release that ships it.
   reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
 - **A backup cut short is in the backup history.** When Konak was closed or the PC turned off during a
   backup, the run left no trace; it is now listed as a backup that did not finish.
+- **A cancelled backup lists only the apps it got to.** Its row in the backup history named every app chosen,
+  also those it never reached.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
