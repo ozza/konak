@@ -491,9 +491,15 @@ if ids=$(podman ps -aq 2>/dev/null); then
 fi
 "#;
 
+/// Whether `port` is one of Konak's app ports: the block (`catalog::PORT_RANGE`) or the old block an
+/// install made before 2026-11-27 keeps (`catalog::OLD_PORT_RANGE`).
+fn konak_port(port: &u16) -> bool {
+    crate::catalog::PORT_RANGE.contains(port) || crate::catalog::OLD_PORT_RANGE.contains(port)
+}
+
 /// The `port <name> <host port>` lines of `NETAVARK_SH` output, before its first `## ` section, for
-/// Konak's own app ports only (`catalog::PORT_RANGE`): another port a container publishes is not
-/// one Caddy uses, and on 127.0.0.1 it may well be another program's.
+/// Konak's own app ports only (`konak_port`): another port a container publishes is not one Caddy
+/// uses, and on 127.0.0.1 it may well be another program's.
 pub fn published_ports(out: &str) -> Vec<(String, u16)> {
     out.lines()
         .take_while(|l| !l.starts_with("## "))
@@ -501,7 +507,7 @@ pub fn published_ports(out: &str) -> Vec<(String, u16)> {
             let mut w = l.strip_prefix("port ")?.split_whitespace();
             Some((w.next()?.to_string(), w.next()?.parse().ok()?))
         })
-        .filter(|(_, p)| crate::catalog::PORT_RANGE.contains(p))
+        .filter(|(_, p)| konak_port(p))
         .collect()
 }
 
@@ -642,7 +648,7 @@ pub fn foreign_konak_dnat(t: &NftTable, known: &[&str]) -> Vec<ForeignNetwork> {
     let mut found: Vec<ForeignNetwork> = vec![];
     for r in t.rules.iter().filter(|r| r.chain == "NETAVARK-HOSTPORT-DNAT") {
         let Some(id) = r.jump.as_deref().and_then(nv_id) else { continue };
-        let ports: Vec<u16> = r.dports.iter().copied().filter(|p| crate::catalog::PORT_RANGE.contains(p)).collect();
+        let ports: Vec<u16> = r.dports.iter().copied().filter(konak_port).collect();
         if ports.is_empty() || known.iter().any(|k| k.starts_with(id)) {
             continue;
         }
@@ -689,7 +695,7 @@ pub fn stale_forwards(t: &NftTable, current: &[&str]) -> Vec<StaleForward> {
         .iter()
         .filter_map(|r| {
             let addr = r.dnat.as_deref().filter(|a| in_pool(a) && !current.contains(a))?;
-            let port = r.dports.iter().copied().find(|p| crate::catalog::PORT_RANGE.contains(p))?;
+            let port = r.dports.iter().copied().find(konak_port)?;
             Some(StaleForward { chain: r.chain.clone(), handle: r.handle, port, addr: addr.to_string() })
         })
         .collect()
@@ -1782,6 +1788,26 @@ port nextcloud-app-1 17103
         h.port80_bindable = Some(true);
         let c = port80(&h);
         assert!(c.status == "warn" && c.evidence.contains("free again"), "{c:?}");
+    }
+
+    /// Item 42.16: an install made before 2026-11-27 keeps its port of the old 47100-47199 block
+    /// (`catalog::OLD_PORT_RANGE`), so the published-port probe and the stale and foreign forward
+    /// checks know that block too.
+    #[test]
+    fn diagnose_knows_the_old_port_block() {
+        assert_eq!(published_ports("port cloud 47103\nport web 8080\n"), vec![("cloud".to_string(), 47103)]);
+        let rule = |chain: &str, jump: Option<&str>, dnat: Option<&str>| NftRule { chain: chain.into(), handle: Some(7), dports: vec![47103], jump: jump.map(String::from), dnat: dnat.map(String::from) };
+        let t = NftTable {
+            chains: vec!["nv_872ecb86_10_234_9_0_nm24_dnat".into()],
+            rules: vec![
+                rule("NETAVARK-HOSTPORT-DNAT", Some("nv_872ecb86_10_234_9_0_nm24_dnat"), None),
+                rule("nv_872ecb86_10_234_9_0_nm24_dnat", None, Some("10.234.9.5")),
+            ],
+        };
+        let stale = stale_forwards(&t, &[]);
+        assert_eq!(stale.iter().map(|s| s.port).collect::<Vec<_>>(), [47103], "{stale:?}");
+        let foreign = foreign_konak_dnat(&t, &[]);
+        assert_eq!(foreign.iter().map(|n| n.ports.clone()).collect::<Vec<_>>(), [vec![47103]], "{foreign:?}");
     }
 
     #[test]
