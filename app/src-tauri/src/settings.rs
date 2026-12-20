@@ -196,8 +196,8 @@ fn absolute_windows_path(p: &str) -> bool {
     drive || unc
 }
 
-/// A UNC path (`\\host\share`, `\\?\UNC\host\share`, `\\.\UNC\host\share`, `//host/share`), or a device path
-/// other than a drive path, whose host is not on the
+/// A UNC path (`\\host\share`, `\\?\UNC\host\share`, `\\.\UNC\host\share`, `\??\UNC\host\share`,
+/// `//host/share`), or a device or NT path other than a drive path, whose host is not on the
 /// local network. Windows signs in to the host of a share with the user's account (NTLM) as soon
 /// as the path is opened, so this is decided from the text and the host's addresses alone, before
 /// anything opens it: every address must be private, link-local or this PC's own (loopback), and
@@ -210,17 +210,21 @@ pub fn remote_unc(p: &str) -> bool {
 fn remote_unc_with(p: &str, resolve: &dyn Fn(&str) -> Vec<std::net::IpAddr>) -> bool {
     use std::net::IpAddr;
     let s = p.replace('/', "\\").to_ascii_lowercase();
-    let rest = if let Some(r) = s.strip_prefix(r"\\?\unc\").or_else(|| s.strip_prefix(r"\\.\unc\")) {
-        r
-    } else if let Some(device) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")) {
-        // Another device path may still reach a share (`\\?\GLOBALROOT\Device\Mup\host\...`), so
-        // only a plain drive path (`\\?\D:\...`) passes.
-        let b = device.as_bytes();
-        return !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\');
-    } else if let Some(r) = s.strip_prefix(r"\\") {
-        r
-    } else {
-        return false;
+    // `\??\` is the NT form, which Windows passes through to the object manager as it is.
+    let rest = match [r"\\?\", r"\\.\", r"\??\"].iter().find_map(|d| s.strip_prefix(d)) {
+        Some(device) => match device.strip_prefix(r"unc\") {
+            Some(r) => r,
+            None => {
+                // Another device path may still reach a share (`\\?\GLOBALROOT\Device\Mup\host\...`),
+                // so only a plain drive path (`\\?\D:\...`) passes.
+                let b = device.as_bytes();
+                return !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\');
+            }
+        },
+        None => match s.strip_prefix(r"\\") {
+            Some(r) => r,
+            None => return false,
+        },
     };
     // A WebDAV share names its host as `host@SSL@443`. Host names do not depend on case.
     let host = rest.split('\\').next().unwrap_or_default().split('@').next().unwrap_or_default();
@@ -831,6 +835,26 @@ pub(crate) mod tests {
         // Not a UNC path: nothing to ask.
         for p in [r"D:\Backups", r"C:\x", r"\\?\D:\x", r"\\.\d:\x", "//?/D:/x"] {
             assert!(!remote(p), "{p}");
+        }
+    }
+
+    /// An NT path (`\??\...`) reaches the same objects as a device path: `\??\UNC\host` is a share,
+    /// and any other form is refused unless it is a plain drive path.
+    #[test]
+    fn an_nt_prefix_path_is_checked_like_a_device_path() {
+        let resolve = |host: &str| -> Vec<std::net::IpAddr> {
+            match host {
+                "nas" => vec!["192.168.1.20".parse().unwrap()],
+                "evil.example" => vec!["203.0.113.9".parse().unwrap()],
+                _ => vec![],
+            }
+        };
+        let remote = |p: &str| remote_unc_with(p, &resolve);
+        for p in [r"\??\UNC\evil.example\b\x.konakbackup", r"\??\unc\evil.example\b", "/??/UNC/evil.example/b", r"\??\GLOBALROOT\Device\Mup\evil.example\b", r"\??\Volume{0}\x", r"\??\pipe\x"] {
+            assert!(remote(p), "{p} is refused");
+        }
+        for p in [r"\??\UNC\nas\b", r"\??\D:\Backups\x.konakbackup", r"\??\c:\x"] {
+            assert!(!remote(p), "{p} is allowed");
         }
     }
 
