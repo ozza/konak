@@ -725,12 +725,13 @@ pub fn ca_action(chosen: bool, same: bool, fresh: bool) -> CaAction {
 }
 
 /// A path component that Windows stores as written: no reserved device name (`CON`, `NUL`,
-/// `COM1`, ...), no characters Windows refuses, no trailing dot or space (Windows drops those, so
-/// `a.` would land on `a`).
+/// `COM1`, `COM¹`, `CONIN$`, ...), no characters Windows refuses, no trailing dot or space (Windows
+/// drops those, so `a.` would land on `a`).
 pub fn component_ok(c: &str) -> bool {
-    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    const RESERVED: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let base = c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let device = RESERVED.contains(&base.as_str()) || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit());
+    let numbered = |prefix: &str| base.strip_prefix(prefix).is_some_and(|n| (n.len() == 1 && n.as_bytes()[0].is_ascii_digit()) || ["¹", "²", "³"].contains(&n));
+    let device = RESERVED.contains(&base.as_str()) || numbered("COM") || numbered("LPT");
     !c.is_empty()
         && c != "."
         && c != ".."
@@ -744,10 +745,11 @@ pub fn component_ok(c: &str) -> bool {
 /// `rel` with `.disabled` added when its name is one Explorer acts on by itself when it shows the
 /// folder: `desktop.ini`, shortcuts, search links and theme files. Their icon, target or wallpaper
 /// can name a network host, and Explorer then signs in to it with the user's account; a backup can
-/// hold them, so a restore into a user folder writes them inert.
+/// hold them, so a restore into a shared library (Photos, Media) writes them inert. An app's own
+/// files keep their names: the app's database tracks them by name.
 pub fn disarmed(rel: &str) -> Option<String> {
-    const ACTIVE: [&str; 10] =
-        [".lnk", ".url", ".website", ".scf", ".library-ms", ".searchconnector-ms", ".search-ms", ".theme", ".themepack", ".deskthemepack"];
+    const ACTIVE: [&str; 12] =
+        [".lnk", ".url", ".website", ".scf", ".library-ms", ".searchconnector-ms", ".search-ms", ".theme", ".themepack", ".deskthemepack", ".pif", ".appref-ms"];
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     (name == "desktop.ini" || ACTIVE.iter().any(|e| name.ends_with(e))).then(|| format!("{rel}.disabled"))
 }
@@ -798,11 +800,13 @@ fn tagged_name(dest: &Path, tag: &str, n: u32) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// Renames `from` to `to` only if `to` does not exist (no replace, unlike `std::fs::rename`).
+/// Renames `from` to `to` only if `to` does not exist (no replace, unlike `std::fs::rename`). Both
+/// in the long form when long (`paths::long_path`): Konak declares no long-path support, so the
+/// plain call stops at 260 characters, where std's calls do not.
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |p: &Path| p.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (a, b) = (wide(from), wide(to));
+    let wide = |p: &Path| crate::paths::long_path(p).map(|p| p.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect::<Vec<u16>>());
+    let (a, b) = (wide(from)?, wide(to)?);
     // SAFETY: two NUL-terminated paths; flags 0 = fail if the target exists.
     if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 {
         return Err(io::Error::last_os_error());
@@ -970,6 +974,26 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merge
     result
 }
 
+/// A library file Explorer acts on (`disarmed`), written as `inert`: by `replace_file` with
+/// `replace`, else by `merge_file`. When the file is here under its own name with the same content,
+/// nothing is written (`Identical`): a `.disabled` copy beside it would only be a twin.
+fn disarmed_file(root: &Path, rel: &str, inert: &str, replace: bool, data: &mut dyn Read) -> Result<Merged, String> {
+    let put = |data: &mut dyn Read| if replace { replace_file(root, inert, data) } else { merge_file(root, inert, data) };
+    let active = safe_target(root, rel)?;
+    if !std::fs::symlink_metadata(&active).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        return put(data);
+    }
+    let temp = temp_for(&active);
+    let io_err = |e: io::Error| format!("{}: {e}", active.display());
+    let result = match write_if_different(&active, &temp, data).map_err(io_err) {
+        Ok(true) => Ok(Merged::Identical),
+        Ok(false) => std::fs::File::open(&temp).map_err(io_err).and_then(|mut f| put(&mut f)),
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
 /// Compares `data` with the file at `dest` as it is read. Returns true when they are the same;
 /// otherwise `temp` holds all of `data` (the prefix that matched is copied from `dest`).
 fn write_if_different(dest: &Path, temp: &Path, data: &mut dyn Read) -> io::Result<bool> {
@@ -1082,7 +1106,8 @@ impl Order {
 
 fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
     let manifest = backup.manifest.clone();
-    let estimate = manifest.apps.iter().map(|a| a.size_bytes).sum::<u64>() + manifest.libraries.values().sum::<u64>() + manifest.content.values().sum::<u64>();
+    // The manifest's own numbers, which a crafted file may push past u64: saturated.
+    let estimate = manifest.apps.iter().map(|a| a.size_bytes).chain(manifest.libraries.values().copied()).chain(manifest.content.values().copied()).fold(0u64, u64::saturating_add);
     ctx.total.set(estimate);
     let count = Cell::new(0u64);
     let (mut crt, mut key) = (None, None);
@@ -1534,12 +1559,13 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     let count = Cell::new(0u64);
     let mut seen = vec![];
     let mut walked = Ok(());
+    let mut disarmed = Disarmed::default();
     for pass in &passes {
         if stamp(file) != before {
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = reopen().map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false };
+        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
         walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
@@ -1552,6 +1578,10 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         if walked.is_err() {
             break;
         }
+    }
+    if let Some(first) = &disarmed.first {
+        log(paths, &format!("restore: {} files Explorer would act on by itself are restored with .disabled added (the first: {first})", disarmed.count));
+        summary.notes.push("restore_shell_files_disabled");
     }
     for id in &req.apps {
         if !seen.contains(id) && !summary.failed.iter().any(|f| &f.id == id) {
@@ -1761,6 +1791,16 @@ struct Walk<'a> {
     /// An app's rollback failed and its marker stays for the next start: no later app's turn may
     /// begin (its marker would replace that one).
     rollback_failed: bool,
+    /// The library files written with `.disabled` added, over every pass.
+    disarmed: &'a mut Disarmed,
+}
+
+/// The library files a restore wrote under `disarmed`'s name: told once, after the walk, in the
+/// log (the count and the first) and as a summary note.
+#[derive(Default)]
+struct Disarmed {
+    count: u64,
+    first: Option<String>,
 }
 
 impl Walk<'_> {
@@ -1797,10 +1837,18 @@ impl Walk<'_> {
                 if self.req.libraries.contains(library) {
                     let root = self.ctx.paths.library(library).cloned().ok_or_else(|| format!("unknown library {library}"));
                     let replace = self.req.replace_libraries.contains(library);
-                    let rel = &self.user_file_name(rel);
-                    let result = root.and_then(|root| if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) });
+                    let inert = disarmed(rel);
+                    let result = root.and_then(|root| match &inert {
+                        Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
+                        None if replace => replace_file(&root, rel, &mut t),
+                        None => merge_file(&root, rel, &mut t),
+                    });
                     if let Some(read) = t.error.take() {
                         return Err(read);
+                    }
+                    if inert.is_some() && matches!(result, Ok(Merged::Written | Merged::KeptBoth | Merged::Replaced)) {
+                        self.disarmed.count += 1;
+                        self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
                     self.count_file(library_step(library), None, library, result);
                 }
@@ -1814,7 +1862,8 @@ impl Walk<'_> {
                         None => Err("restore_app_not_in_backup".into()),
                     };
                     let replace = self.req.replace_content.contains(app);
-                    let rel = &self.user_file_name(rel);
+                    // Under its own name, Explorer-active or not: the app's database tracks its
+                    // files by name, so a rename would drop them (and their shares) everywhere.
                     let result = root.and_then(|root| {
                         let root = PathBuf::from(root);
                         if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) }
@@ -1828,17 +1877,6 @@ impl Walk<'_> {
             _ => self.end_current(),
         }
         io::copy(&mut t, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    /// The name a backed-up user file is written under: `disarmed`'s, with a note in the summary
-    /// (once) and the name in the log, or its own.
-    fn user_file_name(&mut self, rel: &str) -> String {
-        let Some(inert) = disarmed(rel) else { return rel.to_string() };
-        log(self.ctx.paths, &format!("restore: {rel} is restored as {inert} (Explorer would act on it by itself)"));
-        if !self.summary.notes.contains(&"restore_shell_files_disabled") {
-            self.summary.notes.push("restore_shell_files_disabled");
-        }
-        inert
     }
 
     /// One user file's result in its folder's `FolderResult` (`summary.content` for an app's
@@ -4542,6 +4580,35 @@ mod tests {
         assert!(component_ok("IMG_0001.JPG") && component_ok("Çiçek ağacı.jpg") && component_ok("COM10.txt") && component_ok(".hidden"));
     }
 
+    /// Windows also reserves the superscript forms of COM and LPT and the console names: a file
+    /// with one of them (one made on Linux) is refused cleanly instead of opening a device.
+    #[test]
+    fn every_reserved_device_name_is_refused() {
+        for name in ["COM¹", "com².txt", "Lpt³.jpg", "LPT¹", "CONIN$", "conout$.txt", "CONIN$ ", "COM9", "lpt0.x"] {
+            assert!(!component_ok(name), "{name}");
+        }
+        for name in ["COM¹x", "COM¹¹", "CONIN", "CONOUT$x.txt", "COM", "LPT⁴"] {
+            assert!(component_ok(name), "{name}");
+        }
+    }
+
+    /// A deep file whose Windows path is longer than 260 characters is restored like any other:
+    /// the rename into place takes the long form too.
+    #[test]
+    fn a_file_deeper_than_the_old_path_limit_is_restored() {
+        let root = temp_dir("long");
+        let deep: Vec<String> = (0..12).map(|i| format!("folder-{i:02}-{}", "x".repeat(20))).collect();
+        let rel = format!("{}/report.txt", deep.join("/"));
+        assert!(root.join(&rel).as_os_str().len() > 300);
+        let merged = merge_file(&root, &rel, &mut &b"deep"[..]);
+        let again = replace_file(&root, &rel, &mut &b"other"[..]);
+        let body = std::fs::read(root.join(&rel));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(merged, Ok(Merged::Written));
+        assert_eq!(again, Ok(Merged::Replaced));
+        assert_eq!(body.unwrap(), b"other");
+    }
+
     #[test]
     fn photos_are_restored_only_when_asked_into_the_configured_folder() {
         let (paths, file) = setup("photos", &[]);
@@ -4580,18 +4647,96 @@ mod tests {
         let (host, target) = (FakeHost::default(), FakeTarget::default());
         let done = restore(&paths, &host, &target, &request(&file, &[], false, true)).unwrap();
         let (top, sub) = (names_in(&paths.photos), names_in(&paths.photos.join("2026")));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(top, ["2026", "desktop.ini.disabled", "ok.jpg", "x.url.disabled", "y.scf.disabled", "z.library-ms.disabled"]);
         assert_eq!(sub, ["Desktop.INI.disabled", "Trip.LNK.disabled"]);
         assert_eq!(done.libraries.get("photos").map(|f| f.written), Some(7));
         assert_eq!(done.notes.iter().filter(|n| **n == "restore_shell_files_disabled").count(), 1, "{:?}", done.notes);
+        // One line for the restore, with the count, not one per file.
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(".disabled")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(" 6 "), "{lines:?}");
         // Every format Explorer reads by itself, whatever the case; look-alikes keep their names.
-        for name in ["a.searchConnector-ms", "b.theme", "c.themepack", "d.deskthemepack", "e.website", "f.search-ms", "G.THEME"] {
+        for name in ["a.searchConnector-ms", "b.theme", "c.themepack", "d.deskthemepack", "e.website", "f.search-ms", "G.THEME", "h.pif", "i.appref-ms"] {
             assert_eq!(disarmed(&format!("x/{name}")), Some(format!("x/{name}.disabled")), "{name}");
         }
         for name in ["theme.jpg", "a.lnk.txt", "desktop.ini.bak", "website.html", "notes.url.md"] {
             assert_eq!(disarmed(name), None, "{name}");
         }
+    }
+
+    /// A library file Explorer acts on that is already here under its own name with the same
+    /// content is left as it is (identical), not written again beside it as `.disabled`; one with
+    /// other content still comes back disabled.
+    #[test]
+    fn an_explorer_file_already_here_unchanged_is_not_written_again() {
+        let (paths, file) = setup("photos-shell-twin", &[]);
+        write_backup(&file, &[app("nextcloud", "git-ph", false, &[])], None, &[("same.lnk", b"same"), ("other.lnk", b"backup")]);
+        std::fs::create_dir_all(&paths.photos).unwrap();
+        std::fs::write(paths.photos.join("same.lnk"), b"same").unwrap();
+        std::fs::write(paths.photos.join("other.lnk"), b"edited here").unwrap();
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let first = restore(&paths, &host, &target, &request(&file, &[], false, true)).unwrap();
+        let names = names_in(&paths.photos);
+        let disabled = std::fs::read(paths.photos.join("other.lnk.disabled")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(names, ["other.lnk", "other.lnk.disabled", "same.lnk"]);
+        assert_eq!(disabled, b"backup");
+        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None }));
+    }
+
+    /// The note and the log speak of the files that came back disabled, not of ones that failed.
+    #[test]
+    fn a_disabled_file_that_failed_is_not_noted() {
+        let (paths, file) = setup("photos-shell-failed", &[]);
+        write_backup(&file, &[app("nextcloud", "git-ph", false, &[])], None, &[("2026/Trip.lnk", b"l")]);
+        std::fs::create_dir_all(&paths.photos).unwrap();
+        // A file where the folder should be: the entry cannot be written.
+        std::fs::write(paths.photos.join("2026"), b"not a folder").unwrap();
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let r = restore(&paths, &host, &target, &request(&file, &[], false, true));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let summary = match r {
+            Ok(s) => s,
+            Err(_) => host.events.borrow().last().and_then(|e| e.summary.clone()).unwrap(),
+        };
+        assert_eq!(summary.libraries.get("photos").map(|f| f.failed), Some(1));
+        assert!(!summary.notes.contains(&"restore_shell_files_disabled"), "{:?}", summary.notes);
+        assert!(!log.contains("is restored as"), "{log}");
+    }
+
+    /// An app's own files keep their names, Explorer-active or not: the app's database tracks them
+    /// by name (a rename would drop them, and their shares, on every synced device).
+    #[test]
+    fn an_apps_content_keeps_the_names_of_explorer_files() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("content-shell", &[]);
+        let files: &[(&str, &[u8])] = &[("content/vaultwarden/FILES/desktop.ini", b"i"), ("content/vaultwarden/FILES/Desktop/Trip.lnk", b"l"), ("content/vaultwarden/FILES/a.txt", b"a")];
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-sh", false)], files);
+        let req = Request { content: vec!["vaultwarden".into()], ..request(&file, &[], false, false) };
+        let summary = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &req).unwrap();
+        let rec: InstallRecord = serde_json::from_value(app_with_content("vault-sh", false).record.unwrap()).unwrap();
+        let here = PathBuf::from(&records::local_storage_paths(&paths, &rec.definition)["FILES"]);
+        let (top, sub) = (names_in(&here), names_in(&here.join("Desktop")));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(top, ["Desktop", "a.txt", "desktop.ini"]);
+        assert_eq!(sub, ["Trip.lnk"]);
+        assert!(!summary.notes.contains(&"restore_shell_files_disabled"), "{:?}", summary.notes);
+    }
+
+    /// The bytes estimate of a manifest that names absurd sizes does not overflow (only progress
+    /// uses it; the checked sizes come from the verified checksums).
+    #[test]
+    fn absurd_manifest_sizes_do_not_overflow() {
+        let (paths, file) = setup("absurd-sizes", &[]);
+        let mut a = app("nextcloud", "git-big", false, &[]);
+        a.size_bytes = u64::MAX;
+        write_backup(&file, &[a], None, &[("a.jpg", b"a")]);
+        let r = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.map(|s| s.libraries.get("photos").map(|f| f.written)), Ok(Some(1)));
     }
 
     /// An app with user files of its own runs its `after_state_rewind` whenever its state comes

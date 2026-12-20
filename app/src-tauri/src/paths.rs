@@ -222,7 +222,7 @@ fn create_dir_with(p: &std::path::Path, sd: &crate::pipe::Descriptor) -> std::io
 
 /// `p` as CreateDirectoryW takes it: a path of 248 characters or more (its plain limit) as a full
 /// `\\?\` path, as std::fs passes it; a shorter one as it is.
-fn long_path(p: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn long_path(p: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     if p.as_os_str().len() < 248 {
         return Ok(p.to_path_buf());
     }
