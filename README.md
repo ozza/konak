@@ -107,6 +107,9 @@ the application data** decides what happens to Konak's data:
 Either way these stay: your Photos and Media folders and the folders that hold your apps' files, your
 backup files, and WSL itself. Phones and other PCs that installed Konak's certificate keep it until you
 remove it in their certificate settings. A home network that setup switched to Private stays Private.
+A silent uninstall (`/S`, as software managers run it) shows no Windows dialog or administrator prompt, so
+it also leaves Konak's certificate trusted on this PC and its firewall rules in place; run the uninstaller
+from Windows Settings to remove them too.
 
 ## Apps
 

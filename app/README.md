@@ -343,9 +343,12 @@ and can be removed and backed up; it gets no updates, and a backup of it restore
 that made it (another install refuses it with `unknown_app`, as no definition can vouch for the record).
 
 ## Uninstall
-Run the uninstaller from Windows Settings. Before it removes any file, it asks one question: also
-delete all Konak data? The default is No. Silent (`/S`) and passive runs take No without asking, and
-updates (`/UPDATE`) skip the cleanup. Then it runs `konak.exe --uninstall [--purge]`
+Run the uninstaller from Windows Settings. Its first page has Tauri's "Delete the application data"
+box (not ticked by default); when it is ticked, Konak asks once more, with a message that says what goes
+and what stays (default No). Silent (`/S`) and passive runs never show the page, so they keep the data,
+and a silent run also leaves the steps that need a Windows dialog or a UAC prompt (the root certificate in
+the trust store, the firewall group) for a later uninstall from Settings. Updates (`/UPDATE`) skip the
+cleanup. Then it runs `konak.exe --uninstall [--purge]`
 (`src-tauri/src/uninstall.rs`, hooked in through `src-tauri/windows/hooks.nsh`):
 
 While a backup, restore, app update or startup recovery runs, the uninstall (and an update's `--stop`) waits up
