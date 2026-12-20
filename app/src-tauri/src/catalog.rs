@@ -911,7 +911,7 @@ const RESERVED_LABELS: [&str; 3] = ["com.docker.compose.", "konak.", "io.konak."
 /// of every service `volumes` entry, short (`src:dst[:mode]`) or long (`type: bind`, `source:`).
 /// Fails closed: a top-level key other than `services`, `networks`, `name`, `version` and `x-*`; a
 /// network other than a plain bridge (`driver: bridge`, `external: false`; no `name`, which could
-/// join another app's network); a `sysctls` key outside `net.*`; a label in `RESERVED_LABELS`; a service key
+/// join another app's network); a `sysctls` key outside `net.*`; a label in `RESERVED_LABELS` or with `$`; a service key
 /// outside `SERVICE_KEYS`; the `host` network; an `env_file` other than `.env`; a named, anonymous
 /// or image volume; and any item or key the walk does not know are errors.
 pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
@@ -964,7 +964,8 @@ pub fn compose_bind_sources(compose: &str) -> Result<Vec<String>, String> {
                         Yaml::Array(a) => a.iter().map(|e| e.as_str().map(|e| e.split('=').next().unwrap_or_default())).collect(),
                         _ => vec![None],
                     };
-                    if let Some(bad) = keys.iter().find(|k| !k.is_some_and(|k| !RESERVED_LABELS.iter().any(|r| k.starts_with(r)))) {
+                    // No `$` either: compose fills `${VAR}` in before podman sees the key.
+                    if let Some(bad) = keys.iter().find(|k| !k.is_some_and(|k| !k.contains('$') && !RESERVED_LABELS.iter().any(|r| k.starts_with(r)))) {
                         return Err(format!("service {name}: label {bad:?} is not allowed (compose's and Konak's own labels are reserved)"));
                     }
                 }
@@ -2852,6 +2853,9 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             ("compose label in a list", format!("{head}    labels:\n      - com.docker.compose.service=db\n")),
             ("konak label", format!("{head}    labels:\n      konak.app: x\n")),
             ("io.konak label", format!("{head}    labels:\n      - io.konak.role=x\n")),
+            // Compose fills `${VAR}` in before podman sees the key, so it could still name one above.
+            ("interpolated label in a list", format!("{head}    labels:\n      - \"${{K}}=nextcloud\"\n")),
+            ("interpolated label key", format!("{head}    labels:\n      \"$K\": nextcloud\n")),
             ("labels not a list or mapping", format!("{head}    labels: x\n")),
         ];
         for (what, compose) in cases {
