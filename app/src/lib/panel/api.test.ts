@@ -1,8 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setLanguage, t } from "$lib/i18n";
 import tr from "../../locales/tr.json";
 import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -444,5 +444,20 @@ describe("formatBytes", () => {
     expect(formatBytes(0)).toBe("0 KB");
     expect(formatBytes(10)).toBe("1 KB");
     expect(formatBytes(1536 * 1_048_576)).toBe("1.5 GB");
+  });
+});
+
+describe("within", () => {
+  it("gives the fallback when the promise takes too long, else its value", async () => {
+    vi.useFakeTimers();
+    try {
+      const slow = within(new Promise<string>(() => {}), 3000, "fallback");
+      vi.advanceTimersByTime(3000);
+      expect(await slow).toBe("fallback");
+      expect(await within(Promise.resolve("value"), 3000, "fallback")).toBe("value");
+      expect(await within(Promise.reject(new Error("x")), 3000, "fallback")).toBe("fallback");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -350,6 +350,11 @@ export function appDescription(id: string): string | null {
 /** Tile color behind an app's initial, from its meta.json; white text passes 4.5:1 on each. */
 export const tileColor = (id: string) => appMeta[id]?.color ?? "#475569";
 
+/** `p`'s value, or `fallback` when it fails or takes longer than `ms` (a call the panel must not wait on forever). */
+export function within<T, F>(p: Promise<T>, ms: number, fallback: F): Promise<T | F> {
+  return Promise.race([p.catch(() => fallback), new Promise<F>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+}
+
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */
 export function formatBytes(bytes: number): string {
   if (bytes < 1_048_576) return `${bytes > 0 ? Math.max(1, Math.round(bytes / 1024)) : 0} KB`;
