@@ -1634,6 +1634,23 @@ mod tests {
         assert_eq!(names, HOOK_FILES);
     }
 
+    /// Item 45.20: build.rs keeps its own copy of the hook file list (`HOOKS`, the files a `hooks/`
+    /// folder may hold) and embeds each by name (`hook("<name>")`), and the tests name the hooks in
+    /// `HOOK_NAMES`: all three are `HOOK_FILES`. A name only build.rs knows would be allowed and
+    /// then never embedded.
+    #[test]
+    fn build_rs_and_the_tests_list_the_same_hook_files() {
+        let build = include_str!("../build.rs");
+        let line = build.lines().find(|l| l.starts_with("const HOOKS:")).expect("build.rs has HOOKS");
+        let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        assert_eq!(listed, HOOK_FILES, "{line}");
+        let names: Vec<&str> = HOOK_FILES.iter().map(|f| f.trim_end_matches(".sh")).collect();
+        assert_eq!(names, HOOK_NAMES);
+        for name in names {
+            assert!(build.contains(&format!("hook(\"{name}\")")), "build.rs embeds {name}");
+        }
+    }
+
     #[test]
     fn only_apps_without_a_first_visitor_admin_skip_the_local_setup() {
         let skipping: Vec<&str> = all().iter().filter(|m| m.0.claim_at_install).map(|m| m.0.id.as_str()).collect();
