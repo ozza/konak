@@ -25,6 +25,9 @@ Every change goes under **Unreleased** until the release that ships it.
   whose computer is not on the local network (or cannot be found) is refused before Windows opens it,
   because opening a share sends your Windows sign-in to that computer. A NAS at home still works. A backup
   folder saved earlier on such a share stops backups until another folder is chosen.
+- **A restore reads only the file it checked.** The backup file is held open for the whole restore, so no
+  other program can change it or put another file in its place between the check and the restore. A file
+  another program is still writing (a copy or a sync) gets its own message: wait, then try again.
 
 ## [0.1.1] - 2026-12-12
 

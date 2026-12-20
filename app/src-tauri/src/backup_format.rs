@@ -423,7 +423,7 @@ pub struct ReadError {
 }
 
 impl ReadError {
-    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
         ReadError { code, detail: detail.into() }
     }
 }
@@ -456,7 +456,12 @@ pub fn has_magic(path: &Path) -> bool {
 /// Opens a backup file and reads its manifest. Errors: `backup_not_konak` (not a Konak backup),
 /// `backup_wrong_password`, `backup_newer_format` (made by a newer Konak), `backup_damaged`.
 pub fn open(path: &Path, password: &SecretString) -> Result<Backup, ReadError> {
-    let mut file = BufReader::new(std::fs::File::open(path).map_err(|e| ReadError::new("backup_unreadable", e.to_string()))?);
+    open_file(std::fs::File::open(path).map_err(|e| ReadError::new("backup_unreadable", e.to_string()))?, password)
+}
+
+/// `open` for a file already open, read from its current position.
+pub fn open_file(file: std::fs::File, password: &SecretString) -> Result<Backup, ReadError> {
+    let mut file = BufReader::new(file);
     let mut magic = [0u8; MAGIC.len()];
     if file.read_exact(&mut magic).is_err() || magic != MAGIC {
         return Err(ReadError::new("backup_not_konak", "no Konak magic line"));

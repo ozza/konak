@@ -54,7 +54,7 @@ use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1024,7 +1024,15 @@ impl Read for Tracked<'_> {
     }
 }
 
-/// The file as it was verified: a different size or time before the second pass means it changed.
+/// `path` opened for reading with others allowed to read only (no write, delete or rename).
+fn hold(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// The file as it was verified: a different size or time before the second pass means it changed
+/// (kept for a share whose server does not enforce `hold`'s share mode).
 fn stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
@@ -1444,8 +1452,20 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     }
     let file = Path::new(&req.path);
     let before = stamp(file);
+    // Every read goes through this one handle, which lets others read the file but not write,
+    // delete or rename it until the restore ends: the second pass reads the file that was verified.
+    let held = hold(file).map_err(|e| {
+        log(paths, &format!("restore: cannot open {}: {e}", file.display()));
+        // ERROR_SHARING_VIOLATION: another program has it open for writing.
+        fail(CHECK, if e.raw_os_error() == Some(32) { "backup_in_use" } else { "backup_unreadable" })
+    })?;
+    let reopen = || -> Result<fmt::Backup, fmt::ReadError> {
+        let mut f = held.try_clone().map_err(|e| fmt::ReadError::new("backup_unreadable", e.to_string()))?;
+        f.seek(io::SeekFrom::Start(0)).map_err(|e| fmt::ReadError::new("backup_unreadable", e.to_string()))?;
+        fmt::open_file(f, &pw)
+    };
     // A wrong password fails here, at the age header (one scrypt), long before the full read.
-    let backup = fmt::open(file, &pw).map_err(|e| {
+    let backup = reopen().map_err(|e| {
         log(paths, &format!("restore: {e}"));
         fail(CHECK, e.code)
     })?;
@@ -1518,7 +1538,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         if stamp(file) != before {
             return Err(fail(VERIFY, "restore_file_changed"));
         }
-        let backup = fmt::open(file, &pw).map_err(|e| fail(VERIFY, e.code))?;
+        let backup = reopen().map_err(|e| fail(VERIFY, e.code))?;
         let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false };
         walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
@@ -2471,8 +2491,11 @@ mod tests {
         keep_old_root: bool,
         /// `bring_up` fails with this text.
         up_error: Option<String>,
-        /// `distro_free` (between the verify and the second read) appends a byte to this file.
-        touch_on_space: Option<PathBuf>,
+        /// `distro_free` (between the verify and the second read) tries to change the backup file:
+        /// `(file, replacement)` appends a byte to `file`, then moves `replacement` over it; whether
+        /// each worked goes to `tampered`.
+        tamper_on_space: Option<(PathBuf, PathBuf)>,
+        tampered: RefCell<Vec<bool>>,
         fail_commit: bool,
         /// `(id, compose)` of the definition each `bring_up` was given.
         defs: RefCell<Vec<(String, String)>>,
@@ -2620,8 +2643,10 @@ mod tests {
             Ok(!self.lan_taken.iter().any(|t| t == name))
         }
         fn distro_free(&self) -> Result<u64, String> {
-            if let Some(f) = &self.touch_on_space {
-                std::fs::OpenOptions::new().append(true).open(f).unwrap().write_all(b"x").unwrap();
+            if let Some((file, other)) = &self.tamper_on_space {
+                let appended = std::fs::OpenOptions::new().append(true).open(file).and_then(|mut f| f.write_all(b"x")).is_ok();
+                let moved = std::fs::rename(other, file).is_ok();
+                self.tampered.borrow_mut().extend([appended, moved]);
             }
             Ok(self.distro_free.unwrap_or(u64::MAX / 2))
         }
@@ -4300,15 +4325,39 @@ mod tests {
         assert_eq!(not_set_up.unwrap_err(), "backup_not_set_up");
     }
 
+    /// The file read in the second pass is the one verified: while a restore runs nothing can
+    /// write to it or put another file in its place, not even one of the same size and time.
     #[test]
-    fn a_file_changed_after_the_verify_is_not_restored() {
+    fn the_backup_file_cannot_change_during_a_restore() {
         let (paths, file) = setup("swapped", &[]);
         write_backup(&file, &[app("nextcloud", "git-s", false, &[])], None, &[]);
-        let target = FakeTarget { touch_on_space: Some(file.clone()), ..Default::default() };
+        // Same size and time, other bytes: the size and time check alone would take it.
+        let other = file.with_extension("other");
+        let mut bytes = std::fs::read(&file).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&other, &bytes).unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+        let target = FakeTarget { tamper_on_space: Some((file.clone(), other.clone())), ..Default::default() };
         let r = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false));
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(r.unwrap_err(), fail(VERIFY, "restore_file_changed"));
-        assert_eq!(*target.calls.borrow(), ["probe nextcloud"], "nothing unpacked");
+        assert_eq!(*target.tampered.borrow(), [false, false], "neither the write nor the swap worked");
+        let s = r.unwrap();
+        assert_eq!(s.restored.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["nextcloud"], "{s:?}");
+    }
+
+    /// A file another program still writes (a copy or a sync in progress) is not restored: the
+    /// person is told to wait for it.
+    #[test]
+    fn a_backup_file_still_being_written_is_not_restored() {
+        let (paths, file) = setup("in-use", &[]);
+        write_backup(&file, &[app("nextcloud", "git-u", false, &[])], None, &[]);
+        let writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        let r = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &["nextcloud"], false, false));
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail(CHECK, "backup_in_use"));
     }
 
     #[test]
@@ -4350,6 +4399,8 @@ mod tests {
         w.add_bytes("apps/nextcloud/folder/000002", b"third", 0o600, 1).unwrap();
         let (mut f, _) = w.finish(1).unwrap();
         f.flush().unwrap();
+        // Closed first: a restore cannot hold a file another program still writes.
+        drop(f);
         let target = FakeTarget::default();
         let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false)).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4952,6 +5003,8 @@ mod tests {
         w.add_reader("photos/2025/a.jpg", 3, &b"jpg"[..], 0o644, 1).unwrap();
         let (mut f, _) = w.finish(1).unwrap();
         f.flush().unwrap();
+        // Closed first: a restore cannot hold a file another program still writes.
+        drop(f);
         let summary = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
         let photo = std::fs::read(paths.photos.join("2025").join("a.jpg"));
         let _ = std::fs::remove_dir_all(&paths.home);

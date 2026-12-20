@@ -137,6 +137,7 @@
     "backup_newer_format": "This backup was made by a newer Konak. Update Konak, then try again.",
     "backup_damaged": "This backup file is damaged or incomplete.",
     "backup_unreadable": "Konak cannot read this file.",
+    "backup_in_use": "Another program is still writing this file, for example a copy or a sync. Wait until it finishes, then try again.",
     "backup_restore_failed": "The restore did not finish.",
     "restore_nothing_chosen": "Choose at least one thing to restore.",
     "restore_app_exists": "This app is already installed. To restore it over the current one, tick the box above that names it and start the restore again.",

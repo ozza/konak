@@ -137,6 +137,7 @@
     "backup_newer_format": "Bu yedek daha yeni bir Konak sürümüyle yapılmış. Konak'ı güncelleyip tekrar deneyin.",
     "backup_damaged": "Bu yedek dosyası bozuk ya da eksik.",
     "backup_unreadable": "Konak bu dosyayı okuyamıyor.",
+    "backup_in_use": "Başka bir program bu dosyaya hâlâ yazıyor, örneğin bir kopyalama ya da eşitleme. Bitmesini bekleyip yeniden deneyin.",
     "backup_restore_failed": "Geri yükleme tamamlanmadı.",
     "restore_nothing_chosen": "Geri yüklenecek en az bir şey seçin.",
     "restore_app_exists": "Bu uygulama zaten kurulu. Mevcut olanın üzerine geri yüklemek için yukarıda adının geçtiği kutuyu işaretleyip geri yüklemeyi yeniden başlatın.",
