@@ -789,6 +789,7 @@
       "status_failed": "Failed",
       "status_unverified": "Not checked",
       "status_other_password": "Another password",
+      "location_not_lan": "The backups in this folder are not listed.",
       "other_password": "Made with another password, such as the one before a change: it opens only with that password, and Konak does not delete it. Delete it in File Explorer once you no longer need it.",
       "step": {
         "prepare": "Preparing",

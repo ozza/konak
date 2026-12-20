@@ -718,7 +718,8 @@ pub struct BackupEntry {
     pub apps: Vec<String>,
     /// ok (verified when written) | partial (verified, but some files or apps were left out:
     /// `skipped`, `notes`) | failed or cancelled (no file, `file` empty) | unverified (a Konak file this PC has no record of,
-    /// e.g. copied from another PC)
+    /// e.g. copied from another PC) | location_not_lan (the saved location is a share off the local
+    /// network, so its files are not listed: `error` says why)
     pub status: &'static str,
     /// A failed run's locale code, and its technical text.
     pub error: Option<String>,
@@ -772,11 +773,14 @@ fn konak_files(dir: &Path) -> Vec<(String, std::fs::Metadata)> {
 /// empty `file`), newest first. A file this PC has
 /// no record of (another install's, copied here) shows its manifest's time and apps when the stored
 /// password opens it (one scrypt and the manifest, not a full read: it stays `unverified`), and
-/// otherwise its write time and no apps.
+/// otherwise its write time and no apps. A saved location on a share off the local network is not
+/// opened (opening it signs in to its host): one `location_not_lan` row comes first instead.
 pub fn list(paths: &Paths) -> Vec<BackupEntry> {
     let history = load_history(paths);
     let mut out = vec![];
-    if let Some(loc) = settings::load(paths).backup.location {
+    let location = settings::load(paths).backup.location;
+    let refused = location.as_deref().is_some_and(settings::remote_unc);
+    if let Some(loc) = location.filter(|_| !refused) {
         let mut pw: Option<Option<SecretString>> = None;
         let stamp = password_stamp(paths);
         for (name, meta) in konak_files(Path::new(&loc)) {
@@ -815,6 +819,9 @@ pub fn list(paths: &Paths) -> Vec<BackupEntry> {
         out.push(BackupEntry { file: String::new(), created_unix: h.created_unix, size_bytes: 0, apps: h.apps.clone(), status, error: h.error.clone(), detail: h.detail.clone(), skipped: 0, notes: vec![] });
     }
     out.sort_by_key(|e| std::cmp::Reverse(e.created_unix));
+    if refused {
+        out.insert(0, BackupEntry { file: String::new(), created_unix: 0, size_bytes: 0, apps: vec![], status: "location_not_lan", error: Some("settings_location_not_lan".into()), detail: None, skipped: 0, notes: vec![] });
+    }
     out
 }
 
@@ -2470,6 +2477,28 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The list does not open a saved location the share check refuses (opening a share signs in to
+    /// its host): it shows the history and one row that says why the files are not listed. A local
+    /// folder reached by a device path stands in for a share here, so nothing goes on the network.
+    #[test]
+    fn list_does_not_open_a_location_off_the_local_network() {
+        let paths = crate::settings::tests::temp_paths("list-not-lan");
+        let dir = temp_dir("list-not-lan");
+        std::fs::write(dir.join("konak-20260101-000000.konakbackup"), fmt::MAGIC).unwrap();
+        let device = format!(r"\\?\GLOBALROOT\GLOBAL??\{}", dir.to_string_lossy());
+        assert!(settings::remote_unc(&device), "the share check refuses the device path");
+        let mut s = settings::Settings::default();
+        s.backup.location = Some(device);
+        // Saved by an older Konak: a save now refuses the location.
+        settings::write_atomic(&paths.home.join("settings.json"), serde_json::to_string(&s).unwrap().as_bytes()).unwrap();
+        record(&paths, HistoryEntry { file: String::new(), created_unix: 7, size_bytes: 0, apps: vec![], status: "failed".into(), error: Some("settings_location_not_lan".into()), detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None });
+        let listed = list(&paths);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let rows: Vec<(&str, &str, Option<&str>)> = listed.iter().map(|e| (e.status, e.file.as_str(), e.error.as_deref())).collect();
+        assert_eq!(rows, [("location_not_lan", "", Some("settings_location_not_lan")), ("failed", "", Some("settings_location_not_lan"))]);
     }
 
     #[test]

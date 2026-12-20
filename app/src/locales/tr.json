@@ -789,6 +789,7 @@
       "status_failed": "Başarısız",
       "status_unverified": "Kontrol edilmedi",
       "status_other_password": "Başka bir parola",
+      "location_not_lan": "Bu klasördeki yedekler listelenmiyor.",
       "other_password": "Başka bir parolayla, örneğin değişiklikten önceki parolayla alındı: yalnızca o parolayla açılır ve Konak onu silmez. Artık gerekmiyorsa Dosya Gezgini'nde silin.",
       "step": {
         "prepare": "Hazırlanıyor",
