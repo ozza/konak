@@ -89,7 +89,8 @@ pub struct Entry<'a> {
 /// and from ports other software commonly holds (3000, 8080, 8096, ...).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 /// The app port block before 2026-11-27. Records made then hold one of its ports, and keep it: only a
-/// port Konak assigns comes from `PORT_RANGE`.
+/// port Konak assigns comes from `PORT_RANGE`. konak-boot.sh's stale-forward pattern names both blocks
+/// (test `boot_prunes_stale_forwards_of_both_port_blocks_only`).
 pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
 /// An app served by the LAN IP (`lan_access`) is served there on its app port plus this, so
 /// `PORT_RANGE` maps to 17200-17299 (`lan_port`). Not on the app port itself: in mirrored WSL mode a
