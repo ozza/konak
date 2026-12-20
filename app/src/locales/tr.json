@@ -743,7 +743,7 @@
       "schedule_daily": "Her gün",
       "schedule_weekly": "Her hafta",
       "schedule_day": "Gün",
-      "schedule_time": "Saat",
+      "schedule_time": "Yedekleme saati",
       "keep": "Saklanacak son yedek sayısı",
       "include": "Neler yedeklenecek",
       "include_all": "Tüm kurulu uygulamalar",

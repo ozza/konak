@@ -744,7 +744,7 @@
       "schedule_weekly": "Every week",
       "schedule_day": "Day",
       "schedule_time": "Time",
-      "keep": "Keep the newest",
+      "keep": "Newest backups to keep",
       "include": "What to back up",
       "include_all": "All installed apps",
       "include_some": "Only these apps",
