@@ -742,6 +742,12 @@ pub fn component_ok(c: &str) -> bool {
         && !c.chars().any(|ch| ch < ' ' || "<>:\"/\\|?*".contains(ch))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs for each folder below the root after it was looked at by path, before it is held.
+    static BEFORE_HOLD: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 /// `rel` with `.disabled` added when its name is one Explorer acts on by itself when it shows the
 /// folder: `desktop.ini`, shortcuts, search links and theme files. Their icon, target or wallpaper
 /// can name a network host, and Explorer then signs in to it with the user's account; a backup can
@@ -754,34 +760,48 @@ pub fn disarmed(rel: &str) -> Option<String> {
     (name == "desktop.ini" || ACTIVE.iter().any(|e| name.ends_with(e))).then(|| format!("{rel}.disabled"))
 }
 
+/// Where a backed-up file goes (`safe_target`), with every folder from the root down to it held
+/// open (`paths::hold_folder`) until this is dropped: none of them can be renamed, deleted or
+/// swapped for a junction while the file is written and renamed into place.
+pub struct Placed {
+    pub path: PathBuf,
+    _held: Vec<std::fs::File>,
+}
+
 /// The file `rel` (`/`-separated, from the format's strict parser) under `root`, with its parent
-/// folders created. Refused (`restore_path_refused`) when a component is not a plain name, when a
-/// folder on the way is a link or junction, or when the parent's real path is not under the
-/// root's real path.
-pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
+/// folders created and held (`Placed`). Refused (`restore_path_refused`) when a component is not a
+/// plain name, or when a folder on the way is a link or junction, told from its handle. The root is
+/// followed (the user may have made it a junction) and its real path used from there on, so the
+/// path never passes through a link again.
+pub fn safe_target(root: &Path, rel: &str) -> Result<Placed, String> {
+    let refused = || format!("restore_path_refused: {rel}");
     let parts: Vec<&str> = rel.split('/').collect();
     if !parts.iter().all(|c| component_ok(c)) {
-        return Err(format!("restore_path_refused: {rel}"));
+        return Err(refused());
     }
     // Folders made here are marked case-sensitive, as drvfs case=dir marks those apps make.
     crate::paths::create_dirs_case_sensitive(root, root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
-    let real_root = std::fs::canonicalize(root).map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
-    let mut cur = root.to_path_buf();
+    let top = crate::paths::hold_folder(root, true).map_err(|e| format!("cannot open {}: {e}", root.display()))?.ok_or_else(refused)?;
+    let real_root = crate::paths::final_path(&top).map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+    let mut held = vec![top];
+    let mut cur = real_root.clone();
     for c in &parts[..parts.len() - 1] {
         cur.push(c);
         match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(format!("restore_path_refused: {rel}")),
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(refused()),
             Ok(_) => {}
             // Below the root only plain folders (the helper refuses a junction raced in here).
-            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur, root).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur, &real_root).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
             Err(e) => return Err(format!("cannot read {}: {e}", cur.display())),
         }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_HOLD.with(|h| h.get()) {
+            hook(&cur);
+        }
+        // Opened while its parent is held, so the path to it cannot change meanwhile.
+        held.push(crate::paths::hold_folder(&cur, false).map_err(|e| format!("cannot open {}: {e}", cur.display()))?.ok_or_else(refused)?);
     }
-    let real_parent = std::fs::canonicalize(&cur).map_err(|e| format!("cannot resolve {}: {e}", cur.display()))?;
-    if !real_parent.starts_with(&real_root) {
-        return Err(format!("restore_path_refused: {rel}"));
-    }
-    Ok(cur.join(parts[parts.len() - 1]))
+    Ok(Placed { path: cur.join(parts[parts.len() - 1]), _held: held })
 }
 
 /// `name (restored).ext`, `name (restored 2).ext`, ...
@@ -874,9 +894,9 @@ fn temp_for(dest: &Path) -> PathBuf {
 ///
 /// The existing file is compared while the entry is read, so an identical file costs no write.
 pub fn merge_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
-    let dest = safe_target(root, rel)?;
-    let temp = temp_for(&dest);
-    let result = merge_into(&dest, &temp, data);
+    let placed = safe_target(root, rel)?;
+    let temp = temp_for(&placed.path);
+    let result = merge_into(&placed.path, &temp, data);
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -937,24 +957,25 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
 /// `name (before restore).ext` (the first free one) and the backed-up file written in its place.
 /// Never deletes or overwrites a file; a folder or link at `rel` is merged as `merge_file` does.
 pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
-    let dest = safe_target(root, rel)?;
-    let is_file = std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    let placed = safe_target(root, rel)?;
+    let dest = &placed.path;
+    let is_file = std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
     if !is_file {
         return merge_file(root, rel, data);
     }
-    let temp = temp_for(&dest);
+    let temp = temp_for(dest);
     let io_err = |e: io::Error| format!("{}: {e}", dest.display());
     let result = (|| {
-        if write_if_different(&dest, &temp, data).map_err(io_err)? {
+        if write_if_different(dest, &temp, data).map_err(io_err)? {
             return Ok(Merged::Identical);
         }
         for n in 1..=1000 {
-            match move_new(&dest, &tagged_name(&dest, "before restore", n)) {
+            match move_new(dest, &tagged_name(dest, "before restore", n)) {
                 Ok(()) => {
-                    return match move_new(&temp, &dest) {
+                    return match move_new(&temp, dest) {
                         Ok(()) => Ok(Merged::Replaced),
                         // Created meanwhile: the backed-up file goes next to it instead.
-                        Err(e) if exists_error(&e) => (1..=1000).find_map(|k| match move_new(&temp, &restored_name(&dest, k)) {
+                        Err(e) if exists_error(&e) => (1..=1000).find_map(|k| match move_new(&temp, &restored_name(dest, k)) {
                             Ok(()) => Some(Ok(Merged::KeptBoth)),
                             Err(e) if exists_error(&e) => None,
                             Err(e) => Some(Err(io_err(e))),
@@ -979,13 +1000,14 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merge
 /// nothing is written (`Identical`): a `.disabled` copy beside it would only be a twin.
 fn disarmed_file(root: &Path, rel: &str, inert: &str, replace: bool, data: &mut dyn Read) -> Result<Merged, String> {
     let put = |data: &mut dyn Read| if replace { replace_file(root, inert, data) } else { merge_file(root, inert, data) };
-    let active = safe_target(root, rel)?;
-    if !std::fs::symlink_metadata(&active).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+    let placed = safe_target(root, rel)?;
+    let active = &placed.path;
+    if !std::fs::symlink_metadata(active).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
         return put(data);
     }
-    let temp = temp_for(&active);
+    let temp = temp_for(active);
     let io_err = |e: io::Error| format!("{}: {e}", active.display());
-    let result = match write_if_different(&active, &temp, data).map_err(io_err) {
+    let result = match write_if_different(active, &temp, data).map_err(io_err) {
         Ok(true) => Ok(Merged::Identical),
         Ok(false) => std::fs::File::open(&temp).map_err(io_err).and_then(|mut f| put(&mut f)),
         Err(e) => Err(e),
@@ -4578,6 +4600,49 @@ mod tests {
         assert_eq!(ok, Ok(Merged::Written));
         assert!(leaked.is_empty(), "{leaked:?}");
         assert!(component_ok("IMG_0001.JPG") && component_ok("Çiçek ağacı.jpg") && component_ok("COM10.txt") && component_ok(".hidden"));
+    }
+
+    /// While a file is put in place, no folder on its way (the root included) can be renamed or
+    /// replaced: another account with rights in the folder could otherwise swap one for a junction
+    /// after the checks and aim the write anywhere. Once the file is in place they can.
+    #[test]
+    fn the_folders_on_the_way_are_held_until_the_file_is_in_place() {
+        let base = temp_dir("held");
+        let root = base.join("Photos");
+        let placed = safe_target(&root, "a/b/x.txt").unwrap();
+        let moved = ["a", r"a\b"].map(|f| std::fs::rename(root.join(f), root.join(format!("{f}-moved"))).is_ok());
+        let root_moved = std::fs::rename(&root, base.join("Photos-moved")).is_ok();
+        drop(placed);
+        let after = std::fs::rename(root.join("a"), root.join("a-moved")).is_ok();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((moved, root_moved), ([false, false], false), "held while the file is put in place");
+        assert!(after, "let go after");
+    }
+
+    /// A folder on the way swapped for a junction after it was looked at by path is refused on the
+    /// handle, so nothing is written through it.
+    #[test]
+    fn a_junction_swapped_in_after_the_check_is_refused() {
+        let base = temp_dir("swap-in");
+        let (root, outside) = (base.join("Photos"), base.join("outside"));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        fn swap(cur: &Path) {
+            if cur.file_name().is_some_and(|n| n == "a") {
+                let outside = cur.parent().unwrap().parent().unwrap().join("outside");
+                std::fs::rename(cur, cur.with_file_name("a-real")).unwrap();
+                let out = shell::run("cmd.exe", &["/c", "mklink", "/J", &cur.to_string_lossy(), &outside.to_string_lossy()]);
+                assert!(out.ok, "{}", out.text);
+            }
+        }
+        BEFORE_HOLD.with(|h| h.set(Some(swap)));
+        let r = merge_file(&root, "a/evil.jpg", &mut &b"x"[..]);
+        BEFORE_HOLD.with(|h| h.set(None));
+        let leaked = names_in(&outside);
+        let _ = std::fs::remove_dir(root.join("a"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("restore_path_refused")), "{r:?}");
+        assert!(leaked.is_empty(), "{leaked:?}");
     }
 
     /// Windows also reserves the superscript forms of COM and LPT and the console names: a file
