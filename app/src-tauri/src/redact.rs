@@ -73,10 +73,11 @@ pub fn env_values(env: &str, keys: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The names of the secret variables: the catalog's, and those of every install record, so an app
-/// the catalog no longer has stays masked.
+/// The names of the secret variables: the catalog's (every revision, so an update through an old
+/// one stays masked), and those of every install record, so an app the catalog no longer has stays
+/// masked.
 pub fn secret_names(paths: &Paths) -> Vec<String> {
-    let mut names: Vec<String> = catalog::all().iter().flat_map(|m| m.secrets().iter().cloned()).collect();
+    let mut names = catalog::secret_names();
     if let Ok(dir) = std::fs::read_dir(paths.records_dir()) {
         for entry in dir.flatten() {
             let path = entry.path();

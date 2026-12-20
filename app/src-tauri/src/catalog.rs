@@ -1184,6 +1184,16 @@ impl Catalog {
     pub fn definition(&self, id: &str, revision: u32) -> Option<&Manifest> {
         self.definitions(id).into_iter().find(|m| m.0.revision == revision)
     }
+
+    /// The secret variable names of every definition, old revisions included.
+    pub fn secret_names(&self) -> Vec<String> {
+        self.current.iter().chain(&self.old).flat_map(|m| m.secrets().iter().cloned()).collect()
+    }
+}
+
+/// `Catalog::secret_names` of the embedded catalog.
+pub fn secret_names() -> Vec<String> {
+    embedded().secret_names()
 }
 
 /// Parses every definition (`parse`), and checks that each `old/<rev>/` holds that revision, below
@@ -2257,6 +2267,30 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let newer_old = new_json.replace("\"revision\":2", "\"revision\":3");
         let e = parse_entries(&[ok[0], entry(Some(3), &newer_old, new)]).unwrap_err();
         assert!(e.contains("below"), "{e}");
+    }
+
+    /// A secret only an old revision declares is still a secret: an update through that revision
+    /// renders it, and its failure text can hold the value (12-04-update F8).
+    #[test]
+    fn secret_names_cover_old_revisions() {
+        let cat = testdata_catalog();
+        let (old, new) = (cat.definition("demo", 1).unwrap(), cat.get("demo").unwrap());
+        let json = |m: &Manifest| {
+            let mut v = serde_json::to_value(m).unwrap();
+            v.as_object_mut().unwrap().remove("compose");
+            for k in HOOK_NAMES {
+                v.as_object_mut().unwrap().remove(k);
+            }
+            v
+        };
+        let mut old_json = json(old);
+        old_json["secrets"] = serde_json::json!(["DB_PASSWORD", "OLD_ONLY_SECRET"]);
+        let (old_json, new_json) = (old_json.to_string(), json(new).to_string());
+        let entry = |rev, app, m: &'static Manifest| Entry { id: "demo", rev, app, compose: &m.0.compose, hooks: Hooks { migration_probe: m.0.migration_probe.as_deref(), ..Hooks::default() } };
+        let (old, new): (&'static Manifest, &'static Manifest) = (Box::leak(Box::new(old.clone())), Box::leak(Box::new(new.clone())));
+        let cat = parse_entries(&[entry(None, new_json.as_str(), new), entry(Some(1), old_json.as_str(), old)]).unwrap();
+        let names = cat.secret_names();
+        assert!(names.iter().any(|n| n == "OLD_ONLY_SECRET") && names.iter().any(|n| n == "DB_PASSWORD"), "{names:?}");
     }
 
     #[test]
