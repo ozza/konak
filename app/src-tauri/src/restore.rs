@@ -5287,6 +5287,24 @@ mod tests {
         assert_eq!(got, (Some(b"new".to_vec()), Some(b"kept".to_vec()), Some(b"replaced".to_vec())));
     }
 
+    /// Audit X11 (39.7 pin): the replace path gives the backed-up file its time too; the file it
+    /// set aside keeps its own.
+    #[test]
+    fn a_replaced_file_keeps_its_backed_up_time() {
+        let root = std::env::temp_dir().join(format!("konak-mtime-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"other").unwrap();
+        let before = std::fs::metadata(root.join("a.txt")).unwrap().modified().unwrap();
+        let r = replace_file(&root, "a.txt", &mut &b"backed up"[..], 1);
+        let time = |n: &str| std::fs::metadata(root.join(n)).unwrap().modified().unwrap();
+        let (a, aside) = (time("a.txt"), time("a (before restore).txt"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r, Ok(Merged::Replaced));
+        assert_eq!(a, std::time::UNIX_EPOCH + Duration::from_secs(1));
+        assert_eq!(aside, before, "the file set aside keeps its own time");
+    }
+
     /// A file the backup flagged as changed while it was read (`checksums.json`'s `skipped`: it
     /// shrank and was padded, or grew and only its start is in the file) is restored, but counted
     /// and noted as possibly incomplete instead of passing for a whole file.
