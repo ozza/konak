@@ -35,6 +35,8 @@ Every change goes under **Unreleased** until the release that ships it.
   it was started by Konak's next start if the backup had been cut short.
 - **A backup says when an app did not come back.** After its snapshot, an app counts as running again only once
   it answers, as after an install; one that does not is reported instead of being taken as fine.
+- **An uninstall waits for a backup that starts at the last moment.** A backup, restore or app install that
+  started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
