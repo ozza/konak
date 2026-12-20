@@ -742,11 +742,12 @@ pub fn component_ok(c: &str) -> bool {
 }
 
 /// `rel` with `.disabled` added when its name is one Explorer acts on by itself when it shows the
-/// folder: `desktop.ini`, shortcuts and search links. Their icon or target can name a network
-/// host, and Explorer then signs in to it with the user's account; a backup can hold them, so a
-/// restore into a user folder writes them inert.
+/// folder: `desktop.ini`, shortcuts, search links and theme files. Their icon, target or wallpaper
+/// can name a network host, and Explorer then signs in to it with the user's account; a backup can
+/// hold them, so a restore into a user folder writes them inert.
 pub fn disarmed(rel: &str) -> Option<String> {
-    const ACTIVE: [&str; 5] = [".lnk", ".url", ".scf", ".library-ms", ".searchconnector-ms"];
+    const ACTIVE: [&str; 10] =
+        [".lnk", ".url", ".website", ".scf", ".library-ms", ".searchconnector-ms", ".search-ms", ".theme", ".themepack", ".deskthemepack"];
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     (name == "desktop.ini" || ACTIVE.iter().any(|e| name.ends_with(e))).then(|| format!("{rel}.disabled"))
 }
@@ -4523,6 +4524,13 @@ mod tests {
         assert_eq!(sub, ["Desktop.INI.disabled", "Trip.LNK.disabled"]);
         assert_eq!(done.libraries.get("photos").map(|f| f.written), Some(7));
         assert_eq!(done.notes.iter().filter(|n| **n == "restore_shell_files_disabled").count(), 1, "{:?}", done.notes);
+        // Every format Explorer reads by itself, whatever the case; look-alikes keep their names.
+        for name in ["a.searchConnector-ms", "b.theme", "c.themepack", "d.deskthemepack", "e.website", "f.search-ms", "G.THEME"] {
+            assert_eq!(disarmed(&format!("x/{name}")), Some(format!("x/{name}.disabled")), "{name}");
+        }
+        for name in ["theme.jpg", "a.lnk.txt", "desktop.ini.bak", "website.html", "notes.url.md"] {
+            assert_eq!(disarmed(name), None, "{name}");
+        }
     }
 
     /// An app with user files of its own runs its `after_state_rewind` whenever its state comes
