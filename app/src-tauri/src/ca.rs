@@ -156,6 +156,7 @@ pub fn restored_fingerprint(cert_pem: &str) -> Option<String> {
 /// one PEM block and nothing else; a self-signed CA (subject = issuer, valid signature) with
 /// pathLenConstraint 1; KeyUsage exactly keyCertSign, cRLSign and digitalSignature; EKU exactly
 /// serverAuth; name constraints exactly "permit DNS `local`, exclude every IPv4 and IPv6 address";
+/// basic and name constraints marked critical (as rcgen writes them, RFC 5280);
 /// no other extensions but the key identifiers; its SubjectPublicKeyInfo byte-equal to the key's;
 /// and valid now. The returned PEM is re-encoded from the parsed DER and the key is re-serialized,
 /// so the archive's bytes are never written as they came.
@@ -181,7 +182,7 @@ pub fn check_restored_root(cert_pem: &str, key_pem: &str) -> Result<CheckedRoot,
     let (mut bc, mut ku, mut eku, mut nc) = (false, false, false, false);
     for ext in cert.extensions() {
         match ext.parsed_extension() {
-            ParsedExtension::BasicConstraints(b) if b.ca && b.path_len_constraint == Some(1) && !bc => bc = true,
+            ParsedExtension::BasicConstraints(b) if ext.critical && b.ca && b.path_len_constraint == Some(1) && !bc => bc = true,
             // digitalSignature (bit 0), keyCertSign (bit 5), cRLSign (bit 6).
             ParsedExtension::KeyUsage(k) if k.flags == 0b110_0001 && !ku => ku = true,
             ParsedExtension::ExtendedKeyUsage(e)
@@ -189,7 +190,7 @@ pub fn check_restored_root(cert_pem: &str, key_pem: &str) -> Result<CheckedRoot,
             {
                 eku = true
             }
-            ParsedExtension::NameConstraints(n) if !nc => {
+            ParsedExtension::NameConstraints(n) if ext.critical && !nc => {
                 let permitted: Vec<&GeneralName> = n.permitted_subtrees.iter().flatten().map(|s| &s.base).collect();
                 let excluded: Vec<&GeneralName> = n.excluded_subtrees.iter().flatten().map(|s| &s.base).collect();
                 let ok = matches!(permitted[..], [GeneralName::DNSName("local")])
@@ -391,7 +392,41 @@ mod tests {
         let purposes: Vec<u8> = der.windows(10).filter(|w| w[..9] == kp).map(|w| w[9]).collect();
         assert_eq!(purposes, [1], "serverAuth and nothing else");
         use x509_parser::prelude::{FromDer, X509Certificate};
-        assert_eq!(X509Certificate::from_der(&der).unwrap().1.raw_serial().len(), 16);
+        let (_, cert) = X509Certificate::from_der(&der).unwrap();
+        assert_eq!(cert.raw_serial().len(), 16);
+        // RFC 5280: name constraints critical (basic constraints too), so a client that does not
+        // know an extension cannot take the root as unconstrained.
+        let critical = |oid: &str| cert.extensions().iter().find(|e| e.oid.to_id_string() == oid).map(|e| e.critical);
+        assert_eq!((critical("2.5.29.19"), critical("2.5.29.30")), (Some(true), Some(true)));
+    }
+
+    /// A restored root whose basic or name constraints are not marked critical is refused; the same
+    /// extensions marked critical pass.
+    #[test]
+    fn a_restored_root_needs_critical_constraints() {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+        let key = KeyPair::generate().unwrap();
+        let key_pem = key.serialize_pem();
+        let der = pem_der(&root_params("Konak Test CA").self_signed(&key).unwrap().pem()).unwrap();
+        let (_, cert) = X509Certificate::from_der(&der).unwrap();
+        let value = |oid: &str| cert.extensions().iter().find(|e| e.oid.to_id_string() == oid).unwrap().value.to_vec();
+        let (bc, nc) = (value("2.5.29.19"), value("2.5.29.30"));
+        let make = |oid: &[u64], content: &[u8], critical: bool| {
+            let mut p = root_params("Konak Test CA");
+            if oid == [2, 5, 29, 19] {
+                p.is_ca = IsCa::NoCa;
+            } else {
+                p.name_constraints = None;
+            }
+            let mut ext = rcgen::CustomExtension::from_oid_content(oid, content.to_vec());
+            ext.set_criticality(critical);
+            p.custom_extensions.push(ext);
+            p.self_signed(&key).unwrap().pem()
+        };
+        for (what, oid, content) in [("basic constraints", &[2u64, 5, 29, 19][..], &bc), ("name constraints", &[2, 5, 29, 30][..], &nc)] {
+            assert!(check_restored_root(&make(oid, content, true), &key_pem).is_ok(), "{what} marked critical");
+            assert!(check_restored_root(&make(oid, content, false), &key_pem).is_err(), "{what} not marked critical must be refused");
+        }
     }
 
     #[test]
