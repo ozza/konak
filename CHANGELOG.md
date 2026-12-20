@@ -17,7 +17,8 @@ Every change goes under **Unreleased** until the release that ships it.
   update) now shows as busy until it is done, and its update section no longer warns that it is offline
   meanwhile.
 - **The window opens even when Konak's settings do not answer.** It waits at most a few seconds for them,
-  and the theme can be changed when the settings cannot be read.
+  and the theme can be changed when the settings cannot be read. The Settings page also stops waiting after a
+  few seconds and says so, instead of showing "Loading" for as long as they do not answer.
 - **Backup and restore details are easier to follow.** The backup history shows the details of a failed
   run and writes out "Not checked" for a backup this PC has no record of; the restore summary says why a
   folder could not be restored; after opening a backup the keyboard focus moves to what it holds; and the

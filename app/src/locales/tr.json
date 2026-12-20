@@ -707,6 +707,7 @@
     },
     "settings": {
       "title": "Ayarlar",
+      "not_answering": "Konak'ın ayarları yanıt vermedi. Biraz sonra Ayarlar'ı yeniden açın.",
       "saved": "Kaydedildi",
       "general": "Genel",
       "language": "Dil",

@@ -417,6 +417,16 @@ export function within<T, F>(p: Promise<T>, ms: number, fallback: F): Promise<T 
   return Promise.race([p.catch(() => fallback), new Promise<F>((resolve) => setTimeout(() => resolve(fallback), ms))]);
 }
 
+/** `get_settings`' answer, or the text to show when it fails or does not come within `ms` (a hang would
+ *  leave the Settings page loading, with no theme control). */
+export function settingsWithin(p: Promise<Settings>, ms: number): Promise<{ settings: Settings } | { error: string | null }> {
+  const answer = p.then(
+    (settings) => ({ settings }),
+    (e) => ({ error: errorText(e).message ?? errorText(e).details }),
+  );
+  return within(answer, ms, { error: t("panel.settings.not_answering") });
+}
+
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */
 export function formatBytes(bytes: number): string {
   if (bytes < 1_048_576) return `${bytes > 0 ? Math.max(1, Math.round(bytes / 1024)) : 0} KB`;
