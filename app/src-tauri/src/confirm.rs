@@ -190,14 +190,16 @@ impl Slot {
         true
     }
 
-    /// Withdraws a request on timeout (`timed_out`, which starts the cooldown) or when the client
-    /// left. True when it was still pending; false when an answer already took it (the answer is
-    /// then in the receiver).
+    /// Withdraws a request on timeout (`timed_out`, a denial) or when the client left, which counts
+    /// toward the pause but starts no cooldown. True when it was still pending; false when an answer
+    /// already took it (the answer is then in the receiver).
     pub fn withdraw(&mut self, id: &str, now: u64, timed_out: bool) -> bool {
         match self.pending.take() {
             Some(p) if p.payload.id == id => {
                 if timed_out {
                     self.denied(Key::of(&p.payload), now);
+                } else {
+                    self.count_toward_pause(now);
                 }
                 true
             }
@@ -214,6 +216,10 @@ impl Slot {
     /// and the `PAUSE_AFTER_DENIALS`th denial within `PAUSE_S` pauses every request for `PAUSE_S`.
     fn denied(&mut self, key: Key, now: u64) {
         self.declined.push((key, now));
+        self.count_toward_pause(now);
+    }
+
+    fn count_toward_pause(&mut self, now: u64) {
         self.denials.retain(|at| now.saturating_sub(*at) < PAUSE_S);
         self.denials.push(now);
         if self.denials.len() >= PAUSE_AFTER_DENIALS {
@@ -318,7 +324,7 @@ pub fn handle(host: &impl Host, req: &Request, requester: Option<&str>, answer_w
         Ok(rx) => rx,
         Err(e) if e == PAUSED => {
             let msg = format!(
-                "the person declined (or did not answer) {PAUSE_AFTER_DENIALS} requests within {} minutes, so Konak declines every request without asking for {} minutes; nothing was changed. Ask them before trying again",
+                "{PAUSE_AFTER_DENIALS} requests ended without approval within {} minutes (declined, unanswered, or the client hung up), so Konak declines every request without asking for {} minutes; nothing was changed. Ask them before trying again",
                 PAUSE_S / 60,
                 PAUSE_S / 60
             );
@@ -364,7 +370,8 @@ fn wait_for_answer(host: &impl Host, id: &str, answer: &Receiver<bool>, deadline
             Err(RecvTimeoutError::Timeout) if Instant::now() < deadline && host.connected() => {}
             Err(RecvTimeoutError::Timeout) => {
                 // Give up, unless an answer took the request first: it was sent under this lock.
-                // Only the timeout counts as a denial for the cooldown, not a client that left.
+                // Only the timeout counts as a denial for the cooldown; a client that left counts
+                // toward the pause.
                 let mut slot = lock(host.slot());
                 if slot.withdraw(id, host.now(), Instant::now() >= deadline) {
                     return false;
@@ -473,7 +480,7 @@ mod tests {
         assert!(!s.withdraw("a1", 101, true));
         assert_eq!(s.answer("a1", true, &[], 50).unwrap_err(), "no_such_request");
         assert!(rx.try_recv().is_err());
-        // A timeout starts the cooldown; a client that left does not.
+        // A timeout starts the cooldown; a client that left does not (it counts toward the pause).
         assert_eq!(s.open(payload("c3", 900), 102).unwrap_err(), DECLINED_RECENTLY);
         let mut s = Slot::default();
         let _rx = s.open(payload("a1", 100), 10).unwrap();
@@ -498,13 +505,33 @@ mod tests {
             Payload { name: Some("x".into()), ..payload("c4", 500) },
         ] {
             let id = other.id.clone();
-            s.open(other, 150).unwrap();
-            assert!(s.withdraw(&id, 150, false));
+            let _rx = s.open(other, 150).unwrap();
+            s.answer(&id, true, &[], 150).unwrap();
         }
         // An approval starts no cooldown.
         let _rx = s.open(payload("d1", 900), 100 + COOLDOWN_S).unwrap();
         s.answer("d1", true, &[], 230).unwrap();
         assert!(s.open(payload("d2", 900), 231).is_ok());
+    }
+
+    /// A client that sends a request and hangs up before the answer flashes the window each time; its
+    /// hang-ups count toward the pause like denials (audit 11-26 01-F3), though they start no
+    /// cooldown for the request itself.
+    #[test]
+    fn clients_that_hang_up_count_toward_the_pause() {
+        let mut s = Slot::default();
+        for (i, at) in [100, 200, 300].into_iter().enumerate() {
+            let id = format!("a{i}");
+            let _rx = s.open(payload(&id, at + 400), at).unwrap();
+            assert!(s.withdraw(&id, at, false));
+        }
+        assert_eq!(s.take_pause_notice(), Some(300 + PAUSE_S));
+        assert_eq!(s.open(payload("b1", 2000), 301).unwrap_err(), PAUSED);
+        // Before the third: the same request is shown again (no cooldown).
+        let mut s = Slot::default();
+        let _rx = s.open(payload("c1", 500), 100).unwrap();
+        assert!(s.withdraw("c1", 100, false));
+        assert!(s.open(payload("c2", 500), 101).is_ok());
     }
 
     /// Three denials of any requests within 10 minutes (Deny, the timeout, hiding the window) pause

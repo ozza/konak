@@ -537,6 +537,10 @@
       "tasks": "Görevler",
       "money": "Para"
     },
+    "mcp_pipe_off": {
+      "title": "Yapay zekâ ajanları değişiklik yapamıyor",
+      "body": "Başka bir program, Konak'ın yapay zekâ ajanı bağlantısı için gereken adı kullanıyor; bu yüzden ajanlar yalnızca okuyabiliyor, uygulama kuramıyor, başlatamıyor ya da değiştiremiyor. Konak 30 saniyede bir yeniden deniyor; o programı kapatmak ya da Windows'u yeniden başlatmak genellikle sorunu çözer."
+    },
     "port80": {
       "title": "80 numaralı port başka bir programda",
       "owner": "Bu bilgisayarda 80 numaralı portu {owner} kullanıyor.",
@@ -694,7 +698,7 @@
       "approve": "Onayla",
       "deny": "Reddet",
       "too_late": "Onayınız geç kaldı: istek zaten süresi dolmuş ya da geri çekilmişti, bu yüzden hiçbir şey yapılmadı.",
-      "paused": "10 dakika içinde yapay zekâ ajanlarından gelen 3 isteği reddettiniz ya da yanıtsız bıraktınız. Konak, saat {time} olana kadar bu istekleri size sormadan reddedecek.",
+      "paused": "10 dakika içinde yapay zekâ ajanlarından gelen 3 istek onayınız olmadan kapandı (reddedildi, yanıtsız kaldı ya da ajan isteği geri çekti). Konak, saat {time} olana kadar bu istekleri size sormadan reddedecek.",
       "notify": "Bir yapay zekâ ajanı Konak penceresinde onayınızı bekliyor."
     },
     "settings": {

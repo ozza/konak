@@ -28,6 +28,10 @@ Every change goes under **Unreleased** until the release that ships it.
 - **A restore reads only the file it checked.** The backup file is held open for the whole restore, so no
   other program can change it or put another file in its place between the check and the restore. A file
   another program is still writing (a copy or a sync) gets its own message: wait, then try again.
+- **AI agents cannot flood the window with requests they drop.** An agent that sends a request and hangs up
+  before you answer now counts toward the 10-minute pause, like a declined request.
+- **You see when AI agents cannot make changes.** If another program takes the connection name Konak's AI
+  agent tools use, the panel says so (agents can still read) and Konak tries again every 30 seconds.
 
 ## [0.1.1] - 2026-12-12
 

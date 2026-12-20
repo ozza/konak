@@ -205,6 +205,7 @@ const status = () => ({
   repairing,
   repair_error: null,
   storage_error: null,
+  mcp_pipe_off: q.has("pipeoff"),
   summary: q.has("setup") ? null : { minutes: 11.4, uac_prompts: 1, reboots: 1, download_mb: 612 },
 });
 
