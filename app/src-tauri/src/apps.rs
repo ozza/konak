@@ -5532,6 +5532,14 @@ time="2026-11-24" level=warning msg="something""#;
         port >= 17180
     }
 
+    /// Item 45.22: `high` and the `port_for_*` tests name ports of this block (17101, 17180-17191),
+    /// so a changed block fails here, with the reason, rather than in those tests or not at all.
+    #[test]
+    fn the_port_tests_hold_for_this_block() {
+        assert_eq!(catalog::PORT_RANGE, 17100..=17199, "the port_for_* tests name ports of the block: move them with it");
+        assert!((17180..=17199).all(|p| high(p) && catalog::PORT_RANGE.contains(&p)) && !high(17179));
+    }
+
     fn save_with_port(paths: &Paths, id: &str, port: u16) {
         let mut m = catalog::get("jellyfin").unwrap().with_port(port);
         m.definition_mut().id = id.to_string();
