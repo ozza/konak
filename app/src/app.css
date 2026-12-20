@@ -123,6 +123,14 @@
   }
 }
 
+/* Every form control shows where the keyboard is, like the buttons do; a control's own classes still win. */
+@layer base {
+  :where(input, select, textarea):focus-visible {
+    outline: 2px solid var(--color-link);
+    outline-offset: 2px;
+  }
+}
+
 /* Controls used by the panel. */
 @utility btn {
   @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-control bg-raised px-3.5 text-[13px] font-medium whitespace-nowrap text-text hover:border-control-hover hover:bg-raised-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-link disabled:cursor-not-allowed disabled:opacity-50;
