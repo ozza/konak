@@ -607,6 +607,17 @@ struct Inflight {
     /// still ends with the right record. Absent in marks of the `restore` phase and in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     record: Option<serde_json::Value>,
+    /// Whether the app was waiting for a re-render or a rewind before the turn, put back with its
+    /// entry. Absent in older marks: the lists are left as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lists: Option<Lists>,
+}
+
+/// An app's place in `state.json`'s `rerender` and `rewind` lists.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+struct Lists {
+    rerender: bool,
+    rewind: bool,
 }
 
 fn inflight_file(paths: &Paths) -> PathBuf {
@@ -719,7 +730,7 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'
         log(paths, &format!("restore {id}: rolling back an unfinished restore failed, the set-aside data stays in the distro: {e}"));
         return Some((id, Err(format!("rolling back failed: {e}"))));
     }
-    let put_back = put_back_entry(paths, &id, m.old.clone());
+    let put_back = put_back_entry(paths, &id, m.old.clone(), m.lists);
     let started = match &m.old {
         Some(o) if !o.stopped => Some(target.start_old(&id)),
         _ => None,
@@ -742,15 +753,26 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'
     Some((id, Ok("restore_earlier_rolled_back")))
 }
 
-/// Puts app `id`'s `state.json` entry from before its restore turn back (`None`: it had none).
-fn put_back_entry(paths: &Paths, id: &str, old: Option<InstalledApp>) -> Result<(), String> {
-    apps::update_state(paths, |s| match (s.apps.iter().position(|a| a.id == id), old) {
-        (Some(i), Some(o)) => s.apps[i] = o,
-        (Some(i), None) => {
-            s.apps.remove(i);
+/// Puts app `id`'s `state.json` entry from before its restore turn back (`None`: it had none), and
+/// its place in the `rerender` and `rewind` lists (`None`: an older mark, they stay as they are).
+fn put_back_entry(paths: &Paths, id: &str, old: Option<InstalledApp>, lists: Option<Lists>) -> Result<(), String> {
+    apps::update_state(paths, |s| {
+        match (s.apps.iter().position(|a| a.id == id), old) {
+            (Some(i), Some(o)) => s.apps[i] = o,
+            (Some(i), None) => {
+                s.apps.remove(i);
+            }
+            (None, Some(o)) => s.apps.push(o),
+            (None, None) => {}
         }
-        (None, Some(o)) => s.apps.push(o),
-        (None, None) => {}
+        if let Some(l) = lists {
+            for (list, was) in [(&mut s.rerender, l.rerender), (&mut s.rewind, l.rewind)] {
+                list.retain(|r| r != id);
+                if was {
+                    list.push(id.to_string());
+                }
+            }
+        }
     })
 }
 
@@ -1964,6 +1986,8 @@ struct Turn {
     chosen: BTreeMap<String, String>,
     old: Option<InstalledApp>,
     had_old: bool,
+    /// Its place in `state.json`'s lists before the turn, put back with `old`.
+    lists: Lists,
     sink: Option<(Stage, Box<dyn Sink>)>,
     next_index: u32,
     folder_done: bool,
@@ -2251,6 +2275,7 @@ impl Walk<'_> {
         let prepared = (|| {
             let state = State::try_load(self.ctx.paths)?;
             let old = state.apps.iter().find(|a| a.id == id).cloned();
+            let lists = Lists { rerender: state.rerender.iter().any(|r| r == id), rewind: state.rewind.iter().any(|r| r == id) };
             let volumes: Vec<&str> = am.volumes.iter().map(|v| v.podman_name.as_str()).collect();
             let probe = self.target.probe(id, &volumes)?;
             if probe.aside {
@@ -2261,9 +2286,9 @@ impl Walk<'_> {
                 return Err(if old.is_some() { "restore_app_exists" } else { "restore_app_data_left" }.to_string());
             }
             let (name, reservation) = pick_name(self.ctx.paths, &state, &am, def.default_name(), old.as_ref().map(|a| a.name.as_str()), self.target)?;
-            Ok((old, had_old, name, reservation))
+            Ok((old, had_old, name, reservation, lists))
         })();
-        let (old, had_old, name, reservation) = match prepared {
+        let (old, had_old, name, reservation, lists) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.release_failed(id, &e);
@@ -2276,12 +2301,12 @@ impl Walk<'_> {
             log(self.ctx.paths, &format!("restore {id}: {from}.local is taken; restoring it as {name}.local"));
         }
         // Recorded before anything changes, so a Konak that ends mid-turn rolls it back at its next start.
-        if let Err(e) = mark(self.ctx.paths, &Inflight { app: id.to_string(), had_old, old: old.clone(), phase: "restore".into(), record: None }) {
+        if let Err(e) = mark(self.ctx.paths, &Inflight { lists: Some(lists), app: id.to_string(), had_old, old: old.clone(), phase: "restore".into(), record: None }) {
             self.release_failed(id, &e);
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, port: Some(port), chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, keep_mark: false, files_missing: vec![] }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, port: Some(port), chosen, old, had_old, lists, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, keep_mark: false, files_missing: vec![] }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -2368,9 +2393,9 @@ impl Walk<'_> {
                 }
             };
             // From here a crash redoes the commit instead of rolling back.
-            mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }).map(|()| note).inspect_err(|_| {
+            mark(paths, &Inflight { lists: Some(t.lists), app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }).map(|()| note).inspect_err(|_| {
                 // `complete` wrote the app's entry; the rollback below puts the old data back.
-                if let Err(s) = put_back_entry(paths, &id, t.old.clone()) {
+                if let Err(s) = put_back_entry(paths, &id, t.old.clone(), Some(t.lists)) {
                     log(paths, &format!("restore {id}: its previous state.json entry was not put back: {s}; the next start puts it back"));
                     not_put_back = true;
                 }
@@ -3889,7 +3914,7 @@ mod tests {
             let (paths, _) = setup(&format!("crash-record-{had_old}"), &[("vaultwarden", "vault-cr", false)]);
             let rec = frozen_record("vaultwarden");
             let old = had_old.then(|| InstalledApp { id: "vaultwarden".into(), name: "vault-old".into(), installed_unix: 3, claimed: true, stopped: false, last_update: None, skipped_revision: None });
-            mark(&paths, &Inflight { app: "vaultwarden".into(), had_old, old, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+            mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old, old, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
             let target = FakeTarget::default();
             let recovered = recover(&paths, &target);
             let loaded = crate::records::load(&paths, "vaultwarden");
@@ -3969,6 +3994,35 @@ mod tests {
             assert_eq!(recovered.as_deref(), Some("vaultwarden"));
             assert_eq!(state, if installed { vec![("vaultwarden".to_string(), true)] } else { vec![] }, "installed={installed}");
         }
+    }
+
+    /// Audit X3: putting back an app's `state.json` entry also puts back whether it was waiting for
+    /// a re-render or a rewind; `complete` takes it off (or adds it to) those lists.
+    #[test]
+    fn a_rollback_puts_back_the_apps_rerender_and_rewind_entries() {
+        let lists = |p: &Paths| {
+            let s = State::load(p);
+            (s.rerender.contains(&"vaultwarden".to_string()), s.rewind.contains(&"vaultwarden".to_string()))
+        };
+        // In a run: the commit mark fails after `complete` took the app off the re-render list.
+        let (paths, file) = setup("lists-run", &[("vaultwarden", "vault-ls", true)]);
+        apps::update_state(&paths, |s| s.rerender.push("vaultwarden".into())).unwrap();
+        write_backup(&file, &[app("vaultwarden", "vault-ls", false, &[])], None, &[]);
+        let target = FakeTarget { block_mark: Some(inflight_file(&paths)), ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], true, false)).unwrap();
+        let in_run = lists(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        // At start: the turn's mark says the app was waiting for a re-render, not a rewind.
+        let (paths, _) = setup("lists-start", &[("vaultwarden", "vault-ls", true)]);
+        apps::update_state(&paths, |s| s.rewind.push("vaultwarden".into())).unwrap();
+        let old = State::load(&paths).apps[0].clone();
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old), phase: "restore".into(), record: None, lists: Some(Lists { rerender: true, rewind: false }) }).unwrap();
+        recover(&paths, &FakeTarget::default());
+        let at_start = lists(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.failed.len(), 1, "{summary:?}");
+        assert_eq!(in_run, (true, false));
+        assert_eq!(at_start, (true, false));
     }
 
     #[test]
@@ -4407,22 +4461,22 @@ mod tests {
         let (paths, _) = setup("recover", &[("vaultwarden", "git-restored", true), ("nextcloud", "cloud-restored", false)]);
         let old = InstalledApp { id: "vaultwarden".into(), name: "git-old".into(), installed_unix: 3, claimed: true, stopped: true, last_update: None, skipped_revision: None };
         // A new app (no old data): its entry, which a crash left behind, is removed again.
-        mark(&paths, &Inflight { app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into(), record: None }).unwrap();
         let t = FakeTarget::default();
         recover(&paths, &t);
         let after_new = State::load(&paths).apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         // A replaced, stopped app: its old entry comes back, it is not started.
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         let new_app_notice = rolled_back_app(&paths);
         recover(&paths, &t);
         let after_old = State::load(&paths).apps;
         let notice = rolled_back_app(&paths);
         clear_rolled_back(&paths);
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
         recover(&paths, &t);
         let commit_marker_left = inflight_file(&paths).exists();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &failing);
         let failed_marker_left = inflight_file(&paths).exists();
         let no_notice = rolled_back_app(&paths);
@@ -4442,7 +4496,7 @@ mod tests {
     fn a_leftover_turn_is_recovered_before_a_new_restore_and_blocks_it_while_it_stays() {
         let (paths, file) = setup("leftover", &[]);
         write_backup(&file, &[app("nextcloud", "git-l", false, &[])], None, &[]);
-        let leftover = Inflight { app: "vaultwarden".into(), had_old: false, old: None, phase: "restore".into(), record: None };
+        let leftover = Inflight { lists: None, app: "vaultwarden".into(), had_old: false, old: None, phase: "restore".into(), record: None };
         mark(&paths, &leftover).unwrap();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
         let blocked = restore(&paths, &FakeHost::default(), &failing, &request(&file, &["nextcloud"], false, false));
@@ -4627,7 +4681,7 @@ mod tests {
     fn a_leftover_turn_that_cannot_be_undone_says_which_app_and_why() {
         let (paths, file) = setup("leftover-why", &[]);
         write_backup(&file, &[app("nextcloud", "git-w", false, &[])], None, &[]);
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
         let host = FakeHost::default();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
         let blocked = restore(&paths, &host, &failing, &request(&file, &["nextcloud"], false, false));
@@ -4646,7 +4700,7 @@ mod tests {
             let (paths, file) = setup(&format!("earlier-{phase}"), &[("vaultwarden", "vault-e", false)]);
             write_backup(&file, &[app("nextcloud", "cloud-e", false, &[])], None, &[]);
             let old = State::load(&paths).apps.first().cloned();
-            mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old, phase: phase.into(), record: None }).unwrap();
+            mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old, phase: phase.into(), record: None }).unwrap();
             let host = FakeHost::default();
             let req = Request { password: "not the password".into(), ..request(&file, &["nextcloud"], false, false) };
             let r = restore(&paths, &host, &FakeTarget::default(), &req);
@@ -4664,7 +4718,7 @@ mod tests {
         let (paths, file) = setup("earlier-record", &[("vaultwarden", "vault-er", false)]);
         write_backup(&file, &[app("nextcloud", "cloud-er", false, &[])], None, &[]);
         let rec = frozen_record("vaultwarden");
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
         std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
         let host = FakeHost::default();
         let req = Request { password: "not the password".into(), ..request(&file, &["nextcloud"], false, false) };
@@ -4681,7 +4735,7 @@ mod tests {
     fn a_recovered_commit_whose_record_is_not_saved_leaves_a_notice() {
         let (paths, _) = setup("recover-record-notice", &[("vaultwarden", "vault-rn", false)]);
         let rec = frozen_record("vaultwarden");
-        let marked = |p: &Paths| mark(p, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        let marked = |p: &Paths| mark(p, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
         marked(&paths);
         // A folder where the record file goes: the save fails.
         std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
@@ -4705,7 +4759,7 @@ mod tests {
     fn the_rollback_log_line_is_plain_words() {
         let (paths, _) = setup("rollback-line", &[("vaultwarden", "vault-rl", false)]);
         let old = State::load(&paths).apps.first().cloned();
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old, phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old, phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &FakeTarget::default());
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4719,7 +4773,7 @@ mod tests {
     fn a_run_failure_detail_is_masked_with_the_known_secrets() {
         let (paths, file) = setup("leftover-secret", &[]);
         write_backup(&file, &[app("nextcloud", "git-s", false, &[])], None, &[]);
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
         let host = FakeHost::default();
         let failing = FakeTarget { fail_rollback: true, rollback_error: Some(format!("mv said {FAKE_SECRET}")), ..Default::default() };
         let _ = restore(&paths, &host, &failing, &request(&file, &["nextcloud"], false, false));

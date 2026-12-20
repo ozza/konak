@@ -50,6 +50,9 @@ Every change goes under **Unreleased** until the release that ships it.
   completed, it went on anyway, and a Konak closed right then could later undo that app to data already deleted.
   The app's restore now fails instead, and the app keeps the data it had. When the drive is too full for
   Konak to put its list of apps back as well, the next start puts it back, and no later app is restored meanwhile.
+- **An undone restore puts back an app's pending setup steps.** When a restore of an app was undone, a
+  set-up Konak still owed the app (after a rename or an update) was forgotten, and a step meant for the
+  restored data could run on the old data instead.
 - **Opening a backup file in the restore dialog stays quick.** Looking for the backup's certificate no longer
   reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
 - **A restore that Konak finished at its start says when the app's install record could not be saved.**
