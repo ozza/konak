@@ -160,7 +160,9 @@ pub fn pending_apps(paths: &Paths, paused: &dyn Fn(&str) -> bool, running: &dyn 
 
 /// One entry per installed app that has something to say. Apps without a record yet (not backfilled)
 /// and apps whose record cannot be read are left out: the panel shows no update state for them and
-/// the floor (start, stop, route, logs, backup, remove) keeps serving them.
+/// the floor (start, stop, route, logs, backup, remove) keeps serving them. An unreadable record or
+/// `state.json` is logged by its loader (`records::load`, `State::try_load`). An app the catalog
+/// lacks is `NotInCatalog` through `path`, unless its record is a newer Konak's (`RecordNewer`).
 pub fn pending(paths: &Paths) -> Vec<(String, Pending)> {
     let Ok(state) = State::try_load(paths) else {
         return vec![];
@@ -174,7 +176,6 @@ pub fn pending(paths: &Paths) -> Vec<(String, Pending)> {
             // The legacy layout is refused at start; there is nothing to update.
             Ok(Loaded::Legacy { .. }) | Ok(Loaded::Missing) | Err(_) => continue,
         };
-        let verdict = if defs.is_empty() { Pending::NotInCatalog } else { verdict };
         out.push((app.id.clone(), verdict));
     }
     out
@@ -218,6 +219,50 @@ mod tests {
         assert_eq!(stopped[0].estimate.disk_bytes, Some(crate::update::disk_needed(0)));
         assert_eq!(*asked.borrow(), ["nextcloud"]);
         assert_eq!(running[0].estimate.disk_bytes, Some(crate::update::disk_needed(3 << 30)));
+    }
+
+    fn app(id: &str) -> crate::installer::InstalledApp {
+        crate::installer::InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }
+    }
+
+    /// A record of a newer Konak stays `record_newer` for an app the catalog no longer has (no
+    /// update is offered either way, but the cause is the record, not the catalog); an app the
+    /// catalog lacks with a record of this Konak is `not_in_catalog`.
+    #[test]
+    fn a_newer_record_of_an_app_not_in_the_catalog_is_record_newer() {
+        let paths = crate::settings::tests::temp_paths("pending-newer-departed");
+        let mut s = crate::installer::State { done: true, ..crate::installer::State::default() };
+        s.apps.push(app("forgejo"));
+        s.apps.push(app("departed-two"));
+        s.save(&paths);
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(paths.records_dir().join("forgejo.json"), format!(r#"{{"format":{},"definition":{{"port":17150,"health_path":"/"}}}}"#, records::FORMAT + 1)).unwrap();
+        let mut known = records::from_catalog(&catalog::all()[0].with_port(17151));
+        known.definition.definition_mut().id = "departed-two".into();
+        records::save(&paths, &known).unwrap();
+        let got = pending(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(got, [("forgejo".to_string(), Pending::RecordNewer), ("departed-two".to_string(), Pending::NotInCatalog)]);
+    }
+
+    /// An app whose record cannot be read, and every app when `state.json` cannot be read, are
+    /// left out of the update list; neither is silent: the reason is in the log.
+    #[test]
+    fn pending_leaves_out_unreadable_records_and_state_with_a_log_line() {
+        let paths = crate::settings::tests::temp_paths("pending-unreadable");
+        let mut s = crate::installer::State { done: true, ..crate::installer::State::default() };
+        s.apps.push(app("nextcloud"));
+        s.save(&paths);
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        std::fs::write(paths.records_dir().join("nextcloud.json"), "not json").unwrap();
+        let without_record = pending(&paths);
+        std::fs::write(paths.state_file(), "not json").unwrap();
+        let without_state = pending(&paths);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(without_record.is_empty() && without_state.is_empty());
+        assert!(log.contains("record nextcloud: unreadable"), "{log}");
+        assert!(log.contains("state.json unreadable"), "{log}");
     }
 
     fn run(installed: Option<u32>, defs: &[Manifest]) -> Pending {
