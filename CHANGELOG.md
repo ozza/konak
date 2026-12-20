@@ -75,7 +75,8 @@ Every change goes under **Unreleased** until the release that ships it.
 - **A stopped app stays stopped after an interrupted backup.** An app that was not running when a backup reached
   it was started by Konak's next start if the backup had been cut short.
 - **A backup says when an app did not come back.** After its snapshot, an app counts as running again only once
-  it answers, as after an install; one that does not is reported instead of being taken as fine.
+  it answers, as after an install; one that does not is reported instead of being taken as fine. An app that
+  did not answer before the backup either is not waited for, and Cancel ends the wait.
 - **An uninstall waits for a backup that starts at the last moment.** A backup, restore or app install that
   started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off.
 - **An AI agent is told when Konak's settings file is damaged.** The status, logs and name check tools

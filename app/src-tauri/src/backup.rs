@@ -213,6 +213,21 @@ fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
+/// The apps this process stopped (`DistroApps::stop`), and whether each answered on its port just
+/// before.
+static ANSWERED_BEFORE_STOP: std::sync::Mutex<BTreeMap<String, bool>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn note_answered(id: &str, answered: bool) {
+    ANSWERED_BEFORE_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string(), answered);
+}
+
+/// Whether a start of app `id` waits until it answers on its port: only when this process saw it
+/// answer just before it stopped it (the note is used once). One that did not answer then comes
+/// back as it was, and an app Konak's start brings back (`recover`) is not waited for.
+fn wait_after_start(id: &str) -> bool {
+    ANSWERED_BEFORE_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id) == Some(true)
+}
+
 /// A reader that fails with `CANCELLED` once its run's cancel flag is set.
 struct Cancellable<'a, R>(R, &'a AtomicBool);
 
@@ -363,15 +378,19 @@ impl Apps for DistroApps<'_> {
         Ok(out.text.lines().any(|l| !l.trim().is_empty() && l.trim().bytes().all(|b| b.is_ascii_hexdigit())))
     }
     fn stop(&self, id: &str) -> Result<(), String> {
+        if let Some(d) = definition_of(self.0, id).filter(|d| d.port() != 0) {
+            note_answered(id, crate::diag::port_answers(d.port(), Duration::from_secs(3)));
+        }
         // Up to a minute per container for a clean database shutdown.
         let out = crate::apps::compose(self.0, id, "stop -t 60");
         out.ok.then_some(()).ok_or_else(|| format!("stop of {id} failed: {}", shell::tail(&out.text, 4)))
     }
     fn start(&self, id: &str) -> Result<(), String> {
         crate::apps::compose_start(self.0, id, "start", "start")?;
-        // Back only once it answers on its port, as after an install (the same probe Caddy's path takes).
-        match definition_of(self.0, id).filter(|d| d.port() != 0) {
-            Some(d) => answering(id, d.port(), Duration::from_secs(u64::from(d.health_timeout_s())), Duration::from_secs(2), &|p| crate::diag::port_answers(p, Duration::from_secs(3))),
+        // Back only once it answers on its port, as after an install (the same probe Caddy's path
+        // takes), when it answered before its stop (`wait_after_start`).
+        match definition_of(self.0, id).filter(|d| d.port() != 0 && wait_after_start(id)) {
+            Some(d) => answering(id, d.port(), Duration::from_secs(u64::from(d.health_timeout_s())), Duration::from_secs(2), &|p| crate::diag::port_answers(p, Duration::from_secs(3)), &cancelled),
             None => Ok(()),
         }
     }
@@ -402,10 +421,11 @@ impl Apps for DistroApps<'_> {
 }
 
 /// Waits until `answers(port)` holds, trying every `every` for up to `window` (at least once).
-fn answering(id: &str, port: u16, window: Duration, every: Duration, answers: &dyn Fn(u16) -> bool) -> Result<(), String> {
+/// A Cancel of the run ends the wait (the app was started).
+fn answering(id: &str, port: u16, window: Duration, every: Duration, answers: &dyn Fn(u16) -> bool, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     let deadline = Instant::now() + window;
     loop {
-        if answers(port) {
+        if answers(port) || cancelled() {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -2565,10 +2585,35 @@ pub(crate) mod tests {
             tries.set(tries.get() + 1);
             tries.get() >= 3
         };
-        assert_eq!(answering("nextcloud", 17100, Duration::from_secs(30), Duration::ZERO, &third), Ok(()));
+        assert_eq!(answering("nextcloud", 17100, Duration::from_secs(30), Duration::ZERO, &third, &|| false), Ok(()));
         assert_eq!(tries.get(), 3);
-        let e = answering("nextcloud", 17100, Duration::ZERO, Duration::ZERO, &|_| false).unwrap_err();
+        let e = answering("nextcloud", 17100, Duration::ZERO, Duration::ZERO, &|_| false, &|| false).unwrap_err();
         assert!(e.contains("did not answer") && e.contains("17100"), "{e}");
+    }
+
+    /// Audit X5 (a): a Cancel ends the wait at the next try; the app was started.
+    #[test]
+    fn a_cancel_ends_the_wait_for_a_restarted_app() {
+        let t0 = Instant::now();
+        let r = answering("nextcloud", 17100, Duration::from_secs(5), Duration::from_millis(10), &|_| false, &|| true);
+        assert_eq!(r, Ok(()));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    /// Audit X5 (b, c): a start waits for the app's port only when this process saw it answer just
+    /// before it stopped it. One that did not answer then (it was unhealthy before the backup) is not
+    /// held for its whole health time, nor reported as not started; an app Konak's start brings
+    /// back after a cut-off backup (`recover`) is not waited for under the run guard.
+    #[test]
+    fn a_start_waits_only_for_an_app_that_answered_before_its_stop() {
+        note_answered("x5-healthy", true);
+        note_answered("x5-unhealthy", false);
+        let healthy = wait_after_start("x5-healthy");
+        let again = wait_after_start("x5-healthy");
+        assert!(healthy, "it answered before the stop");
+        assert!(!again, "the note is used once");
+        assert!(!wait_after_start("x5-unhealthy"));
+        assert!(!wait_after_start("x5-never-stopped"), "nothing noted: Konak's start");
     }
 
     fn sched(kind: &str, time: &str, weekday: u8) -> Schedule {
