@@ -42,7 +42,7 @@
     <p class="text-sm">{t("panel.update.dialog.intro", { app: label, from: revision(steps[0].from), to: String(steps[steps.length - 1].to) })}</p>
     <ol class="flex flex-col divide-y divide-border rounded-lg border border-border bg-raised text-sm" aria-label={t("panel.update.dialog.steps")}>
       {#each steps as step (step.to)}
-        {@const notes = releaseNotes(update.id, step.to)}
+        {const notes = $derived(releaseNotes(update.id, step.to))}
         <li class="flex flex-col gap-1.5 px-3 py-2.5">
           <span class="font-medium">{t("panel.mcp.update.step", { from: revision(step.from), to: String(step.to) })}</span>
           {#if step.security}<span class="text-[13px] text-muted">{t("panel.mcp.update.security")}</span>{/if}

@@ -261,7 +261,7 @@
       {/if}
       {#if libraries.length || content.length}<p class="text-xs text-muted">{t("panel.restore.folders_merge")}</p>{/if}
       {#each placed as a (a)}
-        {@const vars = Object.keys(folders[a] ?? {})}
+        {const vars = $derived(Object.keys(folders[a] ?? {}))}
         <p class="mt-1 text-xs text-muted">{t("panel.restore.where_hint", { app: appName(a) })}</p>
         {#each vars as v, i (v)}
           <RestoreFolder
@@ -280,7 +280,7 @@
       {/each}
       <!-- Apps that mount a shared folder keep files there their data refers to (some will not even start without them). -->
       {#each LIBRARIES as kind (kind)}
-        {@const needing = folderUsers(kind as FolderKind, chosen, known)}
+        {const needing = $derived(folderUsers(kind as FolderKind, chosen, known))}
         {#if needing.length && manifest.libraries[kind] !== undefined && !libraries.includes(kind)}
           <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.needs_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
         {:else if needing.length && manifest.libraries[kind] === undefined}

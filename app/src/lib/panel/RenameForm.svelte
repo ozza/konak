@@ -57,7 +57,7 @@
   </div>
   <p id="{id}-hint" class="text-xs text-muted">{t("panel.rename.hint")}</p>
   {#if error}
-    {@const f = errorText(error)}
+    {const f = $derived(errorText(error))}
     <p id="{id}-error" class="text-sm text-error" role="alert">{f.message ?? f.details}</p>
   {/if}
 </form>

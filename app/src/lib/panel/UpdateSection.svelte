@@ -105,7 +105,7 @@
     {/if}
 
     {#if steps && run?.state !== "running"}
-      {@const target = steps[steps.length - 1]}
+      {const target = $derived(steps[steps.length - 1])}
       <div class="flex flex-col gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
           <p class="text-sm font-semibold">{t(skipped ? "panel.update.skipped_heading" : "panel.update.available", { from: revision(steps[0].from), to: String(target.to) })}</p>
@@ -122,7 +122,7 @@
           <summary class="cursor-pointer font-medium text-link">{t("panel.update.notes")}</summary>
           <ul class="mt-2 flex flex-col gap-2">
             {#each steps as step (step.to)}
-              {@const notes = releaseNotes(app.id, step.to)}
+              {const notes = $derived(releaseNotes(app.id, step.to))}
               <li>
                 <span class="font-medium">{t("panel.mcp.update.step", { from: revision(step.from), to: String(step.to) })}</span>
                 <p class={notes ? "" : "text-muted"}>{notes ?? t("panel.update.notes_none")}</p>

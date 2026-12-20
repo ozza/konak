@@ -28,7 +28,7 @@
   {:else}
     <ul class="flex flex-col gap-2">
       {#each listed as u (u.id)}
-        {@const steps = updateSteps(u.pending) ?? []}
+        {const steps = $derived(updateSteps(u.pending) ?? [])}
         <li>
           <button
             type="button"

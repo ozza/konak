@@ -81,13 +81,13 @@
       {#if !app.url}
         <p class="text-[13px] text-muted">{t("panel.sidebar.no_port")}</p>
       {:else if app.claimed}
-        {@const url = app.url}
+        {const url = $derived(app.url)}
         <button type="button" class="self-start rounded font-mono text-[13px] text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl(url)}
           >{url}</button
         >
         <!-- The address by the PC's IP, for a device that cannot open `.local` names; or why there is none. -->
         {#if ip && "url" in ip}
-          {@const lanUrl = ip.url}
+          {const lanUrl = $derived(ip.url)}
           <p class="flex flex-wrap items-baseline gap-x-1.5 text-[13px] text-muted">
             <span>{t("panel.detail.ip_hint")}</span>
             <button type="button" class="rounded font-mono text-link hover:underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => openUrl(lanUrl)}>{lanUrl}</button>
@@ -106,7 +106,7 @@
   {:else}
     <div role="toolbar" aria-label={t("panel.actions.group", { name: label })} class="flex flex-wrap gap-2 rounded-[10px] border border-border bg-chrome p-2">
       {#if app.claimed && !stopped && app.url}
-        {@const url = app.url}
+        {const url = $derived(app.url)}
         <button type="button" class="btn-primary" onclick={() => openUrl(url)}><Icon name="external" />{t("panel.actions.open")}</button>
       {/if}
       {#if stopped}

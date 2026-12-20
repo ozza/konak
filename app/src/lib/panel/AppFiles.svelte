@@ -58,7 +58,7 @@
     {/each}
 
     {#each libraries as f (f.var)}
-      {@const folder = libraryName(f.library ?? undefined)}
+      {const folder = $derived(libraryName(f.library ?? undefined))}
       <div class="flex flex-col gap-1.5">
         <h3 class="text-sm font-medium">{t("panel.wizard.summary.library", { folder })}</h3>
         <div class="flex flex-wrap items-center gap-2">

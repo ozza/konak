@@ -200,7 +200,7 @@
           <p role="status" class="text-[13px]">{t("panel.busy.forget_kept")}</p>
         {:else}
           {#if keptOf(pick.id)}
-            {@const id = pick.id}
+            {const id = $derived(pick.id)}
             <div class="flex flex-col items-start gap-2 rounded-[10px] bg-raised px-3.5 py-3">
               <p class="text-[13px] font-semibold">{t("panel.add.kept_badge")}</p>
               <p class="text-[13px] text-text-2">{t("panel.add.kept_note", { name: appName(id) })}</p>
@@ -243,7 +243,7 @@
 </section>
 
 {#if wizard}
-  {@const id = wizard.id}
+  {const id = $derived(wizard.id)}
   <InstallWizard
     entry={wizard}
     {apps}

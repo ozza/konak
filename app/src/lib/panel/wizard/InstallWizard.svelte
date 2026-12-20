@@ -203,7 +203,7 @@
     {#if page.kind === "intro"}
       <IntroPage {entry} {host} {hostFailed} />
     {:else if page.kind === "folder"}
-      {@const v = page.storage.var}
+      {const v = $derived(page.storage.var)}
       <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onafresh={() => onafresh(Object.entries(defaults).filter(([dv]) => list.some((p) => p.kind === "folder" && p.storage.var === dv)).map(([, f]) => f))} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
     {:else if page.kind === "library"}
       <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} {loaded} {loadError} />

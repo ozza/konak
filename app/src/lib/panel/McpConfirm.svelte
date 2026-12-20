@@ -141,7 +141,7 @@
       <!-- Every step the update takes, each breaking and security one named in words. -->
       <ul class="space-y-1 text-sm">
         {#each update.steps as step (step.to)}
-          {@const notes = pending ? releaseNotes(pending.app, step.to) : null}
+          {const notes = $derived(pending ? releaseNotes(pending.app, step.to) : null)}
           <li>
             <span class="font-medium">{t("panel.mcp.update.step", { from: revision(step.from), to: String(step.to) })}</span>
             <span class="block text-[13px] {notes ? '' : 'text-muted'}">{notes ?? t("panel.update.notes_none")}</span>
