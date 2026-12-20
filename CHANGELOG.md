@@ -12,6 +12,10 @@ Every change goes under **Unreleased** until the release that ships it.
 - **The konak.local page is never an old copy.** Browsers ask for the page again each time, so a newly
   installed or removed app shows up without clearing the browser's cache.
 - **The setup program has Konak's icon** instead of the installer tool's default one.
+- **A Windows user name with a curly apostrophe works.** With a name such as `O’Brien`, Konak kept reporting its
+  firewall rules as missing, so apps stayed unreachable from other devices even after "Repair network access",
+  and the local certificate could not be checked or removed. Every path Konak hands to PowerShell is now quoted
+  for the curly apostrophes too.
 
 ### Security
 - **AI agent replies stay redacted when an action starts Konak's Linux side.** When an approved start,

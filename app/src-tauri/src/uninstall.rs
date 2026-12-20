@@ -340,8 +340,8 @@ pub(crate) fn remove_run_value(exe: &Path) -> Result<String, String> {
 
 /// Whether the root's thumbprint is in the current user's Root store (no dialog for reading).
 fn root_trusted(paths: &Paths) -> Result<bool, String> {
-    let cert = paths.ca_cert().to_string_lossy().replace('\'', "''");
-    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new('{cert}'); Test-Path ('Cert:\\CurrentUser\\Root\\' + $c.Thumbprint)");
+    let cert = shell::ps_quote(&paths.ca_cert().to_string_lossy());
+    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new({cert}); Test-Path ('Cert:\\CurrentUser\\Root\\' + $c.Thumbprint)");
     let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
     match out.text.trim() {
         "True" => Ok(true),
@@ -361,8 +361,8 @@ fn remove_root(paths: &Paths) -> Result<String, String> {
 
 /// Whether the root is in the LocalMachine Root store (put there by hand or by another tool).
 fn root_in_machine_store(paths: &Paths) -> bool {
-    let cert = paths.ca_cert().to_string_lossy().replace('\'', "''");
-    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new('{cert}'); Test-Path ('Cert:\\LocalMachine\\Root\\' + $c.Thumbprint)");
+    let cert = shell::ps_quote(&paths.ca_cert().to_string_lossy());
+    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new({cert}); Test-Path ('Cert:\\LocalMachine\\Root\\' + $c.Thumbprint)");
     shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]).text.trim() == "True"
 }
 
@@ -850,5 +850,20 @@ mod tests {
         // Refused before any wsl.exe call.
         let p = |d: &str| Paths { home: PathBuf::from(r"C:\k"), distro: d.into(), bin: PathBuf::from(r"C:\k\bin"), media: PathBuf::new(), photos: PathBuf::new(), data: PathBuf::new() };
         assert!(stop_containers(&p("Ubuntu-24.04")).unwrap_err().contains("not a Konak distro"));
+    }
+
+    /// A typographic apostrophe in the Konak home (a user `O’Brien`) does not break the read of
+    /// the trust store.
+    #[test]
+    fn root_trusted_reads_a_path_with_a_typographic_apostrophe() {
+        let home = std::env::temp_dir().join(format!("konak-un-O\u{2019}Brien-{}", std::process::id()));
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
+        std::fs::create_dir_all(paths.ca_dir()).unwrap();
+        std::fs::write(paths.ca_cert(), crate::ca::generate_root("Konak Test CA").unwrap().cert_pem).unwrap();
+        let trusted = root_trusted(&paths);
+        let machine = root_in_machine_store(&paths);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(trusted, Ok(false));
+        assert!(!machine);
     }
 }

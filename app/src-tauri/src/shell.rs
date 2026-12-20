@@ -503,6 +503,22 @@ pub(crate) mod fake {
     }
 }
 
+/// `s` as a PowerShell single-quoted string literal. Windows PowerShell reads U+2018, U+2019,
+/// U+201A and U+201B as single quotes too, so each of them is doubled like `'`: a path such as
+/// `C:\Users\O’Brien` stays one string.
+pub fn ps_quote(s: &str) -> String {
+    let mut q = String::with_capacity(s.len() + 2);
+    q.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            q.push(c);
+        }
+        q.push(c);
+    }
+    q.push('\'');
+    q
+}
+
 /// Last few lines of command output, for error messages.
 pub fn tail(text: &str, lines: usize) -> String {
     let v: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -655,6 +671,24 @@ mod tests {
         let _ = distro_read("konak-nonexistent", "echo b\n", &[], |_| Ok(()));
         drop(guard);
         assert_eq!(*seen.borrow(), ["echo a\n", "echo b\n"], "the runner gets the script after the prelude");
+    }
+
+    /// Windows PowerShell ends a single-quoted string at U+2018, U+2019, U+201A and U+201B as well as
+    /// at `'`: a user name such as `O’Brien` must not cut a path short.
+    #[test]
+    fn ps_quote_doubles_every_quote_powershell_reads() {
+        assert_eq!(ps_quote("O\u{2019}Brien's"), "'O\u{2019}\u{2019}Brien''s'");
+        assert_eq!(ps_quote("\u{2018}\u{201a}\u{201b}"), "'\u{2018}\u{2018}\u{201a}\u{201a}\u{201b}\u{201b}'");
+        assert_eq!(ps_quote(r"C:\plain"), r"'C:\plain'");
+    }
+
+    /// The same, through a real (unelevated, read-only) PowerShell: the string comes back intact.
+    #[test]
+    fn ps_quote_round_trips_through_powershell() {
+        let s = "C:\\Users\\O\u{2019}Brien\\x';\u{2018}$(whoami)\u{201a}\u{201b}\"`";
+        let out = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("[string]::Join(',', [int[]][char[]]{})", ps_quote(s))]);
+        let want: Vec<String> = s.chars().map(|c| (c as u32).to_string()).collect();
+        assert_eq!(out.text.trim(), want.join(","), "{}", out.text);
     }
 
     /// Unit tests cannot start wsl.exe: a distro call fails as with a missing distro.

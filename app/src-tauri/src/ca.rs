@@ -311,8 +311,8 @@ fn trusted_here(paths: &Paths) -> Result<bool, String> {
 }
 
 fn cert_trusted(cert: &Path) -> Result<bool, String> {
-    let cert = cert.to_string_lossy().replace('\'', "''");
-    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new('{cert}'); Test-Path ('Cert:\\CurrentUser\\Root\\' + $c.Thumbprint)");
+    let cert = shell::ps_quote(&cert.to_string_lossy());
+    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new({cert}); Test-Path ('Cert:\\CurrentUser\\Root\\' + $c.Thumbprint)");
     let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
     match out.text.trim() {
         "True" => Ok(true),
@@ -527,6 +527,19 @@ mod tests {
         assert_eq!(kept.as_deref(), Some(old.as_str()));
         assert_eq!(untrusted.as_deref(), Ok("0 earlier root(s) removed from the trusted roots"));
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A typographic apostrophe in the Konak home (a user `O’Brien`) does not break the read of the
+    /// trust store, which `untrust_if_trusted` and the uninstall depend on.
+    #[test]
+    fn the_store_is_read_for_a_path_with_a_typographic_apostrophe() {
+        let home = std::env::temp_dir().join(format!("konak-ca-O\u{2019}Brien-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
+        ensure(&paths).unwrap();
+        let trusted = cert_trusted(&paths.ca_cert());
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(trusted, Ok(false));
     }
 
     #[test]
