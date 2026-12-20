@@ -935,9 +935,14 @@ fn clear_attention(app: &AppHandle) {
 
 /// The notification's title and body: the dialog's own title ("Install Jellyfin?") and intro.
 fn attention_text(op: &str, app: &str) -> (String, String) {
+    attention_text_in(op, app, ui_turkish())
+}
+
+/// `attention_text` in Turkish (`turkish`) or English.
+fn attention_text_in(op: &str, app: &str, turkish: bool) -> (String, String) {
     let key = format!("apps.{app}.name");
-    let name = Some(ui_text(&key)).filter(|n| *n != key).unwrap_or_else(|| app.to_string());
-    (ui_text(&format!("panel.mcp.title.{op}")).replace("{app}", &name), ui_text("panel.mcp.notify"))
+    let name = Some(ui_text_in(&key, turkish)).filter(|n| *n != key).unwrap_or_else(|| app.to_string());
+    (ui_text_in(&format!("panel.mcp.title.{op}"), turkish).replace("{app}", &name), ui_text_in("panel.mcp.notify", turkish))
 }
 
 /// Flashes the window's caption and taskbar button until the window comes to the foreground.
@@ -1889,8 +1894,17 @@ fn turkish_for(language: &str, windows_turkish: bool) -> bool {
 /// Language setting like the UI, from the same locale files. `key` is dotted, e.g. `tray.open`;
 /// `apps.<id>.<rest>` is read from the app's catalog folder (`catalog::text`).
 pub fn ui_text(key: &str) -> String {
+    ui_text_in(key, ui_turkish())
+}
+
+/// Whether text outside the webview is Turkish now: Konak's Language setting, else Windows'.
+fn ui_turkish() -> bool {
     let language = UI_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let turkish = turkish_for(&language, unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f);
+    turkish_for(&language, unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x1f)
+}
+
+/// `ui_text` in Turkish (`turkish`) or English.
+fn ui_text_in(key: &str, turkish: bool) -> String {
     if let Some((id, rest)) = key.strip_prefix("apps.").and_then(|k| k.split_once('.')) {
         return catalog::text(id, turkish, rest).unwrap_or_else(|| key.to_string());
     }
@@ -2533,13 +2547,17 @@ mod tests {
 
     #[test]
     fn attention_text_names_the_action_and_the_app() {
-        // Every op (item 45.6); a backup names no app.
+        // Every op (item 45.6), in both languages whatever Windows' is (item 45.8); a backup names no app.
         for op in pipe::Op::ALL {
             let app = if op == pipe::Op::Backup { "" } else { "jellyfin" };
-            let (title, body) = attention_text(op.as_str(), app);
-            assert!((app.is_empty() || title.contains("Jellyfin")) && !title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{op:?}: {title}");
-            assert!(!body.is_empty() && !body.starts_with("panel."), "{body}");
+            let texts = [false, true].map(|turkish| attention_text_in(op.as_str(), app, turkish));
+            for (title, body) in &texts {
+                assert!((app.is_empty() || title.contains("Jellyfin")) && !title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{op:?}: {title}");
+                assert!(!body.is_empty() && !body.starts_with("panel."), "{body}");
+            }
+            assert!(texts[0].0 != texts[1].0 && texts[0].1 != texts[1].1, "{op:?}: one text for both languages: {texts:?}");
         }
+        assert_eq!(attention_text("install", "jellyfin"), attention_text_in("install", "jellyfin", ui_turkish()));
         // An id without a display name is shown as it is.
         assert!(attention_text("install", "nosuchapp").0.contains("nosuchapp"));
     }
