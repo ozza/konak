@@ -59,6 +59,10 @@ const MANIFEST: &str = "manifest.json";
 const CHECKSUMS: &str = "checksums.json";
 const MAX_MANIFEST: u64 = 16 << 20;
 const MAX_CHECKSUMS: u64 = 512 << 20;
+/// Entries a file may hold. Each one costs a line in the list of what was read before
+/// `checksums.json` is reached, so a crafted file of empty entries could otherwise fill the memory;
+/// no `checksums.json` under `MAX_CHECKSUMS` can list this many (each entry takes 90 bytes or more).
+const MAX_ENTRIES: usize = 10_000_000;
 const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -515,11 +519,15 @@ fn tar_checksum(block: &[u8; 512]) -> u32 {
     block.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { b as u32 }).sum()
 }
 
-/// Hashes everything read through it.
+/// Hashes everything read through it. With `expect` (a second read), the entry is checked as it
+/// is read: more bytes than verified fail at once, a different hash at its end, before the end is
+/// handed out as read; `changed` tells it.
 struct Hashing<'a, R> {
     inner: &'a mut R,
     hash: Sha256,
     count: u64,
+    expect: Option<&'a EntrySum>,
+    changed: bool,
 }
 
 impl<R: Read> Read for Hashing<'_, R> {
@@ -527,17 +535,45 @@ impl<R: Read> Read for Hashing<'_, R> {
         let n = self.inner.read(buf)?;
         self.hash.update(&buf[..n]);
         self.count += n as u64;
+        if let Some(e) = self.expect {
+            let at_end = n == 0 && !buf.is_empty();
+            if self.count > e.size || (at_end && (self.count != e.size || hex(&self.hash.clone().finalize()) != e.sha256)) {
+                self.changed = true;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} changed since it was verified", e.path)));
+            }
+        }
         Ok(n)
     }
+}
+
+fn changed(detail: impl Into<String>) -> ReadError {
+    ReadError::new("restore_file_changed", detail)
 }
 
 impl Backup {
     /// Walks every entry after the manifest, in archive order. `f` gets each entry (never the
     /// checksums) and may read any part of its data; the rest is read and hashed here. Returns the
     /// checksums once every entry matched them; any mismatch, a missing or misplaced
-    /// `checksums.json`, an unknown entry path or a non-file entry is `backup_damaged`.
-    pub fn for_each_entry(mut self, mut f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
+    /// `checksums.json`, an unknown entry path, a non-file entry or more than `MAX_ENTRIES` entries
+    /// is `backup_damaged`.
+    pub fn for_each_entry(self, f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
+        self.entries(None, MAX_ENTRIES, f)
+    }
+
+    /// `for_each_entry` for a second read of a file whose first read gave `verified` (its
+    /// checksums' entries): each entry must be the one verified at its place, checked as it is
+    /// read (`Hashing`), so an entry that differs fails (`restore_file_changed`) before its end is
+    /// handed out and before the next entry is. A server that does not keep the file still between
+    /// the reads cannot get other bytes used.
+    pub fn for_each_entry_again(self, verified: &[EntrySum], f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
+        self.entries(Some(verified), MAX_ENTRIES, f)
+    }
+
+    pub(crate) fn entries(mut self, expected: Option<&[EntrySum]>, max_entries: usize, mut f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
         let mut seen = vec![self.manifest_sum.clone()];
+        if expected.is_some_and(|x| x.first() != seen.first()) {
+            return Err(changed("the manifest changed since it was verified"));
+        }
         let mut checksums: Option<Checksums> = None;
         for entry in self.rest.entries().map_err(damaged)? {
             let mut entry = entry.map_err(damaged)?;
@@ -560,14 +596,32 @@ impl Backup {
                     checksums = Some(serde_json::from_slice(&body).map_err(damaged)?);
                 }
                 kind => {
-                    let mut h = Hashing { inner: &mut entry, hash: Sha256::new(), count: 0 };
-                    f(&kind, &path, &mut h).map_err(|e| ReadError::new("backup_restore_failed", e))?;
-                    io::copy(&mut h, &mut io::sink()).map_err(damaged)?;
+                    if seen.len() >= max_entries {
+                        return Err(damaged(format!("too many entries (more than {})", max_entries - 1)));
+                    }
+                    let expect = match expected {
+                        Some(x) => Some(x.get(seen.len()).filter(|e| e.path == path).ok_or_else(|| changed(format!("{path} was not there when the file was verified")))?),
+                        None => None,
+                    };
+                    let mut h = Hashing { inner: &mut entry, hash: Sha256::new(), count: 0, expect, changed: false };
+                    let handed = f(&kind, &path, &mut h);
+                    if h.changed {
+                        return Err(changed(format!("{path} changed since it was verified")));
+                    }
+                    handed.map_err(|e| ReadError::new("backup_restore_failed", e))?;
+                    let rest = io::copy(&mut h, &mut io::sink());
+                    if h.changed {
+                        return Err(changed(format!("{path} changed since it was verified")));
+                    }
+                    rest.map_err(damaged)?;
                     seen.push(EntrySum { path, size: h.count, sha256: hex(&h.hash.finalize()) });
                 }
             }
         }
         let sums = checksums.ok_or_else(|| damaged("no checksums.json (file cut short)"))?;
+        if expected.is_some_and(|x| x != seen) {
+            return Err(changed("the file changed since it was verified"));
+        }
         if sums.entries != seen {
             let first = sums.entries.iter().zip(&seen).find(|(a, b)| a != b).map(|(a, _)| a.path.clone());
             return Err(damaged(format!("checksums do not match ({} listed, {} read, first difference {first:?})", sums.entries.len(), seen.len())));
@@ -678,6 +732,56 @@ pub(crate) mod tests {
         );
         assert_eq!(sums.skipped, ["photos/2026/b.jpg (changed while it was read)"]);
         assert_eq!(sums.entries[0].path, "manifest.json");
+    }
+
+    /// A second read checks each entry against the first read's checksums as it is read: the
+    /// first entry that differs (other bytes of the same size, or more bytes than verified) fails
+    /// it as `restore_file_changed` before its last byte is handed out as read, and no later entry
+    /// is handed out at all. A share that serves other bytes the second time cannot get them used.
+    #[test]
+    fn a_second_read_stops_at_the_first_entry_that_differs_from_the_verified_one() {
+        let dir = temp("again");
+        let path = dir.join("b.konakbackup");
+        let verified = write_sample(&path, "the backup password", &manifest(1), b"volume bytes");
+        let run = |stream: &[u8], m: Manifest| {
+            write_sample(&path, "the backup password", &m, stream);
+            let mut seen = vec![];
+            let r = open(&path, &pw("the backup password")).unwrap().for_each_entry_again(&verified.entries, |_, p, r| {
+                let read = io::copy(r, &mut io::sink()).map_err(|e| e.to_string());
+                seen.push((p.to_string(), read.is_ok()));
+                read.map(|_| ())
+            });
+            (r.map(|s| s.entries.len()).map_err(|e| e.code), seen)
+        };
+        let same = run(b"volume bytes", manifest(1));
+        let other = run(b"volume BYTES", manifest(1));
+        let longer = run(b"volume bytes and more", manifest(1));
+        let manifest_changed = run(b"volume bytes", manifest(2));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(same.0, Ok(verified.entries.len()));
+        let to_db = |last_ok: bool| vec![("apps/nextcloud/folder/000000".to_string(), true), ("apps/nextcloud/volumes/db/000000".to_string(), last_ok)];
+        assert_eq!(other, (Err("restore_file_changed"), to_db(false)), "the reader fails at its end");
+        assert_eq!(longer, (Err("restore_file_changed"), to_db(false)), "the reader fails past the verified size");
+        assert_eq!(manifest_changed, (Err("restore_file_changed"), vec![]), "before any entry");
+    }
+
+    /// A file with more entries than any real backup can list is damaged, told before its list of
+    /// what was read grows past the cap.
+    #[test]
+    fn a_file_with_too_many_entries_is_damaged() {
+        let dir = temp("entries");
+        let path = dir.join("b.konakbackup");
+        write_sample(&path, "the backup password", &manifest(1), b"v");
+        let mut handed = 0;
+        let r = open(&path, &pw("the backup password")).unwrap().entries(None, 3, |_, _, _| {
+            handed += 1;
+            Ok(())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = r.err().unwrap();
+        assert_eq!((e.code, handed), ("backup_damaged", 2), "{}", e.detail);
+        assert!(e.detail.contains("too many entries"), "{}", e.detail);
+        const { assert!(MAX_ENTRIES as u64 * 90 > MAX_CHECKSUMS, "a checksums.json the reader takes never lists more entries than the cap") };
     }
 
     #[test]

@@ -1087,8 +1087,8 @@ struct Verified {
     manifest: Manifest,
     total: u64,
     ca: Option<(String, String)>,
-    /// Every entry's path and size, from `checksums.json`.
-    sizes: Vec<(String, u64)>,
+    /// Every entry's path, size and hash, from `checksums.json`: the second read must find the same.
+    entries: Vec<fmt::EntrySum>,
     /// Where things come in the file: each app's first entry, and the first entry of each
     /// library and of each app's content.
     order: Order,
@@ -1164,8 +1164,7 @@ fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
             fail(VERIFY, format!("{code}: {}", e.detail))
         })?;
     let total = sums.entries.iter().skip(1).map(|e| e.size).sum();
-    let sizes = sums.entries.into_iter().map(|e| (e.path, e.size)).collect();
-    Ok(Verified { manifest, total, ca: crt.zip(key), sizes, order })
+    Ok(Verified { manifest, total, ca: crt.zip(key), entries: sums.entries, order })
 }
 
 // ---- The run ---------------------------------------------------------------------------------------
@@ -1501,6 +1500,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     let before = stamp(file);
     // Every read goes through this one handle, which lets others read the file but not write,
     // delete or rename it until the restore ends: the second pass reads the file that was verified.
+    // On a share whose server ignores that, each entry is checked again as it is read.
     let held = hold(file).map_err(|e| {
         log(paths, &format!("restore: cannot open {}: {e}", file.display()));
         // ERROR_SHARING_VIOLATION: another program has it open for writing.
@@ -1561,7 +1561,8 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             req.replace_content
         ),
     );
-    check_space(paths, target, req, &roots, &v.sizes).map_err(|e| fail(CHECK, e))?;
+    let sizes: Vec<(String, u64)> = v.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
+    check_space(paths, target, req, &roots, &sizes).map_err(|e| fail(CHECK, e))?;
 
     ctx.step(KONAK, None, 0);
     restore_ca(paths, ctx.host, target, &v, req.ca, state.apps.is_empty(), summary);
@@ -1588,11 +1589,14 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         }
         let backup = reopen().map_err(|e| fail(VERIFY, e.code))?;
         let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
-        walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
+        // Each entry is checked against the verified one as it is read, before the next is handed
+        // out (so before the app it ends is committed): a share that serves other bytes the
+        // second time fails the run as `restore_file_changed`.
+        walked = backup.for_each_entry_again(&v.entries, |e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
             Err(e) => {
-                walk.fail_current("backup_damaged".into());
+                walk.fail_current(if e.code == "restore_file_changed" { e.code } else { "backup_damaged" }.into());
                 log(paths, &format!("restore: the second read failed: {e}"));
             }
         }
@@ -2556,6 +2560,9 @@ mod tests {
         /// each worked goes to `tampered`.
         tamper_on_space: Option<(PathBuf, PathBuf)>,
         tampered: RefCell<Vec<bool>>,
+        /// `distro_free` sets this file's time a minute later (changing its attributes only, which
+        /// the restore's hold does not stop), as a share that ignores the hold could change it.
+        touch_on_space: Option<PathBuf>,
         fail_commit: bool,
         /// `(id, compose)` of the definition each `bring_up` was given.
         defs: RefCell<Vec<(String, String)>>,
@@ -2707,6 +2714,13 @@ mod tests {
                 let appended = std::fs::OpenOptions::new().append(true).open(file).and_then(|mut f| f.write_all(b"x")).is_ok();
                 let moved = std::fs::rename(other, file).is_ok();
                 self.tampered.borrow_mut().extend([appended, moved]);
+            }
+            if let Some(file) = &self.touch_on_space {
+                use std::os::windows::fs::OpenOptionsExt;
+                /// FILE_WRITE_ATTRIBUTES
+                const WRITE_ATTRIBUTES: u32 = 0x100;
+                let later = std::fs::metadata(file).unwrap().modified().unwrap() + Duration::from_secs(60);
+                std::fs::OpenOptions::new().access_mode(WRITE_ATTRIBUTES).open(file).unwrap().set_modified(later).unwrap();
             }
             Ok(self.distro_free.unwrap_or(u64::MAX / 2))
         }
@@ -4405,6 +4419,19 @@ mod tests {
         assert_eq!(*target.tampered.borrow(), [false, false], "neither the write nor the swap worked");
         let s = r.unwrap();
         assert_eq!(s.restored.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["nextcloud"], "{s:?}");
+    }
+
+    /// A file whose size or time differs at the second read from the verified one's is not read
+    /// again (kept for a share whose server does not enforce the hold): nothing is restored.
+    #[test]
+    fn a_file_whose_time_changed_after_the_verify_is_not_restored() {
+        let (paths, file) = setup("stamp", &[]);
+        write_backup(&file, &[app("nextcloud", "git-t", false, &[])], None, &[]);
+        let target = FakeTarget { touch_on_space: Some(file.clone()), ..Default::default() };
+        let r = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail(VERIFY, "restore_file_changed"));
+        assert!(!target.calls.borrow().iter().any(|c| c.starts_with("up ")), "{:?}", target.calls.borrow());
     }
 
     /// A file another program still writes (a copy or a sync in progress) is not restored: the
