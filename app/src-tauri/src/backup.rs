@@ -2757,13 +2757,13 @@ pub(crate) mod tests {
         // Planted: names far in the future with only the magic line, and one that opens but claims
         // a future time. None of them takes a place or is deleted.
         for i in 1..=7 {
-            std::fs::write(dir.join(format!("konak-9999010{i}-000000.konakbackup")), b"KONAK-BACKUP\n").unwrap();
+            std::fs::write(dir.join(format!("konak-9999010{i}-000000.konakbackup")), fmt::MAGIC).unwrap();
         }
         write_sample(&dir.join("konak-20991231-000000.konakbackup"), pw_now, &ours(t + 365 * day), b"x");
         // Konak's name without Konak's content, and other files: never touched.
         std::fs::write(dir.join("konak-20261102-030000.konakbackup"), b"not a backup").unwrap();
         std::fs::write(dir.join("holiday.jpg"), b"jpg").unwrap();
-        std::fs::write(dir.join("konak-20261103-030000.konakbackup.old"), b"KONAK-BACKUP\n").unwrap();
+        std::fs::write(dir.join("konak-20261103-030000.konakbackup.old"), fmt::MAGIC).unwrap();
         let deleted = prune(&paths, &dir, 3, &pw(pw_now), &written, &[]);
         let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         let _ = std::fs::remove_dir_all(&dir);
