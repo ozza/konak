@@ -481,7 +481,7 @@ impl Server {
         .await
     }
 
-    #[tool(description = "Konak overview: setup steps and whether setup is done, the distro state, installed apps with live status, URL, the IP address URL while the app is served by the PC's LAN IP (lan_url, for devices that cannot open .local names), containers and whether they are claimed (unclaimed apps are reachable only from this PC until their admin account exists, and have no .local name yet), and the supervisor heartbeat age (stale after 60 s).")]
+    #[tool(description = "Konak overview: setup steps and whether setup is done, the distro state, installed apps with live status, URL, the IP address URL while the app is served by the PC's LAN IP (lan_url, for devices that cannot open .local names), containers and whether they are claimed (unclaimed apps are reachable only from this PC until their admin account exists, and have no .local name yet), and the supervisor heartbeat age (stale after 60 s). The apps' status is read live, but a Konak that ended less than 60 s ago still looks alive in the heartbeat: check heartbeat.age_s and stale.")]
     async fn konak_status(&self) -> Result<String, String> {
         self.run(|p, d| status(p, d)).await
     }
@@ -491,7 +491,7 @@ impl Server {
         self.run(move |p, d| logs(p, d, args)).await
     }
 
-    #[tool(description = "LAN networking: the LAN IP, its adapter and network category (Private/Public), whether Konak's firewall rules exist for caddy.exe and mdns-responder.exe, who owns port 80 on the LAN IP, and the web ports Konak serves on (80/443, or a fallback pair such as 18080/18443 while another program holds port 80).")]
+    #[tool(description = "LAN networking: the LAN IP, its adapter and network category (Private/Public), whether Konak's firewall rules exist for caddy.exe and mdns-responder.exe, who owns port 80 on the LAN IP, and the web ports Konak serves on (80/443, or a fallback pair such as 18080/18443 while another program holds port 80). The firewall part lists only Konak's own rules (its rule group); another program's rule or a policy for the same programs is not seen. web_ports.fallback_http_listeners lists who listens on the fallback HTTP port and is empty while Konak serves on 80/443.")]
     async fn network_check(&self) -> Result<String, String> {
         self.run(|p, _| network(p)).await
     }
@@ -782,6 +782,16 @@ mod tests {
             let body = &body[..body.find("\n    }\n").unwrap()];
             assert!(body.contains("reply_after_write(") && body.contains("diag::distro"), "{f}: {body}");
         }
+    }
+
+    /// Items 44.3, 44.5, 44.6: the read-only tools say what they cannot see.
+    #[test]
+    fn read_only_tools_name_their_limits() {
+        let tools = Server::tool_router().list_all();
+        let desc = |n: &str| tools.iter().find(|t| t.name == n).and_then(|t| t.description.as_deref()).unwrap_or_default().to_string();
+        assert!(desc("konak_status").contains("ended less than 60 s ago still looks alive"), "{}", desc("konak_status"));
+        let net = desc("network_check");
+        assert!(net.contains("only Konak's own rules") && net.contains("empty while Konak serves on 80/443"), "{net}");
     }
 
     #[test]
