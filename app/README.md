@@ -256,7 +256,8 @@ after a restore) is written in its folder with the building blocks every app has
 - `app.json` `storage`: each folder the app writes, by role. `state` is in snapshots and backups, `cache` is
   never (rebuildable), `content` is the user's own Windows folder, `library` a shared one (Photos, Media), with
   access, owner and mode. Konak makes each folder and hands its path to the compose file as the entry's variable
-  (`${NAME}` in `compose.yml`).
+  (`${NAME}` in `compose.yml`). `content` and `library` folders are mounted `noexec,nosuid,nodev`: a file
+  there cannot be started as a program (a plugin binary, an executable script), so an app keeps those in `state`.
 - `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
   filled in at render. An `env` or `claimed_env` value may name only the variables Konak writes above it

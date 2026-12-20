@@ -73,7 +73,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Files the user puts into this one app: a Windows folder, mounted with this owner and mode.",
+          "description": "Files the user puts into this one app: a Windows folder, mounted with this owner and mode; nothing in it can run (`noexec`, `nosuid`, `nodev`).",
           "properties": {
             "mode": {
               "type": "string"
@@ -97,7 +97,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode.",
+          "description": "A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode; nothing in it can run (`noexec`, `nosuid`, `nodev`).",
           "properties": {
             "access": {
               "$ref": "#/$defs/Access"

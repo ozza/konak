@@ -118,9 +118,9 @@ pub enum Storage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         seed: Vec<String>,
     },
-    /// Files the user puts into this one app: a Windows folder, mounted with this owner and mode.
+    /// Files the user puts into this one app: a Windows folder, mounted with this owner and mode; nothing in it can run (`noexec`, `nosuid`, `nodev`).
     Content { owner: u32, mode: String },
-    /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode.
+    /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode; nothing in it can run (`noexec`, `nosuid`, `nodev`).
     Library { library: String, access: Access, owner: u32, mode: String },
 }
 
