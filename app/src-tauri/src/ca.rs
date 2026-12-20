@@ -20,7 +20,7 @@ pub struct Root {
 pub fn generate_root(common_name: &str) -> Result<Root, String> {
     let key = KeyPair::generate().map_err(|e| e.to_string())?;
     let mut p = root_params(common_name);
-    // A serial derived from the new key: unique per root, and it names the cert for `certutil -delstore`.
+    // A serial derived from the new key: unique per root.
     let mut serial = Sha256::digest(key.serialize_der())[..16].to_vec();
     serial[0] = (serial[0] & 0x7f) | 0x40; // positive, and no leading zero byte to strip in DER
     p.serial_number = Some(SerialNumber::from_slice(&serial));
@@ -246,41 +246,17 @@ pub fn fingerprint(paths: &Paths) -> Result<String, String> {
     Ok(fingerprint_of(&cert_der(&paths.ca_cert())?))
 }
 
-fn serial_hex(cert: &Path) -> Result<String, String> {
-    let der = cert_der(cert)?;
-    let cert = x509_serial(&der).ok_or("cannot read the root's serial number")?;
-    Ok(cert.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Serial number bytes from a DER certificate: Certificate > TBSCertificate > [0] version > INTEGER.
-/// `None` for a damaged file (lengths past its end), never a panic: the uninstall reads it too.
-fn x509_serial(der: &[u8]) -> Option<&[u8]> {
-    fn header(d: &[u8]) -> Option<(u8, usize, usize)> {
-        let tag = *d.first()?;
-        let first = *d.get(1)? as usize;
-        if first < 0x80 {
-            return Some((tag, 2, first));
-        }
-        let n = first & 0x7f;
-        if n > 4 {
-            return None;
-        }
-        let len = d.get(2..2 + n)?.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
-        Some((tag, 2 + n, len))
+/// SHA-1 of a DER certificate as lower-case hex: the thumbprint Windows files the certificate under.
+fn thumbprint_of(der: &[u8]) -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{CryptHashCertificate, CALG_SHA1};
+    let (mut hash, mut len) = ([0u8; 20], 20u32);
+    let size = u32::try_from(der.len()).map_err(|_| "certificate too large")?;
+    // SAFETY: input and output buffers with their lengths; no provider handle (the default one).
+    let ok = unsafe { CryptHashCertificate(0, CALG_SHA1, 0, der.as_ptr(), size, hash.as_mut_ptr(), &mut len) };
+    if ok == 0 || len != 20 {
+        return Err(format!("cannot hash the certificate: {}", std::io::Error::last_os_error()));
     }
-    let (_, h, _) = header(der)?; // Certificate SEQUENCE
-    let tbs = &der[h..];
-    let (_, h, _) = header(tbs)?; // TBSCertificate SEQUENCE
-    let mut rest = &tbs[h..];
-    let (tag, h, len) = header(rest)?;
-    if tag == 0xa0 {
-        rest = rest.get(h.checked_add(len)?..)?; // skip the explicit version
-    }
-    let (tag, h, len) = header(rest)?;
-    if tag != 0x02 {
-        return None;
-    }
-    rest.get(h..h.checked_add(len)?)
+    Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Adds the root to the current user's trusted roots (no admin). Windows shows a confirmation dialog.
@@ -297,8 +273,15 @@ pub fn untrust_on_this_pc(paths: &Paths) -> Result<(), String> {
     untrust_cert(&paths.ca_cert())
 }
 
+/// The CertId `certutil -delstore` gets for `cert`: its SHA-1 thumbprint, which names exactly one
+/// certificate. A serial would not: certutil also reads a token such as `01` as a store index or a
+/// name, and a root brought back by a restore may carry any serial.
+fn store_id(cert: &Path) -> Result<String, String> {
+    thumbprint_of(&cert_der(cert)?)
+}
+
 fn untrust_cert(cert: &Path) -> Result<(), String> {
-    let out = shell::run("certutil.exe", &["-user", "-delstore", "Root", &serial_hex(cert)?]);
+    let out = shell::run("certutil.exe", &["-user", "-delstore", "Root", &store_id(cert)?]);
     if !out.ok {
         return Err(format!("certutil -delstore failed: {}", tail(&out.text, 3)));
     }
@@ -407,29 +390,8 @@ mod tests {
         let kp = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03]; // id-kp arc, 1.3.6.1.5.5.7.3
         let purposes: Vec<u8> = der.windows(10).filter(|w| w[..9] == kp).map(|w| w[9]).collect();
         assert_eq!(purposes, [1], "serverAuth and nothing else");
-        let serial = x509_serial(&der).unwrap();
-        assert_eq!(serial.len(), 16);
-    }
-
-    /// A damaged root.crt gives no serial, never a panic (the uninstall reads it before its later steps).
-    #[test]
-    fn a_damaged_certificate_has_no_serial() {
-        let root = generate_root("Konak Test CA").unwrap();
-        let b64: String = root.cert_pem.lines().filter(|l| !l.starts_with("-----")).collect();
-        use base64::Engine;
-        let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
-        for cut in 0..der.len() {
-            let _ = x509_serial(&der[..cut]);
-        }
-        for i in 0..der.len().min(64) {
-            for b in [0x00, 0x7f, 0x80, 0x84, 0x88, 0xff] {
-                let mut d = der.clone();
-                d[i] = b;
-                let _ = x509_serial(&d);
-            }
-        }
-        assert_eq!(x509_serial(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), None);
-        assert_eq!(x509_serial(&[0x30, 0x02, 0x30, 0x00]), None);
+        use x509_parser::prelude::{FromDer, X509Certificate};
+        assert_eq!(X509Certificate::from_der(&der).unwrap().1.raw_serial().len(), 16);
     }
 
     #[test]
@@ -529,6 +491,26 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    /// A root leaves the store by its SHA-1 thumbprint, the exact name Windows keeps it under, never
+    /// by its serial: certutil reads a short serial such as `01` (a restored root may carry any) as
+    /// a store index or a name too. Checked against .NET's own thumbprint of the file.
+    #[test]
+    fn a_root_leaves_the_store_by_its_thumbprint() {
+        let dir = std::env::temp_dir().join(format!("konak-ca-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut p = root_params("Konak Test CA");
+        p.serial_number = Some(SerialNumber::from_slice(&[1]));
+        let cert = dir.join("short-serial.crt");
+        std::fs::write(&cert, p.self_signed(&key).unwrap().pem()).unwrap();
+        let id = store_id(&cert);
+        let script = format!("[Security.Cryptography.X509Certificates.X509Certificate2]::new({}).Thumbprint", shell::ps_quote(&cert.to_string_lossy()));
+        let dotnet = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]).text.trim().to_lowercase();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dotnet.len(), 40, "{dotnet}");
+        assert_eq!(id, Ok(dotnet));
+    }
+
     /// A typographic apostrophe in the Konak home (a user `O’Brien`) does not break the read of the
     /// trust store, which `untrust_if_trusted` and the uninstall depend on.
     #[test]
@@ -581,7 +563,7 @@ mod tests {
         let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
         ensure(&paths).unwrap();
         println!("fingerprint {}", fingerprint(&paths).unwrap());
-        println!("serial {}", serial_hex(&paths.ca_cert()).unwrap());
+        println!("thumbprint {}", store_id(&paths.ca_cert()).unwrap());
         let routes = [Route { id: "test".into(), name: "test".into(), port: 17199, https: true, lan: false }];
         let (cert, key, site) = (paths.ca_cert(), paths.ca_key(), paths.site_dir());
         let files = CaddyFiles { storage: &paths.caddy_storage(), site: &site, ca: Some((&cert, &key)) };
