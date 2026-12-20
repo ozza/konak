@@ -189,6 +189,7 @@ extern "system" {
     fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
     fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
+    fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
@@ -211,6 +212,23 @@ pub fn process_image(pid: u32) -> Option<String> {
         let named = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
         CloseHandle(h);
         (alive && named).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// When `pid` started (FILETIME, 100 ns since 1601), which tells a process from a later one Windows
+/// gave the same pid; `None` when it cannot be opened.
+pub fn process_started(pid: u32) -> Option<u64> {
+    const QUERY_LIMITED: u32 = 0x1000;
+    // SAFETY: plain Win32 calls on a handle we own and close; FILETIME is two u32s, laid out as a u64.
+    unsafe {
+        let h = OpenProcess(QUERY_LIMITED, 0, pid);
+        if h == 0 {
+            return None;
+        }
+        let (mut created, mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+        let ok = GetProcessTimes(h, &mut created, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(h);
+        ok.then_some(created)
     }
 }
 

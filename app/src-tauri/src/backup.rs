@@ -117,12 +117,18 @@ fn run_marker_file(paths: &Paths) -> PathBuf {
     paths.home.join("op-running.json")
 }
 
+/// A marker's content: this process's pid, its start time (a later process can get the same pid), and the op.
+fn marker_body(op: &str) -> String {
+    let pid = std::process::id();
+    serde_json::json!({ "pid": pid, "started": crate::diag::process_started(pid), "op": op }).to_string()
+}
+
 impl RunMarker {
     pub fn new(paths: &Paths, op: &str) -> RunMarker {
         let file = run_marker_file(paths);
         // Only a marker of this process nests; one a gone process left is stale.
         let outer = std::fs::read(&file).ok().filter(|b| serde_json::from_slice::<serde_json::Value>(b).ok().and_then(|v| v["pid"].as_u64()) == Some(u64::from(std::process::id())));
-        if let Err(e) = settings::write_atomic(&file, serde_json::json!({ "pid": std::process::id(), "op": op }).to_string().as_bytes()) {
+        if let Err(e) = settings::write_atomic(&file, marker_body(op).as_bytes()) {
             crate::log(paths, &format!("{op}: cannot write {}: {e}", file.display()));
         }
         RunMarker(file, outer)
@@ -162,7 +168,7 @@ impl InstallMarker {
             Some((_, n)) => *n += 1,
             None => {
                 running.push((file.clone(), 1));
-                if let Err(e) = settings::write_atomic(&file, serde_json::json!({ "pid": std::process::id(), "op": "install" }).to_string().as_bytes()) {
+                if let Err(e) = settings::write_atomic(&file, marker_body("install").as_bytes()) {
                     crate::log(paths, &format!("install: cannot write {}: {e}", file.display()));
                 }
             }
@@ -269,6 +275,12 @@ pub fn running_elsewhere(paths: &Paths, exe: &Path) -> Option<(u32, String)> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
         let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
         let image = crate::diag::process_image(pid)?;
+        // A marker from before the start time was recorded names its process by pid alone.
+        if let Some(started) = v["started"].as_u64() {
+            if crate::diag::process_started(pid) != Some(started) {
+                return None;
+            }
+        }
         let same = |a: &Path, b: &Path| a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"));
         (pid != std::process::id() && same(Path::new(&image), exe)).then(|| (pid, v["op"].as_str().unwrap_or("backup").to_string()))
     };
@@ -3649,6 +3661,41 @@ pub(crate) mod tests {
         cleanup(&paths, &out);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// A marker names its process by pid and start time: a pid Windows gave to a newer process of the
+    /// same program (a `--mcp` konak.exe after Konak ended mid-run) is not that run.
+    #[test]
+    fn a_marker_whose_pid_was_reused_is_not_a_run() {
+        let paths = crate::settings::tests::temp_paths("marker-reused");
+        let exe = Path::new(r"C:\Windows\System32\PING.EXE");
+        let mut child = std::process::Command::new(exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let started = crate::diag::process_started(pid).unwrap();
+        std::fs::write(run_marker_file(&paths), format!(r#"{{"pid":{pid},"started":{started},"op":"backup"}}"#)).unwrap();
+        let live = running_elsewhere(&paths, exe);
+        std::fs::write(run_marker_file(&paths), format!(r#"{{"pid":{pid},"started":{},"op":"backup"}}"#, started - 1)).unwrap();
+        let reused = running_elsewhere(&paths, exe);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(live, Some((pid, "backup".to_string())), "the marker's own process is a run");
+        assert_eq!(reused, None, "a newer process with the marker's pid is not");
+    }
+
+    /// The markers this process writes carry its start time.
+    #[test]
+    fn markers_carry_the_start_time() {
+        let paths = crate::settings::tests::temp_paths("marker-started");
+        let own = crate::diag::process_started(std::process::id());
+        let read = |f: PathBuf| serde_json::from_slice::<serde_json::Value>(&std::fs::read(f).unwrap()).unwrap()["started"].as_u64();
+        let run = RunMarker::new(&paths, "backup");
+        let install = InstallMarker::new(&paths);
+        let (r, i) = (read(run_marker_file(&paths)), read(install_marker_file(&paths)));
+        drop((run, install));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(own.is_some());
+        assert_eq!((r, i), (own, own));
     }
 
     /// At the window's start, markers another process left go (its pid may now be a `--mcp`
