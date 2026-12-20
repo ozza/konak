@@ -270,9 +270,10 @@ pub fn caddyfile(ip: &str, routes: &[Route], f: &CaddyFiles, ports: WebPorts) ->
     }
     s += "}\n";
     // The home page answers by its name and by the bare LAN IP (on the web port, the fallback one
-    // included), for a device that cannot resolve `.local` names.
+    // included), for a device that cannot resolve `.local` names. `no-cache`: the page is rewritten
+    // when the apps change, so a browser asks again each time instead of showing an old list.
     for home in [format!("http://{HOME_NAME}.local:{http}"), format!("http://{ip}:{http}")] {
-        s += &format!("{home} {{\n\tbind {ip}\n\troot * {}\n\tfile_server\n}}\n", q(f.site));
+        s += &format!("{home} {{\n\tbind {ip}\n\troot * {}\n\theader Cache-Control no-cache\n\tfile_server\n}}\n", q(f.site));
     }
     // Caddy already replaces X-Forwarded-For with the client address; X-Real-IP it would pass through
     // as the client sent it, and some apps (Nextcloud's Apache, Vaultwarden's default) trust it.
@@ -1224,7 +1225,7 @@ mod tests {
         assert!(c.contains("skip_install_trust") && c.contains("persist_config off"));
         assert!(c.contains("storage file_system \"C:/K/caddy\""));
         assert!(c.contains("\t\t\troot {\n\t\t\t\tcert \"C:/K/ca/root.crt\"\n\t\t\t\tkey \"C:/K/ca/root.key\"\n"));
-        assert!(c.contains("http://konak.local:80 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"));
+        assert!(c.contains("http://konak.local:80 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\theader Cache-Control no-cache\n\tfile_server\n}"));
         let proxy = |port: u16| format!("\treverse_proxy 127.0.0.1:{port} {{\n\t\theader_up X-Real-IP {{remote_host}}\n\t}}\n}}");
         assert!(c.contains(&format!("http://jellyfin.local:80 {{\n\tbind 192.168.1.5\n{}", proxy(17101))));
         assert!(c.contains(&format!("https://vault.local:443 {{\n\tbind 192.168.1.5\n\ttls internal\n{}", proxy(17103))));
@@ -1428,14 +1429,14 @@ mod tests {
         assert!(c.contains(&format!("{} {{\n\tbind 192.168.1.5\n{}", crate::apps::lan_url("192.168.1.5", 17101), proxy(17101))), "{c}");
         assert!(c.contains("http://192.168.1.5:17201 {\n\tbind 192.168.1.5\n\treverse_proxy 127.0.0.1:17101 {"), "{c}");
         assert!(!c.contains("192.168.1.5:17101") && !c.contains("192.168.1.5:17202") && !c.contains("192.168.1.5:17203"), "{c}");
-        assert!(c.contains("http://192.168.1.5:80 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{c}");
+        assert!(c.contains("http://192.168.1.5:80 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\theader Cache-Control no-cache\n\tfile_server\n}"), "{c}");
         // Never on every address: each site binds the LAN IP.
         assert_eq!(c.matches("\tbind 192.168.1.5\n").count(), c.matches(" {\n\tbind").count());
         assert!(!c.contains("0.0.0.0"));
         assert_eq!(c.matches('{').count(), c.matches('}').count());
 
         let fb = caddyfile("192.168.1.5", &routes, &files, WebPorts::FALLBACKS[0]);
-        assert!(fb.contains("http://192.168.1.5:18080 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\tfile_server\n}"), "{fb}");
+        assert!(fb.contains("http://192.168.1.5:18080 {\n\tbind 192.168.1.5\n\troot * \"C:/K/site\"\n\theader Cache-Control no-cache\n\tfile_server\n}"), "{fb}");
         assert!(fb.contains("http://192.168.1.5:17201 {\n\tbind 192.168.1.5\n"), "{fb}");
         assert!(!fb.contains("http://192.168.1.5:80 "), "{fb}");
     }

@@ -2139,6 +2139,15 @@ mod tests {
         }
     }
 
+    /// The setup program shows Konak's own icon, not NSIS's default.
+    #[test]
+    fn the_installer_has_konaks_icon() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let icon = conf["bundle"]["windows"]["nsis"]["installerIcon"].as_str().unwrap_or_default();
+        assert_eq!(icon, "icons/icon.ico");
+        assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(icon).is_file());
+    }
+
     /// Every start brings the distro's config up to date (automount off) before the store is
     /// checked, also on an install an older Konak set up.
     #[test]

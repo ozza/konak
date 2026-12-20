@@ -252,6 +252,15 @@ fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limi
     }
 }
 
+/// Runs a write `op` and replies with `write_reply`. The distro's `state` is read after the
+/// operation: one that was stopped can be started by it (start, install, backup), and its result
+/// can then hold the distro's text.
+fn reply_after_write(paths: &Paths, op: impl FnOnce() -> Result<Value, String>, state: impl FnOnce(&Paths) -> Distro, limit: std::time::Duration) -> Result<String, String> {
+    let result = op();
+    let d = state(paths);
+    write_reply(paths, &d, result, limit)
+}
+
 /// `redacted_reply` for a write request, whose operation may have run: when the secret values cannot
 /// be read, the agent still gets its outcome, without any text from the distro.
 fn write_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limit: std::time::Duration) -> Result<String, String> {
@@ -494,11 +503,7 @@ impl Server {
 
     async fn send(&self, req: Request) -> Result<String, String> {
         let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || {
-            let d = diag::distro(&paths);
-            let result = forward(&paths, req);
-            write_reply(&paths, &d, result, shell::STATUS_LIMIT)
-        })
+        tokio::task::spawn_blocking(move || reply_after_write(&paths, || forward(&paths, req), diag::distro, shell::STATUS_LIMIT))
         .await
         .map_err(|e| e.to_string())?
     }
@@ -547,10 +552,8 @@ impl Server {
     async fn backup_now(&self, Parameters(args): Parameters<BackupArgs>) -> Result<String, String> {
         let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || {
-            let d = diag::distro(&paths);
             let req = backup_request(args);
-            let result = pipe::call(&paths.distro, &req).and_then(backup_result);
-            write_reply(&paths, &d, result, shell::STATUS_LIMIT)
+            reply_after_write(&paths, || pipe::call(&paths.distro, &req).and_then(backup_result), diag::distro, shell::STATUS_LIMIT)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -749,6 +752,28 @@ mod tests {
             assert_eq!(schema.get("type"), Some(&json!("object")), "{w}");
             assert!(schema["properties"].get("app").is_some(), "{w}: {schema:?}");
         }
+    }
+
+    /// A write that was asked while the distro was stopped can start it (start, install, backup),
+    /// and its result can then hold the distro's text: the distro's state is read after the
+    /// operation, so that text is redacted with the secret values (here: unreadable, so withheld).
+    #[test]
+    fn a_write_that_starts_the_distro_is_redacted_as_running() {
+        let paths = crate::settings::tests::temp_paths("mcp-write-started");
+        let hang = shell::fake::hanging_wsl("mcp-started");
+        let name = paths.distro.clone();
+        let reply = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            let ran = std::cell::Cell::new(false);
+            let op = || {
+                ran.set(true);
+                Err("failed: start of immich failed: secret-from-the-distro".to_string())
+            };
+            let state = |_: &Paths| Distro { name: name.clone(), exists: true, running: ran.get(), ..Default::default() };
+            reply_after_write(&paths, op, state, std::time::Duration::from_secs(1))
+        });
+        let err = reply.join().unwrap().unwrap_err();
+        assert!(err.starts_with("failed: operation_failed") && !err.contains("secret-from"), "{err}");
     }
 
     #[test]

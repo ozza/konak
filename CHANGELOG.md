@@ -8,6 +8,16 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+### Fixed
+- **The konak.local page is never an old copy.** Browsers ask for the page again each time, so a newly
+  installed or removed app shows up without clearing the browser's cache.
+- **The setup program has Konak's icon** instead of the installer tool's default one.
+
+### Security
+- **AI agent replies stay redacted when an action starts Konak's Linux side.** When an approved start,
+  install or backup started Konak's stopped Linux environment, its reply was masked with known secret
+  patterns only; it is now checked against the apps' real secret values.
+
 ## [0.1.1] - 2026-12-12
 
 ### Fixed
