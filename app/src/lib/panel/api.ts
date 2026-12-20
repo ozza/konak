@@ -148,7 +148,7 @@ export function newestOnly<T>(fetch: () => Promise<T>, apply: (value: T) => void
 /** The operation a failure is told as: an install of an app installed when it started is a repair. */
 export const failureOp = (op: Op, wasInstalled: boolean): Failure["op"] => (op === "install" && wasInstalled ? "repair" : op);
 
-// Settings and backups: the contract in .audit/plan-backup-settings.md.
+// Settings and backups: these types mirror `Settings` in src-tauri/src/settings.rs and the backup types in backup.rs.
 export type Language = "system" | "tr" | "en";
 export type Schedule = { kind: "off" | "daily" | "weekly"; time: string; weekday: number };
 export type Settings = {
