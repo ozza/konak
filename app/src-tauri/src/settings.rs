@@ -196,7 +196,8 @@ fn absolute_windows_path(p: &str) -> bool {
     drive || unc
 }
 
-/// A UNC path (`\\host\share`, `\\?\UNC\host\share`, `//host/share`) whose host is not on the
+/// A UNC path (`\\host\share`, `\\?\UNC\host\share`, `\\.\UNC\host\share`, `//host/share`), or a device path
+/// other than a drive path, whose host is not on the
 /// local network. Windows signs in to the host of a share with the user's account (NTLM) as soon
 /// as the path is opened, so this is decided from the text and the host's addresses alone, before
 /// anything opens it: every address must be private, link-local or this PC's own (loopback), and
@@ -208,12 +209,21 @@ pub fn remote_unc(p: &str) -> bool {
 
 fn remote_unc_with(p: &str, resolve: &dyn Fn(&str) -> Vec<std::net::IpAddr>) -> bool {
     use std::net::IpAddr;
-    let s = p.replace('/', "\\");
-    let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\").filter(|r| !r.starts_with(r"?\") && !r.starts_with(r".\"))) else {
+    let s = p.replace('/', "\\").to_ascii_lowercase();
+    let rest = if let Some(r) = s.strip_prefix(r"\\?\unc\").or_else(|| s.strip_prefix(r"\\.\unc\")) {
+        r
+    } else if let Some(device) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")) {
+        // Another device path may still reach a share (`\\?\GLOBALROOT\Device\Mup\host\...`), so
+        // only a plain drive path (`\\?\D:\...`) passes.
+        let b = device.as_bytes();
+        return !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\');
+    } else if let Some(r) = s.strip_prefix(r"\\") {
+        r
+    } else {
         return false;
     };
     // A WebDAV share names its host as `host@SSL@443`. Host names do not depend on case.
-    let host = rest.split('\\').next().unwrap_or_default().split('@').next().unwrap_or_default().to_ascii_lowercase();
+    let host = rest.split('\\').next().unwrap_or_default().split('@').next().unwrap_or_default();
     let local = |ip: &IpAddr| match ip {
         IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback(),
         IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
@@ -222,7 +232,7 @@ fn remote_unc_with(p: &str, resolve: &dyn Fn(&str) -> Vec<std::net::IpAddr>) -> 
     if host == "wsl$" || host == "wsl.localhost" {
         return false;
     }
-    let addrs = if host.is_empty() { vec![] } else { resolve(&host) };
+    let addrs = if host.is_empty() { vec![] } else { resolve(host) };
     addrs.is_empty() || !addrs.iter().all(local)
 }
 
@@ -805,16 +815,21 @@ pub(crate) mod tests {
             }
         };
         let remote = |p: &str| remote_unc_with(p, &resolve);
-        for p in [r"\\nas\backups", r"\\NAS.local\b\konak", "//nas/b", r"\\?\UNC\nas\b", r"\\box\b", r"\\192.168.1.20\b", r"\\localhost\c$\x", r"\\nas@SSL@443\DavWWWRoot\b"] {
+        for p in [r"\\nas\backups", r"\\NAS.local\b\konak", "//nas/b", r"\\?\UNC\nas\b", r"\\?\unc\nas\b", r"\\.\UNC\nas\b", r"\\box\b", r"\\192.168.1.20\b", r"\\localhost\c$\x", r"\\nas@SSL@443\DavWWWRoot\b"] {
             assert!(!remote(p), "{p} is on the local network");
         }
-        for p in [r"\\evil.example\b", r"\\203.0.113.9\b", r"\\mixed\b", r"\\unknown-host\b", r"\\cgnat\b", r"\\?\UNC\evil.example\b", r"\\evil.example@SSL@443\DavWWWRoot\b", "//evil.example/b"] {
+        for p in [r"\\evil.example\b", r"\\203.0.113.9\b", r"\\mixed\b", r"\\unknown-host\b", r"\\cgnat\b", r"\\?\UNC\evil.example\b", r"\\evil.example@SSL@443\DavWWWRoot\b", "//evil.example/b", r"\\.\UNC\evil.example\b", r"\\?\unc\evil.example\b", r"\\.\unc\evil.example\b"] {
             assert!(remote(p), "{p} is off the local network");
+        }
+        // Any other device path could reach a share another way (`\\?\GLOBALROOT\Device\Mup\host\...`):
+        // refused unless it is a plain drive path.
+        for p in [r"\\?\GLOBALROOT\Device\Mup\evil.example\b", r"\\.\GLOBALROOT\Device\Mup\nas\b", r"\\?\Volume{0}\x", r"\\.\pipe\x"] {
+            assert!(remote(p), "{p} is refused");
         }
         // WSL's own hosts are not network hosts (`wsl_path` refuses them).
         assert!(!remote(r"\\wsl$\konak\x") && !remote("//wsl.localhost/konak/x") && !remote(r"\\WSL.LOCALHOST\k"));
         // Not a UNC path: nothing to ask.
-        for p in [r"D:\Backups", r"C:\x", r"\\?\D:\x", r"\\.\pipe\x"] {
+        for p in [r"D:\Backups", r"C:\x", r"\\?\D:\x", r"\\.\d:\x", "//?/D:/x"] {
             assert!(!remote(p), "{p}");
         }
     }
