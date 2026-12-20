@@ -2545,6 +2545,24 @@ mod tests {
         assert_eq!(clear_toasts_script("a'b"), clear_toasts_script("ab"), "no quote can leave the string");
     }
 
+    /// Item 45.1: hiding the window (its close button) denies the pending MCP request, and the
+    /// panel's answer reaches the slot with its own approve and ticked values. Tauri's handlers do
+    /// not run in a unit test, so their source is checked; the slot itself is tested in confirm.rs
+    /// (`hiding_the_window_denies_the_pending_request`, `a_denied_request_never_runs`, ...).
+    #[test]
+    fn the_window_close_denies_and_the_answer_is_forwarded() {
+        let src = include_str!("lib.rs");
+        let close = &src[src.find("if let WindowEvent::CloseRequested").unwrap()..];
+        let close = &close[..close.find("\n        })").unwrap()];
+        for line in ["api.prevent_close();", "let _ = window.hide();", "confirm::lock(&k.confirm).deny_current(installer::now());"] {
+            assert!(close.contains(line), "{line}: {close}");
+        }
+        let answer = &src[src.find("fn mcp_answer(").unwrap()..];
+        let answer = &answer[..answer.find("\n}\n").unwrap()];
+        assert!(answer.contains("confirm::lock(&k.confirm).answer(&id, approve, &ticked.unwrap_or_default(), installer::now())"), "{answer}");
+        assert_eq!(answer.matches("approve").count(), 2, "approve is passed as given: {answer}");
+    }
+
     #[test]
     fn attention_text_names_the_action_and_the_app() {
         // Every op (item 45.6), in both languages whatever Windows' is (item 45.8); a backup names no app.
