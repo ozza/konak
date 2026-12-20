@@ -153,9 +153,12 @@ entry instead of `done`: `{result, size_bytes, left_out}`, where `result` is `fi
 `finished_with_items_left_out` and `left_out` holds a reason code per item left out.
 
 How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/panel/McpConfirm.svelte`):
-- `konak.exe --mcp` sends each request over a named pipe, `\\.\pipe\konak-<user hash>-<distro>`, to the
-  running Konak. The pipe accepts only the current Windows user, local clients and medium integrity or
-  higher. The client checks that the server is the same konak.exe file running as the same user.
+- `konak.exe --mcp` sends each request over a named pipe, `\\.\pipe\konak-<user hash>-<id>-<distro>`, to the
+  running Konak. `<id>` is 128 random bits Konak picks each time it creates the pipe and writes to
+  `mcp-pipe.id` in its data folder (readable by the user alone), so another account cannot predict the
+  name. The pipe accepts only the current Windows user, local clients and medium integrity or higher.
+  The client checks that the server is the same konak.exe file running as the same user, and opens the
+  pipe again (up to 5 times) when it is not.
 - Konak validates the request first: an unknown app, an invalid name, an app busy with another
   operation or a request that would change nothing is refused without a dialog.
 - The dialog names the requesting program (as it reports itself, unverified), the action and its

@@ -16,6 +16,10 @@ Every change goes under **Unreleased** until the release that ships it.
   firewall rules as missing, so apps stayed unreachable from other devices even after "Repair network access",
   and the local certificate could not be checked or removed. Every path Konak hands to PowerShell is now quoted
   for the curly apostrophes too.
+- **An AI agent that names an app by its id gets that app**, also when another app's address name is that
+  same word.
+- **An approval Konak refuses says why.** Approving an update with a breaking change left unticked now
+  says the change must be ticked, instead of saying the approval came too late.
 
 ### Security
 - **AI agent replies stay redacted when an action starts Konak's Linux side.** When an approved start,
@@ -37,11 +41,16 @@ Every change goes under **Unreleased** until the release that ships it.
 - **AI agents cannot flood the window with requests they drop.** An agent that sends a request and hangs up
   before you answer now counts toward the 10-minute pause, like a declined request.
 - **You see when AI agents cannot make changes.** If another program takes the connection name Konak's AI
-  agent tools use, the panel says so (agents can still read) and Konak tries again every 30 seconds.
+  agent tools use, or the connection cannot be opened for another reason, the panel says so (agents can
+  still read; for another reason, Konak's log says what went wrong) and Konak tries again every 30 seconds.
 - **Konak runs only Windows' own tools.** PowerShell, WSL and the other Windows tools Konak starts are taken
   from the Windows folder by their full path, and the step that runs as administrator loads PowerShell's
   modules only from Windows' own folder, so a program dropped into Konak's install folder or your Documents
   cannot run in their place.
+- **Other Windows accounts cannot block AI agents' changes.** The connection Konak's AI agent tools use gets
+  a new unguessable name each time Konak opens it, kept where only your account can read it, so another
+  account on the PC cannot take the name first. A program that slips in beside Konak's connection is
+  skipped: the agent's request goes to Konak itself.
 
 ## [0.1.1] - 2026-12-12
 

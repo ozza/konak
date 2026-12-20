@@ -32,8 +32,9 @@
     repairError: string | null;
     storageError: string | null;
     webPorts: WebPorts | null;
-    /** Another program holds the MCP pipe name: the AI agents' write tools are off. */
-    mcpPipeOff: boolean;
+    /** The AI agents' write tools are off: another program holds the MCP pipe name (`taken`), or
+     *  the pipe could not be created for another reason (`failed`, in the log); `null` otherwise. */
+    mcpPipeOff: "taken" | "failed" | null;
     backupFailure: ScheduledRun | null;
     onbackup: () => void;
   } = $props();
@@ -74,7 +75,7 @@
     <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-warn-icon text-warn-title"><Icon name="warn" size={18} /></span>
     <div class="flex min-w-0 flex-col gap-1.5">
       <h2 id="mcp-pipe-title" class="font-semibold text-warn-title">{t("panel.mcp_pipe_off.title")}</h2>
-      <p class="text-[13px] text-warn-text">{t("panel.mcp_pipe_off.body")}</p>
+      <p class="text-[13px] text-warn-text">{t(mcpPipeOff === "taken" ? "panel.mcp_pipe_off.body" : "panel.mcp_pipe_off.failed")}</p>
     </div>
   </section>
 {/if}

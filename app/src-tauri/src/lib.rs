@@ -60,8 +60,9 @@ struct Runtime {
     /// Set at start when the app storage cannot be used (`storage_legacy_layout`, or technical
     /// text); services stay off.
     storage_error: Option<String>,
-    /// Another process holds the MCP pipe name, so the MCP write tools are off (`serve_pipe`).
-    mcp_pipe_off: bool,
+    /// The MCP write tools are off because the pipe could not be created (`serve_pipe`): `taken`
+    /// (another process holds the name) or `failed` (anything else; the log says what).
+    mcp_pipe_off: Option<&'static str>,
 }
 
 struct Konak {
@@ -106,8 +107,9 @@ struct Status {
     /// `{http, https, port80_owner}`: 80/443, or a fallback pair such as 18080/18443 while another program holds port 80
     /// (then `port80_owner` names it when known, e.g. `httpd.exe (pid 1234)`).
     web_ports: services::WebStatus,
-    /// The MCP write tools are off: another process holds the pipe name; Konak keeps trying.
-    mcp_pipe_off: bool,
+    /// The MCP write tools are off, `taken` (another process holds the pipe name) or `failed`; Konak
+    /// keeps trying.
+    mcp_pipe_off: Option<&'static str>,
 }
 
 fn build_status(k: &Konak) -> Status {
@@ -435,9 +437,9 @@ impl Drop for ReleaseBusy<'_> {
 /// an operation already running on one of them postpones the whole re-render (the supervisor
 /// retries a minute later), so two renders of one app never overlap.
 fn rerender_for_ports(app: &AppHandle, ports: services::WebPorts) -> Result<(), String> {
+    let k = app.try_state::<Konak>().ok_or("not ready")?;
     // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
     installer::storage_ready(&app.state::<Konak>().paths)?;
-    let k = app.try_state::<Konak>().ok_or("not ready")?;
     let state = State::try_load(&k.paths)?;
     if state.rendered_ports == ports {
         return Ok(());
@@ -677,7 +679,7 @@ const PIPE_RETRY: Duration = Duration::from_secs(30);
 
 /// Calls `bind` until it succeeds, calling `wait` between tries. `off` hears the first failure,
 /// and `None` once a bind succeeds after failures.
-fn bind_until_free<L>(mut bind: impl FnMut() -> Result<L, String>, mut off: impl FnMut(Option<&str>), mut wait: impl FnMut()) -> L {
+fn bind_until_free<L, E>(mut bind: impl FnMut() -> Result<L, E>, mut off: impl FnMut(Option<&E>), mut wait: impl FnMut()) -> L {
     let mut failed = false;
     loop {
         match bind() {
@@ -699,18 +701,14 @@ fn bind_until_free<L>(mut bind: impl FnMut() -> Result<L, String>, mut off: impl
 }
 
 /// Serves the MCP pipe for the life of the process, one thread per instance; without it the MCP
-/// write tools report that Konak is not running. While another process holds the name, the panel
-/// says the write tools are off and the name is tried again every `PIPE_RETRY`.
+/// write tools report that Konak is not running. While the pipe cannot be created, the panel says
+/// the write tools are off and it is tried again (under a new name) every `PIPE_RETRY`.
 fn serve_pipe(app: AppHandle) {
     let paths = app.state::<Konak>().paths.clone();
     let listener = bind_until_free(
-        || pipe::name_for(&paths.distro).and_then(|n| pipe::Listener::bind(&n, PIPE_HANDLERS as u32 + PIPE_SPARE)),
+        || pipe::listen(&paths, PIPE_HANDLERS as u32 + PIPE_SPARE),
         |off| {
-            match off {
-                Some(e) => log(&paths, &format!("mcp pipe: {e}; the MCP write tools are off until Konak can create it")),
-                None => log(&paths, "mcp pipe: created; the MCP write tools are on"),
-            }
-            app.state::<Konak>().rt.lock().unwrap().mcp_pipe_off = off.is_some();
+            note_pipe(&app.state::<Konak>().rt, &paths, off);
             emit(&app);
         },
         || std::thread::sleep(PIPE_RETRY),
@@ -733,6 +731,16 @@ fn serve_pipe(app: AppHandle) {
             conn.disconnect();
         });
     }
+}
+
+/// The pipe could not be created (`Some`), or is created after that: logged, and the panel's
+/// notice set to what failed.
+fn note_pipe(rt: &Mutex<Runtime>, paths: &Paths, off: Option<&pipe::BindError>) {
+    match off {
+        Some(e) => log(paths, &format!("mcp pipe: {e}; the MCP write tools are off until Konak can create it")),
+        None => log(paths, "mcp pipe: created; the MCP write tools are on"),
+    }
+    rt.lock().unwrap().mcp_pipe_off = off.map(pipe::BindError::kind);
 }
 
 /// One connection: handled, or `busy` past the cap; then the reply and its audit line. A client
@@ -850,7 +858,7 @@ impl confirm::Host for PipeHost<'_> {
 
     fn paused(&self, until_unix: u64) {
         log(&self.k.paths, &format!("mcp requests: {} denials in {} minutes; every request is denied without a dialog until {until_unix}", confirm::PAUSE_AFTER_DENIALS, confirm::PAUSE_S / 60));
-        let _ = self.app.emit("mcp-paused", serde_json::json!({ "until_unix": until_unix }));
+        let _ = self.app.emit("mcp-paused", paused_event(until_unix));
     }
 
     fn approved(&self, payload: &confirm::Payload) {
@@ -864,6 +872,11 @@ impl confirm::Host for PipeHost<'_> {
     fn run(&self, action: &pipe::Action) -> pipe::Reply {
         execute(self.app, action)
     }
+}
+
+/// The `mcp-paused` event: the pause's end, and the numbers the panel's text names.
+fn paused_event(until_unix: u64) -> serde_json::Value {
+    serde_json::json!({ "until_unix": until_unix, "count": confirm::PAUSE_AFTER_DENIALS, "minutes": confirm::PAUSE_S / 60 })
 }
 
 /// Why a pipe request's action cannot start now, before any dialog: a backup while the run guard is
@@ -2200,7 +2213,6 @@ mod tests {
         }
     }
 
-    /// The setup program shows Konak's own icon, not NSIS's default.
     /// A process holding the pipe name turns the MCP write tools off: the panel is told once, the
     /// bind is tried again until the name is free, and the notice ends then (audit 11-26 01-F2).
     #[test]
@@ -2213,7 +2225,7 @@ mod tests {
                 tries += 1;
                 if tries < 3 { Err(format!("taken {tries}")) } else { Ok("listener") }
             },
-            |off: Option<&str>| notices.push(off.map(str::to_owned)),
+            |off: Option<&String>| notices.push(off.cloned()),
             || waits += 1,
         );
         assert_eq!(got, "listener");
@@ -2225,6 +2237,60 @@ mod tests {
         assert_eq!(notices, 0);
     }
 
+    /// The panel's notice says what kept the pipe from being created: a name another program holds,
+    /// or a failure the log tells (audit 12-20 M-F4); it ends once the pipe is created.
+    #[test]
+    fn the_pipe_notice_says_what_failed() {
+        let paths = settings::tests::temp_paths("pipe-notice");
+        let rt = Mutex::new(Runtime::default());
+        let mut seen = vec![];
+        for off in [Some(pipe::BindError::Taken("cannot create x (error 5)".into())), Some(pipe::BindError::Failed("GetTokenInformation failed (8)".into())), None] {
+            note_pipe(&rt, &paths, off.as_ref());
+            seen.push(rt.lock().unwrap().mcp_pipe_off);
+        }
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(seen, [Some("taken"), Some("failed"), None]);
+        assert!(log.contains("mcp pipe: GetTokenInformation failed (8); the MCP write tools are off") && log.contains("mcp pipe: created"), "{log}");
+        // Both notice texts say how often Konak tries again.
+        for l in [LOCALE_EN, LOCALE_TR] {
+            let l: serde_json::Value = serde_json::from_str(l).unwrap();
+            for kind in ["body", "failed"] {
+                let text = l["panel"]["mcp_pipe_off"][kind].as_str().unwrap();
+                assert!(text.contains(&PIPE_RETRY.as_secs().to_string()), "{kind}: {text}");
+            }
+        }
+    }
+
+    /// The supervisor's re-renders may run before Konak's state is managed: each asks `try_state`
+    /// before anything that would panic without it (audit 12-20 B-F1).
+    #[test]
+    fn the_rerenders_check_the_state_before_using_it() {
+        let src = include_str!("lib.rs");
+        for f in ["fn rerender_for_ports(", "fn rerender_for_lan_ip(", "fn rerender_as_ops("] {
+            let body = &src[src.find(f).unwrap_or_else(|| panic!("{f}"))..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let (guard, used) = (body.find("app.try_state::<Konak>()"), body.find("app.state::<Konak>()"));
+            assert!(guard.is_some() && (used.is_none() || guard < used), "{f}: try_state at {guard:?}, state at {used:?}");
+        }
+    }
+
+    /// The panel's pause notice says how many requests within how many minutes from the numbers
+    /// the pause is made of, sent with the event, not from numbers copied into the texts (audit
+    /// 12-20 TQ section 3).
+    #[test]
+    fn the_pause_notice_carries_the_pause_numbers() {
+        let v = paused_event(1234);
+        assert_eq!(v, serde_json::json!({"until_unix": 1234, "count": confirm::PAUSE_AFTER_DENIALS, "minutes": confirm::PAUSE_S / 60}));
+        for l in [LOCALE_EN, LOCALE_TR] {
+            let l: serde_json::Value = serde_json::from_str(l).unwrap();
+            let text = l["panel"]["mcp"]["paused"].as_str().unwrap();
+            assert!(["{count}", "{minutes}", "{time}"].iter().all(|p| text.contains(p)), "{text}");
+            assert!(!text.chars().any(|c| c.is_ascii_digit()), "a number copied into the text: {text}");
+        }
+    }
+
+    /// The setup program shows Konak's own icon, not NSIS's default.
     #[test]
     fn the_installer_has_konaks_icon() {
         let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
@@ -2346,6 +2412,7 @@ mod tests {
             include_str!("records.rs"),
             include_str!("folder_check.rs"),
             include_str!("mcp.rs"),
+            include_str!("confirm.rs"),
         ];
         let locales: Vec<serde_json::Value> = [LOCALE_EN, LOCALE_TR].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let has_text = |code: &str| {
@@ -2353,7 +2420,7 @@ mod tests {
                 [&l["errors"][code], &l["panel"]["restore"]["note"][code], &l["panel"]["backup"]["step"][code]].iter().any(|v| v.is_string())
             })
         };
-        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove)_[a-z_]+)""#).unwrap();
+        let re = regex::Regex::new(r#""((?:backup|restore|settings|password|autostart|update|undo|storage|install|folder|name|remove|breaking)_[a-z_]+)""#).unwrap();
         // Literals of that shape that are not codes (a settings field in tests, a record field, MCP tool names and
         // fields).
         const NOT_CODES: &[&str] = &["password_set", "install_app", "install_id", "storage_paths", "remove_app", "update_app", "backup_now", "backup_info"];

@@ -209,6 +209,15 @@ impl Slot {
             }
         }
     }
+
+    /// Drops request `id` when its handler failed (a panic in Konak): neither a cooldown nor a step
+    /// toward the pause, since the client did nothing wrong, and a pause begun here could not tell
+    /// the window.
+    pub fn abandon(&mut self, id: &str) {
+        if self.pending.as_ref().is_some_and(|p| p.payload.id == id) {
+            self.pending = None;
+        }
+    }
 }
 
 impl Slot {
@@ -268,15 +277,14 @@ fn reply(outcome: Outcome, error: impl Into<String>) -> Reply {
     Reply::new(outcome, Some(error.into()))
 }
 
-/// Withdraws request `id` if the handler unwinds while it waits, so a panic in the host does not
-/// leave the slot taken until the request expires.
+/// Drops request `id` if the handler unwinds while it waits, so a panic in the host does not
+/// leave the slot taken until the request expires (`Slot::abandon`: it counts toward nothing).
 struct WithdrawOnUnwind<'a, H: Host>(&'a H, &'a str);
 
 impl<H: Host> Drop for WithdrawOnUnwind<'_, H> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let now = self.0.now();
-            self.0.slot().lock().unwrap_or_else(PoisonError::into_inner).withdraw(self.1, now, false);
+            self.0.slot().lock().unwrap_or_else(PoisonError::into_inner).abandon(self.1);
         }
     }
 }
@@ -448,6 +456,8 @@ mod tests {
         assert_eq!(s.answer("u1", true, &[2], 20).unwrap_err(), "breaking_not_ticked");
         assert!(!rx.try_recv().unwrap(), "refused as a denial");
         assert!(s.current(20).is_none());
+        // Taken as a denial: the same request is in its cooldown.
+        assert_eq!(s.open(update("u1b"), 21).unwrap_err(), DECLINED_RECENTLY);
         let rx = s.open(update("u2"), 300).unwrap();
         s.answer("u2", true, &[4, 2], 310).unwrap();
         assert!(rx.try_recv().unwrap());
@@ -831,6 +841,22 @@ mod tests {
         assert!(f.slot.lock().unwrap().current(NOW).is_none());
         assert!(f.runs.borrow().is_empty());
         assert!(reopen(&f).is_ok(), "no cooldown either");
+    }
+
+    /// A handler that panics is Konak's fault, not the client's: it counts toward no pause, so a
+    /// pause can never start on a path that would not tell the window (audit 12-20 R-F6).
+    #[test]
+    fn a_panicking_host_counts_toward_no_pause() {
+        let f = Fake { panic_on_shown: true, ..fake(None) };
+        for (i, at) in [NOW - 20, NOW - 10].into_iter().enumerate() {
+            let id = format!("h{i}");
+            let _rx = f.slot.lock().unwrap().open(payload(&id, at + 400), at).unwrap();
+            assert!(f.slot.lock().unwrap().withdraw(&id, at, false), "a client that hung up");
+        }
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&f))).is_err());
+        let mut s = f.slot.lock().unwrap();
+        assert_eq!(s.take_pause_notice(), None, "no pause began");
+        assert!(s.open(payload("next", NOW + 400), NOW + 1).is_ok());
     }
 
     #[test]
