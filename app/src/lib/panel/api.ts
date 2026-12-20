@@ -225,6 +225,8 @@ export type BackupEntry = {
   skipped?: number;
   notes?: string[];
 };
+/** What Konak's start did to a restore its end cut off (`restore_notice`); `app` is the app's id. */
+export type RestoreNotice = { app: string; kind: "rolled_back" | "record_not_saved" };
 /** The newest run the schedule started (`last_scheduled_backup`). */
 export type ScheduledRun = {
   created_unix: number;

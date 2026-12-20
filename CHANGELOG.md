@@ -51,6 +51,8 @@ Every change goes under **Unreleased** until the release that ships it.
   The app's restore now fails instead, and the app keeps the data it had.
 - **Opening a backup file in the restore dialog stays quick.** Looking for the backup's certificate no longer
   reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
+- **A restore that Konak finished at its start says when the app's install record could not be saved.**
+  The window shows a notice naming the app, instead of only a line in the log.
 - **A backup cut short is in the backup history.** When Konak was closed or the PC turned off during a
   backup, the run left no trace; it is now listed as a backup that did not finish.
 - **A cancelled backup lists only the apps it got to.** Its row in the backup history named every app chosen,

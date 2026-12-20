@@ -905,6 +905,7 @@
       "backup_partial": "Son zamanlanmış yedekleme kaydedildi, ancak içinde olması gerekenlerden {count} tanesi dışarıda kaldı; örneğin sürücüsü bağlı olmayan bir klasör. Hangileri olduğunu görmek için yedekleme ayarlarını açın.",
       "backup_open": "Yedekleme ayarları",
       "restore_rolled_back": "{app} geri yüklemesi tamamlanmadı, çünkü sürerken Konak kapandı. {app} geri yüklemeden önceki verilerine döndü. Yedekleme ayarlarından yeniden geri yükleyebilirsiniz.",
+      "restore_record_not_saved": "{app} geri yüklemesi Konak kapanınca yarıda kaldı. Konak bu açılışta onu tamamladı, ancak uygulamanın kurulum kaydını kaydedemedi. {app} uygulamasının çalıştığını ve beklediğiniz klasörleri kullandığını kontrol edin; ayrıntılar günlükte.",
       "drive_low": "Konak'ı barındıran {drive} sürücüsünde yalnızca {free} boş yer kaldı. Dolduğunda hiçbir uygulama bir şey kaydedemez. O sürücüde yer açın.",
       "backup_choice_not_saved": "{app} kuruldu, ancak Konak dosyalarının yedeklenmesiyle ilgili seçiminizi kaydedemedi. Yedekleme ayarlarını açıp oradan kontrol edin."
     },

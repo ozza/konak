@@ -1253,16 +1253,17 @@ async fn last_scheduled_backup(app: AppHandle) -> Result<Option<backup::Schedule
     blocking(app, backup::last_scheduled).await
 }
 
-/// The app a restore Konak's end cut off was rolled back for (null when none), for the panel's notice.
+/// What Konak's start did to a restore its end cut off (null when nothing), for the panel's notice:
+/// the app rolled back, or completed without its install record saved.
 #[tauri::command]
-async fn restore_rolled_back(app: AppHandle) -> Result<Option<String>, String> {
-    blocking(app, restore::rolled_back_app).await
+async fn restore_notice(app: AppHandle) -> Result<Option<restore::RestoreNotice>, String> {
+    blocking(app, restore::restore_notice).await
 }
 
-/// The user dismissed the rolled-back restore notice.
+/// The user dismissed the restore notice.
 #[tauri::command]
-async fn dismiss_restore_rollback(app: AppHandle) -> Result<(), String> {
-    blocking(app, restore::clear_rolled_back).await
+async fn dismiss_restore_notice(app: AppHandle) -> Result<(), String> {
+    blocking(app, restore::clear_restore_notice).await
 }
 
 /// The tray's Quit: refused, with a dialog of Konak's own, while a backup, restore or startup
@@ -2150,8 +2151,8 @@ pub fn run() {
             cancel_backup,
             backup_status,
             last_scheduled_backup,
-            restore_rolled_back,
-            dismiss_restore_rollback,
+            restore_notice,
+            dismiss_restore_notice,
             list_backups,
             inspect_backup,
             user_file_sizes,
