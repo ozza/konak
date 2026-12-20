@@ -85,6 +85,9 @@ pub enum Op {
 }
 
 impl Op {
+    /// Every op, in declaration order (pinned by `every_op_is_listed_and_spelled_as_on_the_wire`).
+    pub const ALL: [Op; 9] = [Op::Install, Op::Remove, Op::Start, Op::Stop, Op::Restart, Op::Rename, Op::Claim, Op::Update, Op::Backup];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Op::Install => "install",
@@ -1222,6 +1225,37 @@ mod tests {
         assert!(g.enter().is_none());
         drop(b);
         assert!(g.enter().is_some());
+    }
+
+    /// Item 45.6: `Op::ALL` holds every op: a new op needs an arm in `next` (the compiler asks for
+    /// it), and the walk it makes must equal `ALL`. `as_str` is the spelling serde puts on the wire,
+    /// for every op and outcome.
+    #[test]
+    fn every_op_is_listed_and_spelled_as_on_the_wire() {
+        let next = |op: Op| match op {
+            Op::Install => Some(Op::Remove),
+            Op::Remove => Some(Op::Start),
+            Op::Start => Some(Op::Stop),
+            Op::Stop => Some(Op::Restart),
+            Op::Restart => Some(Op::Rename),
+            Op::Rename => Some(Op::Claim),
+            Op::Claim => Some(Op::Update),
+            Op::Update => Some(Op::Backup),
+            Op::Backup => None,
+        };
+        let walked: Vec<Op> = std::iter::successors(Some(Op::Install), |op| next(*op)).collect();
+        assert_eq!(walked, Op::ALL);
+        for op in Op::ALL {
+            assert_eq!(serde_json::to_value(op).unwrap(), op.as_str(), "{op:?}");
+            assert_eq!(serde_json::from_value::<Op>(op.as_str().into()).unwrap(), op);
+        }
+        for outcome in [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Busy, Outcome::Invalid, Outcome::Running] {
+            // A new outcome makes this match non-exhaustive: add it to the list above.
+            match outcome {
+                Outcome::Done | Outcome::Failed | Outcome::Denied | Outcome::Busy | Outcome::Invalid | Outcome::Running => {}
+            }
+            assert_eq!(serde_json::to_value(outcome).unwrap(), outcome.as_str(), "{outcome:?}");
+        }
     }
 
     #[test]

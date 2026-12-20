@@ -2533,16 +2533,15 @@ mod tests {
 
     #[test]
     fn attention_text_names_the_action_and_the_app() {
-        for op in [pipe::Op::Install, pipe::Op::Remove, pipe::Op::Start, pipe::Op::Stop, pipe::Op::Restart, pipe::Op::Rename, pipe::Op::Claim, pipe::Op::Update] {
-            let (title, body) = attention_text(op.as_str(), "jellyfin");
-            assert!(title.contains("Jellyfin") && !title.contains('{') && !title.starts_with("panel."), "{op:?}: {title}");
+        // Every op (item 45.6); a backup names no app.
+        for op in pipe::Op::ALL {
+            let app = if op == pipe::Op::Backup { "" } else { "jellyfin" };
+            let (title, body) = attention_text(op.as_str(), app);
+            assert!((app.is_empty() || title.contains("Jellyfin")) && !title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{op:?}: {title}");
             assert!(!body.is_empty() && !body.starts_with("panel."), "{body}");
         }
         // An id without a display name is shown as it is.
         assert!(attention_text("install", "nosuchapp").0.contains("nosuchapp"));
-        // A backup names no app.
-        let (title, _) = attention_text(pipe::Op::Backup.as_str(), "");
-        assert!(!title.is_empty() && !title.contains('{') && !title.starts_with("panel."), "{title}");
     }
 
     /// The tray's Quit and the panel name an update as what runs, not a restore.
