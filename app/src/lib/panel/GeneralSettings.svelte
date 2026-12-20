@@ -3,14 +3,11 @@
   import { onMount } from "svelte";
   import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import { t } from "$lib/i18n";
-  import { applyTheme, loadTheme, THEMES, type Theme } from "$lib/theme";
   import type { KonakUpdate, Language, Settings } from "./api";
+  import ThemeSetting from "./ThemeSetting.svelte";
 
-  // Theme lives in this browser profile (localStorage); language and autostart are Konak settings.
+  // Language and autostart are Konak settings; the theme (ThemeSetting) lives in this browser profile.
   let { settings, onsave }: { settings: Settings; onsave: (patch: (s: Settings) => Settings) => Promise<string | null> } = $props();
-
-  let theme = $state<Theme>(loadTheme());
-  $effect(() => applyTheme(theme));
 
   // The list only picks; "Apply" saves and reloads, so moving through the list with the arrow keys
   // does not reload the window on the first key press.
@@ -58,17 +55,7 @@
 <section aria-labelledby="general-title" class="card gap-5">
   <h2 id="general-title" class="text-base font-semibold">{t("panel.settings.general")}</h2>
 
-  <fieldset class="flex flex-col gap-1.5">
-    <legend class="mb-1.5 text-sm font-medium">{t("panel.header.theme")}</legend>
-    <div class="flex flex-wrap gap-2">
-      {#each THEMES as option (option)}
-        <label class="flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border border-control px-3 text-sm has-[:checked]:border-accent has-[:checked]:bg-accent/10">
-          <input type="radio" name="theme" value={option} bind:group={theme} class="size-4 accent-accent" />
-          {t(`panel.header.theme_${option}`)}
-        </label>
-      {/each}
-    </div>
-  </fieldset>
+  <ThemeSetting />
 
   <div class="flex flex-col gap-1.5">
     <label for="language" class="text-sm font-medium">{t("panel.settings.language")}</label>

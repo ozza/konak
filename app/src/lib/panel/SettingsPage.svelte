@@ -6,6 +6,7 @@
   import BackupSettings from "./BackupSettings.svelte";
   import GeneralSettings from "./GeneralSettings.svelte";
   import RestoreDialog from "./RestoreDialog.svelte";
+  import ThemeSetting from "./ThemeSetting.svelte";
 
   let { apps }: { apps: AppInfo[] } = $props();
 
@@ -56,6 +57,8 @@
 
   {#if loadError}
     <p class="text-sm text-error" role="alert">{loadError}</p>
+    <!-- The theme does not depend on Konak's settings file. -->
+    <section aria-label={t("panel.settings.general")} class="card gap-5"><ThemeSetting /></section>
   {:else if !settings}
     <p class="text-sm text-muted" role="status">{t("panel.loading")}</p>
   {:else}
