@@ -811,7 +811,7 @@ mod tests {
     /// and its result can then hold the distro's text: the distro's state is read after the
     /// operation, so that text is redacted with the secret values (here: unreadable, so withheld).
     #[test]
-    fn a_write_that_starts_the_distro_is_redacted_as_running() {
+    fn a_write_that_starts_the_distro_is_treated_as_running() {
         let paths = crate::settings::tests::temp_paths("mcp-write-started");
         let hang = shell::fake::hanging_wsl("mcp-started");
         let name = paths.distro.clone();
@@ -830,9 +830,9 @@ mod tests {
     }
 
     /// The other way round: the distro ran when the write began and was stopped by the time it
-    /// ended; its text in the result is still redacted with the secret values.
+    /// ended; its text in the result is still redacted with the secret values (here: withheld).
     #[test]
-    fn a_write_during_which_the_distro_stopped_is_redacted_as_running() {
+    fn a_write_during_which_the_distro_stopped_is_treated_as_running() {
         let paths = crate::settings::tests::temp_paths("mcp-write-stopped");
         let hang = shell::fake::hanging_wsl("mcp-stopped");
         let name = paths.distro.clone();
