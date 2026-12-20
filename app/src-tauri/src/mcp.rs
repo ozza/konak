@@ -483,7 +483,7 @@ impl Server {
 
     #[tool(description = "Konak overview: setup steps and whether setup is done, the distro state, installed apps with live status, URL, the IP address URL while the app is served by the PC's LAN IP (lan_url, for devices that cannot open .local names), containers and whether they are claimed (unclaimed apps are reachable only from this PC until their admin account exists, and have no .local name yet), and the supervisor heartbeat age (stale after 60 s). The apps' status is read live, but a Konak that ended less than 60 s ago still looks alive in the heartbeat: check heartbeat.age_s and stale.")]
     async fn konak_status(&self) -> Result<String, String> {
-        self.run(|p, d| status(p, d)).await
+        self.run(status).await
     }
 
     #[tool(description = "Last log lines of an installed app's containers (default 200, at most 1000), with secrets redacted.")]
