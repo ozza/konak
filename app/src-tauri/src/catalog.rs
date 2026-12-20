@@ -492,8 +492,9 @@ fn is_unassigned(port: &u16) -> bool {
 }
 
 /// Images whose data an update may have to migrate: a definition above revision 1 that runs one
-/// needs a `migration_probe`.
-const DB_IMAGES: [&str; 4] = ["postgres", "mariadb", "mysql", "mongo"];
+/// needs a `migration_probe`. The last part of the repository, exactly: the official names and the
+/// common ones that spell the name out or name a variant (`bitnami/postgresql`, `mongodb/mongodb-community-server`).
+const DB_IMAGES: [&str; 9] = ["postgres", "postgresql", "mariadb", "mariadb-galera", "mysql", "mongo", "mongodb", "mongodb-community-server", "mongodb-enterprise-server"];
 
 /// `.local` name rule, also used for app ids: a DNS label in lower case.
 pub fn valid_label(s: &str) -> bool {
@@ -2384,6 +2385,10 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
             assert!(!is_db_image(&format!("example.test/{other}")), "{other}");
         }
         assert!(is_db_image("postgres") && is_db_image("ghcr.io/x/postgres") && is_db_image("registry.test:5000/mariadb"));
+        // The common repositories that spell the database's name out, or name a database's variant.
+        for db in ["bitnami/postgresql", "bitnami/mongodb", "mongodb/mongodb-community-server", "mongodb/mongodb-enterprise-server", "bitnami/mariadb-galera", "bitnami/mysql"] {
+            assert!(is_db_image(&format!("docker.io/{db}")), "{db}");
+        }
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
     }
 
