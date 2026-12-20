@@ -27,6 +27,8 @@ Every change goes under **Unreleased** until the release that ships it.
   was refused although Windows accepts the name.
 - **Restored photos and files keep their dates.** Files a restore writes into Photos, Media or an app's folder
   get the date they had when they were backed up, instead of the day of the restore.
+- **A restore says when a file may be incomplete.** A file that was being changed while the backup read it is
+  still restored, but the restore now says its copy may be incomplete instead of passing it off as whole.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed

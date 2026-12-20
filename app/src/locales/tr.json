@@ -864,6 +864,7 @@
         "restore_earlier_rolled_back": "Bir uygulamanın daha önceki geri yüklemesi bitmemişti; Konak önce onu geri aldı, o uygulama geri yüklemeden önceki verilerine döndü.",
         "restore_earlier_completed": "Bir uygulamanın daha önceki geri yüklemesi bitmemişti; Konak önce onu tamamladı.",
         "restore_earlier_record_not_saved": "Bir uygulamanın daha önceki geri yüklemesi bitmemişti; Konak önce onu tamamladı ama o uygulamanın kurulum kaydını kaydedemedi. Ayrıntılar günlükte.",
+        "restore_files_incomplete": "Bazı dosyalar yedekleme onları okurken değişiyordu; geri yüklenen kopyaları eksik olabilir. Günlükte adları yazıyor.",
         "restore_volume_ignored": "Yedekte, uygulamanın bu sürümünün kullanmadığı veriler vardı; bunlar dışarıda bırakıldı.",
         "restore_shell_files_disabled": "Yedekteki kısayollar, tema dosyaları ve klasör ayar dosyaları (desktop.ini), Windows Gezgini bunları kendiliğinden işlediği için adlarının sonuna \".disabled\" eklenerek geri yüklendi. Bu eki yalnızca güvendiğiniz dosyalardan kaldırın.",
         "restore_app_older": "Bir uygulama, daha eski bir veritabanı sürümüyle alınmış bir yedekten geri yüklendi. Başlamazsa, yedeği alan Konak sürümüyle geri yükleyin.",

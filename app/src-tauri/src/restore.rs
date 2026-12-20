@@ -168,7 +168,8 @@ pub struct Summary {
     /// `restore_after_state_rewind_pending` (the app was restored stopped: the check runs when it
     /// next starts), `restore_earlier_rolled_back` / `restore_earlier_completed` (an earlier
     /// restore's unfinished turn was undone or completed before this run's checks),
-    /// `restore_earlier_record_not_saved` (completed, but its install record could not be written).
+    /// `restore_earlier_record_not_saved` (completed, but its install record could not be written),
+    /// `restore_files_incomplete` (user files the backup flagged as changed while it read them).
     pub notes: Vec<&'static str>,
     /// Per app whose turn ran (restored or failed), its user folders (content, a library it writes
     /// to) that this run brought nothing back into and that hold no file on this PC: the app may not
@@ -295,6 +296,9 @@ pub struct FolderResult {
     pub failed: u64,
     /// The first failure's reason.
     pub error: Option<String>,
+    /// Of the files written: those the backup flagged as changed while it read them (`checksums.json`'s
+    /// `skipped`), which may be incomplete.
+    pub incomplete: u64,
 }
 
 /// Where a run failed as a whole (an app's failure is in `Summary::failed` instead).
@@ -1141,6 +1145,8 @@ struct Verified {
     /// Where things come in the file: each app's first entry, and the first entry of each
     /// library and of each app's content.
     order: Order,
+    /// The entries the backup flagged as changed while it read them (`checksums.json`'s `skipped`).
+    changed: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1174,6 +1180,9 @@ impl Order {
         req.libraries.iter().any(library) || req.content.iter().any(content)
     }
 }
+
+/// How the backup's `skipped` names an entry that is in the file but changed while it was read.
+const CHANGED_WHILE_READ: &str = " (changed while it was read)";
 
 fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
     let manifest = backup.manifest.clone();
@@ -1213,7 +1222,8 @@ fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
             fail(VERIFY, format!("{code}: {}", e.detail))
         })?;
     let total = sums.entries.iter().skip(1).map(|e| e.size).sum();
-    Ok(Verified { manifest, total, ca: crt.zip(key), entries: sums.entries, order })
+    let changed = sums.skipped.iter().filter_map(|s| s.strip_suffix(CHANGED_WHILE_READ)).map(String::from).collect();
+    Ok(Verified { manifest, total, ca: crt.zip(key), entries: sums.entries, order, changed })
 }
 
 // ---- The run ---------------------------------------------------------------------------------------
@@ -1642,7 +1652,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = reopen().map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
+        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, changed: &v.changed, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
         // Each entry is checked against the verified one as it is read, before the next is handed
         // out (so before the app it ends is committed): a share that serves other bytes the
         // second time fails the run as `restore_file_changed`.
@@ -1868,6 +1878,8 @@ struct Walk<'a> {
     /// This PC's content folders of each chosen app (`content_roots`).
     roots: &'a BTreeMap<String, Result<BTreeMap<String, String>, String>>,
     manifest: &'a Manifest,
+    /// `Verified::changed`.
+    changed: &'a [String],
     count: &'a Cell<u64>,
     current: Current,
     seen: Vec<String>,
@@ -1945,7 +1957,11 @@ impl Walk<'_> {
                         self.disarmed.count += 1;
                         self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
+                    let flagged = self.flagged(&format!("{library}/{rel}"), &result);
                     self.count_file(library_step(library), None, library, result);
+                    if let Some(entry) = flagged {
+                        self.note_changed(&entry, library_step(library), library, None);
+                    }
                 }
             }
             Entry::Content { app, var, rel } => {
@@ -1977,12 +1993,32 @@ impl Walk<'_> {
                         self.disarmed.count += 1;
                         self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
+                    let flagged = self.flagged(&format!("content/{app}/{var}/{rel}"), &result);
                     self.count_file(CONTENT, Some(app), app, result);
+                    if let Some(entry) = flagged {
+                        self.note_changed(&entry, CONTENT, app, Some(app));
+                    }
                 }
             }
             _ => self.end_current(),
         }
         io::copy(&mut t, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// `entry` when it was written and the backup flagged it as changed while it read it.
+    fn flagged(&self, entry: &str, result: &Result<Merged, String>) -> Option<String> {
+        (matches!(result, Ok(Merged::Written | Merged::KeptBoth | Merged::Replaced)) && self.changed.iter().any(|c| c == entry)).then(|| entry.to_string())
+    }
+
+    /// A `flagged` file: counted in its folder's `FolderResult::incomplete`, logged, and noted once
+    /// (`restore_files_incomplete`).
+    fn note_changed(&mut self, entry: &str, step: &str, key: &str, app: Option<&str>) {
+        log(self.ctx.paths, &format!("restore {step} {key}: {entry} was changing while it was backed up; restored, but it may be incomplete"));
+        let slots = if app.is_some() { &mut self.summary.content } else { &mut self.summary.libraries };
+        slots.entry(key.to_string()).or_default().incomplete += 1;
+        if !self.summary.notes.contains(&"restore_files_incomplete") {
+            self.summary.notes.push("restore_files_incomplete");
+        }
     }
 
     /// One user file's result in its folder's `FolderResult` (`summary.content` for an app's
@@ -4936,7 +4972,7 @@ mod tests {
         let after = names_in(&paths.photos);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((skipped.libraries.get("photos"), before), (None, vec!["b.jpg".to_string()]));
-        assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None }));
+        assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0 }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
     }
@@ -4961,6 +4997,44 @@ mod tests {
         assert_eq!((a, b2), (backed_up, backed_up));
         assert_ne!(b, backed_up, "the file that was here keeps its time");
         assert_eq!(c, today, "an identical file is left alone");
+    }
+
+    /// A file the backup flagged as changed while it was read (`checksums.json`'s `skipped`: it
+    /// shrank and was padded, or grew and only its start is in the file) is restored, but counted
+    /// and noted as possibly incomplete instead of passing for a whole file.
+    #[test]
+    fn a_file_the_backup_flagged_as_changing_is_reported_incomplete() {
+        let (paths, file) = setup("photos-changed", &[]);
+        let m = Manifest {
+            format: fmt::FORMAT,
+            konak_version: "0.1.0".into(),
+            install_id: None,
+            own_proof: None,
+            created_unix: 1,
+            apps: vec![],
+            libraries: BTreeMap::from([("photos".to_string(), 7)]),
+            content: BTreeMap::new(),
+            konak_files: vec!["state.json".into(), "settings.json".into()],
+        };
+        let out = io::BufWriter::new(std::fs::File::create(&file).unwrap());
+        let mut w = fmt::Writer::new(out, &pw("the backup password"), &m, TEST_LOG_N).unwrap();
+        w.add_bytes("konak/state.json", b"{}", 0o600, 1).unwrap();
+        w.add_bytes("konak/settings.json", b"{}", 0o600, 1).unwrap();
+        assert!(w.add_reader("photos/whole.jpg", 3, &b"abc"[..], 0o644, 1).unwrap());
+        // It shrank from 4 bytes to 2 while it was read: padded, and listed as skipped.
+        assert!(!w.add_reader("photos/2026/shrank.jpg", 4, &b"ab"[..], 0o644, 1).unwrap());
+        let (mut f, _) = w.finish(1).unwrap();
+        f.flush().unwrap();
+        drop(f);
+        let summary = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let written = paths.photos.join("2026").join("shrank.jpg").is_file();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let r = summary.libraries.get("photos").cloned().unwrap_or_default();
+        assert_eq!((r.written, r.incomplete), (2, 1), "{r:?}");
+        assert!(written);
+        assert!(summary.notes.contains(&"restore_files_incomplete"), "{:?}", summary.notes);
+        assert!(log.contains("2026/shrank.jpg"), "{log}");
     }
 
     /// install.log says where a library's files go and how its step ended.
@@ -5030,7 +5104,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(names, ["other.lnk", "other.lnk.disabled", "same.lnk"]);
         assert_eq!(disabled, b"backup");
-        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None }));
+        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None, incomplete: 0 }));
     }
 
     /// The note and the log speak of the files that came back disabled, not of ones that failed.
@@ -5176,11 +5250,11 @@ mod tests {
             (summary.content.get("vaultwarden").cloned(), got)
         };
         let (merged, (names, a, restored, before, c)) = run("merge", false);
-        assert_eq!(merged, Some(FolderResult { written: 1, identical: 1, kept_both: 1, replaced: 0, failed: 0, error: None }));
+        assert_eq!(merged, Some(FolderResult { written: 1, identical: 1, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0 }));
         assert_eq!(names, ["a (restored).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("mine", "backup", "", "new"));
         let (replaced, (names, a, restored, before, c)) = run("replace", true);
-        assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None }));
+        assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None, incomplete: 0 }));
         assert_eq!(names, ["a (before restore).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("backup", "", "mine", "new"));
     }
