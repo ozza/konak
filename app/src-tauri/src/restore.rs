@@ -2343,8 +2343,11 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     if value.get("definition").map_or(1, catalog::definition_format) > u64::from(catalog::FORMAT) {
         return Err("restore_update_konak_first".into());
     }
-    let rec: InstallRecord = records::decode(value.clone())
-        .map_err(|e| if e.starts_with("unknown format") { damaged("has an unknown format") } else { damaged(&format!("cannot be read: {e}")) })?;
+    // Newer and legacy formats are told above: any other than the current one is unknown.
+    if format != u64::from(records::FORMAT) {
+        return Err(damaged("has an unknown format"));
+    }
+    let rec: InstallRecord = records::decode(value.clone()).map_err(|e| damaged(&format!("cannot be read: {e}")))?;
     if rec.definition.id() != am.id {
         return Err(damaged("is of another app"));
     }
