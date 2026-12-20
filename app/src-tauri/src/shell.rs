@@ -1,11 +1,14 @@
 //! Running Windows and WSL commands without flashing console windows.
 
 use std::io::Write;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -15,10 +18,17 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A command that never opens a console window. `WSL_UTF8` makes wsl.exe print UTF-8 instead of UTF-16.
 /// `WSLENV` is cleared: no Windows variable is forwarded into Konak's distro, whose scripts run as root.
+/// A bare name of a Windows tool (`powershell.exe`, `wsl.exe`, `certutil.exe`...) runs from the System32
+/// folder by its full path: Windows would look in Konak's own install folder first, which is per user and
+/// so writable by any program the user runs.
 pub fn hidden(program: &str) -> Command {
     #[cfg(test)]
     let program = &fake::program(program);
-    let mut cmd = Command::new(program);
+    let tool = (!program.contains(['\\', '/', ':'])).then(|| system_tool(program)).filter(|p| p.is_file());
+    let mut cmd = match tool {
+        Some(path) => Command::new(path),
+        None => Command::new(program),
+    };
     cmd.creation_flags(CREATE_NO_WINDOW).env("WSL_UTF8", "1").env_remove("WSLENV");
     cmd
 }
@@ -47,6 +57,27 @@ fn script_input(script: &str) -> String {
 /// The `bash -c` string `DistroWriter` runs: `PID1_NS_SH`, then `RUN_B64`.
 pub(crate) fn writer_command() -> String {
     format!("{PID1_NS_SH}{RUN_B64}")
+}
+
+/// The System32 folder, as Windows reports it (`GetSystemDirectoryW`); `%SystemRoot%\\System32` if
+/// it does not answer.
+pub fn system_dir() -> PathBuf {
+    let mut buf = [0u16; 260];
+    // SAFETY: the buffer and its length in characters.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n > 0 && n < buf.len() {
+        return PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    }
+    PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32")
+}
+
+/// The full path of the Windows tool `name` in `system_dir` (PowerShell has its own folder there).
+pub fn system_tool(name: &str) -> PathBuf {
+    let sys = system_dir();
+    if name.eq_ignore_ascii_case("powershell.exe") {
+        return sys.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    }
+    sys.join(name)
 }
 
 pub struct Out {
@@ -503,6 +534,22 @@ pub(crate) mod fake {
     }
 }
 
+/// `s` as a PowerShell single-quoted string literal. Windows PowerShell reads U+2018, U+2019,
+/// U+201A and U+201B as single quotes too, so each of them is doubled like `'`: a path such as
+/// `C:\Users\O’Brien` stays one string.
+pub fn ps_quote(s: &str) -> String {
+    let mut q = String::with_capacity(s.len() + 2);
+    q.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            q.push(c);
+        }
+        q.push(c);
+    }
+    q.push('\'');
+    q
+}
+
 /// Last few lines of command output, for error messages.
 pub fn tail(text: &str, lines: usize) -> String {
     let v: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -655,6 +702,39 @@ mod tests {
         let _ = distro_read("konak-nonexistent", "echo b\n", &[], |_| Ok(()));
         drop(guard);
         assert_eq!(*seen.borrow(), ["echo a\n", "echo b\n"], "the runner gets the script after the prelude");
+    }
+
+    /// System tools run by absolute path from the System32 folder, never from Konak's own install
+    /// folder (per user, so writable by any program the user runs) or from the PATH.
+    #[test]
+    fn system_tools_run_from_system32() {
+        let sys = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let program = |p: &str| hidden(p).get_program().to_string_lossy().to_lowercase();
+        let lower = |p: std::path::PathBuf| p.to_string_lossy().to_lowercase();
+        for tool in ["whoami.exe", "icacls.exe", "certutil.exe", "reg.exe", "taskkill.exe", "ping.exe", "cmd.exe"] {
+            assert_eq!(program(tool), lower(sys.join(tool)));
+        }
+        assert_eq!(program("powershell.exe"), lower(sys.join(r"WindowsPowerShell\v1.0\powershell.exe")));
+        assert_eq!(program(r"C:\Konak\bin\caddy.exe"), r"c:\konak\bin\caddy.exe", "a full path stays as it is");
+        assert_eq!(program("konak-no-such-tool.exe"), "konak-no-such-tool.exe", "not a system tool: left to Windows");
+    }
+
+    /// Windows PowerShell ends a single-quoted string at U+2018, U+2019, U+201A and U+201B as well as
+    /// at `'`: a user name such as `O’Brien` must not cut a path short.
+    #[test]
+    fn ps_quote_doubles_every_quote_powershell_reads() {
+        assert_eq!(ps_quote("O\u{2019}Brien's"), "'O\u{2019}\u{2019}Brien''s'");
+        assert_eq!(ps_quote("\u{2018}\u{201a}\u{201b}"), "'\u{2018}\u{2018}\u{201a}\u{201a}\u{201b}\u{201b}'");
+        assert_eq!(ps_quote(r"C:\plain"), r"'C:\plain'");
+    }
+
+    /// The same, through a real (unelevated, read-only) PowerShell: the string comes back intact.
+    #[test]
+    fn ps_quote_round_trips_through_powershell() {
+        let s = "C:\\Users\\O\u{2019}Brien\\x';\u{2018}$(whoami)\u{201a}\u{201b}\"`";
+        let out = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("[string]::Join(',', [int[]][char[]]{})", ps_quote(s))]);
+        let want: Vec<String> = s.chars().map(|c| (c as u32).to_string()).collect();
+        assert_eq!(out.text.trim(), want.join(","), "{}", out.text);
     }
 
     /// Unit tests cannot start wsl.exe: a distro call fails as with a missing distro.

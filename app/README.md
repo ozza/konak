@@ -153,9 +153,12 @@ entry instead of `done`: `{result, size_bytes, left_out}`, where `result` is `fi
 `finished_with_items_left_out` and `left_out` holds a reason code per item left out.
 
 How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/panel/McpConfirm.svelte`):
-- `konak.exe --mcp` sends each request over a named pipe, `\\.\pipe\konak-<user hash>-<distro>`, to the
-  running Konak. The pipe accepts only the current Windows user, local clients and medium integrity or
-  higher. The client checks that the server is the same konak.exe file running as the same user.
+- `konak.exe --mcp` sends each request over a named pipe, `\\.\pipe\konak-<user hash>-<id>-<distro>`, to the
+  running Konak. `<id>` is 128 random bits Konak picks each time it creates the pipe and writes to
+  `mcp-pipe.id` in its data folder (readable by the user alone), so another account cannot predict the
+  name. The pipe accepts only the current Windows user, local clients and medium integrity or higher.
+  The client checks that the server is the same konak.exe file running as the same user, and opens the
+  pipe again (up to 5 times) when it is not.
 - Konak validates the request first: an unknown app, an invalid name, an app busy with another
   operation or a request that would change nothing is refused without a dialog.
 - The dialog names the requesting program (as it reports itself, unverified), the action and its
@@ -340,9 +343,12 @@ and can be removed and backed up; it gets no updates, and a backup of it restore
 that made it (another install refuses it with `unknown_app`, as no definition can vouch for the record).
 
 ## Uninstall
-Run the uninstaller from Windows Settings. Before it removes any file, it asks one question: also
-delete all Konak data? The default is No. Silent (`/S`) and passive runs take No without asking, and
-updates (`/UPDATE`) skip the cleanup. Then it runs `konak.exe --uninstall [--purge]`
+Run the uninstaller from Windows Settings. Its first page has Tauri's "Delete the application data"
+box (not ticked by default); when it is ticked, Konak asks once more, with a message that says what goes
+and what stays (default No). Silent (`/S`) and passive runs never show the page, so they keep the data,
+and a silent run also leaves the steps that need a Windows dialog or a UAC prompt (the root certificate in
+the trust store, the firewall group) for a later uninstall from Settings. Updates (`/UPDATE`) skip the
+cleanup. Then it runs `konak.exe --uninstall [--purge]`
 (`src-tauri/src/uninstall.rs`, hooked in through `src-tauri/windows/hooks.nsh`):
 
 While a backup, restore, app update or startup recovery runs, the uninstall (and an update's `--stop`) waits up

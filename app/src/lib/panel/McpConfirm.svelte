@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { locale, t } from "$lib/i18n";
-  import { appName, backupLines, formatBytes, type BackupChoice, releaseNotes, UNDO_DAYS } from "./api";
+  import { appName, backupLines, errorText, formatBytes, type BackupChoice, releaseNotes, UNDO_DAYS } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";
 
@@ -33,8 +33,10 @@
   let armed = $state(false);
   let denyButton = $state<HTMLButtonElement>();
   let answerError = $state<string | null>(null);
-  // Requests were denied too often: until then the backend denies new ones without a dialog.
-  let pausedUntil = $state<number | null>(null);
+  // Requests were denied too often: until then the backend denies new ones without a dialog. The
+  // backend sends how many denials within how many minutes cause it, for the text.
+  type Pause = { until_unix: number; count: number; minutes: number };
+  let paused = $state<Pause | null>(null);
   // The requester names itself (its file name), so it is cleaned and shown as unverified.
   let requester = $derived(pending?.requester ? clean(pending.requester) : null);
   let label = $derived(pending ? appName(pending.app) : "");
@@ -85,9 +87,11 @@
     const id = pending.id;
     pending = null;
     answerError = null;
-    invoke("mcp_answer", { id, approve }).catch((e) => {
-      // Too late (expired or withdrawn): say so, so an approval is never assumed to have gone through.
-      if (approve) answerError = String(e);
+    // The ticked breaking steps go along: Konak checks them again before an update runs.
+    invoke("mcp_answer", { id, approve, ticked: approve ? [...ticked] : [] }).catch((e) => {
+      // Refused (a breaking step not ticked) or too late (expired or withdrawn): say which, so an
+      // approval is never assumed to have gone through.
+      if (approve) answerError = errorText(e).message ?? t("panel.mcp.too_late");
     });
   }
 
@@ -98,7 +102,7 @@
     const offClose = listen<{ id: string }>("mcp-confirm-closed", ({ payload }) => {
       if (pending?.id === payload.id) pending = null;
     });
-    const offPaused = listen<{ until_unix: number }>("mcp-paused", ({ payload }) => (pausedUntil = payload.until_unix));
+    const offPaused = listen<Pause>("mcp-paused", ({ payload }) => (paused = payload));
     const timer = setInterval(() => (now = Date.now()), 1000);
     return () => {
       clearInterval(timer);
@@ -180,18 +184,20 @@
 
 <svelte:window onfocus={() => (focused = true)} onblur={() => (focused = false)} />
 
-{#if pausedUntil !== null && pausedUntil * 1000 > now}
+{#if paused !== null && paused.until_unix * 1000 > now}
   <div role="status" class="fixed bottom-4 left-4 z-30 flex max-w-sm items-start gap-3 rounded-xl border border-border bg-raised p-4 text-sm shadow-lg">
     <span class="mt-0.5 text-link"><Icon name="pulse" /></span>
-    <p class="flex-1">{t("panel.mcp.paused", { time: new Date(pausedUntil * 1000).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) })}</p>
-    <button type="button" class="text-xs underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => (pausedUntil = null)}>{t("panel.dismiss")}</button>
+    <p class="flex-1">
+      {t("panel.mcp.paused", { count: paused.count, minutes: paused.minutes, time: new Date(paused.until_unix * 1000).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) })}
+    </p>
+    <button type="button" class="text-xs underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => (paused = null)}>{t("panel.dismiss")}</button>
   </div>
 {/if}
 
 {#if answerError}
   <div role="alert" class="fixed right-4 bottom-4 z-30 flex max-w-sm items-start gap-3 rounded-xl border border-error-border bg-error-bg p-4 text-sm shadow-lg">
     <span class="mt-0.5 text-error"><Icon name="warn" /></span>
-    <p class="flex-1">{t("panel.mcp.too_late")}</p>
+    <p class="flex-1">{answerError}</p>
     <button type="button" class="text-xs underline focus-visible:outline-2 focus-visible:outline-link" onclick={() => (answerError = null)}>{t("panel.dismiss")}</button>
   </div>
 {/if}

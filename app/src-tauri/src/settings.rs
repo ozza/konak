@@ -196,6 +196,113 @@ fn absolute_windows_path(p: &str) -> bool {
     drive || unc
 }
 
+/// A UNC path (`\\host\share`, `\\?\UNC\host\share`, `\\.\UNC\host\share`, `\??\UNC\host\share`,
+/// `//host/share`), or a device or NT path other than a drive path, whose host is not on the
+/// local network. Windows signs in to the host of a share with the user's account (NTLM) as soon
+/// as the path is opened, so this is decided from the text and the host's addresses alone, before
+/// anything opens it: every address must be private, link-local, this PC's own (loopback), or
+/// inside an on-link prefix of one of this PC's adapters (a home NAS's public IPv6 address), and
+/// a name that resolves nowhere counts as remote.
+pub fn remote_unc(p: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    remote_unc_with(p, &|host| (host, 445).to_socket_addrs().map(|a| a.map(|s| s.ip()).collect()).unwrap_or_default(), &on_link_prefixes)
+}
+
+/// This PC's own addresses with their on-link prefix lengths, from the adapters that are up
+/// (tunnels left out: their prefixes are not a link of this PC). Empty when Windows cannot say.
+fn on_link_prefixes() -> Vec<(std::net::IpAddr, u8)> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH};
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut size: u32 = 16 * 1024;
+    // u64 cells: the adapter records need 8-byte alignment.
+    let mut buf: Vec<u64> = vec![];
+    for _ in 0..3 {
+        buf = vec![0; (size as usize).div_ceil(8)];
+        // SAFETY: `buf` holds `size` bytes, as the call is told.
+        match unsafe { GetAdaptersAddresses(AF_UNSPEC as u32, flags, std::ptr::null(), buf.as_mut_ptr().cast(), &mut size) } {
+            0 => break,
+            ERROR_BUFFER_OVERFLOW => buf.clear(),
+            _ => return vec![],
+        }
+    }
+    let mut out = vec![];
+    let mut adapter = if buf.is_empty() { std::ptr::null() } else { buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>() };
+    // SAFETY: the list and its addresses live in `buf`, linked by `Next`, and end with a null.
+    while let Some(a) = unsafe { adapter.as_ref() } {
+        if a.OperStatus == IfOperStatusUp && a.IfType != IF_TYPE_TUNNEL {
+            let mut unicast = a.FirstUnicastAddress;
+            while let Some(u) = unsafe { unicast.as_ref() } {
+                let sa = u.Address.lpSockaddr;
+                let ip = match unsafe { sa.as_ref() }.map(|s| s.sa_family) {
+                    Some(AF_INET) => Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(unsafe { (*sa.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_addr })))),
+                    Some(AF_INET6) => Some(IpAddr::V6(Ipv6Addr::from(unsafe { (*sa.cast::<SOCKADDR_IN6>()).sin6_addr.u.Byte }))),
+                    _ => None,
+                };
+                out.extend(ip.map(|ip| (ip, u.OnLinkPrefixLength)));
+                unicast = u.Next;
+            }
+        }
+        adapter = a.Next;
+    }
+    out
+}
+
+/// `ip` lies inside `net`/`len`. A prefix wider than any home network (shorter than /16 for IPv4,
+/// /48 for IPv6, such as a VPN's) does not count.
+fn in_prefix(ip: std::net::IpAddr, net: std::net::IpAddr, len: u8) -> bool {
+    use std::net::IpAddr;
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) if (16..=32).contains(&len) => (u32::from(a) ^ u32::from(n)) >> (32 - len) == 0,
+        (IpAddr::V6(a), IpAddr::V6(n)) if (48..=128).contains(&len) => (u128::from(a) ^ u128::from(n)) >> (128 - len) == 0,
+        _ => false,
+    }
+}
+
+/// `remote_unc` with the name lookup and this PC's prefixes passed in; both are asked only for a
+/// UNC host.
+fn remote_unc_with(p: &str, resolve: &dyn Fn(&str) -> Vec<std::net::IpAddr>, on_link: &dyn Fn() -> Vec<(std::net::IpAddr, u8)>) -> bool {
+    use std::net::IpAddr;
+    let s = p.replace('/', "\\").to_ascii_lowercase();
+    // `\??\` is the NT form, which Windows passes through to the object manager as it is.
+    let rest = match [r"\\?\", r"\\.\", r"\??\"].iter().find_map(|d| s.strip_prefix(d)) {
+        Some(device) => match device.strip_prefix(r"unc\") {
+            Some(r) => r,
+            None => {
+                // Another device path may still reach a share (`\\?\GLOBALROOT\Device\Mup\host\...`),
+                // so only a plain drive path (`\\?\D:\...`) passes.
+                let b = device.as_bytes();
+                return !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\');
+            }
+        },
+        None => match s.strip_prefix(r"\\") {
+            Some(r) => r,
+            None => return false,
+        },
+    };
+    // A WebDAV share names its host as `host@SSL@443`. Host names do not depend on case.
+    let host = rest.split('\\').next().unwrap_or_default().split('@').next().unwrap_or_default();
+    // WSL's own hosts are not on the network; `wsl_path` refuses them.
+    if host == "wsl$" || host == "wsl.localhost" {
+        return false;
+    }
+    let addrs = if host.is_empty() { vec![] } else { resolve(host) };
+    let on_link = if addrs.is_empty() { vec![] } else { on_link() };
+    // An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is judged as its IPv4 address.
+    let local = |ip: &IpAddr| {
+        let ip = ip.to_canonical();
+        on_link.iter().any(|&(net, len)| in_prefix(ip, net, len))
+            || match ip {
+                IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback(),
+                IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+            }
+    };
+    addrs.is_empty() || !addrs.iter().all(local)
+}
+
 /// A path into a WSL distro (`\\wsl$\...`, `\\wsl.localhost\...`), as written or once resolved
 /// (a mapped drive, a link or a junction that leads there).
 pub fn wsl_path(p: &str) -> bool {
@@ -221,6 +328,10 @@ fn resolved(p: &Path) -> String {
 pub fn check_location(paths: &Paths, location: &str) -> Result<(), String> {
     if !absolute_windows_path(location) {
         return Err("settings_location_relative".into());
+    }
+    // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
+    if remote_unc(location) {
+        return Err("settings_location_not_lan".into());
     }
     // Backups inside the distro they protect would be lost with it, and could sit in a folder an
     // app's container mounts.
@@ -733,6 +844,7 @@ pub(crate) mod tests {
             (with(&|s| s.backup.location = Some(r"\\?\C:\x".into())), Some("settings_location_relative")),
             (with(&|s| s.backup.location = Some(r"\\wsl.localhost\konak\var\lib\konak\apps\jellyfin\config".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(r"\\WSL$\konak\tmp".into())), Some("settings_location_wsl")),
+            (with(&|s| s.backup.location = Some(r"\\203.0.113.9\backups".into())), Some("settings_location_not_lan")),
             (with(&|s| s.backup.location = Some("//wsl.localhost/konak/tmp".into())), Some("settings_location_relative")),
             (with(&|s| s.backup.location = Some(out.join("missing").to_string_lossy().into())), Some("settings_location_missing")),
             (with(&|s| s.backup.location = Some(paths.home.to_string_lossy().into())), Some("settings_location_in_konak")),
@@ -751,6 +863,104 @@ pub(crate) mod tests {
         // Local paths only here: resolving a UNC path would ask that host.
         assert!(!wsl_path(r"C:\wsl.localhost\x") && !wsl_path(r"D:\wsl$\x"));
         assert_eq!(parse_time("23:59"), Some((23, 59)));
+    }
+
+    /// A share is used only on a host of the local network: Windows signs in to the host of a UNC
+    /// path with the user's account as soon as the path is opened, so a host on the internet (or
+    /// a name that resolves nowhere) is refused from the text alone, before anything opens it.
+    #[test]
+    fn a_share_off_the_local_network_is_refused() {
+        let resolve = |host: &str| -> Vec<std::net::IpAddr> {
+            match host {
+                "nas" | "nas.local" => vec!["192.168.1.20".parse().unwrap(), "fe80::1".parse().unwrap()],
+                "box" => vec!["10.0.0.7".parse().unwrap(), "172.16.4.2".parse().unwrap(), "169.254.3.3".parse().unwrap(), "fd00::5".parse().unwrap()],
+                "evil.example" => vec!["203.0.113.9".parse().unwrap()],
+                "mixed" => vec!["192.168.1.20".parse().unwrap(), "8.8.8.8".parse().unwrap()],
+                "cgnat" => vec!["100.64.0.1".parse().unwrap()],
+                "localhost" => vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+                h => h.parse().map(|ip| vec![ip]).unwrap_or_default(),
+            }
+        };
+        let remote = |p: &str| remote_unc_with(p, &resolve, &Vec::new);
+        for p in [r"\\nas\backups", r"\\NAS.local\b\konak", "//nas/b", r"\\?\UNC\nas\b", r"\\?\unc\nas\b", r"\\.\UNC\nas\b", r"\\box\b", r"\\192.168.1.20\b", r"\\localhost\c$\x", r"\\nas@SSL@443\DavWWWRoot\b"] {
+            assert!(!remote(p), "{p} is on the local network");
+        }
+        for p in [r"\\evil.example\b", r"\\203.0.113.9\b", r"\\mixed\b", r"\\unknown-host\b", r"\\cgnat\b", r"\\?\UNC\evil.example\b", r"\\evil.example@SSL@443\DavWWWRoot\b", "//evil.example/b", r"\\.\UNC\evil.example\b", r"\\?\unc\evil.example\b", r"\\.\unc\evil.example\b"] {
+            assert!(remote(p), "{p} is off the local network");
+        }
+        // Any other device path could reach a share another way (`\\?\GLOBALROOT\Device\Mup\host\...`):
+        // refused unless it is a plain drive path.
+        for p in [r"\\?\GLOBALROOT\Device\Mup\evil.example\b", r"\\.\GLOBALROOT\Device\Mup\nas\b", r"\\?\Volume{0}\x", r"\\.\pipe\x"] {
+            assert!(remote(p), "{p} is refused");
+        }
+        // WSL's own hosts are not network hosts (`wsl_path` refuses them).
+        assert!(!remote(r"\\wsl$\konak\x") && !remote("//wsl.localhost/konak/x") && !remote(r"\\WSL.LOCALHOST\k"));
+        // Not a UNC path: nothing to ask.
+        for p in [r"D:\Backups", r"C:\x", r"\\?\D:\x", r"\\.\d:\x", "//?/D:/x"] {
+            assert!(!remote(p), "{p}");
+        }
+    }
+
+    /// An NT path (`\??\...`) reaches the same objects as a device path: `\??\UNC\host` is a share,
+    /// and any other form is refused unless it is a plain drive path.
+    #[test]
+    fn an_nt_prefix_path_is_checked_like_a_device_path() {
+        let resolve = |host: &str| -> Vec<std::net::IpAddr> {
+            match host {
+                "nas" => vec!["192.168.1.20".parse().unwrap()],
+                "evil.example" => vec!["203.0.113.9".parse().unwrap()],
+                _ => vec![],
+            }
+        };
+        let remote = |p: &str| remote_unc_with(p, &resolve, &Vec::new);
+        for p in [r"\??\UNC\evil.example\b\x.konakbackup", r"\??\unc\evil.example\b", "/??/UNC/evil.example/b", r"\??\GLOBALROOT\Device\Mup\evil.example\b", r"\??\Volume{0}\x", r"\??\pipe\x"] {
+            assert!(remote(p), "{p} is refused");
+        }
+        for p in [r"\??\UNC\nas\b", r"\??\D:\Backups\x.konakbackup", r"\??\c:\x"] {
+            assert!(!remote(p), "{p} is allowed");
+        }
+    }
+
+    /// A host inside an on-link prefix of one of this PC's adapters is on the local network, a public
+    /// IPv6 address of a home NAS (SLAAC) or this PC's own name with its public and Tailscale
+    /// addresses included. Any other public address stays remote, an IPv4-mapped one too, and a
+    /// prefix wider than any home network does not count.
+    #[test]
+    fn an_address_on_this_pcs_own_links_is_local() {
+        let on_link: Vec<(std::net::IpAddr, u8)> = [("192.168.178.5", 24), ("2a02:8106:1:2::5", 64), ("100.101.102.103", 32), ("2001:db8:aa::5", 16)]
+            .iter()
+            .map(|(ip, len)| (ip.parse().unwrap(), *len))
+            .collect();
+        let resolve = |host: &str| -> Vec<std::net::IpAddr> {
+            match host {
+                "nas.fritz.box" => vec!["192.168.178.20".parse().unwrap(), "2a02:8106:1:2::20".parse().unwrap()],
+                "desktop-x" => vec!["192.168.178.5".parse().unwrap(), "2a02:8106:1:2::5".parse().unwrap(), "100.101.102.103".parse().unwrap()],
+                "elsewhere" => vec!["192.168.178.20".parse().unwrap(), "2a02:8106:1:3::20".parse().unwrap()],
+                "mapped" => vec!["::ffff:8.8.8.8".parse().unwrap()],
+                "mapped-lan" => vec!["::ffff:192.168.1.9".parse().unwrap()],
+                "doc" => vec!["2001:db8::1".parse().unwrap()],
+                "tailnet-nas" => vec!["100.64.0.1".parse().unwrap()],
+                "public" => vec!["2606:4700::1111".parse().unwrap()],
+                _ => vec![],
+            }
+        };
+        let remote = |p: &str| remote_unc_with(p, &resolve, &|| on_link.clone());
+        for p in [r"\\nas.fritz.box\backup", r"\\desktop-x\Backups", r"\\mapped-lan\b"] {
+            assert!(!remote(p), "{p} is on the local network");
+        }
+        for p in [r"\\elsewhere\b", r"\\mapped\b", r"\\doc\b", r"\\tailnet-nas\b", r"\\public\b"] {
+            assert!(remote(p), "{p} is off the local network");
+        }
+        // Without the PC's prefixes, a public IPv6 address is remote.
+        assert!(remote_unc_with(r"\\nas.fritz.box\b", &resolve, &Vec::new));
+    }
+
+    /// This PC's own prefixes, as Windows reports them, are well formed.
+    #[test]
+    fn this_pcs_on_link_prefixes_are_read() {
+        for (ip, len) in on_link_prefixes() {
+            assert!(len <= if ip.is_ipv4() { 32 } else { 128 }, "{ip}/{len}");
+        }
     }
 
     /// A backup folder inside an installed app's content folder is refused.

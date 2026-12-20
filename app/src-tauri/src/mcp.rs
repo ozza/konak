@@ -169,7 +169,7 @@ fn pending_updates(paths: &Paths) -> Value {
 
 /// Forwards a write request to the running Konak and turns its reply into a tool result.
 fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
-    let reply = pipe::call(&paths.distro, &req)?;
+    let reply = pipe::call(paths, &req)?;
     let mut what = json!({"op": req.op.as_str(), "app": req.app});
     if let Some(to) = req.to {
         what["to"] = json!(to);
@@ -209,10 +209,11 @@ pub fn log_lines(lines: Option<u32>) -> u32 {
     lines.unwrap_or(DEFAULT_LOG_LINES).clamp(1, apps::MAX_LOG_LINES)
 }
 
-/// The installed app's id for an id or a name.
+/// The installed app's id for an id or a name. An id is matched first: an app may be named after
+/// another app's id.
 pub fn resolve_app(state: &State, app: &str) -> Result<String, String> {
     let app = app.trim().trim_end_matches(".local");
-    match state.apps.iter().find(|a| a.id == app || a.name == app) {
+    match state.apps.iter().find(|a| a.id == app).or_else(|| state.apps.iter().find(|a| a.name == app)) {
         Some(a) => Ok(a.id.clone()),
         None if catalog::get(app).is_some() => Err(format!("not_installed: {app}")),
         None => Err(format!("unknown_app: {app}")),
@@ -250,6 +251,17 @@ fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limi
         Ok(r) => tool_reply(&r, result),
         Err(_) => Err(DISTRO_HUNG.to_string()),
     }
+}
+
+/// Runs a write `op` and replies with `write_reply`. The distro's `state` is read before and
+/// after the operation, and it counts as running when either says so: a stopped one can be
+/// started by the operation (start, install, backup), a running one can stop during it, and the
+/// result can hold the distro's text either way.
+fn reply_after_write(paths: &Paths, op: impl FnOnce() -> Result<Value, String>, state: impl Fn(&Paths) -> Distro, limit: std::time::Duration) -> Result<String, String> {
+    let before = state(paths);
+    let result = op();
+    let d = if before.may_be_running() { before } else { state(paths) };
+    write_reply(paths, &d, result, limit)
 }
 
 /// `redacted_reply` for a write request, whose operation may have run: when the secret values cannot
@@ -418,6 +430,23 @@ fn resources(paths: &Paths, d: &Distro) -> Value {
     })
 }
 
+/// What an agent gets when a tool's own thread panicked: the panic's message could quote the
+/// distro's output or a Windows folder, so it goes to Konak's log instead.
+const INTERNAL_ERROR: &str = "internal_error: the tool failed inside Konak; Konak's log has the details";
+
+/// Runs a tool's blocking work off the async runtime. A panic there replies `INTERNAL_ERROR`; its
+/// message is logged with the secret patterns masked.
+async fn off_thread(paths: Paths, f: impl FnOnce(&Paths) -> Result<String, String> + Send + 'static) -> Result<String, String> {
+    let p = paths.clone();
+    match tokio::task::spawn_blocking(move || f(&p)).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            crate::log(&paths, &format!("mcp: a tool panicked: {}", Redactor::new(vec![]).apply(&e.to_string())));
+            Err(INTERNAL_ERROR.to_string())
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     paths: Paths,
@@ -434,14 +463,12 @@ impl Server {
     /// state is read first so no tool starts a stopped distro (secret values are only read from a
     /// running one).
     async fn run(&self, f: impl FnOnce(&Paths, &Distro) -> Result<Value, String> + Send + 'static) -> Result<String, String> {
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || {
-            let d = diag::distro(&paths);
-            let result = f(&paths, &d);
-            redacted_reply(&paths, &d, result, shell::STATUS_LIMIT)
+        off_thread(self.paths.clone(), move |paths| {
+            let d = diag::distro(paths);
+            let result = f(paths, &d);
+            redacted_reply(paths, &d, result, shell::STATUS_LIMIT)
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     #[tool(description = "Konak overview: setup steps and whether setup is done, the distro state, installed apps with live status, URL, the IP address URL while the app is served by the PC's LAN IP (lan_url, for devices that cannot open .local names), containers and whether they are claimed (unclaimed apps are reachable only from this PC until their admin account exists, and have no .local name yet), and the supervisor heartbeat age (stale after 60 s).")]
@@ -471,15 +498,13 @@ impl Server {
 
     #[tool(description = "Runs the known failure checks and reports ok/warn/fail with evidence and a one-line suggested fix each: shared-namespace FORWARD policy, stale netavark rules, distro keepalive, port 80 owner, LAN adapter choice, WSL networking mode (nat or mirrored) and its reserved port range, and the app store (mounted, btrfs, writable). Never fixes anything.")]
     async fn diagnose(&self) -> Result<String, String> {
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || {
+        off_thread(self.paths.clone(), |paths| {
             // Redacted with the secret values by `redacted_checks`, which tells a hung distro
             // instead of failing (`run` would fail closed).
-            let checks = diag::redacted_checks(&paths, diag::gather(&paths), shell::STATUS_LIMIT);
+            let checks = diag::redacted_checks(paths, diag::gather(paths), shell::STATUS_LIMIT);
             tool_reply(&Redactor::new(vec![]), Ok(json!({"checks": checks})))
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     #[tool(description = "Pending app updates: for each installed app, its update state (up to date, the steps to the newest revision with their breaking and security flags, or why there is no update), its last update (Undo is in the Konak window only, within 7 days), a revision the person skipped, and an estimate (downtime upper bound in seconds, free room kept for downloading the new images, in bytes). Read-only; never starts the distro.")]
@@ -493,14 +518,7 @@ impl Server {
     }
 
     async fn send(&self, req: Request) -> Result<String, String> {
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || {
-            let d = diag::distro(&paths);
-            let result = forward(&paths, req);
-            write_reply(&paths, &d, result, shell::STATUS_LIMIT)
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        off_thread(self.paths.clone(), move |paths| reply_after_write(paths, || forward(paths, req), diag::distro, shell::STATUS_LIMIT)).await
     }
 
     #[tool(description = "Installs an app from Konak's catalog (ids: the `catalog` list of konak_status). A person must approve this in the Konak window; the call waits for that answer (up to 5 minutes) and then for the install (up to 15 minutes). New apps stay reachable only from this PC until their admin account exists (see claim_app). Fails if Konak is not running.")]
@@ -545,15 +563,11 @@ impl Server {
 
     #[tool(description = "Takes a backup now into the backup location, with the backup settings' choice or with changes for this backup only; the saved settings never change. Each omitted argument takes the settings' value. Ask the person what to back up first (backup_info shows the settings' choice). A backup location and password must be set in the Konak window; the password is never given to agents. A person must approve this in the Konak window, which lists what the backup holds; the call waits for that answer (up to 5 minutes) and then for the backup (up to 15 minutes; a longer one keeps running and backup_info shows its result). The reply: result (finished, or finished_with_items_left_out: the file was written without some items), size_bytes, and left_out (a reason code per item left out). Fails if Konak is not running, or a backup, restore or update runs.")]
     async fn backup_now(&self, Parameters(args): Parameters<BackupArgs>) -> Result<String, String> {
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || {
-            let d = diag::distro(&paths);
+        off_thread(self.paths.clone(), move |paths| {
             let req = backup_request(args);
-            let result = pipe::call(&paths.distro, &req).and_then(backup_result);
-            write_reply(&paths, &d, result, shell::STATUS_LIMIT)
+            reply_after_write(paths, || pipe::call(paths, &req).and_then(backup_result), diag::distro, shell::STATUS_LIMIT)
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     #[tool(description = "Updates an installed app to a newer revision, along the steps pending_updates lists. Konak saves the app's state first and puts it back if any step fails. Every breaking step up to `to` must be in accept_breaking, after you asked the person about it. A person must approve this in the Konak window, which lists every step, the downtime and the disk space; the call waits for that answer (up to 5 minutes) and then for the update (up to 15 minutes). Fails if Konak is not running, the app is stopped, or a backup, restore or update runs.")]
@@ -718,6 +732,48 @@ mod tests {
         assert!(resolve_app(&s, "nope; rm -rf /").unwrap_err().starts_with("unknown_app"));
     }
 
+    /// An app's name may be another app's id: the id wins, whatever the order of the apps.
+    #[test]
+    fn an_id_is_matched_before_a_name() {
+        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
+        let mut s = State::default();
+        s.apps.push(app("jellyfin", "immich"));
+        s.apps.push(app("immich", "photos"));
+        assert_eq!(resolve_app(&s, "immich").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "immich.local").unwrap(), "immich");
+        assert_eq!(resolve_app(&s, "photos").unwrap(), "immich");
+        s.apps.reverse();
+        assert_eq!(resolve_app(&s, "immich").unwrap(), "immich");
+    }
+
+    /// A tool whose own thread panicked replies with a fixed text: the panic's message could quote
+    /// the distro's output or a Windows folder. The message goes to Konak's log, redacted.
+    #[test]
+    fn a_panicking_tool_replies_with_a_fixed_text() {
+        let paths = crate::settings::tests::temp_paths("mcp-tool-panic");
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let reply = rt.block_on(off_thread(paths.clone(), |_| panic!(r"password=hunter22 at C:\Users\Jane Doe\x")));
+        let ok = rt.block_on(off_thread(paths.clone(), |_| Ok("fine".to_string())));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(reply, Err(INTERNAL_ERROR.to_string()));
+        assert_eq!(ok, Ok("fine".to_string()));
+        assert!(log.contains("mcp: a tool panicked") && !log.contains("hunter22"), "{log}");
+    }
+
+    /// Every write tool reads the distro's state before and after its operation
+    /// (`reply_after_write`), so a write that starts or stops the distro is redacted as running
+    /// (audit 12-20 TQ-M35: the helper alone was tested).
+    #[test]
+    fn every_write_tool_redacts_by_the_state_after_the_write() {
+        let src = include_str!("mcp.rs");
+        for f in ["async fn send(", "async fn backup_now("] {
+            let body = &src[src.find(f).unwrap_or_else(|| panic!("{f}"))..];
+            let body = &body[..body.find("\n    }\n").unwrap()];
+            assert!(body.contains("reply_after_write(") && body.contains("diag::distro"), "{f}: {body}");
+        }
+    }
+
     #[test]
     fn write_tools_say_a_person_confirms() {
         let tools = Server::tool_router().list_all();
@@ -749,6 +805,49 @@ mod tests {
             assert_eq!(schema.get("type"), Some(&json!("object")), "{w}");
             assert!(schema["properties"].get("app").is_some(), "{w}: {schema:?}");
         }
+    }
+
+    /// A write that was asked while the distro was stopped can start it (start, install, backup),
+    /// and its result can then hold the distro's text: the distro's state is read after the
+    /// operation, so that text is redacted with the secret values (here: unreadable, so withheld).
+    #[test]
+    fn a_write_that_starts_the_distro_is_treated_as_running() {
+        let paths = crate::settings::tests::temp_paths("mcp-write-started");
+        let hang = shell::fake::hanging_wsl("mcp-started");
+        let name = paths.distro.clone();
+        let reply = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            let ran = std::cell::Cell::new(false);
+            let op = || {
+                ran.set(true);
+                Err("failed: start of immich failed: secret-from-the-distro".to_string())
+            };
+            let state = |_: &Paths| Distro { name: name.clone(), exists: true, running: ran.get(), ..Default::default() };
+            reply_after_write(&paths, op, state, std::time::Duration::from_secs(1))
+        });
+        let err = reply.join().unwrap().unwrap_err();
+        assert!(err.starts_with("failed: operation_failed") && !err.contains("secret-from"), "{err}");
+    }
+
+    /// The other way round: the distro ran when the write began and was stopped by the time it
+    /// ended; its text in the result is still redacted with the secret values (here: withheld).
+    #[test]
+    fn a_write_during_which_the_distro_stopped_is_treated_as_running() {
+        let paths = crate::settings::tests::temp_paths("mcp-write-stopped");
+        let hang = shell::fake::hanging_wsl("mcp-stopped");
+        let name = paths.distro.clone();
+        let reply = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            let ran = std::cell::Cell::new(false);
+            let op = || {
+                ran.set(true);
+                Err("failed: start of immich failed: secret-from-the-distro".to_string())
+            };
+            let state = |_: &Paths| Distro { name: name.clone(), exists: true, running: !ran.get(), ..Default::default() };
+            reply_after_write(&paths, op, state, std::time::Duration::from_secs(1))
+        });
+        let err = reply.join().unwrap().unwrap_err();
+        assert!(err.starts_with("failed: operation_failed") && !err.contains("secret-from"), "{err}");
     }
 
     #[test]

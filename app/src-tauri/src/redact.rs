@@ -61,19 +61,23 @@ fn patterns() -> &'static [Regex; 14] {
     })
 }
 
-/// Secret values from `.env` text, for the given variable names.
+/// Secret values from `.env` text, for the given variable names: only those of the shape Konak
+/// generates (`openssl rand -hex 32` in app-install.sh, 64 lower-case hex). A restored backup keeps
+/// its `.env` values, and a planted one such as `failed` would otherwise be masked everywhere.
 pub fn env_values(env: &str, keys: &[&str]) -> Vec<String> {
+    let generated = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     env.lines()
         .filter_map(|l| l.split_once('='))
-        .filter(|(k, v)| keys.contains(&k.trim()) && !v.trim().is_empty())
+        .filter(|(k, v)| keys.contains(&k.trim()) && generated(v.trim()))
         .map(|(_, v)| v.trim().to_string())
         .collect()
 }
 
-/// The names of the secret variables: the catalog's, and those of every install record, so an app
-/// the catalog no longer has stays masked.
+/// The names of the secret variables: the catalog's (every revision, so an update through an old
+/// one stays masked), and those of every install record, so an app the catalog no longer has stays
+/// masked.
 pub fn secret_names(paths: &Paths) -> Vec<String> {
-    let mut names: Vec<String> = catalog::all().iter().flat_map(|m| m.secrets().iter().cloned()).collect();
+    let mut names = catalog::secret_names();
     if let Ok(dir) = std::fs::read_dir(paths.records_dir()) {
         for entry in dir.flatten() {
             let path = entry.path();
@@ -206,9 +210,9 @@ mod tests {
         // wsl.exe cannot be run: no redactor either.
         assert!(Redactor::load_within(&paths, std::time::Duration::from_secs(2)).is_err());
         // An answer masks the values it holds.
-        let _fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: "DB_PASSWORD=0123456789abcdef\n".into() });
+        let _fake = shell::fake::distro(|_, _| shell::Out { ok: true, code: Some(0), text: format!("DB_PASSWORD={}\n", "0123456789abcdef".repeat(4)) });
         let r = Redactor::load_within(&paths, std::time::Duration::from_secs(2)).unwrap();
-        assert_eq!(r.apply("pw 0123456789abcdef"), "pw [redacted]");
+        assert_eq!(r.apply(&format!("pw {}", "0123456789abcdef".repeat(4))), "pw [redacted]");
     }
 
     #[test]
@@ -220,16 +224,41 @@ mod tests {
         let names = secret_names(&paths);
         assert!(names.iter().any(|n| n == "ONLY_IN_RECORD"));
         let keys: Vec<&str> = names.iter().map(String::as_str).collect();
-        let r = Redactor::new(env_values("ONLY_IN_RECORD=abcdef123456
-", &keys));
-        assert_eq!(r.apply("ONLY_IN_RECORD=abcdef123456"), "ONLY_IN_RECORD=[redacted]");
+        let v = "abcdef1234567890".repeat(4);
+        let r = Redactor::new(env_values(&format!("ONLY_IN_RECORD={v}\n"), &keys));
+        assert_eq!(r.apply(&format!("value {v}")), "value [redacted]");
+    }
+
+    /// Only values of the shape Konak generates (`openssl rand -hex 32`) are taken from `.env`: a
+    /// backup can carry any value, and one like `failed` or a container name would otherwise be
+    /// masked in every log and error from then on.
+    #[test]
+    fn only_generated_values_are_taken_from_env_files() {
+        let (a, b) = ("0123456789abcdef".repeat(4), "feedfacecafebeef".repeat(4));
+        let env = format!("DB_PASSWORD={a}\nADMIN_TOKEN={b}\nPLANTED=failed\nLONG=nextcloud-db-1-container\nUPPER={}\nHEXWORD=deadbeef\n", a.to_uppercase());
+        // `HEXWORD`: lower-case hex but not 64 long, so a planted `cafe` cannot mask every "cafe" in a reply.
+        let values = env_values(&env, &["DB_PASSWORD", "ADMIN_TOKEN", "PLANTED", "LONG", "UPPER", "HEXWORD"]);
+        assert_eq!(values, [a.clone(), b.clone()]);
+        let r = Redactor::new(values);
+        assert_eq!(r.apply(&format!("install failed: nextcloud-db-1-container exited ({a})")), "install failed: nextcloud-db-1-container exited ([redacted])");
+    }
+
+    /// The redactor takes its names from the whole catalog (old revisions included, 12-04-update F8),
+    /// not only from the current definitions.
+    #[test]
+    fn the_redactor_knows_every_catalog_secret_name() {
+        let paths = crate::settings::tests::temp_paths("redact-names");
+        let names = secret_names(&paths);
+        let missing: Vec<_> = catalog::secret_names().into_iter().filter(|n| !names.contains(n)).collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]
     fn masks_known_values_and_patterns() {
-        let env = "KONAK_HOST=x.local\nDB_PASSWORD=0123456789abcdef\nADMIN_TOKEN=feedfacecafe\nSHORT=abc\n";
-        let r = Redactor::new(env_values(env, &["DB_PASSWORD", "ADMIN_TOKEN", "SHORT"]));
-        let out = r.apply("connecting with 0123456789abcdef; header feedfacecafe; abc stays");
+        let (a, b) = ("0123456789abcdef".repeat(4), "feedfacecafebeef".repeat(4));
+        let env = format!("KONAK_HOST=x.local\nDB_PASSWORD={a}\nADMIN_TOKEN={b}\nSHORT=abc\n");
+        let r = Redactor::new(env_values(&env, &["DB_PASSWORD", "ADMIN_TOKEN", "SHORT"]));
+        let out = r.apply(&format!("connecting with {a}; header {b}; abc stays"));
         assert_eq!(out, "connecting with [redacted]; header [redacted]; abc stays");
 
         let cases = [

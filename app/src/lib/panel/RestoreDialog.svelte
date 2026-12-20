@@ -246,6 +246,10 @@
       {#each manifest.apps.filter((a) => a.older_than_installed && chosen.includes(a.id)) as a (a.id)}
         <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.restore.older_than_installed", { app: appName(a.id) })}</p>
       {/each}
+      <!-- A backup made elsewhere brings its apps' data as its maker left it (it can hold code an app runs). -->
+      {#if !manifest.own && chosen.length}
+        <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t("panel.restore.made_elsewhere")}</p>
+      {/if}
       {#if libraries.length || content.length}<p class="text-xs text-muted">{t("panel.restore.folders_merge")}</p>{/if}
       {#each placed as a (a)}
         {@const vars = Object.keys(folders[a] ?? {})}

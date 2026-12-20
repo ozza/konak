@@ -350,16 +350,12 @@ pub struct NetFacts {
     pub fallback_http: Vec<Listener>,
 }
 
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 /// Adapter, firewall rules, and port 80 and fallback port listeners, through one read-only
 /// PowerShell run.
 pub fn net_facts(paths: &Paths, ip: Option<&str>) -> Result<NetFacts, String> {
-    let progs = [paths.caddy(), paths.mdns()].map(|p| ps_quote(&p.to_string_lossy())).join(",");
+    let progs = [paths.caddy(), paths.mdns()].map(|p| shell::ps_quote(&p.to_string_lossy())).join(",");
     let fallback = heartbeat(paths).map(|h| h.web_ports).filter(|p| p.is_fallback()).map_or(0, |p| p.http);
-    let cmd = format!("& {{\n{NET_PS1}\n}} -Ip {} -Programs {progs} -FallbackPort {fallback}", ps_quote(ip.unwrap_or("")));
+    let cmd = format!("& {{\n{NET_PS1}\n}} -Ip {} -Programs {progs} -FallbackPort {fallback}", shell::ps_quote(ip.unwrap_or("")));
     let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &cmd]);
     let json = out.text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
     let mut facts: NetFacts = serde_json::from_str(json).map_err(|e| format!("network facts unreadable: {e}: {}", tail(&out.text, 3)))?;
@@ -2035,5 +2031,17 @@ port nextcloud-app-1 17103
         let mut f = facts();
         f.lan_ip = Some("10.0.0.9".into());
         assert_eq!(lan_adapter(&f).status, "warn");
+    }
+
+    /// A typographic apostrophe in the install path (a user `O’Brien`) keeps both programs in the
+    /// read-only firewall check, so their rules are not reported missing.
+    #[test]
+    fn net_facts_keeps_a_program_path_with_a_typographic_apostrophe() {
+        let home = std::env::temp_dir().join(format!("konak-net-O\u{2019}Brien-{}", std::process::id()));
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.join("bin"), media: home.clone(), photos: home.clone(), data: home.clone() };
+        let facts = net_facts(&paths, None).unwrap();
+        let programs: Vec<&str> = facts.firewall.iter().map(|f| f.program.as_str()).collect();
+        assert_eq!(programs.len(), 2, "{programs:?}");
+        assert!(programs[1].ends_with(r"\bin\mdns-responder.exe"), "{programs:?}");
     }
 }

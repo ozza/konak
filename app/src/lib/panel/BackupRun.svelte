@@ -115,6 +115,9 @@
   {:else}
     <ul class="flex flex-col">
       {#each history as h (`${h.created_unix}:${h.file}`)}
+        {#if h.status === "location_not_lan"}
+        <li class="border-b border-border-soft py-2.5 text-xs text-error last:border-0">{t("panel.backup.location_not_lan")} {message(h.error)}</li>
+        {:else}
         <li class="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-border-soft py-2.5 text-[13px] last:border-0">
           <span class="w-4 {h.status === 'ok' ? 'text-ok' : h.status === 'failed' ? 'text-error' : h.status === 'cancelled' ? 'text-muted' : 'text-warn'}" aria-hidden="true">{h.status === "ok" ? "●" : h.status === "failed" ? "✕" : h.status === "cancelled" ? "–" : "!"}</span>
           <span class="font-medium">{when(h.created_unix)}</span>
@@ -128,6 +131,7 @@
               <ul class="mt-1 font-mono break-all text-muted">{#each h.notes ?? [] as n, i (i)}<li>{n}</li>{/each}</ul></details>
           {/if}
         </li>
+        {/if}
       {/each}
     </ul>
   {/if}

@@ -718,7 +718,8 @@ pub struct BackupEntry {
     pub apps: Vec<String>,
     /// ok (verified when written) | partial (verified, but some files or apps were left out:
     /// `skipped`, `notes`) | failed or cancelled (no file, `file` empty) | unverified (a Konak file this PC has no record of,
-    /// e.g. copied from another PC)
+    /// e.g. copied from another PC) | location_not_lan (the saved location is a share off the local
+    /// network, so its files are not listed: `error` says why)
     pub status: &'static str,
     /// A failed run's locale code, and its technical text.
     pub error: Option<String>,
@@ -772,11 +773,14 @@ fn konak_files(dir: &Path) -> Vec<(String, std::fs::Metadata)> {
 /// empty `file`), newest first. A file this PC has
 /// no record of (another install's, copied here) shows its manifest's time and apps when the stored
 /// password opens it (one scrypt and the manifest, not a full read: it stays `unverified`), and
-/// otherwise its write time and no apps.
+/// otherwise its write time and no apps. A saved location on a share off the local network is not
+/// opened (opening it signs in to its host): one `location_not_lan` row comes first instead.
 pub fn list(paths: &Paths) -> Vec<BackupEntry> {
     let history = load_history(paths);
     let mut out = vec![];
-    if let Some(loc) = settings::load(paths).backup.location {
+    let location = settings::load(paths).backup.location;
+    let refused = location.as_deref().is_some_and(settings::remote_unc);
+    if let Some(loc) = location.filter(|_| !refused) {
         let mut pw: Option<Option<SecretString>> = None;
         let stamp = password_stamp(paths);
         for (name, meta) in konak_files(Path::new(&loc)) {
@@ -815,6 +819,9 @@ pub fn list(paths: &Paths) -> Vec<BackupEntry> {
         out.push(BackupEntry { file: String::new(), created_unix: h.created_unix, size_bytes: 0, apps: h.apps.clone(), status, error: h.error.clone(), detail: h.detail.clone(), skipped: 0, notes: vec![] });
     }
     out.sort_by_key(|e| std::cmp::Reverse(e.created_unix));
+    if refused {
+        out.insert(0, BackupEntry { file: String::new(), created_unix: 0, size_bytes: 0, apps: vec![], status: "location_not_lan", error: Some("settings_location_not_lan".into()), detail: None, skipped: 0, notes: vec![] });
+    }
     out
 }
 
@@ -830,6 +837,9 @@ pub struct Inspected {
     /// App -> content variable -> the folder the restore suggests, for each app new to this PC
     /// (`restore::suggested_folders`); the user may choose others.
     pub folders: BTreeMap<String, BTreeMap<String, String>>,
+    /// Made by this Konak install (`restore::own_backup`); else the dialog says that apps restored
+    /// from it run that backup's data.
+    pub own: bool,
 }
 
 /// The manifest of a backup file and its root CA. An empty `password` uses the stored one. The CA
@@ -837,6 +847,10 @@ pub struct Inspected {
 /// came first), so this reads (and decrypts) up to them; the rest of the file is not checked here,
 /// a restore verifies all of it first.
 pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, String> {
+    // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
+    if settings::remote_unc(path) {
+        return Err("backup_path_not_lan".into());
+    }
     if settings::wsl_path(path) {
         return Err("backup_path_refused".into());
     }
@@ -848,6 +862,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     let mut manifest = b.manifest.clone();
     // Before the proof is taken out: it tells this PC's own backup, whose records are used as they are.
     let mut folders = crate::restore::suggested_folders(paths, &b.manifest);
+    let own = crate::restore::own_backup(paths, &b.manifest);
     // The proof stays in the file: nothing shown to the panel or an agent needs it.
     manifest.own_proof = None;
     // The manifest is written before the apps: one this PC left out of the file (busy, could not be
@@ -888,7 +903,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     let ca_fingerprint = crt.as_deref().and_then(crate::ca::restored_fingerprint);
     let ca_valid = matches!((&crt, &key), (Some(c), Some(k)) if crate::ca::check_restored_root(c, k).is_ok());
     folders.retain(|id, _| manifest.apps.iter().any(|a| &a.id == id));
-    Ok(Inspected { manifest, ca_fingerprint, ca_valid, folders })
+    Ok(Inspected { manifest, ca_fingerprint, ca_valid, folders, own })
 }
 
 // ---- Retention -------------------------------------------------------------------------------------
@@ -1260,10 +1275,34 @@ pub(crate) fn free_space(dir: &Path) -> Result<u64, String> {
 }
 
 /// Every regular file under `root` in name order, with its `/`-separated relative path. Links and
-/// junctions are not followed. Entries that cannot be read go to `skipped`.
+/// junctions are not followed. Each folder is held open while its files are handed to `f` and
+/// until its subfolders are opened (`paths::hold_folder`: no delete sharing, checked on the handle
+/// to be a plain folder), so no folder on the way can be swapped for a junction meanwhile. The root
+/// is followed (it may be a junction the user made) and walked by its real path. Entries that
+/// cannot be read go to `skipped`.
 fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&str, &Path, &std::fs::Metadata) -> Result<(), String>) -> Result<(), String> {
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
+    let (start, mut top) = match crate::paths::hold_folder(root, true) {
+        Ok(Some(h)) => (crate::paths::final_path(&h).unwrap_or_else(|_| root.to_path_buf()), Some(h)),
+        Ok(None) => (root.to_path_buf(), None),
+        Err(e) => {
+            skipped.push(format!("{label}/ (unreadable: {e})"));
+            return Ok(());
+        }
+    };
+    // Each entry keeps its parent folder held until it is opened itself.
+    let mut stack: Vec<(std::path::PathBuf, String, Option<std::rc::Rc<std::fs::File>>)> = vec![(start, String::new(), None)];
+    while let Some((dir, rel, _parent)) = stack.pop() {
+        let held = match if rel.is_empty() { Ok(top.take()) } else { crate::paths::hold_folder(&dir, false) } {
+            Ok(Some(h)) => std::rc::Rc::new(h),
+            Ok(None) => {
+                skipped.push(format!("{label}/{rel} (not a plain folder: left out)"));
+                continue;
+            }
+            Err(e) => {
+                skipped.push(format!("{label}/{rel} (unreadable: {e})"));
+                continue;
+            }
+        };
         let mut entries: Vec<_> = match std::fs::read_dir(&dir) {
             Ok(rd) => rd.flatten().collect(),
             Err(e) => {
@@ -1285,7 +1324,7 @@ fn walk(root: &Path, skipped: &mut Vec<String>, label: &str, f: &mut dyn FnMut(&
             if meta.file_type().is_symlink() {
                 continue;
             } else if meta.is_dir() {
-                stack.push((e.path(), child));
+                stack.push((e.path(), child, Some(held.clone())));
             } else if meta.is_file() && !name.ends_with(PARTIAL) {
                 f(&child, &e.path(), &meta)?;
             }
@@ -2086,8 +2125,10 @@ fn write_steps(paths: &Paths, ctx: &Ctx, apps: &dyn Apps, spec: &CopySpec, state
                 return Err(CANCELLED.into());
             }
             let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            match std::fs::File::open(abs) {
-                Ok(f) => {
+            // Never through a link swapped in since the folder was listed.
+            match crate::paths::open_plain_file(abs) {
+                Ok(None) => w.skip(format!("{label}/{rel} (not a plain file: left out)")),
+                Ok(Some(f)) => {
                     let r = std::io::BufReader::with_capacity(1 << 20, Cancellable(f, ctx.cancel));
                     let whole = w.add_reader(&format!("{label}/{rel}"), meta.len(), r, 0o644, mtime).map_err(write_error)?;
                     // A file still being written (an upload) grew or changed after its size was
@@ -2466,6 +2507,92 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The list does not open a saved location the share check refuses (opening a share signs in to
+    /// its host): it shows the history and one row that says why the files are not listed. A local
+    /// folder reached by a device path stands in for a share here, so nothing goes on the network.
+    #[test]
+    fn list_does_not_open_a_location_off_the_local_network() {
+        let paths = crate::settings::tests::temp_paths("list-not-lan");
+        let dir = temp_dir("list-not-lan");
+        std::fs::write(dir.join("konak-20260101-000000.konakbackup"), fmt::MAGIC).unwrap();
+        let device = format!(r"\\?\GLOBALROOT\GLOBAL??\{}", dir.to_string_lossy());
+        assert!(settings::remote_unc(&device), "the share check refuses the device path");
+        let mut s = settings::Settings::default();
+        s.backup.location = Some(device);
+        // Saved by an older Konak: a save now refuses the location.
+        settings::write_atomic(&paths.home.join("settings.json"), serde_json::to_string(&s).unwrap().as_bytes()).unwrap();
+        record(&paths, HistoryEntry { file: String::new(), created_unix: 7, size_bytes: 0, apps: vec![], status: "failed".into(), error: Some("settings_location_not_lan".into()), detail: None, step: None, skipped: 0, notes: vec![], scheduled: true, password: None });
+        let listed = list(&paths);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let rows: Vec<(&str, &str, Option<&str>)> = listed.iter().map(|e| (e.status, e.file.as_str(), e.error.as_deref())).collect();
+        assert_eq!(rows, [("location_not_lan", "", Some("settings_location_not_lan")), ("failed", "", Some("settings_location_not_lan"))]);
+    }
+
+    /// A folder of a user folder swapped for a junction after its parent was listed is left out,
+    /// not followed: the walk opens each folder never through a link and checks it on the handle.
+    #[test]
+    fn a_folder_swapped_for_a_junction_during_the_walk_is_not_followed() {
+        let base = temp_dir("walk-swap");
+        let (root, outside) = (base.join("Photos"), base.join("outside"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("sub").join("a.jpg"), b"a").unwrap();
+        std::fs::write(root.join("z.txt"), b"z").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"s").unwrap();
+        let (mut seen, mut skipped) = (vec![], vec![]);
+        let r = walk(&root, &mut skipped, "photos", &mut |rel, _, _| {
+            // Files are taken while their folder is listed; `sub` comes after `z.txt`.
+            if rel == "z.txt" {
+                std::fs::rename(root.join("sub"), root.join("sub-real")).unwrap();
+                let out = shell::run("cmd.exe", &["/c", "mklink", "/J", &root.join("sub").to_string_lossy(), &outside.to_string_lossy()]);
+                assert!(out.ok, "{}", out.text);
+            }
+            seen.push(rel.to_string());
+            Ok(())
+        });
+        let _ = std::fs::remove_dir(root.join("sub"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(r, Ok(()));
+        assert_eq!(seen, ["z.txt"], "skipped: {skipped:?}");
+    }
+
+    /// While the files of a folder are read, the folder (and every one above it) cannot be renamed
+    /// or replaced: the walk holds it open without delete sharing.
+    #[test]
+    fn the_folder_being_read_is_held() {
+        let base = temp_dir("walk-held");
+        let root = base.join("Photos");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("a.jpg"), b"a").unwrap();
+        let mut moved = None;
+        let r = walk(&root, &mut vec![], "photos", &mut |_, _, _| {
+            moved = Some(std::fs::rename(root.join("sub"), root.join("sub-moved")).is_ok());
+            Ok(())
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((r, moved), (Ok(()), Some(false)));
+    }
+
+    /// A file of a user folder that is a link is never read through it, even when it was swapped
+    /// in after the folder was listed: it is opened without following links and checked.
+    #[test]
+    fn a_link_in_place_of_a_file_is_not_read() {
+        let base = temp_dir("walk-file-link");
+        let dir = base.join("Photos");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(base.join("secret.txt"), b"s").unwrap();
+        // A file symlink needs Developer Mode or admin rights; without them there is nothing to test.
+        if std::os::windows::fs::symlink_file(base.join("secret.txt"), dir.join("a.jpg")).is_err() {
+            let _ = std::fs::remove_dir_all(&base);
+            eprintln!("no symlink rights here");
+            return;
+        }
+        let opened = crate::paths::open_plain_file(&dir.join("a.jpg")).map(|f| f.is_some());
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(opened.ok(), Some(false));
     }
 
     #[test]

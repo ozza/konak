@@ -21,6 +21,7 @@
     repair_error: string | null;
     storage_error: string | null;
     web_ports: WebPorts | null;
+    mcp_pipe_off: "taken" | "failed" | null;
     summary: { minutes: number; uac_prompts: number; reboots: number; download_mb: number } | null;
   };
 
@@ -32,8 +33,16 @@
   let started = $derived(status?.steps.some((s) => s.state !== "pending") ?? false);
 
   onMount(() => {
-    invoke<Status>("get_status").then((s) => (status = s));
-    const unlisten = listen<Status>("status", (e) => (status = e.payload));
+    // Listen first, then ask: an event sent while the answer is on its way is newer than the answer,
+    // so the answer is used only while no event has come.
+    let heard = false;
+    const unlisten = listen<Status>("status", (e) => {
+      heard = true;
+      status = e.payload;
+    });
+    unlisten.then(() => invoke<Status>("get_status")).then((s) => {
+      if (!heard) status = s;
+    });
     return () => void unlisten.then((f) => f());
   });
 
@@ -52,6 +61,7 @@
     summary={status.summary}
     homeUrl={status.url ?? DEFAULT_HOME_URL}
     webPorts={status.web_ports}
+    mcpPipeOff={status.mcp_pipe_off}
   />
 {:else}
 <main class="mx-auto flex max-w-xl flex-col gap-5 px-6 py-6">

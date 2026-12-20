@@ -54,7 +54,7 @@ use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -725,12 +725,13 @@ pub fn ca_action(chosen: bool, same: bool, fresh: bool) -> CaAction {
 }
 
 /// A path component that Windows stores as written: no reserved device name (`CON`, `NUL`,
-/// `COM1`, ...), no characters Windows refuses, no trailing dot or space (Windows drops those, so
-/// `a.` would land on `a`).
+/// `COM1`, `COM¹`, `CONIN$`, ...), no characters Windows refuses, no trailing dot or space (Windows
+/// drops those, so `a.` would land on `a`).
 pub fn component_ok(c: &str) -> bool {
-    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    const RESERVED: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let base = c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let device = RESERVED.contains(&base.as_str()) || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit());
+    let numbered = |prefix: &str| base.strip_prefix(prefix).is_some_and(|n| (n.len() == 1 && n.as_bytes()[0].is_ascii_digit()) || ["¹", "²", "³"].contains(&n));
+    let device = RESERVED.contains(&base.as_str()) || numbered("COM") || numbered("LPT");
     !c.is_empty()
         && c != "."
         && c != ".."
@@ -741,34 +742,66 @@ pub fn component_ok(c: &str) -> bool {
         && !c.chars().any(|ch| ch < ' ' || "<>:\"/\\|?*".contains(ch))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs for each folder below the root after it was looked at by path, before it is held.
+    static BEFORE_HOLD: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `rel` with `.disabled` added when its name is one Explorer acts on by itself when it shows the
+/// folder: `desktop.ini`, shortcuts, search links and theme files. Their icon, target or wallpaper
+/// can name a network host, and Explorer then signs in to it with the user's account; a backup can
+/// hold them, so a restore into a shared library (Photos, Media) writes them inert. An app's own
+/// files keep their names: the app's database tracks them by name.
+pub fn disarmed(rel: &str) -> Option<String> {
+    const ACTIVE: [&str; 12] =
+        [".lnk", ".url", ".website", ".scf", ".library-ms", ".searchconnector-ms", ".search-ms", ".theme", ".themepack", ".deskthemepack", ".pif", ".appref-ms"];
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    (name == "desktop.ini" || ACTIVE.iter().any(|e| name.ends_with(e))).then(|| format!("{rel}.disabled"))
+}
+
+/// Where a backed-up file goes (`safe_target`), with every folder from the root down to it held
+/// open (`paths::hold_folder`) until this is dropped: none of them can be renamed, deleted or
+/// swapped for a junction while the file is written and renamed into place.
+pub struct Placed {
+    pub path: PathBuf,
+    _held: Vec<std::fs::File>,
+}
+
 /// The file `rel` (`/`-separated, from the format's strict parser) under `root`, with its parent
-/// folders created. Refused (`restore_path_refused`) when a component is not a plain name, when a
-/// folder on the way is a link or junction, or when the parent's real path is not under the
-/// root's real path.
-pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
+/// folders created and held (`Placed`). Refused (`restore_path_refused`) when a component is not a
+/// plain name, or when a folder on the way is a link or junction, told from its handle. The root is
+/// followed (the user may have made it a junction) and its real path used from there on, so the
+/// path never passes through a link again.
+pub fn safe_target(root: &Path, rel: &str) -> Result<Placed, String> {
+    let refused = || format!("restore_path_refused: {rel}");
     let parts: Vec<&str> = rel.split('/').collect();
     if !parts.iter().all(|c| component_ok(c)) {
-        return Err(format!("restore_path_refused: {rel}"));
+        return Err(refused());
     }
     // Folders made here are marked case-sensitive, as drvfs case=dir marks those apps make.
     crate::paths::create_dirs_case_sensitive(root, root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
-    let real_root = std::fs::canonicalize(root).map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
-    let mut cur = root.to_path_buf();
+    let top = crate::paths::hold_folder(root, true).map_err(|e| format!("cannot open {}: {e}", root.display()))?.ok_or_else(refused)?;
+    let real_root = crate::paths::final_path(&top).map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+    let mut held = vec![top];
+    let mut cur = real_root.clone();
     for c in &parts[..parts.len() - 1] {
         cur.push(c);
         match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(format!("restore_path_refused: {rel}")),
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(refused()),
             Ok(_) => {}
             // Below the root only plain folders (the helper refuses a junction raced in here).
-            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur, root).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::create_dirs_case_sensitive(&cur, &real_root).map_err(|e| format!("cannot create {}: {e}", cur.display()))?,
             Err(e) => return Err(format!("cannot read {}: {e}", cur.display())),
         }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_HOLD.with(|h| h.get()) {
+            hook(&cur);
+        }
+        // Opened while its parent is held, so the path to it cannot change meanwhile.
+        held.push(crate::paths::hold_folder(&cur, false).map_err(|e| format!("cannot open {}: {e}", cur.display()))?.ok_or_else(refused)?);
     }
-    let real_parent = std::fs::canonicalize(&cur).map_err(|e| format!("cannot resolve {}: {e}", cur.display()))?;
-    if !real_parent.starts_with(&real_root) {
-        return Err(format!("restore_path_refused: {rel}"));
-    }
-    Ok(cur.join(parts[parts.len() - 1]))
+    Ok(Placed { path: cur.join(parts[parts.len() - 1]), _held: held })
 }
 
 /// `name (restored).ext`, `name (restored 2).ext`, ...
@@ -787,11 +820,13 @@ fn tagged_name(dest: &Path, tag: &str, n: u32) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// Renames `from` to `to` only if `to` does not exist (no replace, unlike `std::fs::rename`).
+/// Renames `from` to `to` only if `to` does not exist (no replace, unlike `std::fs::rename`). Both
+/// in the long form when long (`paths::long_path`): Konak declares no long-path support, so the
+/// plain call stops at 260 characters, where std's calls do not.
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |p: &Path| p.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (a, b) = (wide(from), wide(to));
+    let wide = |p: &Path| crate::paths::long_path(p).map(|p| p.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect::<Vec<u16>>());
+    let (a, b) = (wide(from)?, wide(to)?);
     // SAFETY: two NUL-terminated paths; flags 0 = fail if the target exists.
     if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 {
         return Err(io::Error::last_os_error());
@@ -859,9 +894,9 @@ fn temp_for(dest: &Path) -> PathBuf {
 ///
 /// The existing file is compared while the entry is read, so an identical file costs no write.
 pub fn merge_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
-    let dest = safe_target(root, rel)?;
-    let temp = temp_for(&dest);
-    let result = merge_into(&dest, &temp, data);
+    let placed = safe_target(root, rel)?;
+    let temp = temp_for(&placed.path);
+    let result = merge_into(&placed.path, &temp, data);
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -922,24 +957,25 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
 /// `name (before restore).ext` (the first free one) and the backed-up file written in its place.
 /// Never deletes or overwrites a file; a folder or link at `rel` is merged as `merge_file` does.
 pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
-    let dest = safe_target(root, rel)?;
-    let is_file = std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    let placed = safe_target(root, rel)?;
+    let dest = &placed.path;
+    let is_file = std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
     if !is_file {
         return merge_file(root, rel, data);
     }
-    let temp = temp_for(&dest);
+    let temp = temp_for(dest);
     let io_err = |e: io::Error| format!("{}: {e}", dest.display());
     let result = (|| {
-        if write_if_different(&dest, &temp, data).map_err(io_err)? {
+        if write_if_different(dest, &temp, data).map_err(io_err)? {
             return Ok(Merged::Identical);
         }
         for n in 1..=1000 {
-            match move_new(&dest, &tagged_name(&dest, "before restore", n)) {
+            match move_new(dest, &tagged_name(dest, "before restore", n)) {
                 Ok(()) => {
-                    return match move_new(&temp, &dest) {
+                    return match move_new(&temp, dest) {
                         Ok(()) => Ok(Merged::Replaced),
                         // Created meanwhile: the backed-up file goes next to it instead.
-                        Err(e) if exists_error(&e) => (1..=1000).find_map(|k| match move_new(&temp, &restored_name(&dest, k)) {
+                        Err(e) if exists_error(&e) => (1..=1000).find_map(|k| match move_new(&temp, &restored_name(dest, k)) {
                             Ok(()) => Some(Ok(Merged::KeptBoth)),
                             Err(e) if exists_error(&e) => None,
                             Err(e) => Some(Err(io_err(e))),
@@ -956,6 +992,27 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merge
     if result.is_err() || matches!(result, Ok(Merged::Identical)) {
         let _ = std::fs::remove_file(&temp);
     }
+    result
+}
+
+/// A library file Explorer acts on (`disarmed`), written as `inert`: by `replace_file` with
+/// `replace`, else by `merge_file`. When the file is here under its own name with the same content,
+/// nothing is written (`Identical`): a `.disabled` copy beside it would only be a twin.
+fn disarmed_file(root: &Path, rel: &str, inert: &str, replace: bool, data: &mut dyn Read) -> Result<Merged, String> {
+    let put = |data: &mut dyn Read| if replace { replace_file(root, inert, data) } else { merge_file(root, inert, data) };
+    let placed = safe_target(root, rel)?;
+    let active = &placed.path;
+    if !std::fs::symlink_metadata(active).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        return put(data);
+    }
+    let temp = temp_for(active);
+    let io_err = |e: io::Error| format!("{}: {e}", active.display());
+    let result = match write_if_different(active, &temp, data).map_err(io_err) {
+        Ok(true) => Ok(Merged::Identical),
+        Ok(false) => std::fs::File::open(&temp).map_err(io_err).and_then(|mut f| put(&mut f)),
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_file(&temp);
     result
 }
 
@@ -1013,7 +1070,15 @@ impl Read for Tracked<'_> {
     }
 }
 
-/// The file as it was verified: a different size or time before the second pass means it changed.
+/// `path` opened for reading with others allowed to read only (no write, delete or rename).
+fn hold(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// The file as it was verified: a different size or time before the second pass means it changed
+/// (kept for a share whose server does not enforce `hold`'s share mode).
 fn stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
     std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
@@ -1022,8 +1087,8 @@ struct Verified {
     manifest: Manifest,
     total: u64,
     ca: Option<(String, String)>,
-    /// Every entry's path and size, from `checksums.json`.
-    sizes: Vec<(String, u64)>,
+    /// Every entry's path, size and hash, from `checksums.json`: the second read must find the same.
+    entries: Vec<fmt::EntrySum>,
     /// Where things come in the file: each app's first entry, and the first entry of each
     /// library and of each app's content.
     order: Order,
@@ -1063,7 +1128,8 @@ impl Order {
 
 fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
     let manifest = backup.manifest.clone();
-    let estimate = manifest.apps.iter().map(|a| a.size_bytes).sum::<u64>() + manifest.libraries.values().sum::<u64>() + manifest.content.values().sum::<u64>();
+    // The manifest's own numbers, which a crafted file may push past u64: saturated.
+    let estimate = manifest.apps.iter().map(|a| a.size_bytes).chain(manifest.libraries.values().copied()).chain(manifest.content.values().copied()).fold(0u64, u64::saturating_add);
     ctx.total.set(estimate);
     let count = Cell::new(0u64);
     let (mut crt, mut key) = (None, None);
@@ -1098,8 +1164,7 @@ fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
             fail(VERIFY, format!("{code}: {}", e.detail))
         })?;
     let total = sums.entries.iter().skip(1).map(|e| e.size).sum();
-    let sizes = sums.entries.into_iter().map(|e| (e.path, e.size)).collect();
-    Ok(Verified { manifest, total, ca: crt.zip(key), sizes, order })
+    Ok(Verified { manifest, total, ca: crt.zip(key), entries: sums.entries, order })
 }
 
 // ---- The run ---------------------------------------------------------------------------------------
@@ -1168,6 +1233,10 @@ pub fn precheck(paths: &Paths, req: &Request) -> Result<(), String> {
     }
     if !chosen_something(req) {
         return Err("restore_nothing_chosen".into());
+    }
+    // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
+    if settings::remote_unc(&req.path) {
+        return Err("backup_path_not_lan".into());
     }
     if settings::wsl_path(&req.path) {
         return Err("backup_path_refused".into());
@@ -1331,9 +1400,11 @@ fn chosen_folders(paths: &Paths, m: &Manifest, req: &Request, own: bool) -> (App
 }
 
 /// For `inspect_backup`: the folder the restore dialog suggests for each content entry of each app
-/// of `m` new to this PC (`new_here`): the backup's recorded folder when it is a folder on this
-/// PC, else the default. An app with a record here keeps its folders and is not named, nor is one
-/// without content entries or whose definition cannot be used.
+/// of `m` new to this PC (`new_here`): for this PC's own backup (`own_backup`) the recorded folder
+/// when it is a folder on this PC, else the default. A backup made elsewhere gets the default
+/// only: its record could name any folder here, which the app would then run on with that
+/// backup's data. An app with a record here keeps its folders and is not named, nor is one without
+/// content entries or whose definition cannot be used.
 pub(crate) fn suggested_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String, BTreeMap<String, String>> {
     let own = own_backup(paths, m);
     m.apps
@@ -1341,10 +1412,9 @@ pub(crate) fn suggested_folders(paths: &Paths, m: &Manifest) -> BTreeMap<String,
         .filter(|am| new_here(paths, &am.id))
         .filter_map(|am| {
             let (def, _) = restore_definition(am, own, m.format).ok()?;
-            // The backup's record as it is, of this PC or another: its folder is suggested when
-            // it is a folder here (the restore checks it again). `restore_definition` gives
-            // another PC's record as the catalog's, which names no folder.
-            let recorded: BTreeMap<String, String> = am.record.as_ref().and_then(|r| serde_json::from_value(r.get("storage_paths")?.clone()).ok()).unwrap_or_default();
+            // This PC's own record as it is: its folder is suggested when it is a folder here (the
+            // restore checks it again).
+            let recorded: BTreeMap<String, String> = am.record.as_ref().filter(|_| own).and_then(|r| serde_json::from_value(r.get("storage_paths")?.clone()).ok()).unwrap_or_default();
             let here: BTreeMap<String, String> = recorded.into_iter().filter(|(_, f)| records::windows_folder_ok(f) && Path::new(f).is_dir()).collect();
             let folders = records::content_folders(paths, &def, &here);
             (!folders.is_empty()).then(|| (am.id.clone(), folders))
@@ -1429,8 +1499,21 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     }
     let file = Path::new(&req.path);
     let before = stamp(file);
+    // Every read goes through this one handle, which lets others read the file but not write,
+    // delete or rename it until the restore ends: the second pass reads the file that was verified.
+    // On a share whose server ignores that, each entry is checked again as it is read.
+    let held = hold(file).map_err(|e| {
+        log(paths, &format!("restore: cannot open {}: {e}", file.display()));
+        // ERROR_SHARING_VIOLATION: another program has it open for writing.
+        fail(CHECK, if e.raw_os_error() == Some(32) { "backup_in_use" } else { "backup_unreadable" })
+    })?;
+    let reopen = || -> Result<fmt::Backup, fmt::ReadError> {
+        let mut f = held.try_clone().map_err(|e| fmt::ReadError::new("backup_unreadable", e.to_string()))?;
+        f.seek(io::SeekFrom::Start(0)).map_err(|e| fmt::ReadError::new("backup_unreadable", e.to_string()))?;
+        fmt::open_file(f, &pw)
+    };
     // A wrong password fails here, at the age header (one scrypt), long before the full read.
-    let backup = fmt::open(file, &pw).map_err(|e| {
+    let backup = reopen().map_err(|e| {
         log(paths, &format!("restore: {e}"));
         fail(CHECK, e.code)
     })?;
@@ -1479,7 +1562,8 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             req.replace_content
         ),
     );
-    check_space(paths, target, req, &roots, &v.sizes).map_err(|e| fail(CHECK, e))?;
+    let sizes: Vec<(String, u64)> = v.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
+    check_space(paths, target, req, &roots, &sizes).map_err(|e| fail(CHECK, e))?;
 
     ctx.step(KONAK, None, 0);
     restore_ca(paths, ctx.host, target, &v, req.ca, state.apps.is_empty(), summary);
@@ -1499,17 +1583,21 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     let count = Cell::new(0u64);
     let mut seen = vec![];
     let mut walked = Ok(());
+    let mut disarmed = Disarmed::default();
     for pass in &passes {
         if stamp(file) != before {
             return Err(fail(VERIFY, "restore_file_changed"));
         }
-        let backup = fmt::open(file, &pw).map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false };
-        walked = backup.for_each_entry(|e, _, r| walk.entry(e, r)).map(|_| ());
+        let backup = reopen().map_err(|e| fail(VERIFY, e.code))?;
+        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
+        // Each entry is checked against the verified one as it is read, before the next is handed
+        // out (so before the app it ends is committed): a share that serves other bytes the
+        // second time fails the run as `restore_file_changed`.
+        walked = backup.for_each_entry_again(&v.entries, |e, _, r| walk.entry(e, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
             Err(e) => {
-                walk.fail_current("backup_damaged".into());
+                walk.fail_current(if e.code == "restore_file_changed" { e.code } else { "backup_damaged" }.into());
                 log(paths, &format!("restore: the second read failed: {e}"));
             }
         }
@@ -1517,6 +1605,10 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         if walked.is_err() {
             break;
         }
+    }
+    if let Some(first) = &disarmed.first {
+        log(paths, &format!("restore: {} files Explorer would act on by itself are restored with .disabled added (the first: {first})", disarmed.count));
+        summary.notes.push("restore_shell_files_disabled");
     }
     for id in &req.apps {
         if !seen.contains(id) && !summary.failed.iter().any(|f| &f.id == id) {
@@ -1726,6 +1818,16 @@ struct Walk<'a> {
     /// An app's rollback failed and its marker stays for the next start: no later app's turn may
     /// begin (its marker would replace that one).
     rollback_failed: bool,
+    /// The library files written with `.disabled` added, over every pass.
+    disarmed: &'a mut Disarmed,
+}
+
+/// The library files a restore wrote under `disarmed`'s name: told once, after the walk, in the
+/// log (the count and the first) and as a summary note.
+#[derive(Default)]
+struct Disarmed {
+    count: u64,
+    first: Option<String>,
 }
 
 impl Walk<'_> {
@@ -1762,9 +1864,18 @@ impl Walk<'_> {
                 if self.req.libraries.contains(library) {
                     let root = self.ctx.paths.library(library).cloned().ok_or_else(|| format!("unknown library {library}"));
                     let replace = self.req.replace_libraries.contains(library);
-                    let result = root.and_then(|root| if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) });
+                    let inert = disarmed(rel);
+                    let result = root.and_then(|root| match &inert {
+                        Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
+                        None if replace => replace_file(&root, rel, &mut t),
+                        None => merge_file(&root, rel, &mut t),
+                    });
                     if let Some(read) = t.error.take() {
                         return Err(read);
+                    }
+                    if inert.is_some() && matches!(result, Ok(Merged::Written | Merged::KeptBoth | Merged::Replaced)) {
+                        self.disarmed.count += 1;
+                        self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
                     self.count_file(library_step(library), None, library, result);
                 }
@@ -1778,12 +1889,25 @@ impl Walk<'_> {
                         None => Err("restore_app_not_in_backup".into()),
                     };
                     let replace = self.req.replace_content.contains(app);
+                    // Under its own name, Explorer-active or not: the app's database tracks its
+                    // files by name, so a rename would drop them (and their shares) everywhere. Only
+                    // `desktop.ini` is disarmed: Explorer reads it as soon as the folder is opened, and
+                    // sync clients leave it out, so its rename reaches no other device.
+                    let inert = disarmed(rel).filter(|_| rel.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini")));
                     let result = root.and_then(|root| {
                         let root = PathBuf::from(root);
-                        if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) }
+                        match &inert {
+                            Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
+                            None if replace => replace_file(&root, rel, &mut t),
+                            None => merge_file(&root, rel, &mut t),
+                        }
                     });
                     if let Some(read) = t.error.take() {
                         return Err(read);
+                    }
+                    if inert.is_some() && matches!(result, Ok(Merged::Written | Merged::KeptBoth | Merged::Replaced)) {
+                        self.disarmed.count += 1;
+                        self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
                     self.count_file(CONTENT, Some(app), app, result);
                 }
@@ -2227,7 +2351,7 @@ fn local_record_blocks(paths: &Paths, id: &str) -> Option<String> {
 /// Whether the backup was made by this Konak install: its `own_proof` verifies with this PC's
 /// install key over its install id, time and apps' records (`backup::proves_own`). The install
 /// id alone is not enough (it is copied with the Konak home), so backups made before proofs are not own.
-fn own_backup(paths: &Paths, m: &Manifest) -> bool {
+pub(crate) fn own_backup(paths: &Paths, m: &Manifest) -> bool {
     crate::backup::proves_own(paths, m)
 }
 
@@ -2443,7 +2567,13 @@ mod tests {
         keep_old_root: bool,
         /// `bring_up` fails with this text.
         up_error: Option<String>,
-        /// `distro_free` (between the verify and the second read) appends a byte to this file.
+        /// `distro_free` (between the verify and the second read) tries to change the backup file:
+        /// `(file, replacement)` appends a byte to `file`, then moves `replacement` over it; whether
+        /// each worked goes to `tampered`.
+        tamper_on_space: Option<(PathBuf, PathBuf)>,
+        tampered: RefCell<Vec<bool>>,
+        /// `distro_free` sets this file's time a minute later (changing its attributes only, which
+        /// the restore's hold does not stop), as a share that ignores the hold could change it.
         touch_on_space: Option<PathBuf>,
         fail_commit: bool,
         /// `(id, compose)` of the definition each `bring_up` was given.
@@ -2592,8 +2722,17 @@ mod tests {
             Ok(!self.lan_taken.iter().any(|t| t == name))
         }
         fn distro_free(&self) -> Result<u64, String> {
-            if let Some(f) = &self.touch_on_space {
-                std::fs::OpenOptions::new().append(true).open(f).unwrap().write_all(b"x").unwrap();
+            if let Some((file, other)) = &self.tamper_on_space {
+                let appended = std::fs::OpenOptions::new().append(true).open(file).and_then(|mut f| f.write_all(b"x")).is_ok();
+                let moved = std::fs::rename(other, file).is_ok();
+                self.tampered.borrow_mut().extend([appended, moved]);
+            }
+            if let Some(file) = &self.touch_on_space {
+                use std::os::windows::fs::OpenOptionsExt;
+                /// FILE_WRITE_ATTRIBUTES
+                const WRITE_ATTRIBUTES: u32 = 0x100;
+                let later = std::fs::metadata(file).unwrap().modified().unwrap() + Duration::from_secs(60);
+                std::fs::OpenOptions::new().access_mode(WRITE_ATTRIBUTES).open(file).unwrap().set_modified(later).unwrap();
             }
             Ok(self.distro_free.unwrap_or(u64::MAX / 2))
         }
@@ -4247,6 +4386,10 @@ mod tests {
         std::fs::write(&file, b"not a backup").unwrap();
         let not_konak = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
         let inspect_wsl = crate::backup::inspect(&paths, r"\\wsl$\konak\b.konakbackup", "pw").err();
+        // A share on a host off the local network is refused before it is opened (an address of
+        // the documentation range: nothing is asked).
+        let remote = precheck(&paths, &req(r"\\203.0.113.9\b\b.konakbackup", &["nextcloud"]));
+        let inspect_remote = crate::backup::inspect(&paths, "//203.0.113.9/b/b.konakbackup", "pw").err();
         let running = {
             let _guard = crate::backup::tests::test_guard();
             super::precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]))
@@ -4262,19 +4405,58 @@ mod tests {
         assert_eq!(missing.unwrap_err(), "backup_unreadable");
         assert_eq!(not_konak.unwrap_err(), "backup_not_konak");
         assert_eq!(inspect_wsl.as_deref(), Some("backup_path_refused"));
+        assert_eq!(remote.unwrap_err(), "backup_path_not_lan");
+        assert_eq!(inspect_remote.as_deref(), Some("backup_path_not_lan"));
         assert_eq!(running.unwrap_err(), "backup_running");
         assert_eq!(not_set_up.unwrap_err(), "backup_not_set_up");
     }
 
+    /// The file read in the second pass is the one verified: while a restore runs nothing can
+    /// write to it or put another file in its place, not even one of the same size and time.
     #[test]
-    fn a_file_changed_after_the_verify_is_not_restored() {
+    fn the_backup_file_cannot_change_during_a_restore() {
         let (paths, file) = setup("swapped", &[]);
         write_backup(&file, &[app("nextcloud", "git-s", false, &[])], None, &[]);
+        // Same size and time, other bytes: the size and time check alone would take it.
+        let other = file.with_extension("other");
+        let mut bytes = std::fs::read(&file).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&other, &bytes).unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+        let target = FakeTarget { tamper_on_space: Some((file.clone(), other.clone())), ..Default::default() };
+        let r = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(*target.tampered.borrow(), [false, false], "neither the write nor the swap worked");
+        let s = r.unwrap();
+        assert_eq!(s.restored.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["nextcloud"], "{s:?}");
+    }
+
+    /// A file whose size or time differs at the second read from the verified one's is not read
+    /// again (kept for a share whose server does not enforce the hold): nothing is restored.
+    #[test]
+    fn a_file_whose_time_changed_after_the_verify_is_not_restored() {
+        let (paths, file) = setup("stamp", &[]);
+        write_backup(&file, &[app("nextcloud", "git-t", false, &[])], None, &[]);
         let target = FakeTarget { touch_on_space: Some(file.clone()), ..Default::default() };
         let r = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r.unwrap_err(), fail(VERIFY, "restore_file_changed"));
-        assert_eq!(*target.calls.borrow(), ["probe nextcloud"], "nothing unpacked");
+        assert!(!target.calls.borrow().iter().any(|c| c.starts_with("up ")), "{:?}", target.calls.borrow());
+    }
+
+    /// A file another program still writes (a copy or a sync in progress) is not restored: the
+    /// person is told to wait for it.
+    #[test]
+    fn a_backup_file_still_being_written_is_not_restored() {
+        let (paths, file) = setup("in-use", &[]);
+        write_backup(&file, &[app("nextcloud", "git-u", false, &[])], None, &[]);
+        let writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        let r = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &["nextcloud"], false, false));
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err(), fail(CHECK, "backup_in_use"));
     }
 
     #[test]
@@ -4316,6 +4498,8 @@ mod tests {
         w.add_bytes("apps/nextcloud/folder/000002", b"third", 0o600, 1).unwrap();
         let (mut f, _) = w.finish(1).unwrap();
         f.flush().unwrap();
+        // Closed first: a restore cannot hold a file another program still writes.
+        drop(f);
         let target = FakeTarget::default();
         let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["nextcloud"], false, false)).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -4457,6 +4641,78 @@ mod tests {
         assert!(component_ok("IMG_0001.JPG") && component_ok("Çiçek ağacı.jpg") && component_ok("COM10.txt") && component_ok(".hidden"));
     }
 
+    /// While a file is put in place, no folder on its way (the root included) can be renamed or
+    /// replaced: another account with rights in the folder could otherwise swap one for a junction
+    /// after the checks and aim the write anywhere. Once the file is in place they can.
+    #[test]
+    fn the_folders_on_the_way_are_held_until_the_file_is_in_place() {
+        let base = temp_dir("held");
+        let root = base.join("Photos");
+        let placed = safe_target(&root, "a/b/x.txt").unwrap();
+        let moved = ["a", r"a\b"].map(|f| std::fs::rename(root.join(f), root.join(format!("{f}-moved"))).is_ok());
+        let root_moved = std::fs::rename(&root, base.join("Photos-moved")).is_ok();
+        drop(placed);
+        let after = std::fs::rename(root.join("a"), root.join("a-moved")).is_ok();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!((moved, root_moved), ([false, false], false), "held while the file is put in place");
+        assert!(after, "let go after");
+    }
+
+    /// A folder on the way swapped for a junction after it was looked at by path is refused on the
+    /// handle, so nothing is written through it.
+    #[test]
+    fn a_junction_swapped_in_after_the_check_is_refused() {
+        let base = temp_dir("swap-in");
+        let (root, outside) = (base.join("Photos"), base.join("outside"));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        fn swap(cur: &Path) {
+            if cur.file_name().is_some_and(|n| n == "a") {
+                let outside = cur.parent().unwrap().parent().unwrap().join("outside");
+                std::fs::rename(cur, cur.with_file_name("a-real")).unwrap();
+                let out = shell::run("cmd.exe", &["/c", "mklink", "/J", &cur.to_string_lossy(), &outside.to_string_lossy()]);
+                assert!(out.ok, "{}", out.text);
+            }
+        }
+        BEFORE_HOLD.with(|h| h.set(Some(swap)));
+        let r = merge_file(&root, "a/evil.jpg", &mut &b"x"[..]);
+        BEFORE_HOLD.with(|h| h.set(None));
+        let leaked = names_in(&outside);
+        let _ = std::fs::remove_dir(root.join("a"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("restore_path_refused")), "{r:?}");
+        assert!(leaked.is_empty(), "{leaked:?}");
+    }
+
+    /// Windows also reserves the superscript forms of COM and LPT and the console names: a file
+    /// with one of them (one made on Linux) is refused cleanly instead of opening a device.
+    #[test]
+    fn every_reserved_device_name_is_refused() {
+        for name in ["COM¹", "com².txt", "Lpt³.jpg", "LPT¹", "CONIN$", "conout$.txt", "CONIN$ ", "COM9", "lpt0.x"] {
+            assert!(!component_ok(name), "{name}");
+        }
+        for name in ["COM¹x", "COM¹¹", "CONIN", "CONOUT$x.txt", "COM", "LPT⁴"] {
+            assert!(component_ok(name), "{name}");
+        }
+    }
+
+    /// A deep file whose Windows path is longer than 260 characters is restored like any other:
+    /// the rename into place takes the long form too.
+    #[test]
+    fn a_file_deeper_than_the_old_path_limit_is_restored() {
+        let root = temp_dir("long");
+        let deep: Vec<String> = (0..12).map(|i| format!("folder-{i:02}-{}", "x".repeat(20))).collect();
+        let rel = format!("{}/report.txt", deep.join("/"));
+        assert!(root.join(&rel).as_os_str().len() > 300);
+        let merged = merge_file(&root, &rel, &mut &b"deep"[..]);
+        let again = replace_file(&root, &rel, &mut &b"other"[..]);
+        let body = std::fs::read(root.join(&rel));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(merged, Ok(Merged::Written));
+        assert_eq!(again, Ok(Merged::Replaced));
+        assert_eq!(body.unwrap(), b"other");
+    }
+
     #[test]
     fn photos_are_restored_only_when_asked_into_the_configured_folder() {
         let (paths, file) = setup("photos", &[]);
@@ -4474,6 +4730,118 @@ mod tests {
         assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
+    }
+
+    /// Files Explorer acts on by itself when it shows a folder (folder settings, shortcuts and
+    /// search links, which can name a network host and leak the user's sign-in to it) come back
+    /// with `.disabled` added, and the summary says so; other files keep their names.
+    #[test]
+    fn explorer_active_files_are_restored_disabled() {
+        let (paths, file) = setup("photos-shell", &[]);
+        let files: [(&str, &[u8]); 7] = [
+            ("desktop.ini", b"[.ShellClassInfo]"),
+            ("2026/Desktop.INI", b"i"),
+            ("2026/Trip.LNK", b"l"),
+            ("x.url", b"u"),
+            ("y.scf", b"s"),
+            ("z.library-ms", b"m"),
+            ("ok.jpg", b"j"),
+        ];
+        write_backup(&file, &[app("nextcloud", "git-ph", false, &[])], None, &files);
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let done = restore(&paths, &host, &target, &request(&file, &[], false, true)).unwrap();
+        let (top, sub) = (names_in(&paths.photos), names_in(&paths.photos.join("2026")));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(top, ["2026", "desktop.ini.disabled", "ok.jpg", "x.url.disabled", "y.scf.disabled", "z.library-ms.disabled"]);
+        assert_eq!(sub, ["Desktop.INI.disabled", "Trip.LNK.disabled"]);
+        assert_eq!(done.libraries.get("photos").map(|f| f.written), Some(7));
+        assert_eq!(done.notes.iter().filter(|n| **n == "restore_shell_files_disabled").count(), 1, "{:?}", done.notes);
+        // One line for the restore, with the count, not one per file.
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(".disabled")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(" 6 "), "{lines:?}");
+        // Every format Explorer reads by itself, whatever the case; look-alikes keep their names.
+        for name in ["a.searchConnector-ms", "b.theme", "c.themepack", "d.deskthemepack", "e.website", "f.search-ms", "G.THEME", "h.pif", "i.appref-ms"] {
+            assert_eq!(disarmed(&format!("x/{name}")), Some(format!("x/{name}.disabled")), "{name}");
+        }
+        for name in ["theme.jpg", "a.lnk.txt", "desktop.ini.bak", "website.html", "notes.url.md"] {
+            assert_eq!(disarmed(name), None, "{name}");
+        }
+    }
+
+    /// A library file Explorer acts on that is already here under its own name with the same
+    /// content is left as it is (identical), not written again beside it as `.disabled`; one with
+    /// other content still comes back disabled.
+    #[test]
+    fn an_explorer_file_already_here_unchanged_is_not_written_again() {
+        let (paths, file) = setup("photos-shell-twin", &[]);
+        write_backup(&file, &[app("nextcloud", "git-ph", false, &[])], None, &[("same.lnk", b"same"), ("other.lnk", b"backup")]);
+        std::fs::create_dir_all(&paths.photos).unwrap();
+        std::fs::write(paths.photos.join("same.lnk"), b"same").unwrap();
+        std::fs::write(paths.photos.join("other.lnk"), b"edited here").unwrap();
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let first = restore(&paths, &host, &target, &request(&file, &[], false, true)).unwrap();
+        let names = names_in(&paths.photos);
+        let disabled = std::fs::read(paths.photos.join("other.lnk.disabled")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(names, ["other.lnk", "other.lnk.disabled", "same.lnk"]);
+        assert_eq!(disabled, b"backup");
+        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None }));
+    }
+
+    /// The note and the log speak of the files that came back disabled, not of ones that failed.
+    #[test]
+    fn a_disabled_file_that_failed_is_not_noted() {
+        let (paths, file) = setup("photos-shell-failed", &[]);
+        write_backup(&file, &[app("nextcloud", "git-ph", false, &[])], None, &[("2026/Trip.lnk", b"l")]);
+        std::fs::create_dir_all(&paths.photos).unwrap();
+        // A file where the folder should be: the entry cannot be written.
+        std::fs::write(paths.photos.join("2026"), b"not a folder").unwrap();
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let r = restore(&paths, &host, &target, &request(&file, &[], false, true));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let summary = match r {
+            Ok(s) => s,
+            Err(_) => host.events.borrow().last().and_then(|e| e.summary.clone()).unwrap(),
+        };
+        assert_eq!(summary.libraries.get("photos").map(|f| f.failed), Some(1));
+        assert!(!summary.notes.contains(&"restore_shell_files_disabled"), "{:?}", summary.notes);
+        assert!(!log.contains("is restored as"), "{log}");
+    }
+
+    /// An app's own files keep their names: the app's database tracks them by name (a rename would
+    /// drop them, and their shares, on every synced device). The one exception is `desktop.ini`,
+    /// which Explorer reads as soon as the folder is opened and which sync clients leave out anyway.
+    #[test]
+    fn an_apps_content_keeps_the_names_of_explorer_files() {
+        crate::records::tests::no_sensitive_folders();
+        let (paths, file) = setup("content-shell", &[]);
+        let files: &[(&str, &[u8])] = &[("content/vaultwarden/FILES/desktop.ini", b"i"), ("content/vaultwarden/FILES/Desktop/Trip.lnk", b"l"), ("content/vaultwarden/FILES/a.txt", b"a")];
+        write_backup_with_files(&paths, &file, &[app_with_content("vault-sh", false)], files);
+        let req = Request { content: vec!["vaultwarden".into()], ..request(&file, &[], false, false) };
+        let summary = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &req).unwrap();
+        let rec: InstallRecord = serde_json::from_value(app_with_content("vault-sh", false).record.unwrap()).unwrap();
+        let here = PathBuf::from(&records::local_storage_paths(&paths, &rec.definition)["FILES"]);
+        let (top, sub) = (names_in(&here), names_in(&here.join("Desktop")));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(top, ["Desktop", "a.txt", "desktop.ini.disabled"]);
+        assert_eq!(sub, ["Trip.lnk"]);
+        assert!(summary.notes.contains(&"restore_shell_files_disabled"), "{:?}", summary.notes);
+    }
+
+    /// The bytes estimate of a manifest that names absurd sizes does not overflow (only progress
+    /// uses it; the checked sizes come from the verified checksums).
+    #[test]
+    fn absurd_manifest_sizes_do_not_overflow() {
+        let (paths, file) = setup("absurd-sizes", &[]);
+        let mut a = app("nextcloud", "git-big", false, &[]);
+        a.size_bytes = u64::MAX;
+        write_backup(&file, &[a], None, &[("a.jpg", b"a")]);
+        let r = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.map(|s| s.libraries.get("photos").map(|f| f.written)), Ok(Some(1)));
     }
 
     /// An app with user files of its own runs its `after_state_rewind` whenever its state comes
@@ -4873,6 +5241,28 @@ mod tests {
         assert!(has_record.is_empty(), "{has_record:?}");
     }
 
+    /// A backup made elsewhere does not choose where its app's files go on this PC: the dialog
+    /// suggests the default, not the folder its record names (which could be any folder here, such
+    /// as Documents, that the app would then run on with that backup's data).
+    #[test]
+    fn a_backup_made_elsewhere_suggests_the_default_folder() {
+        let (paths, _) = setup("suggested-foreign", &[]);
+        let there = chosen_dir("suggested-foreign").join("Files");
+        std::fs::create_dir_all(&there).unwrap();
+        let mut rec = crate::records::from_catalog(catalog::get("nextcloud").unwrap());
+        let var = rec.definition.storage().iter().find(|(_, s)| matches!(s, catalog::Storage::Content { .. })).map(|(v, _)| v.clone()).unwrap();
+        rec.storage_paths.insert(var.clone(), there.to_string_lossy().into_owned());
+        let mut a = app("nextcloud", "cloud", false, &[]);
+        a.record = Some(serde_json::to_value(&rec).unwrap());
+        let m = Manifest { format: fmt::FORMAT, konak_version: "0.1.0".into(), install_id: None, own_proof: None, created_unix: 1, apps: vec![a], libraries: BTreeMap::new(), content: BTreeMap::new(), konak_files: vec![] };
+        let got = suggested_folders(&paths, &m);
+        let default = records::content_folders(&paths, &rec.definition, &BTreeMap::new());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let _ = std::fs::remove_dir_all(there.parent().unwrap());
+        assert!(!default.is_empty());
+        assert_eq!(got.get("nextcloud"), Some(&default), "not {}", there.display());
+    }
+
     /// A file of format 1 (Photos and Media named in the manifest as `photos_bytes` / `media_bytes`)
     /// still brings Photos back.
     #[test]
@@ -4885,6 +5275,8 @@ mod tests {
         w.add_reader("photos/2025/a.jpg", 3, &b"jpg"[..], 0o644, 1).unwrap();
         let (mut f, _) = w.finish(1).unwrap();
         f.flush().unwrap();
+        // Closed first: a restore cannot hold a file another program still writes.
+        drop(f);
         let summary = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
         let photo = std::fs::read(paths.photos.join("2025").join("a.jpg"));
         let _ = std::fs::remove_dir_all(&paths.home);
@@ -5086,6 +5478,20 @@ mod tests {
         assert!(proven, "the file has a proof");
         assert_eq!(inspected.manifest.own_proof, None);
         assert!(serde_json::to_value(&inspected).unwrap().get("own_proof").is_none());
+    }
+
+    /// The dialog is told whether the backup is this PC's own, so it can say that apps from a
+    /// backup made elsewhere run that backup's data.
+    #[test]
+    fn inspect_tells_this_pcs_own_backup_from_one_made_elsewhere() {
+        let (paths, file) = setup("inspect-own", &[]);
+        write_own_backup(&paths, &file, &[app("nextcloud", "git-own", false, &[])]);
+        let own = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| i.own);
+        write_backup(&file, &[app("nextcloud", "git-own", false, &[])], None, &[]);
+        let elsewhere = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| serde_json::to_value(&i).unwrap()["own"].clone());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(own, Ok(true));
+        assert_eq!(elsewhere, Ok(serde_json::Value::Bool(false)));
     }
 
     fn demo_catalog() -> catalog::Catalog {

@@ -172,7 +172,8 @@ export type BackupEntry = {
   created_unix: number;
   size_bytes: number;
   apps: string[];
-  status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password";
+  /** location_not_lan: the saved location is a share off the local network; its files are not listed. */
+  status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password" | "location_not_lan";
   error: string | null;
   /** How many items were left out, and the first notes on them (as the backend wrote them). */
   skipped?: number;
@@ -213,6 +214,8 @@ export type BackupManifest = {
   ca_valid: boolean;
   /** App -> content variable -> the folder suggested for each app new to this PC; the user may choose another. */
   folders: Record<string, Record<string, string>>;
+  /** Made by this Konak install; else the restore dialog says apps restored from it run its data. */
+  own: boolean;
 };
 
 /** The other app in `folders` (app -> variable -> folder) with a folder that is `path`, lies inside it

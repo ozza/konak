@@ -15,6 +15,7 @@
     repairError,
     storageError,
     webPorts,
+    mcpPipeOff,
     backupFailure,
     onbackup,
   }: {
@@ -31,6 +32,9 @@
     repairError: string | null;
     storageError: string | null;
     webPorts: WebPorts | null;
+    /** The AI agents' write tools are off: another program holds the MCP pipe name (`taken`), or
+     *  the pipe could not be created for another reason (`failed`, in the log); `null` otherwise. */
+    mcpPipeOff: "taken" | "failed" | null;
     backupFailure: ScheduledRun | null;
     onbackup: () => void;
   } = $props();
@@ -63,6 +67,16 @@
     {#if storageError !== "storage_legacy_layout"}
       <button type="button" class="btn ml-auto shrink-0" onclick={() => invoke("retry_storage")}>{t("panel.storage.retry")}</button>
     {/if}
+  </section>
+{/if}
+
+{#if mcpPipeOff}
+  <section class="flex items-start gap-4 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-4" aria-labelledby="mcp-pipe-title">
+    <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-warn-icon text-warn-title"><Icon name="warn" size={18} /></span>
+    <div class="flex min-w-0 flex-col gap-1.5">
+      <h2 id="mcp-pipe-title" class="font-semibold text-warn-title">{t("panel.mcp_pipe_off.title")}</h2>
+      <p class="text-[13px] text-warn-text">{t(mcpPipeOff === "taken" ? "panel.mcp_pipe_off.body" : "panel.mcp_pipe_off.failed")}</p>
+    </div>
   </section>
 {/if}
 

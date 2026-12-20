@@ -36,6 +36,7 @@
       "allowDowngrades": false,
       "nsis": {
         "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
         "languages": ["English", "Turkish"],
         "displayLanguageSelector": false,
         "installerHooks": "./windows/hooks.nsh"

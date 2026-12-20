@@ -137,6 +137,8 @@
     "backup_newer_format": "This backup was made by a newer Konak. Update Konak, then try again.",
     "backup_damaged": "This backup file is damaged or incomplete.",
     "backup_unreadable": "Konak cannot read this file.",
+    "breaking_not_ticked": "The update was not approved: every breaking change must be ticked first.",
+    "backup_in_use": "Another program is still writing this file, for example a copy or a sync. Wait until it finishes, then try again.",
     "backup_restore_failed": "The restore did not finish.",
     "restore_nothing_chosen": "Choose at least one thing to restore.",
     "restore_app_exists": "This app is already installed. To restore it over the current one, tick the box above that names it and start the restore again.",
@@ -155,6 +157,8 @@
     "restore_no_space": "There is not enough free disk space for this restore. Free up space or restore fewer items.",
     "backup_path_refused": "Konak cannot use a file inside its Linux system. Choose a file on a Windows disk or share.",
     "settings_location_wsl": "Konak cannot keep backups inside its Linux system. Choose a folder on a Windows disk or share.",
+    "settings_location_not_lan": "Konak only keeps backups on this PC or on a computer of your local network. Windows would send your sign-in to this share's computer, which is not on your local network. Choose a folder on a disk of this PC or on a NAS at home.",
+    "backup_path_not_lan": "Konak only opens backups on this PC or on a computer of your local network. Windows would send your sign-in to this share's computer, which is not on your local network. Copy the file to this PC first.",
     "autostart_other_value": "Another copy of Konak on this PC is still set to start with Windows. Konak left that setting as it is.",
     "backup_cancelled": "The backup was cancelled. No file was kept.",
     "backup_not_running": "No backup is running.",
@@ -328,7 +332,7 @@
       "body": "The app stops and disappears from your network.",
       "keep_note": "Its settings and data are kept, so installing it again brings them back.",
       "delete_label": "Also delete the app's data",
-      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its settings, accounts, passwords, repositories and database. It cannot be undone. The files in its Windows folders are kept.",
+      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its settings, accounts, passwords and database. It cannot be undone. The files in its Windows folders are kept.",
       "folders": "These Windows folders stay where they are, with everything in them:",
       "confirm": "Remove",
       "confirm_delete": "Remove and delete data",
@@ -533,6 +537,11 @@
       "tasks": "Tasks",
       "money": "Money"
     },
+    "mcp_pipe_off": {
+      "title": "AI agents cannot make changes",
+      "body": "Another program is using the name Konak's AI agent connection needs, so agents can only read, not install, start or change apps. Konak tries again every 30 seconds; closing that program, or restarting Windows, usually fixes it.",
+      "failed": "Konak could not open the connection AI agents use to make changes, so agents can only read, not install, start or change apps. Konak tries again every 30 seconds; its log at %LOCALAPPDATA%\\Konak\\logs\\install.log says what went wrong."
+    },
     "port80": {
       "title": "Port 80 is used by another program",
       "owner": "{owner} is using port 80 on this PC.",
@@ -657,7 +666,7 @@
       "effect": {
         "install": "Konak downloads {app} and starts it. Only this PC can open it until you finish its setup.",
         "remove": "{app} stops and disappears from your network. Its settings and data are kept.",
-        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its settings, accounts, passwords, repositories and database. This cannot be undone. The files in its Windows folders are kept.",
+        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its settings, accounts, passwords and database. This cannot be undone. The files in its Windows folders are kept.",
         "start": "{app} starts again and becomes reachable.",
         "stop": "{app} stops. Nobody can use it until it is started again. Its data is kept.",
         "restart": "{app} restarts and is unavailable for a short time.",
@@ -691,7 +700,7 @@
       "deny": "Deny",
       "too_late": "Your approval arrived too late: the request had already expired or been withdrawn, so nothing was done.",
       "notify": "An AI agent is waiting for your approval in the Konak window.",
-      "paused": "You declined or left unanswered 3 requests from AI agents within 10 minutes. Until {time}, Konak declines their requests without asking you."
+      "paused": "{count} requests from AI agents ended without your approval within {minutes} minutes (declined, left unanswered, or withdrawn by the agent). Until {time}, Konak declines their requests without asking you."
     },
     "settings": {
       "title": "Settings",
@@ -781,6 +790,7 @@
       "status_failed": "Failed",
       "status_unverified": "Not checked",
       "status_other_password": "Another password",
+      "location_not_lan": "The backups in this folder are not listed.",
       "other_password": "Made with another password, such as the one before a change: it opens only with that password, and Konak does not delete it. Delete it in File Explorer once you no longer need it.",
       "step": {
         "prepare": "Preparing",
@@ -851,6 +861,7 @@
         "restore_settings_kept": "Your settings on this PC were kept; settings in the backup were not applied.",
         "restore_record_not_saved": "The app was restored, but Konak could not save its install record. See the log.",
         "restore_volume_ignored": "The backup had app data this version of the app does not use; it was left out.",
+        "restore_shell_files_disabled": "Shortcuts, theme files and folder settings files (desktop.ini) from the backup were restored with \".disabled\" added to their names, because Windows Explorer acts on them by itself. Remove that ending only from files you trust.",
         "restore_app_older": "An app was restored from a backup made with an older database version. If it does not start, restore it with the Konak version that made the backup.",
         "restore_volume_missing": "The backup has no data for a part this app version added; that part keeps the data it has here, or starts empty.",
         "restore_after_state_rewind_failed": "An app's check of its files after the restore failed. The app runs; see the log.",
@@ -872,6 +883,7 @@
       "needs_photos": "Files of {apps} are in the Photos folder. Restore that folder too, unless the files are already there; otherwise the app may miss them or not start.",
       "needs_media": "Files of {apps} are in the Media folder. Restore that folder too, unless the files are already there; otherwise the app may miss them.",
       "older_than_installed": "This backup has an older version of {app}. Its data goes back to that version, and an update will be offered afterwards.",
+      "made_elsewhere": "This backup was made on another PC or another Konak install. Apps restored from it run with its data and settings exactly as whoever made it left them. Restore apps only from a backup you trust.",
       "where": "Where the {app} files go",
       "where_n": "Where the {app} files go ({n} of {total})",
       "where_made": "This folder does not exist yet. Konak creates it during the restore.",
@@ -1107,7 +1119,7 @@
       "after": "Afterwards you install {name} as new and choose its folder again.",
       "confirm": "Delete kept data",
       "cancel": "Cancel",
-      "own_data": "{name} keeps everything you made in it inside Konak, not in a Windows folder: accounts, repositories, entries, stored items and the files you added. All of it is deleted for good.",
+      "own_data": "{name} keeps everything you made in it inside Konak, not in a Windows folder: accounts, entries, stored items and the files you added. All of it is deleted for good.",
       "same_folder": "A new install suggests the same folder again, and your earlier files are still in it. To start with an empty folder, choose another one during the install.",
       "after_no_folder": "Afterwards you install {name} as new."
     }

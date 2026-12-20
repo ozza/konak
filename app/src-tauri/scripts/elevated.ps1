@@ -23,7 +23,7 @@ $result = [ordered]@{ reboot_required = $false; errors = @(); wsl_output = '' }
 if ($p.enable_wsl -eq $true) {
     try {
         $env:WSL_UTF8 = '1'
-        $w = (& wsl.exe --install --no-distribution 2>&1 | Out-String) -replace "`0", ''
+        $w = (& (Join-Path ([Environment]::SystemDirectory) 'wsl.exe') --install --no-distribution 2>&1 | Out-String) -replace "`0", ''
         foreach ($f in 'VirtualMachinePlatform', 'Microsoft-Windows-Subsystem-Linux') {
             $feature = Get-WindowsOptionalFeature -Online -FeatureName $f
             if ($feature.RestartNeeded -or $feature.State -eq 'EnablePending') { $result.reboot_required = $true }

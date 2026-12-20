@@ -126,7 +126,7 @@ fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool) -> Result<Stri
         &["-NoProfile", "-NonInteractive", "-Command", "@(Get-CimInstance Win32_Process | Select-Object ProcessId, ExecutablePath, CommandLine) | ConvertTo-Json -Compress"],
     );
     let procs: Vec<Proc> = serde_json::from_str(out.text.trim()).map_err(|e| format!("cannot list processes: {e}: {}", tail(&out.text, 2)))?;
-    let wsl = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\wsl.exe");
+    let wsl = shell::system_tool("wsl.exe");
     let mut targets = owned_processes(&procs, std::process::id(), exe, paths, &wsl);
     targets.retain(|(_, what)| with_konak || !what.starts_with("konak"));
     if targets.is_empty() {
@@ -340,8 +340,8 @@ pub(crate) fn remove_run_value(exe: &Path) -> Result<String, String> {
 
 /// Whether the root's thumbprint is in the current user's Root store (no dialog for reading).
 fn root_trusted(paths: &Paths) -> Result<bool, String> {
-    let cert = paths.ca_cert().to_string_lossy().replace('\'', "''");
-    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new('{cert}'); Test-Path ('Cert:\\CurrentUser\\Root\\' + $c.Thumbprint)");
+    let cert = shell::ps_quote(&paths.ca_cert().to_string_lossy());
+    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new({cert}); Test-Path ('Cert:\\CurrentUser\\Root\\' + $c.Thumbprint)");
     let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
     match out.text.trim() {
         "True" => Ok(true),
@@ -361,8 +361,8 @@ fn remove_root(paths: &Paths) -> Result<String, String> {
 
 /// Whether the root is in the LocalMachine Root store (put there by hand or by another tool).
 fn root_in_machine_store(paths: &Paths) -> bool {
-    let cert = paths.ca_cert().to_string_lossy().replace('\'', "''");
-    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new('{cert}'); Test-Path ('Cert:\\LocalMachine\\Root\\' + $c.Thumbprint)");
+    let cert = shell::ps_quote(&paths.ca_cert().to_string_lossy());
+    let script = format!("$c = [Security.Cryptography.X509Certificates.X509Certificate2]::new({cert}); Test-Path ('Cert:\\LocalMachine\\Root\\' + $c.Thumbprint)");
     shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]).text.trim() == "True"
 }
 
@@ -391,14 +391,18 @@ fn firewall_rule_count() -> Result<usize, String> {
     out.text.trim().parse().map_err(|_| format!("cannot read firewall rules: {}", tail(&out.text, 2)))
 }
 
+/// One UAC prompt (the installer's launcher: exit code 1223 when declined); the elevated child only
+/// removes the Konak group, with modules from PowerShell's own folder only.
+fn firewall_removal_command() -> String {
+    crate::installer::elevation_launcher(&crate::installer::elevated_encoded("Remove-NetFirewallRule -Group Konak"))
+}
+
 fn remove_firewall_rules() -> Result<String, String> {
     let n = firewall_rule_count()?;
     if n == 0 {
         return Ok("no Konak rules".into());
     }
-    // One UAC prompt; the elevated child only removes the Konak group.
-    let cmd = "try { $p = Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -Command Remove-NetFirewallRule -Group Konak'; exit $p.ExitCode } catch { exit 1223 }";
-    let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", cmd]);
+    let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &firewall_removal_command()]);
     if out.code == Some(1223) {
         return Err("UAC prompt declined".into());
     }
@@ -850,5 +854,34 @@ mod tests {
         // Refused before any wsl.exe call.
         let p = |d: &str| Paths { home: PathBuf::from(r"C:\k"), distro: d.into(), bin: PathBuf::from(r"C:\k\bin"), media: PathBuf::new(), photos: PathBuf::new(), data: PathBuf::new() };
         assert!(stop_containers(&p("Ubuntu-24.04")).unwrap_err().contains("not a Konak distro"));
+    }
+
+    /// A typographic apostrophe in the Konak home (a user `O’Brien`) does not break the read of
+    /// the trust store.
+    #[test]
+    fn root_trusted_reads_a_path_with_a_typographic_apostrophe() {
+        let home = std::env::temp_dir().join(format!("konak-un-O\u{2019}Brien-{}", std::process::id()));
+        let paths = Paths { home: home.clone(), distro: String::new(), bin: home.clone(), media: home.clone(), photos: home.clone(), data: home.clone() };
+        std::fs::create_dir_all(paths.ca_dir()).unwrap();
+        std::fs::write(paths.ca_cert(), crate::ca::generate_root("Konak Test CA").unwrap().cert_pem).unwrap();
+        let trusted = root_trusted(&paths);
+        let machine = root_in_machine_store(&paths);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(trusted, Ok(false));
+        assert!(!machine);
+    }
+
+    /// The uninstall's elevated step: PowerShell by its full path, and modules only from
+    /// PowerShell's own folder (see `installer::elevated_encoded`).
+    #[test]
+    fn the_elevated_firewall_removal_loads_only_system_modules() {
+        use base64::Engine;
+        let cmd = firewall_removal_command();
+        let ps = shell::system_tool("powershell.exe").to_string_lossy().into_owned();
+        assert!(cmd.contains(&format!("-FilePath '{ps}' -Verb RunAs")), "{cmd}");
+        let encoded = cmd.split_once("-EncodedCommand ").map(|(_, r)| r.split('\'').next().unwrap_or_default()).unwrap_or_else(|| panic!("no -EncodedCommand: {cmd}"));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let text = String::from_utf16(&bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
+        assert_eq!(text, "$env:PSModulePath = \"$PSHOME\\Modules\"\nRemove-NetFirewallRule -Group Konak");
     }
 }

@@ -205,6 +205,8 @@ const status = () => ({
   repairing,
   repair_error: null,
   storage_error: null,
+  // `?pipeoff` (another program holds the name) or `?pipeoff=failed`.
+  mcp_pipe_off: q.has("pipeoff") ? (q.get("pipeoff") === "failed" ? "failed" : "taken") : null,
   summary: q.has("setup") ? null : { minutes: 11.4, uac_prompts: 1, reboots: 1, download_mb: 612 },
 });
 
@@ -478,6 +480,7 @@ export function installMock() {
             ca_valid: true,
             // An app new to this PC gets a folder row in the restore dialog (`?empty`: none is installed).
             folders: apps.some((x) => x.id === "nextcloud") ? {} : { nextcloud: { NC_FILES: `${DATA}cloud` } },
+            own: true,
           };
         case "restore_backup":
           console.info("[mock] restore", a.apps, "replace", a.replace, "folders", a.contentFolders);
