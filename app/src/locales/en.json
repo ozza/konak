@@ -332,7 +332,7 @@
       "body": "The app stops and disappears from your network.",
       "keep_note": "Its settings and data are kept, so installing it again brings them back.",
       "delete_label": "Also delete the app's data",
-      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its settings, accounts, passwords, repositories and database. It cannot be undone. The files in its Windows folders are kept.",
+      "delete_warning": "This permanently deletes everything the app keeps inside Konak: its settings, accounts, passwords and database. It cannot be undone. The files in its Windows folders are kept.",
       "folders": "These Windows folders stay where they are, with everything in them:",
       "confirm": "Remove",
       "confirm_delete": "Remove and delete data",
@@ -666,7 +666,7 @@
       "effect": {
         "install": "Konak downloads {app} and starts it. Only this PC can open it until you finish its setup.",
         "remove": "{app} stops and disappears from your network. Its settings and data are kept.",
-        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its settings, accounts, passwords, repositories and database. This cannot be undone. The files in its Windows folders are kept.",
+        "remove_delete": "{app} is removed and everything it keeps inside Konak is deleted for good: its settings, accounts, passwords and database. This cannot be undone. The files in its Windows folders are kept.",
         "start": "{app} starts again and becomes reachable.",
         "stop": "{app} stops. Nobody can use it until it is started again. Its data is kept.",
         "restart": "{app} restarts and is unavailable for a short time.",
@@ -1119,7 +1119,7 @@
       "after": "Afterwards you install {name} as new and choose its folder again.",
       "confirm": "Delete kept data",
       "cancel": "Cancel",
-      "own_data": "{name} keeps everything you made in it inside Konak, not in a Windows folder: accounts, repositories, entries, stored items and the files you added. All of it is deleted for good.",
+      "own_data": "{name} keeps everything you made in it inside Konak, not in a Windows folder: accounts, entries, stored items and the files you added. All of it is deleted for good.",
       "same_folder": "A new install suggests the same folder again, and your earlier files are still in it. To start with an empty folder, choose another one during the install.",
       "after_no_folder": "Afterwards you install {name} as new."
     }
