@@ -1592,6 +1592,25 @@ KONAK_PORT=
         assert_eq!(names, [format!("{}.json", id()), format!("{}.json.prev", id())]);
     }
 
+    /// Audit X11 (41.2 pin): the `.prev` is written whole under a temporary name and renamed into
+    /// place, never written over in place (`fs::copy`): a file the old `.prev` is linked to keeps
+    /// its content, as a reader holding the old `.prev` would.
+    #[test]
+    fn the_prev_record_is_replaced_not_written_over() {
+        let paths = temp_paths("rec-prev-replaced");
+        save(&paths, &rec(1)).unwrap();
+        save(&paths, &rec(2)).unwrap();
+        let prev = prev_file(&path(&paths));
+        let before = std::fs::read(&prev).unwrap();
+        let witness = paths.home.join("witness");
+        std::fs::hard_link(&prev, &witness).unwrap();
+        save(&paths, &rec(3)).unwrap();
+        let (witnessed, now) = (std::fs::read(&witness).unwrap(), std::fs::read(&prev).unwrap());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(witnessed, before, "the old .prev was written over in place");
+        assert_ne!(now, before);
+    }
+
     /// An unreadable record is logged once by its loader with the reason; the backfill at each start
     /// adds no line of its own for it.
     #[test]
