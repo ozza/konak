@@ -1778,9 +1778,12 @@ fn summary(h: &HistoryEntry) -> RunSummary {
     RunSummary { created_unix: h.created_unix, size_bytes: h.size_bytes, result: result.into(), left_out: h.notes.iter().map(|n| left_out_code(n).to_string()).collect() }
 }
 
-/// The newest `n` runs of the backup history, newest first.
-pub fn recent_runs(paths: &Paths, n: usize) -> Vec<RunSummary> {
-    load_history(paths).iter().take(n).map(summary).collect()
+/// The newest `n` runs of the backup history, newest first. `running_elsewhere`: another Konak
+/// process (the window, asked from `--mcp`) runs a backup now, so the newest `running` row is that
+/// run, left out as the window leaves out its own; older `running` rows were cut off.
+pub fn recent_runs(paths: &Paths, n: usize, running_elsewhere: bool) -> Vec<RunSummary> {
+    let live = running_elsewhere.then(|| load_file(paths).into_iter().find(|h| h.status == "running").map(|h| h.created_unix)).flatten();
+    load_history(paths).iter().filter(|h| live.is_none_or(|t| h.created_unix != t || h.error.as_deref() != Some(INTERRUPTED))).take(n).map(summary).collect()
 }
 
 /// The history entry of the run that wrote `file` (`run`'s result): one run's own entry, whatever
@@ -3938,7 +3941,7 @@ pub(crate) mod tests {
         h.push(killed);
         settings::write_atomic(&history_file(&paths), &serde_json::to_vec(&h).unwrap()).unwrap();
         let listed = list(&paths);
-        let runs = recent_runs(&paths, 5);
+        let runs = recent_runs(&paths, 5, false);
         cleanup(&paths, &out);
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(during.borrow().clone(), Some((vec!["running".to_string()], 0)), "written at the start, not listed meanwhile");
@@ -4656,8 +4659,8 @@ pub(crate) mod tests {
         ] {
             record(&paths, e);
         }
-        let runs = recent_runs(&paths, 5);
-        let none = recent_runs(&crate::settings::tests::temp_paths("recent-runs-none"), 5);
+        let runs = recent_runs(&paths, 5, false);
+        let none = recent_runs(&crate::settings::tests::temp_paths("recent-runs-none"), 5, false);
         let _ = std::fs::remove_dir_all(&paths.home);
         let r = |created_unix, size_bytes, result: &str, left_out: &[&str]| RunSummary { created_unix, size_bytes, result: result.into(), left_out: left_out.iter().map(|c| c.to_string()).collect() };
         assert_eq!(
@@ -4667,6 +4670,34 @@ pub(crate) mod tests {
         assert!(none.is_empty());
         let text = serde_json::to_string(&runs).unwrap();
         assert!(!text.contains(":\\") && !text.contains("\\\\") && !text.contains("Jane"), "{text}");
+    }
+
+    /// Audit M-1: the MCP process has no live run of its own, so while the window runs a backup the
+    /// newest `running` row is that run, not one Konak's end cut off.
+    #[test]
+    fn a_run_going_on_in_another_process_is_not_reported_as_interrupted() {
+        let paths = crate::settings::tests::temp_paths("recent-runs-elsewhere");
+        let entry = |created_unix: u64, status: &str| HistoryEntry {
+            file: String::new(),
+            created_unix,
+            size_bytes: 0,
+            apps: vec![],
+            status: status.into(),
+            error: None,
+            detail: None,
+            step: None,
+            skipped: 0,
+            notes: vec![],
+            scheduled: false,
+            password: None,
+        };
+        save_history(&paths, vec![entry(3, "running"), entry(2, "running"), entry(1, "ok")]);
+        let elsewhere = recent_runs(&paths, 5, true);
+        let not = recent_runs(&paths, 5, false);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let results = |runs: &[RunSummary]| runs.iter().map(|r| (r.created_unix, r.result.clone())).collect::<Vec<_>>();
+        assert_eq!(results(&elsewhere), [(2, "failed".to_string()), (1, "finished".to_string())], "only the newest running row is the live run");
+        assert_eq!(results(&not), [(3, "failed".to_string()), (2, "failed".to_string()), (1, "finished".to_string())]);
     }
 
     /// A run's own entry is found by the file it wrote, also when a scheduled run finished after it

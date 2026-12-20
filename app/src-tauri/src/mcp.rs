@@ -135,7 +135,7 @@ fn backup_info_with(paths: &Paths, network: &dyn Fn(&str) -> bool) -> Result<Val
         "estimate_bytes": backup::estimate_bytes(paths, &chosen),
         "schedule": {"kind": b.schedule.kind, "time": b.schedule.time, "weekday": b.schedule.weekday},
         "running": running,
-        "last": backup::recent_runs(paths, 5),
+        "last": backup::recent_runs(paths, 5, running),
     }))
 }
 
