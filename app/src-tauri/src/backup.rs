@@ -4120,6 +4120,10 @@ pub(crate) mod tests {
         let mut s = settings::Settings::default();
         s.backup.location = Some(out.to_string_lossy().to_string());
         s.backup.password_set = true;
+        // The daily slot is an hour before `t`, so the next one is a day away and no slot falls
+        // inside the hours this test steps through, whatever the time it runs at.
+        let slot = local_of(t - hour).unwrap();
+        s.backup.schedule.time = format!("{:02}:{:02}", slot.hour(), slot.minute());
         let sched = s.backup.schedule.clone();
         // A slot is due and its run starts; Konak ends before the run does.
         write_baseline(&paths, t - 3 * day);
