@@ -131,6 +131,9 @@ pub trait UpdateTarget {
     /// Takes the app's site out of Caddy and mDNS until `resume_route`.
     fn pause_route(&self, id: &str);
     fn resume_route(&self, id: &str);
+    /// `resume_route` without the re-render a web-port change postponed: for an app whose record
+    /// on disk is not (yet) the one its containers run.
+    fn open_route(&self, id: &str);
     /// Stops the app's containers (kept, so `start_old` starts them again).
     fn stop(&self, id: &str) -> Result<(), String>;
     /// Starts the app again from what it ran before the update.
@@ -350,7 +353,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         let _ = mark(paths, &m);
         return Err(roll_back(paths, host, t, &m, &app, fail("commit", e)));
     }
-    record_last_update(paths, t, id, old.revision, req.to, &snapshot, &m.old_record);
+    record_last_update(paths, t, id, old.revision, req.to, &snapshot, &m.old_record, now());
     t.resume_route(id);
     unmark(paths);
     crate::log(paths, &format!("update {id}: {:?} -> {} done; snapshot {snapshot} kept", old.revision, req.to));
@@ -464,15 +467,17 @@ pub(crate) fn update_snapshot_unix(name: &str) -> Option<u64> {
 }
 
 /// Keeps the new snapshot and the record from before the update for Undo; the app's previous
-/// snapshot goes (its Undo would rewind past this update).
-fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value) {
+/// snapshot goes (its Undo would rewind past this update). `unix`: when the update committed,
+/// where the Undo window starts.
+#[allow(clippy::too_many_arguments)]
+fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value, unix: u64) {
     let mut previous = None;
     let saved = crate::apps::update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
             if a.skipped_revision.is_some_and(|r| r <= to) {
                 a.skipped_revision = None;
             }
-            let last = LastUpdate { from, to, unix: now(), snapshot: snapshot.to_string(), old_record: old_record.clone() };
+            let last = LastUpdate { from, to, unix, snapshot: snapshot.to_string(), old_record: old_record.clone() };
             previous = a.last_update.replace(last).map(|l| l.snapshot);
         }
     });
@@ -818,16 +823,22 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
             match &saved {
                 Ok(()) => {
                     if let Some(snapshot) = &m.snapshot {
-                        record_last_update(paths, t, &id, m.from, m.to, snapshot, &m.old_record);
+                        // The update committed before this start: the window runs from its snapshot.
+                        let unix = update_snapshot_unix(snapshot).unwrap_or_else(now);
+                        record_last_update(paths, t, &id, m.from, m.to, snapshot, &m.old_record, unix);
                     }
                     crate::log(paths, &format!("update {id}: an update had reached its commit; the record of revision {} is saved now", m.to));
                 }
                 Err(e) => crate::log(paths, &format!("update {id}: the record of revision {} could not be saved at start: {e}", m.to)),
             }
-            t.resume_route(&id);
-            // A save that failed is tried again at the next start.
+            // A save that failed is tried again at the next start. Until then the record on disk
+            // is the old revision's: a re-render a web-port change postponed would render it over
+            // the migrated state, so it waits for the save (the app stays listed for it).
             if saved.is_ok() {
+                t.resume_route(&id);
                 unmark(paths);
+            } else {
+                t.open_route(&id);
             }
         }
         // An Undo that did not finish: its rewind runs again (or, once it is done, only the
@@ -943,6 +954,13 @@ done
 echo present
 "#;
 
+/// Logs a pull's tail and turns it into the pull's result; `r` masks what the registry or podman
+/// printed (a URL with credentials, an app's secret) before it reaches the log or the panel.
+fn pull_outcome(paths: &Paths, def: &Manifest, out: &shell::Out, r: &crate::redact::Redactor) -> Result<(), String> {
+    crate::log(paths, &format!("update {}: pull of revision {}: {}", def.id(), def.revision(), r.apply(&shell::tail(&out.text, 2))));
+    out.ok.then_some(()).ok_or_else(|| format!("pull of {} revision {} failed: {}", def.id(), def.revision(), r.apply(&shell::tail(&out.text, 4))))
+}
+
 impl UpdateTarget for DistroUpdateTarget<'_> {
     fn pull(&self, def: &Manifest) -> Result<(), String> {
         let mut refs = crate::catalog::compose_image_refs(def.compose());
@@ -953,8 +971,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         }
         let args: Vec<&str> = refs.iter().map(String::as_str).collect();
         let out = shell::distro_script(&self.0.distro, PULL_SH, &args);
-        crate::log(self.0, &format!("update {}: pull of revision {}: {}", def.id(), def.revision(), shell::tail(&out.text, 2)));
-        out.ok.then_some(()).ok_or_else(|| format!("pull of {} revision {} failed: {}", def.id(), def.revision(), shell::tail(&out.text, 4)))
+        pull_outcome(self.0, def, &out, &crate::redact::Redactor::load(self.0))
     }
     fn pause_route(&self, id: &str) {
         self.1.pause_route(id);
@@ -964,6 +981,10 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         // A web-port re-render skipped the app while its update held it: rendered now, before its
         // route opens again.
         crate::apps::rerender_postponed(self.0, id);
+        self.1.resume_route(id);
+        self.1.tick();
+    }
+    fn open_route(&self, id: &str) {
         self.1.resume_route(id);
         self.1.tick();
     }
@@ -1125,6 +1146,9 @@ mod tests {
                 self.calls.borrow_mut().push(format!("phase {phase}"));
             }
             let _ = self.call(format!("resume {id}"));
+        }
+        fn open_route(&self, id: &str) {
+            let _ = self.call(format!("open {id}"));
         }
         fn stop(&self, _id: &str) -> Result<(), String> {
             self.call("stop".into())
@@ -1500,6 +1524,7 @@ mod tests {
             fn pull(&self, d: &Manifest) -> Result<(), String> { self.0.pull(d) }
             fn pause_route(&self, id: &str) { self.0.pause_route(id) }
             fn resume_route(&self, id: &str) { self.0.resume_route(id) }
+            fn open_route(&self, id: &str) { self.0.open_route(id) }
             fn stop(&self, id: &str) -> Result<(), String> { self.0.stop(id) }
             fn start_old(&self, id: &str) -> Result<(), String> { self.0.start_old(id) }
             fn snapshot(&self, id: &str, name: &str) -> Result<(), String> { self.0.snapshot(id, name) }
@@ -1664,6 +1689,22 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    /// What a failed pull printed is masked before the log and the error that reaches the panel.
+    #[test]
+    fn a_pull_tail_is_redacted_before_it_is_logged() {
+        let paths = konak("pull-redact");
+        let out = shell::Out { ok: false, code: Some(125), text: "trying https://user:hunter2pass@registry.test/v2/\nError: denied for a0b1c2d3e4f5secretvalue\n".into() };
+        let r = crate::redact::Redactor::new(vec!["a0b1c2d3e4f5secretvalue".into()]);
+        let got = pull_outcome(&paths, &chain()[1], &out, &r);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let err = got.unwrap_err();
+        for text in [log.as_str(), err.as_str()] {
+            assert!(!text.contains("hunter2pass") && !text.contains("a0b1c2d3e4f5secretvalue"), "{text}");
+            assert!(text.contains("Error: denied"), "{text}");
+        }
+    }
+
     /// An app with no state needs room for the images only: `images + MARGIN` and the distro's
     /// margin free is enough in the distro, one byte less is not.
     #[test]
@@ -1685,6 +1726,8 @@ mod tests {
     fn no_space_refused_before_anything() {
         let paths = konak("space");
         let need = crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN);
+        // Pinned: the panel and MCP show this room before an update; a change is a decision.
+        assert_eq!(need, 4 * GIB, "IMAGE_ALLOWANCE (2 GiB), MARGIN and the distro's margin");
         let t = Fake { free_distro: need - 1, ..Fake::new() };
         let short = go(&paths, &t, &req(2, &[]));
         let t2 = Fake { free_distro: need, ..Fake::new() };
@@ -1860,7 +1903,9 @@ mod tests {
     }
 
     /// At start, a commit whose record cannot be saved keeps its operation record (the next start
-    /// saves it) and opens the route (every step passed); once the save works it is finished.
+    /// saves it) and opens the route (every step passed) without the postponed re-render, which
+    /// would render the record still on disk (the old revision's) over the migrated state; once
+    /// the save works it is finished, and its route resumes with the re-render.
     #[test]
     fn a_commit_whose_record_save_fails_at_start_is_retried() {
         let defs = chain();
@@ -1879,7 +1924,8 @@ mod tests {
         let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(kept, "a failed save is tried again at the next start");
-        assert_eq!(t.calls(), s(&["resume jellyfin"]));
+        assert_eq!(t.calls(), s(&["open jellyfin"]), "no re-render from the old record");
+        assert_eq!(t2.calls(), s(&["resume jellyfin"]));
         assert!(!left);
         assert_eq!(rev, Some(3));
     }
@@ -2422,7 +2468,7 @@ mod tests {
     }
 
     /// Konak ended at the commit: the next start keeps the snapshot for Undo, with the record from
-    /// before the update the operation record holds.
+    /// before the update the operation record holds, and the time of its snapshot.
     #[test]
     fn recover_at_commit_records_the_snapshot() {
         let defs = chain();
@@ -2436,6 +2482,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let last = last.expect("kept for Undo");
         assert_eq!((last.from, last.to, last.snapshot.as_str()), (Some(1), 3, "update-1"));
+        assert_eq!(last.unix, 1, "the Undo window runs from the update, not from this start");
         assert_eq!(records::decode(last.old_record).unwrap(), old_record());
         assert_eq!(t.dropped(), s(&["jellyfin update-0"]), "the previous update's snapshot goes");
     }

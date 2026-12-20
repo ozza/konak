@@ -25,6 +25,31 @@ Every change goes under **Unreleased** until the release that ships it.
 - **Smaller fixes in the window:** an empty size shows as 0 KB, every checkbox, option and password field
   shows where the keyboard is, the sidebar group with This PC and Updates is called "Konak", and two
   backup settings texts are clearer.
+- **An update finished at start never puts the old settings back over the updated data.** When Konak
+  ended at the very end of an app update and could not save the new install record at the next start,
+  the app could be set up again from its old revision; it now keeps running as updated until the record
+  is saved.
+- **Undo keeps its full time after an interrupted update.** An update that Konak finished at its next
+  start counted the Undo days from that start instead of from the update.
+- **Stop waits for an unfinished update or restore.** Stopping an app whose update or restore Konak had
+  not finished yet could take the app down in the middle of Konak putting it right; it is now refused
+  with the same message as Start.
+- **An app keeps its address when its install record cannot be read for a moment.** Its site no longer
+  disappears, and the address names on the network no longer restart, each time the record cannot be
+  read.
+- **Backup and restore folder warnings cover every app.** The notes about Photos, Media and an app's own
+  folders also name apps that Konak's catalog no longer has.
+- **The restore note about an older backup says "revision"** and promises an update only for apps
+  Konak still offers. An app installed by a newer Konak now says so on its update page, also when
+  this Konak no longer offers the app.
+- **A backup is never mistaken for one made on another PC** because of a decimal number in an install
+  record.
+- **Leftover temporary files are cleaned up.** Files a crash left while Konak saved an install record
+  or its backup key are removed at the next start.
+
+### Security
+- **Image download errors are masked in the log.** What the image download printed during an update
+  is checked for secrets before it is written to the log or shown.
 
 ## [0.1.2] - 2026-12-20
 

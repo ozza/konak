@@ -1118,11 +1118,23 @@ impl Order {
     /// Whether the file has chosen user files after an entry of a chosen app that uses them (its
     /// own content; a library its definition mounts), as backups write them: then the folders
     /// need a pass of their own before the apps start.
-    fn folders_late(&self, req: &Request) -> bool {
+    /// Which libraries an app mounts comes from its record in the file (`in_file`), so an app the
+    /// catalog lacks counts too; without one, from its catalog entry.
+    fn folders_late(&self, req: &Request, in_file: &[AppManifest]) -> bool {
         let app_before = |first: usize, uses: &dyn Fn(&str) -> bool| self.apps.iter().any(|(id, i)| *i < first && req.apps.contains(id) && uses(id));
-        let library = |l: &String| self.libraries.get(l).is_some_and(|&f| app_before(f, &|id| catalog::get(id).is_some_and(|m| m.uses_library(l))));
+        let library = |l: &String| self.libraries.get(l).is_some_and(|&f| app_before(f, &|id| mounts_library(in_file, id, l)));
         let content = |a: &String| self.content.get(a).is_some_and(|&f| app_before(f, &|id| id == a));
         req.libraries.iter().any(library) || req.content.iter().any(content)
+    }
+}
+
+/// Whether app `id` mounts library `l`: by the storage of its record in the file (read leniently,
+/// any format), else by its catalog entry.
+fn mounts_library(in_file: &[AppManifest], id: &str, l: &str) -> bool {
+    let storage = in_file.iter().find(|a| a.id == id).and_then(|a| a.record.as_ref()).and_then(|r| r.get("definition")?.get("storage")?.as_object().cloned());
+    match storage {
+        Some(entries) => entries.values().any(|e| e.get("role").and_then(|r| r.as_str()) == Some("library") && e.get("library").and_then(|x| x.as_str()) == Some(l)),
+        None => catalog::get(id).is_some_and(|m| m.uses_library(l)),
     }
 }
 
@@ -1573,7 +1585,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
 
     // The second read, in archive order; user files first in a pass of their own when an app that
     // uses them comes before them in the file.
-    let passes = if v.order.folders_late(req) {
+    let passes = if v.order.folders_late(req, &v.manifest.apps) {
         log(paths, "restore: user files come after the apps in this file; restoring them first in a pass of their own");
         vec![Request { apps: vec![], ca: false, ..req.clone() }, Request { libraries: vec![], content: vec![], ..req.clone() }]
     } else {
@@ -4192,6 +4204,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.failed, [AppFailure { id: "nextcloud".into(), error: "busy".into(), detail: None, log: None }]);
         assert_eq!(*target.calls.borrow(), ["probe nextcloud"]);
+    }
+
+    /// An app the catalog lacks (its record is in the file) that mounts a library also gets that
+    /// library's pass first when the library comes after it in the file.
+    #[test]
+    fn folders_late_reads_the_library_from_the_record_in_the_file() {
+        let mut ghost = app("ghost", "ghost", false, &[]);
+        let mut rec = records::from_catalog(&catalog::get("immich").unwrap().with_port(17160));
+        rec.definition.definition_mut().id = "ghost".into();
+        ghost.record = Some(serde_json::to_value(&rec).unwrap());
+        assert!(rec.definition.uses_library("photos"), "the test needs an app that mounts Photos");
+        let plain = app("plain", "plain", false, &[]);
+        let order = Order { apps: vec![("ghost".into(), 0), ("plain".into(), 1)], libraries: [("photos".to_string(), 5)].into(), content: BTreeMap::new() };
+        let req = |apps: &[&str]| Request { apps: apps.iter().map(|a| a.to_string()).collect(), libraries: vec!["photos".into()], ..Request::default() };
+        let files = [ghost.clone(), plain.clone()];
+        assert!(order.folders_late(&req(&["ghost"]), &files));
+        assert!(!order.folders_late(&req(&["plain"]), &files), "an app the catalog lacks, without a record, mounts nothing known");
     }
 
     #[test]

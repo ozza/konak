@@ -1487,7 +1487,9 @@ fn write_error(e: std::io::Error) -> String {
 
 /// The apps a run includes: installed, known to Konak (a record of this format or a newer one, or a
 /// catalog entry; not a legacy record), and selected (none selected = all). An app whose record is
-/// missing or unreadable is still backed up: its data matters more than its port.
+/// missing or unreadable is still backed up when the catalog has it: its data matters more than its
+/// port, and a restore renders it from the catalog. One the catalog lacks as well is left out:
+/// nothing describes its containers or its content folders, so no restore could bring it back.
 fn included<'a>(paths: &Paths, state: &'a State, selected: &[String]) -> Vec<&'a InstalledApp> {
     state.apps.iter().filter(|a| known_app(paths, &a.id) && (selected.is_empty() || selected.contains(&a.id))).collect()
 }
@@ -4039,21 +4041,16 @@ pub(crate) mod tests {
         let mut rec = crate::records::from_catalog(crate::catalog::get("jellyfin").unwrap());
         rec.definition.definition_mut().id = "ghost".into();
         crate::records::save(&paths, &rec).unwrap();
-        let st = State { apps: ["ghost", "jellyfin", "unknown"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect(), ..State::default() };
+        std::fs::write(paths.records_dir().join("broken.json"), "not json").unwrap();
+        let st = State { apps: ["ghost", "jellyfin", "unknown", "broken"].iter().map(|id| InstalledApp { id: id.to_string(), name: id.to_string(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }).collect(), ..State::default() };
         let ids: Vec<&str> = included(&paths, &st, &[]).iter().map(|a| a.id.as_str()).collect();
         let only: Vec<&str> = included(&paths, &st, &["ghost".to_string()]).iter().map(|a| a.id.as_str()).collect();
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(ids, ["ghost", "jellyfin"], "an app with neither record nor catalog entry is left out");
+        assert_eq!(ids, ["ghost", "jellyfin"], "an app with neither a readable record nor a catalog entry is left out");
         assert_eq!(only, ["ghost"]);
     }
 
-    // Real install records captured on the clean-PC VM (see testdata/records/format1).
-    const FIXTURES: [(&str, &str); 4] = [
-        ("jellyfin", include_str!("testdata/records/format1/jellyfin.json")),
-        ("nextcloud", include_str!("testdata/records/format1/nextcloud.json")),
-        ("immich", include_str!("testdata/records/format1/immich.json")),
-        ("forgejo", include_str!("testdata/records/format1/forgejo.json")),
-    ];
+    use crate::records::tests::FORMAT1_FIXTURES as FIXTURES;
 
     fn app(id: &str) -> InstalledApp {
         InstalledApp { id: id.into(), name: id.into(), installed_unix: 1, claimed: true, stopped: false, last_update: None, skipped_revision: None }

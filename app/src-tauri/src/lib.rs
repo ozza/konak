@@ -1992,6 +1992,8 @@ pub fn run() {
             backup::clear_stale_markers(&paths);
             // An earlier build pinned content folders to where they led; that file goes.
             records::drop_places_file(&paths);
+            // Temp files of a record save or the install key's creation that a crash left.
+            records::sweep_temp_files(&paths);
             // A damaged state.json is left alone: nothing starts, and the window shows the error.
             let mut state = State::try_load(&paths).unwrap_or_default();
 

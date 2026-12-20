@@ -886,7 +886,7 @@
       "needs_media": "Files of {apps} are in the Media folder. Restore that folder too, unless the files are already there; otherwise the app may miss them.",
       "absent_photos": "Files of {apps} are in the Photos folder, which this backup does not hold. If they are not already in this PC's Photos folder, the app may miss them or not start.",
       "absent_media": "Files of {apps} are in the Media folder, which this backup does not hold. If they are not already in this PC's Media folder, the app may miss them.",
-      "older_than_installed": "This backup has an older version of {app}. Its data goes back to that version, and an update will be offered afterwards.",
+      "older_than_installed": "This backup holds an older revision of {app} than the one installed here. Its data goes back to that revision. If Konak's catalog still has the app, an update is offered afterwards.",
       "made_elsewhere": "This backup was made on another PC or another Konak install. Apps restored from it run with its data and settings exactly as whoever made it left them. Restore apps only from a backup you trust.",
       "where": "Where the {app} files go",
       "where_n": "Where the {app} files go ({n} of {total})",

@@ -1300,15 +1300,27 @@ fn backfill_now(paths: &Paths, id: &str, read_compose: &records::ReadCompose) ->
 }
 
 /// What routing and health checks need of an installed app. A newer record still serves; a legacy
-/// one does not (its layout is refused). Only a record knows the app's port: a missing or unreadable
-/// one, or one without a port, serves nothing (port 0 never reaches Caddy or the panel).
+/// one does not (its layout is refused). Only a record knows the app's port: a missing one, or one
+/// without a port, serves nothing (port 0 never reaches Caddy or the panel). An unreadable one
+/// serves from its `definition` when its JSON still reads (`records::serve_lenient`), else what it
+/// served last in this process: a read that fails a moment never drops the route (and restarts
+/// Caddy and mDNS for it).
 pub fn serve(paths: &Paths, id: &str) -> Option<Serve> {
-    match records::load(paths, id) {
+    static LAST: std::sync::Mutex<Vec<(std::path::PathBuf, String, Serve)>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = |l: &(std::path::PathBuf, String, Serve)| l.0 == paths.home && l.1 == id;
+    let got = match records::load(paths, id) {
         Ok(Loaded::Known(r)) => Some(Serve::from(&r.definition)),
         Ok(Loaded::Newer { serve, .. }) => Some(serve),
-        Ok(Loaded::Legacy { .. } | Loaded::Missing) | Err(_) => None,
+        Ok(Loaded::Legacy { .. } | Loaded::Missing) => None,
+        Err(_) => return records::serve_lenient(paths, id).or_else(|| last.iter().find(|l| slot(l)).map(|l| l.2.clone())).filter(|s| s.port != 0),
     }
-    .filter(|s| s.port != 0)
+    .filter(|s| s.port != 0);
+    last.retain(|l| !slot(l));
+    if let Some(s) = &got {
+        last.push((paths.home.clone(), id.to_string(), s.clone()));
+    }
+    got
 }
 
 fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
@@ -1698,7 +1710,7 @@ pub struct Installed {
 /// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`).
 /// `restore_unfinished` while a restore of the app did not finish (`restore-inflight.json` names
 /// it; its rollback failed): the next start's rollback would replace whatever the app wrote
-/// meanwhile. Panel and MCP both come through here (install, start, restart, rename, claim).
+/// meanwhile. Panel and MCP both come through here (install, start, stop, restart, rename, claim).
 fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
     if crate::update::inflight_app(paths).as_deref() == Some(id) {
         return Err("update_unfinished".into());
@@ -2171,6 +2183,8 @@ fn set_stopped(paths: &Paths, id: &str, stopped: bool) -> Result<(), String> {
 /// is merely stopped would come back after a distro restart or a reboot. With none left there is
 /// nothing to start, and this needs no change to the boot unit already written into existing distros.
 pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
+    // Another app's update may be running this app's recovery outside the busy set.
+    refuse_unfinished(paths, id)?;
     installed(paths, id)?;
     let out = shell::distro_script(&paths.distro, REMOVE_SH, &[id, "keep"]);
     crate::log(paths, &format!("stop {id}: {}", redacted(paths, &tail(&out.text, 2))));
@@ -2631,6 +2645,28 @@ pub(crate) mod tests {
         for r in refused {
             assert_eq!(r.unwrap_err(), "restore_unfinished");
         }
+    }
+
+    /// Stop is refused too while an update of the app did not finish: another app's update runs
+    /// that recovery outside the busy set, and a stop would take the containers down under its
+    /// render or rewind. Other apps are not affected (their stop reaches the distro).
+    #[test]
+    fn an_unfinished_update_refuses_the_apps_stop() {
+        let paths = crate::settings::tests::temp_paths("unfinished-update-stop");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "snapshot": "update-1", "old_record": null});
+        std::fs::write(paths.home.join("update-inflight.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+        let refused = stop(&paths, "jellyfin");
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        std::fs::remove_file(paths.home.join("update-inflight.json")).unwrap();
+        let refused_restore = stop(&paths, "jellyfin");
+        let stopped = State::load(&paths).apps[0].stopped;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused.unwrap_err(), "update_unfinished");
+        assert_eq!(refused_restore.unwrap_err(), "restore_unfinished");
+        assert!(!stopped);
     }
 
     /// Removing an app with its data (the way out of a restore whose rollback failed) cancels that
@@ -3556,6 +3592,31 @@ pub(crate) mod tests {
         // Its port cannot be read: nothing to route to (the catalog's entry has no port).
         assert_eq!(serve(&paths, "nextcloud"), None);
         assert_eq!(serve(&paths, "no-such-app"), None);
+    }
+
+    /// A record that turns unreadable keeps its app's route: a transient read error (a file another
+    /// program holds a moment) must not drop the site and restart Caddy and mDNS twice. One whose
+    /// JSON still reads but no longer decodes serves from its `definition`, as a newer record does.
+    /// A record that is gone, or legacy, serves nothing.
+    #[test]
+    fn an_unreadable_record_keeps_its_route() {
+        let paths = crate::settings::tests::temp_paths("serve-keeps");
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17124))).unwrap();
+        let good = serve(&paths, "jellyfin");
+        write_record(&paths, "jellyfin", "{oops");
+        let broken = serve(&paths, "jellyfin");
+        crate::records::remove(&paths, "jellyfin").unwrap();
+        let gone = serve(&paths, "jellyfin");
+        write_record(&paths, "jellyfin", "{oops");
+        let after_gone = serve(&paths, "jellyfin");
+        let undecodable = format!(r#"{{"format":{},"revision":1,"definition":{{"port":17125,"health_path":"/h","https":true,"not_a_field":1}}}}"#, records::FORMAT);
+        write_record(&paths, "nextcloud", &undecodable);
+        let lenient = serve(&paths, "nextcloud");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(good.as_ref().map(|s| s.port), Some(17124));
+        assert_eq!(broken, good, "the route stays");
+        assert_eq!((gone, after_gone), (None, None), "a removed record forgets it");
+        assert_eq!(lenient.map(|s| (s.port, s.https)), Some((17125, true)));
     }
 
     /// Port 0 never reaches Caddy or the panel: a record without a port, or no record (the catalog's

@@ -886,7 +886,7 @@
       "needs_media": "{apps} dosyaları Medya klasöründe. Dosyalar zaten orada değilse bu klasörü de geri yükleyin; yoksa uygulama onları bulamaz.",
       "absent_photos": "{apps} dosyaları Fotoğraflar klasöründe, ancak bu yedekte o klasör yok. Dosyalar bu bilgisayarın Fotoğraflar klasöründe değilse uygulama onları bulamaz ya da başlamayabilir.",
       "absent_media": "{apps} dosyaları Medya klasöründe, ancak bu yedekte o klasör yok. Dosyalar bu bilgisayarın Medya klasöründe değilse uygulama onları bulamaz.",
-      "older_than_installed": "Bu yedekte {app} uygulamasının daha eski bir sürümü var. Verisi o sürüme döner; ardından güncelleme önerilir.",
+      "older_than_installed": "Bu yedekte {app} uygulamasının burada kurulu olandan daha eski bir revizyonu var. Verisi o revizyona döner. Uygulama Konak'ın kataloğunda hâlâ varsa ardından güncelleme önerilir.",
       "made_elsewhere": "Bu yedek başka bir bilgisayarda ya da başka bir Konak kurulumunda alınmış. Bu yedekten geri yüklenen uygulamalar, yedeği alan kişinin bıraktığı veri ve ayarlarla çalışır. Uygulamaları yalnızca güvendiğiniz bir yedekten geri yükleyin.",
       "where": "{app} dosyalarının gideceği yer",
       "where_n": "{app} dosyalarının gideceği yer ({n}/{total})",
