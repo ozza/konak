@@ -34,7 +34,8 @@ Every change goes under **Unreleased** until the release that ships it.
   restored into the Photos or Media folder get `.disabled` added to their names, so Windows Explorer does
   not act on them (one in a tampered backup could make the PC sign in to another computer). The restore
   summary says when this happened. An app's own files keep their names, because the app keeps track of
-  them by name, and a file already there unchanged is not written again beside it.
+  them by name (only a `desktop.ini` among them is disabled), and a file already there unchanged is not
+  written again beside it.
 - **Backups stay on your own network.** Konak no longer opens a backup folder, or a backup file to restore,
   on a network share whose computer is not on the local network (or cannot be found), because opening a
   share sends your Windows sign-in to that computer. A NAS at home still works, also one your router gives

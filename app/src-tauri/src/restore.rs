@@ -1890,13 +1890,24 @@ impl Walk<'_> {
                     };
                     let replace = self.req.replace_content.contains(app);
                     // Under its own name, Explorer-active or not: the app's database tracks its
-                    // files by name, so a rename would drop them (and their shares) everywhere.
+                    // files by name, so a rename would drop them (and their shares) everywhere. Only
+                    // `desktop.ini` is disarmed: Explorer reads it as soon as the folder is opened, and
+                    // sync clients leave it out, so its rename reaches no other device.
+                    let inert = disarmed(rel).filter(|_| rel.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini")));
                     let result = root.and_then(|root| {
                         let root = PathBuf::from(root);
-                        if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) }
+                        match &inert {
+                            Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
+                            None if replace => replace_file(&root, rel, &mut t),
+                            None => merge_file(&root, rel, &mut t),
+                        }
                     });
                     if let Some(read) = t.error.take() {
                         return Err(read);
+                    }
+                    if inert.is_some() && matches!(result, Ok(Merged::Written | Merged::KeptBoth | Merged::Replaced)) {
+                        self.disarmed.count += 1;
+                        self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
                     self.count_file(CONTENT, Some(app), app, result);
                 }
@@ -4800,8 +4811,9 @@ mod tests {
         assert!(!log.contains("is restored as"), "{log}");
     }
 
-    /// An app's own files keep their names, Explorer-active or not: the app's database tracks them
-    /// by name (a rename would drop them, and their shares, on every synced device).
+    /// An app's own files keep their names: the app's database tracks them by name (a rename would
+    /// drop them, and their shares, on every synced device). The one exception is `desktop.ini`,
+    /// which Explorer reads as soon as the folder is opened and which sync clients leave out anyway.
     #[test]
     fn an_apps_content_keeps_the_names_of_explorer_files() {
         crate::records::tests::no_sensitive_folders();
@@ -4814,9 +4826,9 @@ mod tests {
         let here = PathBuf::from(&records::local_storage_paths(&paths, &rec.definition)["FILES"]);
         let (top, sub) = (names_in(&here), names_in(&here.join("Desktop")));
         let _ = std::fs::remove_dir_all(&paths.home);
-        assert_eq!(top, ["Desktop", "a.txt", "desktop.ini"]);
+        assert_eq!(top, ["Desktop", "a.txt", "desktop.ini.disabled"]);
         assert_eq!(sub, ["Trip.lnk"]);
-        assert!(!summary.notes.contains(&"restore_shell_files_disabled"), "{:?}", summary.notes);
+        assert!(summary.notes.contains(&"restore_shell_files_disabled"), "{:?}", summary.notes);
     }
 
     /// The bytes estimate of a manifest that names absurd sizes does not overflow (only progress
