@@ -591,16 +591,22 @@ pub(crate) fn port_free(port: u16) -> bool {
 }
 
 /// Whether app `port` can be used on Windows: nothing holds it on 127.0.0.1 (where Caddy reaches the
-/// app), and nothing holds its IP port (`catalog::lan_port`) on the wildcard address or the LAN IP
-/// (where Caddy serves the app by IP). Windows lets a specific address be bound over a wildcard
-/// holder, and under mirrored WSL a distro listener holds a port without a Windows listener, so only
-/// a bind on each address shows it. Off loopback the probe binds and never listens
+/// app), nor on the wildcard address or the LAN IP (in mirrored WSL the app's distro listener takes
+/// those too), and nothing holds its IP port (`catalog::lan_port`) on the wildcard address or the
+/// LAN IP (where Caddy serves the app by IP). Windows lets a specific address be bound over a
+/// wildcard holder, and under mirrored WSL a distro listener holds a port without a Windows
+/// listener, so only a bind on each address shows it. Off loopback the probe binds and never listens
 /// (`services::can_bind`), so the firewall never asks.
 pub(crate) fn port_free_on(port: u16, lan_ip: Option<&str>) -> bool {
     let ip_port = catalog::lan_port(port);
+    let off_loopback = |p: u16| crate::services::can_bind("0.0.0.0", p) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, p));
+    // Probed before the loopback listener below, which would hold the app port itself.
+    if !off_loopback(port) {
+        return false;
+    }
     // Held, by name, for the whole probe.
     let loopback = std::net::TcpListener::bind(("127.0.0.1", port));
-    let free = loopback.is_ok() && crate::services::can_bind("0.0.0.0", ip_port) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, ip_port));
+    let free = loopback.is_ok() && off_loopback(ip_port);
     drop(loopback);
     free
 }
@@ -3923,8 +3929,9 @@ pub(crate) mod tests {
 
     /// The app port must be free on 127.0.0.1, where Caddy reaches the app; its IP port (app port +
     /// 100) must be free on the wildcard address, where another program or (in mirrored WSL) a
-    /// distro listener holds it. A holder of the app port on the wildcard alone does not matter:
-    /// Caddy never binds the app port off loopback. The test holds ports of its own.
+    /// distro listener holds it. The app port must be free on the wildcard address too (item 42.15):
+    /// in mirrored WSL the app's own distro listener takes it off loopback as well. The test holds
+    /// ports of its own.
     #[test]
     fn the_ip_port_must_be_free_on_the_wildcard_address() {
         let (held, ip_port) = hold_ip_port("0.0.0.0");
@@ -3934,7 +3941,7 @@ pub(crate) mod tests {
         drop(held);
         assert!(port_free_on(app_port, None));
         let (held, port) = hold_port("0.0.0.0", catalog::lan_port, "0.0.0.0");
-        assert!(port_free_on(port, None), "the app port {port} held on 0.0.0.0 only");
+        assert!(!port_free_on(port, None), "the app port {port} held on 0.0.0.0");
         drop(held);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -3956,6 +3963,13 @@ pub(crate) mod tests {
         drop(held);
         assert!(without_lan_leg, "only the LAN IP leg may see {ip}:{ip_port}");
         assert!(!with_lan_leg, "IP port held on {ip}:{ip_port}");
+        // The app port held on the LAN IP alone (item 42.15).
+        let (held, port) = hold_port(&ip, catalog::lan_port, "0.0.0.0");
+        let without_lan_leg = port_free_on(port, None);
+        let with_lan_leg = port_free_on(port, Some(&ip));
+        drop(held);
+        assert!(without_lan_leg, "only the LAN IP leg may see {ip}:{port}");
+        assert!(!with_lan_leg, "app port held on {ip}:{port}");
     }
 
     /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside

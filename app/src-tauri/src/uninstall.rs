@@ -255,9 +255,13 @@ fn distro_cmd(paths: &Paths, verb: &str) -> Result<String, String> {
 
 /// Run as root in Konak's distro before it is terminated. Waits for boot to finish first (a stopped
 /// distro is started by this very call, and konak-boot.service then starts the containers), so no
-/// container comes up after the stop.
-const STOP_CONTAINERS_SH: &str = r#"set -uo pipefail
+/// container comes up after the stop. konak-boot.service is disabled, so a later boot of a distro
+/// an uninstall kept starts no app; the marker tells the next Konak start (`boot-files.sh`) to
+/// enable and start it again.
+pub(crate) const STOP_CONTAINERS_SH: &str = r#"set -uo pipefail
 timeout 120 systemctl is-system-running --wait >/dev/null 2>&1 || true
+lib=${KONAK_LIB:-/usr/local/lib/konak}
+if systemctl disable konak-boot.service >/dev/null 2>&1; then mkdir -p "$lib" && : > "$lib/boot-disabled-by-uninstall"; echo 'konak-boot.service disabled'; fi
 command -v podman >/dev/null || { echo 'podman not installed, nothing to stop'; exit 0; }
 err=$(mktemp)
 # stdout has one line per stopped container; warnings (a container killed after the timeout) go to stderr.

@@ -71,6 +71,20 @@ Every change goes under **Unreleased** until the release that ships it.
   it answers, as after an install; one that does not is reported instead of being taken as fine.
 - **An uninstall waits for a backup that starts at the last moment.** A backup, restore or app install that
   started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off.
+- **An AI agent is told when Konak's settings file is damaged.** The status, logs and name check tools
+  reported a damaged file as "setup not done, no apps"; they now say the file cannot be read.
+- **The setup tells a restart by Windows' boot counter.** A clock change while the setup waited for its
+  restart could make it think the PC had restarted, or miss that it had.
+- **Apps stay off after an uninstall that keeps the data.** Their containers no longer start again when
+  Konak's Linux environment is started later; reinstalling Konak starts them as before.
+- **An AI agent's restart of a stopped app is refused, as in the Konak window.** It used to ask you to
+  approve a restart that then started the app; the agent is now told to start it instead.
+- **A new app gets a port no other program uses on any address of the PC**, not only on 127.0.0.1, so it
+  cannot clash with a program that listens on all addresses.
+- **A backup folder on a network share can be written with forward slashes** (`//nas/backups`); it was
+  refused as not a full path. The share must still be on the local network.
+- **The network check gives up after 30 seconds** when Windows does not answer, instead of waiting
+  forever; this also covers Konak's lookup of the program that holds port 80.
 
 ### Security
 - **Image download errors are masked in the log.** What the image download printed during an update
@@ -79,6 +93,8 @@ Every change goes under **Unreleased** until the release that ships it.
   backup, restore or app restore are masked with the app's own secret values, not only by common patterns.
 - **A restore's backup password is kept as a secret in memory.** It is wiped once the restore is done and never
   shown in any technical output.
+- **A restore accepts only Konak's own local certificate authority.** A certificate in a backup is now
+  also refused when it is valid for longer than Konak's ten years or names another owner.
 
 ## [0.1.2] - 2026-12-20
 

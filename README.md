@@ -150,7 +150,9 @@ The Android apps of Vaultwarden and Actual Budget, which need a secure connectio
 - **Home network only.** Apps are reachable at home and blocked on public networks. Windows never asks
   to "allow access".
 - **HTTPS where it matters.** Apps that need a secure connection get certificates from Konak's own
-  authority, which can only sign `.local` names.
+  authority, which can only sign `.local` names. Browsers accept them once the device trusts that
+  authority. Windows' own `curl.exe` also asks for a revocation list, which a home authority does not
+  publish, so it refuses these sites unless it is run with `--ssl-no-revoke`.
 - **Explains problems.** Built-in checks for the network, the firewall, port 80 and WSL, each with the
   fix in plain words.
 - **Works with AI assistants.** A local MCP server lets an AI agent read status and logs, troubleshoot
