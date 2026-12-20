@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
+  import { tick } from "svelte";
   import { has, locale, t } from "$lib/i18n";
   import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, restoreFolderChoices, sharedFolderOwner, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
@@ -121,6 +122,8 @@
     if (typeof f === "string") (file = f), (manifest = null);
   }
 
+  let fromEl = $state<HTMLElement | null>(null);
+
   async function inspect(e: SubmitEvent) {
     e.preventDefault();
     if (!file || busy) return;
@@ -131,6 +134,9 @@
       chosen = manifest.apps.map((a) => a.id);
       folders = $state.snapshot(manifest.folders ?? {});
       ca = !!manifest.ca_fingerprint && manifest.ca_valid && apps.length === 0;
+      // The form that held the focus is gone: the focus moves to the start of what replaced it.
+      await tick();
+      fromEl?.focus();
     } catch (err) {
       error = message(err);
     } finally {
@@ -228,7 +234,7 @@
       <button type="submit" class="btn-primary self-start" disabled={!file || busy || (!passwordSet && !password)}>{t("panel.restore.open")}</button>
     </form>
   {:else}
-    <p class="text-sm">{t("panel.restore.from", { date: new Date(manifest.created_unix * 1000).toLocaleString(locale) })}</p>
+    <p bind:this={fromEl} tabindex="-1" class="text-sm focus:outline-none">{t("panel.restore.from", { date: new Date(manifest.created_unix * 1000).toLocaleString(locale) })}</p>
     <fieldset class="flex flex-col gap-2" disabled={running}>
       <legend class="mb-1 text-sm font-medium">{t("panel.restore.what")}</legend>
       {#each manifest.apps as a (a.id)}
@@ -274,6 +280,8 @@
         {@const needing = folderUsers(kind as FolderKind, chosen, catalog)}
         {#if needing.length && manifest.libraries[kind] !== undefined && !libraries.includes(kind)}
           <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.needs_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
+        {:else if needing.length && manifest.libraries[kind] === undefined}
+          <p class="rounded-md border border-warn-border bg-warn-bg p-2.5 text-xs text-warn-text" role="status">{t(`panel.restore.absent_${kind}`, { apps: needing.map(appName).join(", ") })}</p>
         {/if}
       {/each}
       {#if withoutFiles.length}
