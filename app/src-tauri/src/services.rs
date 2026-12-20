@@ -220,15 +220,16 @@ pub fn routes(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> Vec<Route
 }
 
 /// Routes, plus the ids of apps left out because their name is already taken (by an earlier app or
-/// the home page). Caddy rejects a config with two sites of the same name, so one bad entry in
-/// `state.json` must never reach it and take down every route.
+/// the home page) or is not a valid label. Caddy rejects a config with two sites of the same name, so
+/// one bad entry in `state.json` must never reach it and take down every route; and a name goes into
+/// the Caddyfile and the mDNS names as it is, so one only a hand edit could make never reaches them.
 pub fn routes_checked(state: &State, serve: &dyn Fn(&str) -> Option<Serve>) -> (Vec<Route>, Vec<String>) {
     let mut seen = vec![HOME_NAME.to_string()];
     let (mut routes, mut skipped) = (vec![], vec![]);
     // A stopped app has no containers to answer: its site and name come back when it starts.
     for a in state.apps.iter().filter(|a| a.claimed && !a.stopped) {
         let Some(m) = serve(&a.id) else { continue };
-        if seen.contains(&a.name) {
+        if seen.contains(&a.name) || !crate::catalog::valid_label(&a.name) {
             skipped.push(a.id.clone());
             continue;
         }
@@ -989,7 +990,7 @@ impl Supervisor {
                 self.take_config(&mut p, (ip.clone(), routes.clone(), https, ports));
                 crate::log(&self.paths, &format!("supervisor: LAN IP {ip}, names {}", names.join(",")));
                 if !skipped.is_empty() {
-                    crate::log(&self.paths, &format!("supervisor: no route for {}: name already in use", skipped.join(",")));
+                    crate::log(&self.paths, &format!("supervisor: no route for {}: name already in use or not valid", skipped.join(",")));
                 }
             }
             self.keep_caddy(&mut p);
@@ -1392,6 +1393,19 @@ mod tests {
         assert_eq!(skipped, ["immich", "vaultwarden"]);
         let files = CaddyFiles { storage: Path::new("s"), site: Path::new("w"), ca: None };
         assert_eq!(caddyfile("10.0.0.2", &r, &files, WebPorts::STANDARD).matches("http://media.local:80").count(), 1);
+    }
+
+    /// A name that is not a valid label (only a hand-edited state.json can hold one) gets no route,
+    /// so it never reaches the Caddyfile or the mDNS names; the other apps keep theirs.
+    #[test]
+    fn an_invalid_name_drops_only_its_route() {
+        use crate::installer::InstalledApp;
+        let app = |id: &str, name: &str| InstalledApp { id: id.into(), name: name.into(), installed_unix: 0, claimed: true, stopped: false, last_update: None, skipped_revision: None };
+        let bad = "x {\n}\nimport /etc/passwd\nhttp://y";
+        let s = State { apps: vec![app("jellyfin", bad), app("immich", "Photos"), app("nextcloud", "cloud")], ..State::default() };
+        let (r, skipped) = routes_checked(&s, &|id| catalog::get(id).map(crate::records::Serve::from));
+        assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["nextcloud"]);
+        assert_eq!(skipped, ["jellyfin", "immich"]);
     }
 
     #[test]
