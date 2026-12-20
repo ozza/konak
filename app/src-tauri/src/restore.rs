@@ -167,7 +167,8 @@ pub struct Summary {
     /// failed; see the log), `restore_after_state_rewind_timed_out` (that check ran out of time),
     /// `restore_after_state_rewind_pending` (the app was restored stopped: the check runs when it
     /// next starts), `restore_earlier_rolled_back` / `restore_earlier_completed` (an earlier
-    /// restore's unfinished turn was undone or completed before this run's checks).
+    /// restore's unfinished turn was undone or completed before this run's checks),
+    /// `restore_earlier_record_not_saved` (completed, but its install record could not be written).
     pub notes: Vec<&'static str>,
     /// Per app whose turn ran (restored or failed), its user folders (content, a library it writes
     /// to) that this run brought nothing back into and that hold no file on this PC: the app may not
@@ -632,7 +633,7 @@ pub fn recover(paths: &Paths, target: &dyn Target) -> Option<String> {
 }
 
 /// `recover`, with what it did (a summary note: `restore_earlier_completed`,
-/// `restore_earlier_rolled_back`) or why the marker stays.
+/// `restore_earlier_record_not_saved`, `restore_earlier_rolled_back`) or why the marker stays.
 fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'static str, String>)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     load_redactor(target, &[]);
@@ -643,10 +644,16 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'
     };
     let id = m.app.clone();
     if m.phase == "commit" {
+        // Whether the turn's record is on disk now; a run tells it in its summary.
+        let mut saved = true;
         if let Some(value) = &m.record {
+            saved = false;
             match serde_json::from_value::<records::InstallRecord>(value.clone()) {
                 Ok(rec) => match records::save(paths, &rec) {
-                    Ok(()) => log(paths, &format!("restore {id}: the install record of an unfinished restore is saved now")),
+                    Ok(()) => {
+                        saved = true;
+                        log(paths, &format!("restore {id}: the install record of an unfinished restore is saved now"));
+                    }
                     Err(e) => log(paths, &format!("restore {id}: the install record of an unfinished restore was not saved: {e}")),
                 },
                 Err(e) => log(paths, &format!("restore {id}: the install record of an unfinished restore is unreadable: {e}")),
@@ -664,7 +671,7 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'
                 return Some((id, Err(format!("deleting the set-aside copy failed: {e}"))));
             }
         }
-        return Some((id, Ok("restore_earlier_completed")));
+        return Some((id, Ok(if saved { "restore_earlier_completed" } else { "restore_earlier_record_not_saved" })));
     }
     if let Err(e) = target.roll_back(&id, m.had_old) {
         log(paths, &format!("restore {id}: rolling back an unfinished restore failed, the set-aside data stays in the distro: {e}"));
@@ -4382,6 +4389,23 @@ mod tests {
             let last = host.events.borrow().last().cloned().unwrap();
             assert_eq!(last.summary.map(|s| s.notes), Some(vec![note]), "{phase}");
         }
+    }
+
+    /// An earlier turn's commit that this run finishes, whose record cannot be saved, is told in the
+    /// run's summary (the log alone said it before).
+    #[test]
+    fn an_earlier_commit_whose_record_is_not_saved_is_noted() {
+        let (paths, file) = setup("earlier-record", &[("vaultwarden", "vault-er", false)]);
+        write_backup(&file, &[app("nextcloud", "cloud-er", false, &[])], None, &[]);
+        let rec = frozen_record("vaultwarden");
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        let host = FakeHost::default();
+        let req = Request { password: "not the password".into(), ..request(&file, &["nextcloud"], false, false) };
+        let _ = restore(&paths, &host, &FakeTarget::default(), &req);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let last = host.events.borrow().last().cloned().unwrap();
+        assert_eq!(last.summary.map(|s| s.notes), Some(vec!["restore_earlier_record_not_saved"]));
     }
 
     /// A run's failure detail is masked with the secret values the restore knows, not only by the
