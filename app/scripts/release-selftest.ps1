@@ -29,3 +29,5 @@ Check 'CRLF line ends' (Get-ChangelogSection ($changelog -replace "`n", "`r`n") 
 
 if ($failed) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'release self-test passed'
+# release.ps1 reads $LASTEXITCODE; a script that ends without exit leaves it unset ($null -ne 0 is true).
+exit 0
