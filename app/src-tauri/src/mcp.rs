@@ -252,12 +252,14 @@ fn redacted_reply(paths: &Paths, d: &Distro, result: Result<Value, String>, limi
     }
 }
 
-/// Runs a write `op` and replies with `write_reply`. The distro's `state` is read after the
-/// operation: one that was stopped can be started by it (start, install, backup), and its result
-/// can then hold the distro's text.
-fn reply_after_write(paths: &Paths, op: impl FnOnce() -> Result<Value, String>, state: impl FnOnce(&Paths) -> Distro, limit: std::time::Duration) -> Result<String, String> {
+/// Runs a write `op` and replies with `write_reply`. The distro's `state` is read before and
+/// after the operation, and it counts as running when either says so: a stopped one can be
+/// started by the operation (start, install, backup), a running one can stop during it, and the
+/// result can hold the distro's text either way.
+fn reply_after_write(paths: &Paths, op: impl FnOnce() -> Result<Value, String>, state: impl Fn(&Paths) -> Distro, limit: std::time::Duration) -> Result<String, String> {
+    let before = state(paths);
     let result = op();
-    let d = state(paths);
+    let d = if before.may_be_running() { before } else { state(paths) };
     write_reply(paths, &d, result, limit)
 }
 
@@ -770,6 +772,27 @@ mod tests {
                 Err("failed: start of immich failed: secret-from-the-distro".to_string())
             };
             let state = |_: &Paths| Distro { name: name.clone(), exists: true, running: ran.get(), ..Default::default() };
+            reply_after_write(&paths, op, state, std::time::Duration::from_secs(1))
+        });
+        let err = reply.join().unwrap().unwrap_err();
+        assert!(err.starts_with("failed: operation_failed") && !err.contains("secret-from"), "{err}");
+    }
+
+    /// The other way round: the distro ran when the write began and was stopped by the time it
+    /// ended; its text in the result is still redacted with the secret values.
+    #[test]
+    fn a_write_during_which_the_distro_stopped_is_redacted_as_running() {
+        let paths = crate::settings::tests::temp_paths("mcp-write-stopped");
+        let hang = shell::fake::hanging_wsl("mcp-stopped");
+        let name = paths.distro.clone();
+        let reply = std::thread::spawn(move || {
+            let _wsl = shell::fake::wsl_program(&hang);
+            let ran = std::cell::Cell::new(false);
+            let op = || {
+                ran.set(true);
+                Err("failed: start of immich failed: secret-from-the-distro".to_string())
+            };
+            let state = |_: &Paths| Distro { name: name.clone(), exists: true, running: !ran.get(), ..Default::default() };
             reply_after_write(&paths, op, state, std::time::Duration::from_secs(1))
         });
         let err = reply.join().unwrap().unwrap_err();
