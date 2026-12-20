@@ -196,6 +196,36 @@ fn absolute_windows_path(p: &str) -> bool {
     drive || unc
 }
 
+/// A UNC path (`\\host\share`, `\\?\UNC\host\share`, `//host/share`) whose host is not on the
+/// local network. Windows signs in to the host of a share with the user's account (NTLM) as soon
+/// as the path is opened, so this is decided from the text and the host's addresses alone, before
+/// anything opens it: every address must be private, link-local or this PC's own (loopback), and
+/// a name that resolves nowhere counts as remote.
+pub fn remote_unc(p: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    remote_unc_with(p, &|host| (host, 445).to_socket_addrs().map(|a| a.map(|s| s.ip()).collect()).unwrap_or_default())
+}
+
+fn remote_unc_with(p: &str, resolve: &dyn Fn(&str) -> Vec<std::net::IpAddr>) -> bool {
+    use std::net::IpAddr;
+    let s = p.replace('/', "\\");
+    let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\").filter(|r| !r.starts_with(r"?\") && !r.starts_with(r".\"))) else {
+        return false;
+    };
+    // A WebDAV share names its host as `host@SSL@443`. Host names do not depend on case.
+    let host = rest.split('\\').next().unwrap_or_default().split('@').next().unwrap_or_default().to_ascii_lowercase();
+    let local = |ip: &IpAddr| match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback(),
+        IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    // WSL's own hosts are not on the network; `wsl_path` refuses them.
+    if host == "wsl$" || host == "wsl.localhost" {
+        return false;
+    }
+    let addrs = if host.is_empty() { vec![] } else { resolve(&host) };
+    addrs.is_empty() || !addrs.iter().all(local)
+}
+
 /// A path into a WSL distro (`\\wsl$\...`, `\\wsl.localhost\...`), as written or once resolved
 /// (a mapped drive, a link or a junction that leads there).
 pub fn wsl_path(p: &str) -> bool {
@@ -221,6 +251,10 @@ fn resolved(p: &Path) -> String {
 pub fn check_location(paths: &Paths, location: &str) -> Result<(), String> {
     if !absolute_windows_path(location) {
         return Err("settings_location_relative".into());
+    }
+    // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
+    if remote_unc(location) {
+        return Err("settings_location_not_lan".into());
     }
     // Backups inside the distro they protect would be lost with it, and could sit in a folder an
     // app's container mounts.
@@ -733,6 +767,7 @@ pub(crate) mod tests {
             (with(&|s| s.backup.location = Some(r"\\?\C:\x".into())), Some("settings_location_relative")),
             (with(&|s| s.backup.location = Some(r"\\wsl.localhost\konak\var\lib\konak\apps\jellyfin\config".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(r"\\WSL$\konak\tmp".into())), Some("settings_location_wsl")),
+            (with(&|s| s.backup.location = Some(r"\\203.0.113.9\backups".into())), Some("settings_location_not_lan")),
             (with(&|s| s.backup.location = Some("//wsl.localhost/konak/tmp".into())), Some("settings_location_relative")),
             (with(&|s| s.backup.location = Some(out.join("missing").to_string_lossy().into())), Some("settings_location_missing")),
             (with(&|s| s.backup.location = Some(paths.home.to_string_lossy().into())), Some("settings_location_in_konak")),
@@ -751,6 +786,37 @@ pub(crate) mod tests {
         // Local paths only here: resolving a UNC path would ask that host.
         assert!(!wsl_path(r"C:\wsl.localhost\x") && !wsl_path(r"D:\wsl$\x"));
         assert_eq!(parse_time("23:59"), Some((23, 59)));
+    }
+
+    /// A share is used only on a host of the local network: Windows signs in to the host of a UNC
+    /// path with the user's account as soon as the path is opened, so a host on the internet (or
+    /// a name that resolves nowhere) is refused from the text alone, before anything opens it.
+    #[test]
+    fn a_share_off_the_local_network_is_refused() {
+        let resolve = |host: &str| -> Vec<std::net::IpAddr> {
+            match host {
+                "nas" | "nas.local" => vec!["192.168.1.20".parse().unwrap(), "fe80::1".parse().unwrap()],
+                "box" => vec!["10.0.0.7".parse().unwrap(), "172.16.4.2".parse().unwrap(), "169.254.3.3".parse().unwrap(), "fd00::5".parse().unwrap()],
+                "evil.example" => vec!["203.0.113.9".parse().unwrap()],
+                "mixed" => vec!["192.168.1.20".parse().unwrap(), "8.8.8.8".parse().unwrap()],
+                "cgnat" => vec!["100.64.0.1".parse().unwrap()],
+                "localhost" => vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+                h => h.parse().map(|ip| vec![ip]).unwrap_or_default(),
+            }
+        };
+        let remote = |p: &str| remote_unc_with(p, &resolve);
+        for p in [r"\\nas\backups", r"\\NAS.local\b\konak", "//nas/b", r"\\?\UNC\nas\b", r"\\box\b", r"\\192.168.1.20\b", r"\\localhost\c$\x", r"\\nas@SSL@443\DavWWWRoot\b"] {
+            assert!(!remote(p), "{p} is on the local network");
+        }
+        for p in [r"\\evil.example\b", r"\\203.0.113.9\b", r"\\mixed\b", r"\\unknown-host\b", r"\\cgnat\b", r"\\?\UNC\evil.example\b", r"\\evil.example@SSL@443\DavWWWRoot\b", "//evil.example/b"] {
+            assert!(remote(p), "{p} is off the local network");
+        }
+        // WSL's own hosts are not network hosts (`wsl_path` refuses them).
+        assert!(!remote(r"\\wsl$\konak\x") && !remote("//wsl.localhost/konak/x") && !remote(r"\\WSL.LOCALHOST\k"));
+        // Not a UNC path: nothing to ask.
+        for p in [r"D:\Backups", r"C:\x", r"\\?\D:\x", r"\\.\pipe\x"] {
+            assert!(!remote(p), "{p}");
+        }
     }
 
     /// A backup folder inside an installed app's content folder is refused.

@@ -1180,6 +1180,10 @@ pub fn precheck(paths: &Paths, req: &Request) -> Result<(), String> {
     if !chosen_something(req) {
         return Err("restore_nothing_chosen".into());
     }
+    // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
+    if settings::remote_unc(&req.path) {
+        return Err("backup_path_not_lan".into());
+    }
     if settings::wsl_path(&req.path) {
         return Err("backup_path_refused".into());
     }
@@ -4271,6 +4275,10 @@ mod tests {
         std::fs::write(&file, b"not a backup").unwrap();
         let not_konak = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
         let inspect_wsl = crate::backup::inspect(&paths, r"\\wsl$\konak\b.konakbackup", "pw").err();
+        // A share on a host off the local network is refused before it is opened (an address of
+        // the documentation range: nothing is asked).
+        let remote = precheck(&paths, &req(r"\\203.0.113.9\b\b.konakbackup", &["nextcloud"]));
+        let inspect_remote = crate::backup::inspect(&paths, "//203.0.113.9/b/b.konakbackup", "pw").err();
         let running = {
             let _guard = crate::backup::tests::test_guard();
             super::precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]))
@@ -4286,6 +4294,8 @@ mod tests {
         assert_eq!(missing.unwrap_err(), "backup_unreadable");
         assert_eq!(not_konak.unwrap_err(), "backup_not_konak");
         assert_eq!(inspect_wsl.as_deref(), Some("backup_path_refused"));
+        assert_eq!(remote.unwrap_err(), "backup_path_not_lan");
+        assert_eq!(inspect_remote.as_deref(), Some("backup_path_not_lan"));
         assert_eq!(running.unwrap_err(), "backup_running");
         assert_eq!(not_set_up.unwrap_err(), "backup_not_set_up");
     }

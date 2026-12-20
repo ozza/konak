@@ -837,6 +837,10 @@ pub struct Inspected {
 /// came first), so this reads (and decrypts) up to them; the rest of the file is not checked here,
 /// a restore verifies all of it first.
 pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, String> {
+    // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
+    if settings::remote_unc(path) {
+        return Err("backup_path_not_lan".into());
+    }
     if settings::wsl_path(path) {
         return Err("backup_path_refused".into());
     }

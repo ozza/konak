@@ -155,6 +155,8 @@
     "restore_no_space": "Bu geri yükleme için yeterli boş disk alanı yok. Yer açın ya da daha az öğe geri yükleyin.",
     "backup_path_refused": "Konak, Linux sisteminin içindeki bir dosyayı kullanamaz. Windows diskinde ya da paylaşımında bir dosya seçin.",
     "settings_location_wsl": "Konak yedekleri Linux sisteminin içinde tutamaz. Windows diskinde ya da paylaşımında bir klasör seçin.",
+    "settings_location_not_lan": "Konak yedekleri yalnızca bu bilgisayarda ya da yerel ağınızdaki bir bilgisayarda tutar. Bu paylaşımın bilgisayarı yerel ağınızda değil ve Windows oturum bilgilerinizi ona gönderirdi. Bu bilgisayarın bir diskinde ya da evdeki NAS'ta bir klasör seçin.",
+    "backup_path_not_lan": "Konak yedekleri yalnızca bu bilgisayardan ya da yerel ağınızdaki bir bilgisayardan açar. Bu paylaşımın bilgisayarı yerel ağınızda değil ve Windows oturum bilgilerinizi ona gönderirdi. Dosyayı önce bu bilgisayara kopyalayın.",
     "autostart_other_value": "Bu bilgisayardaki başka bir Konak kopyası hâlâ Windows ile başlayacak şekilde ayarlı. Konak o ayarı olduğu gibi bıraktı.",
     "backup_cancelled": "Yedekleme iptal edildi. Dosya tutulmadı.",
     "backup_not_running": "Çalışan bir yedekleme yok.",

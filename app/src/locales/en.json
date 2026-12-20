@@ -155,6 +155,8 @@
     "restore_no_space": "There is not enough free disk space for this restore. Free up space or restore fewer items.",
     "backup_path_refused": "Konak cannot use a file inside its Linux system. Choose a file on a Windows disk or share.",
     "settings_location_wsl": "Konak cannot keep backups inside its Linux system. Choose a folder on a Windows disk or share.",
+    "settings_location_not_lan": "Konak only keeps backups on this PC or on a computer of your local network. Windows would send your sign-in to this share's computer, which is not on your local network. Choose a folder on a disk of this PC or on a NAS at home.",
+    "backup_path_not_lan": "Konak only opens backups on this PC or on a computer of your local network. Windows would send your sign-in to this share's computer, which is not on your local network. Copy the file to this PC first.",
     "autostart_other_value": "Another copy of Konak on this PC is still set to start with Windows. Konak left that setting as it is.",
     "backup_cancelled": "The backup was cancelled. No file was kept.",
     "backup_not_running": "No backup is running.",

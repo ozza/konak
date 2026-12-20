@@ -21,6 +21,10 @@ Every change goes under **Unreleased** until the release that ships it.
   restored into the Photos, Media or an app's files folder get `.disabled` added to their names, so Windows
   Explorer does not act on them (one in a tampered backup could make the PC sign in to another computer).
   The restore summary says when this happened.
+- **Backups stay on your own network.** A backup folder, or a backup file to restore, on a network share
+  whose computer is not on the local network (or cannot be found) is refused before Windows opens it,
+  because opening a share sends your Windows sign-in to that computer. A NAS at home still works. A backup
+  folder saved earlier on such a share stops backups until another folder is chosen.
 
 ## [0.1.1] - 2026-12-12
 
