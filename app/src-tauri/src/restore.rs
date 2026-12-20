@@ -1634,6 +1634,12 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             break;
         }
     }
+    for (app, results) in [(false, &summary.libraries), (true, &summary.content)] {
+        for (key, r) in results {
+            let label = folder_label(app.then_some(key.as_str()), key);
+            log(paths, &format!("restore {label}: {} written, {} identical, {} kept both, {} replaced, {} failed", r.written, r.identical, r.kept_both, r.replaced, r.failed));
+        }
+    }
     if let Some(first) = &disarmed.first {
         log(paths, &format!("restore: {} files Explorer would act on by itself are restored with .disabled added (the first: {first})", disarmed.count));
         summary.notes.push("restore_shell_files_disabled");
@@ -1850,6 +1856,14 @@ struct Walk<'a> {
     disarmed: &'a mut Disarmed,
 }
 
+/// How install.log names a folder step: the library (`photos`), or `content of <app>`.
+fn folder_label(app: Option<&str>, key: &str) -> String {
+    match app {
+        Some(a) => format!("content of {a}"),
+        None => key.to_string(),
+    }
+}
+
 /// The library files a restore wrote under `disarmed`'s name: told once, after the walk, in the
 /// log (the count and the first) and as a summary note.
 #[derive(Default)]
@@ -1962,6 +1976,13 @@ impl Walk<'_> {
         }
         let slots = if app.is_some() { &mut self.summary.content } else { &mut self.summary.libraries };
         let first = !slots.contains_key(key);
+        if first {
+            let into: Vec<String> = match app {
+                None => self.ctx.paths.library(key).map(|p| p.display().to_string()).into_iter().collect(),
+                Some(a) => self.roots.get(a).and_then(|r| r.as_ref().ok()).map(|r| r.values().cloned().collect()).unwrap_or_default(),
+            };
+            log(self.ctx.paths, &format!("restore {}: restoring files into {}", folder_label(app, key), into.join(", ")));
+        }
         let f = slots.entry(key.to_string()).or_default();
         match result {
             Ok(Merged::Written) => f.written += 1,
@@ -4881,6 +4902,18 @@ mod tests {
         assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
+    }
+
+    /// install.log says where a library's files go and how its step ended.
+    #[test]
+    fn a_library_step_has_its_log_lines() {
+        let (paths, file) = setup("photos-log", &[]);
+        write_backup(&file, &[], None, &[("2026/a.jpg", b"aaa"), ("b.jpg", b"bbb")]);
+        restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(log.contains(&format!("restore photos: restoring files into {}", paths.photos.display())), "{log}");
+        assert!(log.contains("restore photos: 2 written, 0 identical, 0 kept both, 0 replaced, 0 failed"), "{log}");
     }
 
     /// Files Explorer acts on by itself when it shows a folder (folder settings, shortcuts and
