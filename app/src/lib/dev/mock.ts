@@ -239,7 +239,8 @@ let backups = q.has("showcase")
   ? [0, 1, 2].map((n) => ({ file: `konak-2026112${5 - n}-030000.konakbackup`, created_unix: new Date(2026, 10, 25 - n, 3, 0).getTime() / 1000, size_bytes: (14.2 - n * 0.3) * GB, apps: household, status: "ok", error: null }))
   : [
   { file: "konak-20261125-030000.konakbackup", created_unix: 1795575600, size_bytes: 3.2 * GB, apps: ["jellyfin", "nextcloud", "vaultwarden"], status: "ok", error: null },
-  { file: "", created_unix: 1795575600 - day, size_bytes: 0, apps: ["jellyfin", "nextcloud"], status: "failed", error: "backup_no_space" },
+  { file: "", created_unix: 1795575600 - day, size_bytes: 0, apps: ["jellyfin", "nextcloud"], status: "failed", error: "backup_no_space", detail: "write D:\\Backups\\konak.partial: There is not enough space on the disk. (os error 112)" },
+  { file: "konak-20261120-030000.konakbackup", created_unix: 1795575600 - 5 * day, size_bytes: 2.9 * GB, apps: ["jellyfin"], status: "unverified", error: null },
   ];
 
 function progress(event: string, steps: [string, string | null][], ms = 600) {

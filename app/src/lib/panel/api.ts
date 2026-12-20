@@ -175,6 +175,8 @@ export type BackupEntry = {
   /** location_not_lan: the saved location is a share off the local network; its files are not listed. */
   status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password" | "location_not_lan";
   error: string | null;
+  /** A failed run's technical text, beside `error`'s locale code. */
+  detail?: string | null;
   /** How many items were left out, and the first notes on them (as the backend wrote them). */
   skipped?: number;
   notes?: string[];
