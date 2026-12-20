@@ -682,7 +682,16 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<&'
         Some(o) if !o.stopped => Some(target.start_old(&id)),
         _ => None,
     };
-    log(paths, &format!("restore {id}: an unfinished restore was rolled back to the previous data (state.json: {put_back:?}, started again: {started:?})"));
+    let entry = match &put_back {
+        Ok(()) => "its state.json entry put back".to_string(),
+        Err(e) => format!("its state.json entry not put back: {e}"),
+    };
+    let start = match &started {
+        None => "not started (it was stopped)".to_string(),
+        Some(Ok(())) => "started again".to_string(),
+        Some(Err(e)) => format!("not started again: {e}"),
+    };
+    log(paths, &format!("restore {id}: an unfinished restore was rolled back to the previous data; {entry}; {start}"));
     // For the panel's notice (`rolled_back_app`), so the user does not take the restore as done.
     if let Err(e) = settings::write_atomic(&rolled_back_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
         log(paths, &format!("restore {id}: cannot save the rollback notice: {e}"));
@@ -4409,6 +4418,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!(last.summary.map(|s| s.notes), Some(vec!["restore_earlier_record_not_saved"]));
+    }
+
+    /// The rollback line in install.log is plain words, not Rust's `Ok(())` / `Some(..)`.
+    #[test]
+    fn the_rollback_log_line_is_plain_words() {
+        let (paths, _) = setup("rollback-line", &[("vaultwarden", "vault-rl", false)]);
+        let old = State::load(&paths).apps.first().cloned();
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old, phase: "restore".into(), record: None }).unwrap();
+        recover(&paths, &FakeTarget::default());
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let line = log.lines().find(|l| l.contains("was rolled back")).unwrap_or_default().to_string();
+        assert!(line.ends_with("rolled back to the previous data; its state.json entry put back; started again"), "{line}");
     }
 
     /// A run's failure detail is masked with the secret values the restore knows, not only by the
