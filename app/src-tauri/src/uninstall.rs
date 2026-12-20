@@ -536,10 +536,40 @@ fn refuse_while_busy(paths: &Paths, exe: &Path, max: std::time::Duration, r: &mu
     if !busy {
         return None;
     }
+    Some(refused(r))
+}
+
+/// Ends an uninstall that changed nothing: prints the summary and returns `REFUSED_EXIT`.
+fn refused(r: &mut Report) -> i32 {
     let summary = format!("Konak uninstall refused\n{}\nlog: {}", r.summary.join("\n"), r.log_path.display());
     r.log("refused");
     println!("{summary}");
-    Some(REFUSED_EXIT)
+    REFUSED_EXIT
+}
+
+/// How many times in a row the stop may find a run that started since the wait.
+const STOP_TRIES: u32 = 3;
+
+/// Waits for a running backup, restore, app install or update (`wait`: `refuse_while_busy`), then stops Konak's
+/// processes (`stop`). A run that starts between the wait and the kill is not cut: the stop finds it and the wait
+/// starts again, `STOP_TRIES` times at most; then the uninstall is refused like a run that does not end.
+/// `Err(code)`: refused, nothing was changed.
+fn stop_when_idle(r: &mut Report, wait: &mut dyn FnMut(&mut Report) -> Option<i32>, stop: &mut dyn FnMut() -> Result<String, String>) -> Result<Result<String, String>, i32> {
+    let mut tries = 0;
+    loop {
+        if let Some(code) = wait(r) {
+            return Err(code);
+        }
+        tries += 1;
+        match stop() {
+            Err(e) if e == RUN_STARTED && tries < STOP_TRIES => r.log(&format!("processes: {e}; waiting for it")),
+            Err(e) if e == RUN_STARTED => {
+                r.step("processes", Err(format!("{e}, {tries} times in a row; nothing was changed, uninstall again once it is done")));
+                return Err(refused(r));
+            }
+            o => return Ok(o),
+        }
+    }
 }
 
 /// Runs the uninstall and returns the process exit code.
@@ -553,18 +583,12 @@ pub fn run(opts: Opts) -> i32 {
 
     // Read before a purge deletes the home, which holds the install records.
     let kept = kept_folders(&paths);
-    // A run that starts between the wait and the kill is not cut: the stop finds it and the wait
-    // starts again (a few times at most).
-    let mut tries = 0;
-    let o = loop {
-        if let Some(code) = refuse_while_busy(&paths, &exe, BACKUP_WAIT, &mut r) {
-            return code;
-        }
-        tries += 1;
-        match stop_processes_of(&paths, &exe, true, &|| crate::backup::running_elsewhere(&paths, &exe).is_none()) {
-            Err(e) if e == RUN_STARTED && tries < 3 => r.log(&format!("processes: {e}; waiting for it")),
-            o => break o,
-        }
+    let o = stop_when_idle(&mut r, &mut |r| refuse_while_busy(&paths, &exe, BACKUP_WAIT, r), &mut || {
+        stop_processes_of(&paths, &exe, true, &|| crate::backup::running_elsewhere(&paths, &exe).is_none())
+    });
+    let o = match o {
+        Ok(o) => o,
+        Err(code) => return code,
     };
     r.step("processes", o);
     let o = stop_containers(&paths);
@@ -637,6 +661,41 @@ mod tests {
         assert!(killed.borrow().is_empty());
         assert_eq!(kill_targets(targets(), &|| true, &kill), Ok("stopped konak (7), caddy (8)".to_string()));
         assert_eq!(*killed.borrow(), [7, 8]);
+    }
+
+    /// A run that keeps starting between the wait and the kill is never cut: when the tries run out the uninstall
+    /// is refused (the code the NSIS hook aborts on) and stops before it changes anything.
+    #[test]
+    fn an_uninstall_is_refused_when_runs_keep_starting() {
+        let report = || Report { file: None, log_path: PathBuf::from("x.log"), summary: vec![], failed: false };
+        let (waits, stops) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let mut r = report();
+        let o = stop_when_idle(&mut r, &mut |_| {
+            waits.set(waits.get() + 1);
+            None
+        }, &mut || {
+            stops.set(stops.get() + 1);
+            Err(RUN_STARTED.into())
+        });
+        assert_eq!(o, Err(REFUSED_EXIT));
+        assert_eq!((waits.get(), stops.get()), (STOP_TRIES, STOP_TRIES));
+        let last = r.summary.last().expect("the refusal is in the summary");
+        assert!(last.starts_with("processes: FAILED") && last.contains("nothing was changed"), "{last}");
+        // A run that ends in time: the next try stops the processes and the uninstall goes on.
+        stops.set(0);
+        let mut r = report();
+        let o = stop_when_idle(&mut r, &mut |_| None, &mut || {
+            stops.set(stops.get() + 1);
+            if stops.get() < STOP_TRIES { Err(RUN_STARTED.into()) } else { Ok("stopped konak (7)".into()) }
+        });
+        assert_eq!(o, Ok(Ok("stopped konak (7)".into())));
+        // A wait that refuses ends it at once, before any stop.
+        stops.set(0);
+        let o = stop_when_idle(&mut report(), &mut |_| Some(REFUSED_EXIT), &mut || {
+            stops.set(stops.get() + 1);
+            Ok(String::new())
+        });
+        assert_eq!((o, stops.get()), (Err(REFUSED_EXIT), 0));
     }
 
     fn args(a: &[&str]) -> Vec<String> {
