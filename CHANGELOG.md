@@ -41,6 +41,8 @@ Every change goes under **Unreleased** until the release that ships it.
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
   backup, restore or app restore are masked with the app's own secret values, not only by common patterns.
+- **A restore's backup password is kept as a secret in memory.** It is wiped once the restore is done and never
+  shown in any technical output.
 
 ## [0.1.2] - 2026-12-20
 
