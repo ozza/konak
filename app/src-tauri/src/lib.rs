@@ -2377,7 +2377,8 @@ mod tests {
         let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         let step = &body[body.find("if guard.is_none() {").expect("the recovery needs the guard")..];
-        let at = |s: &str| step.find(s).unwrap_or_else(|| panic!("{s} missing from the recovery step"));
+        // Audit X11 (45.10, T-F7): a whole line, so a statement commented out is missing.
+        let at = |s: &str| line_at(step, s).unwrap_or_else(|| panic!("{s} missing from the recovery step"));
         let order = [
             at("return;"),
             at(r#"let _marker = backup::RunMarker::new(&paths, "recover");"#),
@@ -2386,7 +2387,19 @@ mod tests {
             at("update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone()));"),
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
-        assert!(order[4] < at("},"), "all inside the step");
+        assert!(order[4] < step.find("},").unwrap(), "all inside the step");
+    }
+
+    /// The byte offset in `body` of a line that is exactly `stmt` once its indentation is taken off.
+    fn line_at(body: &str, stmt: &str) -> Option<usize> {
+        let mut at = 0;
+        for line in body.split_inclusive('\n') {
+            if line.trim() == stmt {
+                return Some(at);
+            }
+            at += line.len();
+        }
+        None
     }
 
     /// Audit X9: the backup password the panel sends to open a backup or to set it is moved into a
@@ -2594,12 +2607,13 @@ mod tests {
         let src = include_str!("lib.rs");
         let close = &src[src.find("if let WindowEvent::CloseRequested").unwrap()..];
         let close = &close[..close.find("\n        })").unwrap()];
+        // Audit X11 (T-F7): whole lines, so a statement commented out is missing.
         for line in ["api.prevent_close();", "let _ = window.hide();", "confirm::lock(&k.confirm).deny_current(installer::now());"] {
-            assert!(close.contains(line), "{line}: {close}");
+            assert!(line_at(close, line).is_some(), "{line}: {close}");
         }
         let answer = &src[src.find("fn mcp_answer(").unwrap()..];
         let answer = &answer[..answer.find("\n}\n").unwrap()];
-        assert!(answer.contains("confirm::lock(&k.confirm).answer(&id, approve, &ticked.unwrap_or_default(), installer::now())"), "{answer}");
+        assert!(line_at(answer, "confirm::lock(&k.confirm).answer(&id, approve, &ticked.unwrap_or_default(), installer::now())").is_some(), "{answer}");
         assert_eq!(answer.matches("approve").count(), 2, "approve is passed as given: {answer}");
     }
 
