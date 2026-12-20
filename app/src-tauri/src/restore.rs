@@ -759,7 +759,8 @@ pub fn component_ok(c: &str) -> bool {
     !c.is_empty()
         && c != "."
         && c != ".."
-        && c.len() <= 255
+        // Windows counts a name's length in UTF-16 units.
+        && c.encode_utf16().count() <= 255
         && !device
         && !c.ends_with('.')
         && !c.ends_with(' ')
@@ -4866,6 +4867,17 @@ mod tests {
         for name in ["COM¹x", "COM¹¹", "CONIN", "CONOUT$x.txt", "COM", "LPT⁴"] {
             assert!(component_ok(name), "{name}");
         }
+    }
+
+    /// Windows limits a name to 255 UTF-16 units, not 255 bytes: a Turkish or accented name of 200
+    /// letters (400 bytes in UTF-8) is a valid name; one of 256 units is not.
+    #[test]
+    fn a_name_is_measured_in_utf16_units() {
+        assert!(component_ok(&"ç".repeat(200)));
+        assert!(component_ok(&"a".repeat(255)));
+        assert!(!component_ok(&"a".repeat(256)));
+        // Outside the basic plane each character is two units.
+        assert!(component_ok(&"😀".repeat(127)) && !component_ok(&"😀".repeat(128)));
     }
 
     /// A deep file whose Windows path is longer than 260 characters is restored like any other:
