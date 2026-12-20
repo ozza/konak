@@ -172,7 +172,8 @@ export type BackupEntry = {
   created_unix: number;
   size_bytes: number;
   apps: string[];
-  status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password";
+  /** location_not_lan: the saved location is a share off the local network; its files are not listed. */
+  status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password" | "location_not_lan";
   error: string | null;
   /** How many items were left out, and the first notes on them (as the backend wrote them). */
   skipped?: number;

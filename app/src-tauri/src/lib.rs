@@ -1612,7 +1612,7 @@ async fn user_file_sizes(app: AppHandle) -> Result<backup::UserFileSizes, String
 /// (`restore::Request::content_folders`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn restore_backup(
+async fn restore_backup(
     app: AppHandle,
     path: String,
     password: String,
@@ -1625,36 +1625,41 @@ fn restore_backup(
     ca: Option<bool>,
     content_folders: Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
 ) -> Result<(), String> {
-    // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
-    installer::storage_ready(&app.state::<Konak>().paths)?;
-    let paths = app.state::<Konak>().paths.clone();
     let req = restore::Request { path, password, apps, replace, libraries, content, replace_libraries, replace_content, ca: ca.unwrap_or(false), content_folders: content_folders.unwrap_or_default() };
-    restore::precheck(&paths, &req)?;
-    let guard = backup::Guard::acquire("restore").map_err(|_| held_reason(backup::running_op().as_deref()))?;
-    log(&paths, &format!("restore of {} starting", req.path));
-    std::thread::spawn(move || {
-        let _awake = backup::KeepAwake::new();
-        let _hold = hold_shutdown(&app, "tray.shutdown_restore");
-        let k = app.state::<Konak>();
-        let host = RestoreHost { app: app.clone(), held: Mutex::new(vec![]) };
-        let target = restore::DistroTarget(&k.paths);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| restore::run(&k.paths, &host, &target, &guard, &req)));
-        if r.is_err() {
-            log(&k.paths, "restore: the run panicked");
-            // The app whose turn was cut short goes back to its previous data, as at the next start.
-            restore::recover(&k.paths, &target);
-            // The failed run's own message says it; no second notice.
-            restore::clear_rolled_back(&k.paths);
-            let held = host.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            for id in held {
-                restore::Host::release(&host, &id, &Err("internal error".into()));
+    // Off the UI thread: the share check resolves a name, and the storage check may set the store up.
+    tauri::async_runtime::spawn_blocking(move || {
+        // App folders must be on the btrfs store; nothing runs before `storage.sh ensure` succeeded.
+        installer::storage_ready(&app.state::<Konak>().paths)?;
+        let paths = app.state::<Konak>().paths.clone();
+        restore::precheck(&paths, &req)?;
+        let guard = backup::Guard::acquire("restore").map_err(|_| held_reason(backup::running_op().as_deref()))?;
+        log(&paths, &format!("restore of {} starting", req.path));
+        std::thread::spawn(move || {
+            let _awake = backup::KeepAwake::new();
+            let _hold = hold_shutdown(&app, "tray.shutdown_restore");
+            let k = app.state::<Konak>();
+            let host = RestoreHost { app: app.clone(), held: Mutex::new(vec![]) };
+            let target = restore::DistroTarget(&k.paths);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| restore::run(&k.paths, &host, &target, &guard, &req)));
+            if r.is_err() {
+                log(&k.paths, "restore: the run panicked");
+                // The app whose turn was cut short goes back to its previous data, as at the next start.
+                restore::recover(&k.paths, &target);
+                // The failed run's own message says it; no second notice.
+                restore::clear_rolled_back(&k.paths);
+                let held = host.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                for id in held {
+                    restore::Host::release(&host, &id, &Err("internal error".into()));
+                }
+                let _ = app.emit("restore-progress", restore::Progress { state: "failed", step: "restore_done", app: None, done_bytes: None, total_bytes: None, error: Some("backup_restore_failed".into()), detail: Some("internal error".into()), summary: None });
             }
-            let _ = app.emit("restore-progress", restore::Progress { state: "failed", step: "restore_done", app: None, done_bytes: None, total_bytes: None, error: Some("backup_restore_failed".into()), detail: Some("internal error".into()), summary: None });
-        }
-        k.sup.tick();
-        drop(guard);
-    });
-    Ok(())
+            k.sup.tick();
+            drop(guard);
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Holds a logoff or shutdown while the returned value lives, with the reason `key` (a `ui_text` key)
@@ -2176,6 +2181,22 @@ mod tests {
 }
 ").unwrap()];
             assert!(body.contains("installer::storage_ready(&app.state::<Konak>().paths)?"), "{f} does not check the storage");
+        }
+    }
+
+    /// `restore_backup`'s checks (the share check's name lookup, the storage setup) do not run on
+    /// the UI thread: a synchronous command runs there, and a name that resolves nowhere would
+    /// freeze the window for seconds.
+    #[test]
+    fn the_restore_checks_run_off_the_ui_thread() {
+        let src = include_str!("lib.rs");
+        let start = src.find("fn restore_backup(").unwrap();
+        assert!(src[..start].ends_with("async "), "restore_backup is an async command");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let blocking = body.find("spawn_blocking(").expect("the checks run in spawn_blocking");
+        for check in ["installer::storage_ready(", "restore::precheck("] {
+            assert!(body.find(check).is_some_and(|i| i > blocking), "{check} runs inside spawn_blocking");
         }
     }
 
