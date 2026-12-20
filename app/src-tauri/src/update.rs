@@ -1704,6 +1704,8 @@ mod tests {
     fn no_space_refused_before_anything() {
         let paths = konak("space");
         let need = crate::restore::restore_bytes(IMAGE_ALLOWANCE + MARGIN);
+        // Pinned: the panel and MCP show this room before an update; a change is a decision.
+        assert_eq!(need, 4 * GIB, "IMAGE_ALLOWANCE (2 GiB), MARGIN and the distro's margin");
         let t = Fake { free_distro: need - 1, ..Fake::new() };
         let short = go(&paths, &t, &req(2, &[]));
         let t2 = Fake { free_distro: need, ..Fake::new() };
