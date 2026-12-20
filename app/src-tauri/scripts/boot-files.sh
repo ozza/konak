@@ -1,8 +1,8 @@
 # Konak's boot unit (konak-boot.service) and its script (konak-boot.sh, given as $1 in base64):
 # written at setup (after engine.sh) and again at every Konak start, so an install an older Konak
 # set up runs the current ones from the distro's next boot. Each file is written only when it
-# differs, and systemd reloads only then; no other file is touched. Prints "refreshed <path>" per
-# file written. KONAK_ETC and KONAK_LIB only exist so the script can be tested outside the distro.
+# differs, and systemd reloads only then; no other file is touched (but the uninstall's marker,
+# below). Prints "refreshed <path>" per file written. KONAK_ETC and KONAK_LIB only exist so the script can be tested outside the distro.
 set -euo pipefail
 units=${KONAK_ETC:-/etc}/systemd/system
 lib=${KONAK_LIB:-/usr/local/lib/konak}
@@ -37,3 +37,10 @@ put "$lib/boot.sh" 755 "$boot"
 put "$units/konak-boot.service" 644 "$unit"
 if [ "$changed" = 1 ]; then systemctl daemon-reload; fi
 systemctl is-enabled --quiet konak-boot.service || systemctl enable konak-boot.service >/dev/null 2>&1
+# An uninstall that kept the data disabled the unit (uninstall.rs STOP_CONTAINERS_SH), so this boot
+# of the distro ran without it: start it now, as a boot would have.
+if [ -f "$lib/boot-disabled-by-uninstall" ]; then
+  rm -f -- "$lib/boot-disabled-by-uninstall"
+  systemctl start --no-block konak-boot.service
+  echo "konak-boot.service started again after an uninstall that kept the data"
+fi

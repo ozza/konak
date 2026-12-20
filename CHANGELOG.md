@@ -16,6 +16,8 @@ Every change goes under **Unreleased** until the release that ships it.
   reported a damaged file as "setup not done, no apps"; they now say the file cannot be read.
 - **The setup tells a restart by Windows' boot counter.** A clock change while the setup waited for its
   restart could make it think the PC had restarted, or miss that it had.
+- **Apps stay off after an uninstall that keeps the data.** Their containers no longer start again when
+  Konak's Linux environment is started later; reinstalling Konak starts them as before.
 
 ## [0.1.2] - 2026-12-20
 

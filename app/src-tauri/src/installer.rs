@@ -707,6 +707,9 @@ pub fn refresh_boot_files(paths: &Paths) {
     } else if !refreshed.is_empty() {
         crate::log(paths, &format!("boot files refreshed (used from the distro's next boot): {}", refreshed.join(", ")));
     }
+    if let Some(l) = out.text.lines().find(|l| l.contains("started again after an uninstall")) {
+        crate::log(paths, l.trim());
+    }
 }
 
 /// Clears the startup-ensure flag when dropped (`storage_ensure_pending`).

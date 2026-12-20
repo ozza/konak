@@ -39,6 +39,7 @@ case "$1" in
   enable) [ "$*" != 'enable --now var-lib-konak-apps.mount' ] || [ -n "${FAKE_NO_MOUNT:-}" ] || : > "$FAKE_STATE/mounted" ;;
   start) for u in "${@:2}"; do case " ${FAKE_FAIL_UNITS:-} " in *" $u "*) exit 1 ;; esac; done ;;
   is-active) case " ${FAKE_ACTIVE:-} " in *" ${@: -1} "*) exit 0 ;; *) exit 3 ;; esac ;;
+  is-enabled) [ -z "${FAKE_BOOT_DISABLED:-}" ] || exit 1 ;;
   disable) for u in "${@:2}"; do case " ${FAKE_FAIL_STOP:-} " in *" $u "*) exit 1 ;; esac; done; [ "$*" != 'disable --now var-lib-konak-apps.mount' ] || rm -f "$FAKE_STATE/mounted" ;;
 esac
 exit 0
@@ -1706,6 +1707,59 @@ fn boot_files_are_refreshed_only_when_they_differ() {
     assert!(!again_log.contains("daemon-reload"), "{again_log}");
     // Setup writes the same files: engine.sh runs this script too.
     assert!(ENGINE_SH.contains(BOOT_FILES_SH));
+}
+
+/// Item 40.3: an uninstall (also one that keeps the data) disables konak-boot.service before it
+/// stops the containers, so a later boot of the kept distro starts no app; it leaves a marker.
+#[test]
+fn an_uninstall_disables_the_boot_unit() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "uninstall-boot-off");
+    env.push(("KONAK_LIB", slash(&base.join("lib"))));
+    let (code, text) = run(&bash, &base, crate::uninstall::STOP_CONTAINERS_SH, &[], &env, &[]);
+    let log = log(&base);
+    let marked = base.join("lib").join("boot-disabled-by-uninstall").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    let disable = log.find("systemctl disable konak-boot.service").unwrap_or_else(|| panic!("{log}"));
+    assert!(disable < log.find("podman stop --all").unwrap_or_else(|| panic!("{log}")), "{log}");
+    assert!(marked, "{text}");
+}
+
+/// Item 40.3: the next Konak start (a reinstall that kept the data) enables konak-boot.service
+/// again and, when an uninstall had disabled it, starts it now: this boot of the distro ran without
+/// it. Without the marker nothing is started.
+#[test]
+fn a_start_after_a_keep_data_uninstall_starts_the_boot_unit() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "boot-files-after-uninstall");
+    env.push(("KONAK_LIB", slash(&base.join("lib"))));
+    env.push(("FAKE_BOOT_DISABLED", "1".into()));
+    let b64 = |s: &str| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(s)
+    };
+    let marker = base.join("lib").join("boot-disabled-by-uninstall");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "").unwrap();
+    let (code, text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let after_uninstall = log(&base);
+    let marker_left = marker.exists();
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (again, again_text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let plain = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((code, again), (0, 0), "{text}\n{again_text}");
+    assert!(after_uninstall.contains("systemctl enable konak-boot.service"), "{after_uninstall}");
+    assert!(after_uninstall.contains("systemctl start --no-block konak-boot.service"), "{after_uninstall}");
+    assert!(!marker_left, "the marker goes once used");
+    assert!(plain.contains("systemctl enable konak-boot.service") && !plain.contains("systemctl start"), "{plain}");
 }
 
 /// VM16 review M-2: `mounts-write ... check` tells whether a write would change the app's units
