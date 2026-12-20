@@ -1982,7 +1982,7 @@ pub fn run() {
 
             // Back from the reboot that WSL needed: count it and continue the install on our own.
             let mut resume = false;
-            if state.reboot_pending && installer::boot_time().abs_diff(state.boot_time) > 120 {
+            if state.reboot_pending && installer::rebooted(&state, installer::boot_id(), installer::boot_time()) {
                 state.reboot_pending = false;
                 state.reboots += 1;
                 state.completed.push("reboot".into());

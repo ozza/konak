@@ -14,6 +14,8 @@ Every change goes under **Unreleased** until the release that ships it.
   for a backup that was not running and then refuse.
 - **An AI agent is told when Konak's settings file is damaged.** The status, logs and name check tools
   reported a damaged file as "setup not done, no apps"; they now say the file cannot be read.
+- **The setup tells a restart by Windows' boot counter.** A clock change while the setup waited for its
+  restart could make it think the PC had restarted, or miss that it had.
 
 ## [0.1.2] - 2026-12-20
 
