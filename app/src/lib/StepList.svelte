@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
 
   type Step = { id: string; state: "pending" | "running" | "done" | "skipped" | "failed" };
   // `label` names a step; the setup's steps by default.

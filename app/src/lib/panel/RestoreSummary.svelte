@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { has, t } from "$lib/i18n";
+  import { has, t } from "#lib/i18n.ts";
   import { appName, errorText, type BackupProgress, type FolderResult } from "./api";
 
   // What a finished restore brought back, renamed, skipped or could not restore.

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount, tick } from "svelte";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { errorText, type AppInfo, type Settings } from "./api";
   import BackupSettings from "./BackupSettings.svelte";
   import GeneralSettings from "./GeneralSettings.svelte";

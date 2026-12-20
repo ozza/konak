@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, type AppInfo, type Settings } from "./api";
   import Icon from "./Icon.svelte";
   import { backupCoverage, backupMode, libraryName } from "./wizard/pages";

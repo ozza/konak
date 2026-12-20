@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
-  import { applyTheme, loadTheme, THEMES, type Theme } from "$lib/theme";
+  import { t } from "#lib/i18n.ts";
+  import { applyTheme, loadTheme, THEMES, type Theme } from "#lib/theme.ts";
 
   // The theme lives in this browser profile (localStorage), so it can change even when Konak's settings
   // cannot be read.

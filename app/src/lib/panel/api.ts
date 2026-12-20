@@ -1,6 +1,6 @@
 // Shapes of the Tauri commands the panel uses (see src-tauri/src/lib.rs and apps.rs).
-import { t, has } from "$lib/i18n";
-import { appMeta } from "$lib/catalog";
+import { t, has } from "#lib/i18n.ts";
+import { appMeta } from "#lib/catalog.ts";
 
 export type AppStatus = "running" | "starting" | "unhealthy" | "stopped" | "missing" | "unknown";
 /** One Windows folder of an installed app (`apps::AppFolder`); a folder two entries share is listed once. */

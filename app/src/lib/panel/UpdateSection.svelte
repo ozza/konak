@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { t, locale } from "$lib/i18n";
-  import StepList from "$lib/StepList.svelte";
+  import { t, locale } from "#lib/i18n.ts";
+  import StepList from "#lib/StepList.svelte";
   import { appName, asBefore, canUndo, formatBytes, releaseNotes, rowStates, undoDeadline, updateSteps, type AppInfo, type Failure, type Op, type PendingApp, type UpdateRun } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, type Failure, type Manifest } from "../api";
   import FailureNote from "../FailureNote.svelte";
   import { libraryName, type Page } from "./pages";

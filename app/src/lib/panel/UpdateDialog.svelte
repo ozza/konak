@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, formatBytes, releaseNotes, UNDO_DAYS, updateSteps, type PendingApp } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";

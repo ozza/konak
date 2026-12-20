@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { setLanguage, t } from "$lib/i18n";
+import { setLanguage, t } from "#lib/i18n.ts";
 import tr from "../../locales/tr.json";
-import { appMeta, appTexts } from "$lib/catalog";
+import { appMeta, appTexts } from "#lib/catalog.ts";
 import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, mergeBusy, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));

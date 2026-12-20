@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Light/dark comes from data-theme on <html> ("light" | "dark"), set by $lib/theme. Without it
+/* Light/dark comes from data-theme on <html> ("light" | "dark"), set by #lib/theme. Without it
    the theme follows Windows. */
 
 /* Semantic tokens; components use these names, never raw colors. Light theme here, dark below. */

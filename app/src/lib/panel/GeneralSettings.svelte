@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
   import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import type { KonakUpdate, Language, Settings } from "./api";
   import ThemeSetting from "./ThemeSetting.svelte";
 

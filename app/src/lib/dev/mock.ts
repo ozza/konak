@@ -21,8 +21,8 @@
 // ?keptlistfail: the list of kept apps cannot be read). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { appMeta, appTexts } from "$lib/catalog";
-import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
+import { appMeta, appTexts } from "#lib/catalog.ts";
+import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "#lib/panel/api.ts";
 
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";

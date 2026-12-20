@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { onMount, tick } from "svelte";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, errorText, nameError, type AppInfo, type ErrorText, type Failure, type FolderCheck, type HostInfo, type InstallChoices, type Manifest, type Op, type Settings } from "../api";
   import Dialog from "../Dialog.svelte";
   import { backupContent, libraryName, memoryFits, pages } from "./pages";

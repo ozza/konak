@@ -1,6 +1,6 @@
 <script lang="ts">
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { appName, appsAfterToggle, contentApps, contentLeftOut, folderStorage, folderUsers, folderWriters, formatBytes, LIBRARIES, withStorage, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings, type UserFileSizes } from "./api";
   import BackupPassword from "./BackupPassword.svelte";

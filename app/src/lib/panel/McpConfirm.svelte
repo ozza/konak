@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
-  import { locale, t } from "$lib/i18n";
+  import { locale, t } from "#lib/i18n.ts";
   import { appName, backupLines, errorText, formatBytes, type BackupChoice, releaseNotes, UNDO_DAYS } from "./api";
   import Dialog from "./Dialog.svelte";
   import Icon from "./Icon.svelte";

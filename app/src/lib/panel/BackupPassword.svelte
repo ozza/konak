@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { errorText } from "./api";
 
   // Sets or changes the backup password. It is stored for this Windows user only and never shown again.

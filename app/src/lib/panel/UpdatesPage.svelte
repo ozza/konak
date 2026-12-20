@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, offered, updateSteps, type KonakUpdate, type PendingApp } from "./api";
   import AppTile from "./AppTile.svelte";
   import Icon from "./Icon.svelte";

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { t } from "$lib/i18n";
-  import { appMeta } from "$lib/catalog";
+  import { t } from "#lib/i18n.ts";
+  import { appMeta } from "#lib/catalog.ts";
   import { appDescription, appName, dataOnlyInKonak, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type KeptApp, type Manifest, type Op } from "./api";
   import AfreshDialog from "./AfreshDialog.svelte";
   import AppTile from "./AppTile.svelte";

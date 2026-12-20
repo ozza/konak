@@ -1,6 +1,6 @@
 <script lang="ts">
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { claimLines, firstLoginUser, type AppInfo } from "./api";
   import FirstLogin from "./FirstLogin.svelte";
   import Icon from "./Icon.svelte";

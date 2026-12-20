@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { tick } from "svelte";
-  import { has, locale, t } from "$lib/i18n";
+  import { has, locale, t } from "#lib/i18n.ts";
   import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreFolder from "./RestoreFolder.svelte";
