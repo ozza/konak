@@ -1324,6 +1324,17 @@ KONAK_PORT=
 ".to_string()));
     }
 
+    /// Item 45.16 (M16): markers and base64 lines padded with spaces or tabs, and a base64 body split
+    /// over lines (as a console relay may wrap it), still decode to the compose file.
+    #[test]
+    fn marked_compose_with_padded_lines_decodes() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode("services:\n  app: {}\n");
+        let (head, tail) = b64.split_at(8);
+        let text = format!("  {COMPOSE_BEGIN} \r\n\t{head}  \r\n {tail}\t\n   {COMPOSE_END}  \n");
+        assert_eq!(decode_marked(&text), Ok("services:\n  app: {}\n".to_string()));
+    }
+
     #[test]
     fn marked_compose_without_end_marker_is_an_error() {
         let text = marked("a: 1
