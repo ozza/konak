@@ -1238,7 +1238,8 @@ some other line";
         let planted = module_of(probe);
         let guarded = module_of(&format!("{prefix}{probe}"));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(planted.starts_with(&dir.to_string_lossy().to_lowercase()), "the plant works: {planted}");
+        // By the folder's own name: the temp folder may be written in its short (8.3) form.
+        assert!(planted.ends_with(&format!(r"konak-psmodules-{}\netsecurity", std::process::id())), "the plant works: {planted}");
         assert!(guarded.ends_with(r"\windowspowershell\v1.0\modules\netsecurity"), "{guarded}");
     }
 
