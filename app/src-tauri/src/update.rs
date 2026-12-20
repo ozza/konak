@@ -954,6 +954,13 @@ done
 echo present
 "#;
 
+/// Logs a pull's tail and turns it into the pull's result; `r` masks what the registry or podman
+/// printed (a URL with credentials, an app's secret) before it reaches the log or the panel.
+fn pull_outcome(paths: &Paths, def: &Manifest, out: &shell::Out, r: &crate::redact::Redactor) -> Result<(), String> {
+    crate::log(paths, &format!("update {}: pull of revision {}: {}", def.id(), def.revision(), r.apply(&shell::tail(&out.text, 2))));
+    out.ok.then_some(()).ok_or_else(|| format!("pull of {} revision {} failed: {}", def.id(), def.revision(), r.apply(&shell::tail(&out.text, 4))))
+}
+
 impl UpdateTarget for DistroUpdateTarget<'_> {
     fn pull(&self, def: &Manifest) -> Result<(), String> {
         let mut refs = crate::catalog::compose_image_refs(def.compose());
@@ -964,8 +971,7 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         }
         let args: Vec<&str> = refs.iter().map(String::as_str).collect();
         let out = shell::distro_script(&self.0.distro, PULL_SH, &args);
-        crate::log(self.0, &format!("update {}: pull of revision {}: {}", def.id(), def.revision(), shell::tail(&out.text, 2)));
-        out.ok.then_some(()).ok_or_else(|| format!("pull of {} revision {} failed: {}", def.id(), def.revision(), shell::tail(&out.text, 4)))
+        pull_outcome(self.0, def, &out, &crate::redact::Redactor::load(self.0))
     }
     fn pause_route(&self, id: &str) {
         self.1.pause_route(id);
@@ -1682,6 +1688,22 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
+
+    /// What a failed pull printed is masked before the log and the error that reaches the panel.
+    #[test]
+    fn a_pull_tail_is_redacted_before_it_is_logged() {
+        let paths = konak("pull-redact");
+        let out = shell::Out { ok: false, code: Some(125), text: "trying https://user:hunter2pass@registry.test/v2/\nError: denied for a0b1c2d3e4f5secretvalue\n".into() };
+        let r = crate::redact::Redactor::new(vec!["a0b1c2d3e4f5secretvalue".into()]);
+        let got = pull_outcome(&paths, &chain()[1], &out, &r);
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let err = got.unwrap_err();
+        for text in [log.as_str(), err.as_str()] {
+            assert!(!text.contains("hunter2pass") && !text.contains("a0b1c2d3e4f5secretvalue"), "{text}");
+            assert!(text.contains("Error: denied"), "{text}");
+        }
+    }
 
     /// An app with no state needs room for the images only: `images + MARGIN` and the distro's
     /// margin free is enough in the distro, one byte less is not.
