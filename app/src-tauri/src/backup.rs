@@ -368,7 +368,12 @@ impl Apps for DistroApps<'_> {
         out.ok.then_some(()).ok_or_else(|| format!("stop of {id} failed: {}", shell::tail(&out.text, 4)))
     }
     fn start(&self, id: &str) -> Result<(), String> {
-        crate::apps::compose_start(self.0, id, "start", "start")
+        crate::apps::compose_start(self.0, id, "start", "start")?;
+        // Back only once it answers on its port, as after an install (the same probe Caddy's path takes).
+        match definition_of(self.0, id).filter(|d| d.port() != 0) {
+            Some(d) => answering(id, d.port(), Duration::from_secs(u64::from(d.health_timeout_s())), Duration::from_secs(2), &|p| crate::diag::port_answers(p, Duration::from_secs(3))),
+            None => Ok(()),
+        }
     }
     fn sizes(&self, ids: &[&str]) -> Result<Vec<AppSize>, String> {
         let out = shell::distro_script(&self.0.distro, SIZES_SH, ids);
@@ -393,6 +398,20 @@ impl Apps for DistroApps<'_> {
     }
     fn redactor(&self) -> crate::redact::Redactor {
         crate::redact::Redactor::load(self.0)
+    }
+}
+
+/// Waits until `answers(port)` holds, trying every `every` for up to `window` (at least once).
+fn answering(id: &str, port: u16, window: Duration, every: Duration, answers: &dyn Fn(u16) -> bool) -> Result<(), String> {
+    let deadline = Instant::now() + window;
+    loop {
+        if answers(port) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{id} did not answer on 127.0.0.1:{port} within {} s after it was started", window.as_secs()));
+        }
+        std::thread::sleep(every);
     }
 }
 
@@ -2530,6 +2549,21 @@ pub(crate) mod tests {
         let a = FakeApps { fail_start: true, ..FakeApps::new(true) };
         let e = with_stopped(&a, "vaultwarden", || Ok(())).unwrap_err();
         assert!(e.contains("did not start again") && e.contains("start failed"), "{e}");
+    }
+
+    /// An app started again after its snapshot counts as started once its port answers within its
+    /// health time, as after an install; one that never answers is a start that failed.
+    #[test]
+    fn a_restarted_app_must_answer_on_its_port() {
+        let tries = Cell::new(0);
+        let third = |_: u16| {
+            tries.set(tries.get() + 1);
+            tries.get() >= 3
+        };
+        assert_eq!(answering("nextcloud", 17100, Duration::from_secs(30), Duration::ZERO, &third), Ok(()));
+        assert_eq!(tries.get(), 3);
+        let e = answering("nextcloud", 17100, Duration::ZERO, Duration::ZERO, &|_| false).unwrap_err();
+        assert!(e.contains("did not answer") && e.contains("17100"), "{e}");
     }
 
     fn sched(kind: &str, time: &str, weekday: u8) -> Schedule {

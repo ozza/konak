@@ -33,6 +33,8 @@ Every change goes under **Unreleased** until the release that ships it.
   Konak ends in the middle of it are removed by the next restore into the same folders.
 - **A stopped app stays stopped after an interrupted backup.** An app that was not running when a backup reached
   it was started by Konak's next start if the backup had been cut short.
+- **A backup says when an app did not come back.** After its snapshot, an app counts as running again only once
+  it answers, as after an install; one that does not is reported instead of being taken as fine.
 
 ### Security
 - **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
