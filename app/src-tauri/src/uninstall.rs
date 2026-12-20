@@ -391,14 +391,18 @@ fn firewall_rule_count() -> Result<usize, String> {
     out.text.trim().parse().map_err(|_| format!("cannot read firewall rules: {}", tail(&out.text, 2)))
 }
 
+/// One UAC prompt (the installer's launcher: exit code 1223 when declined); the elevated child only
+/// removes the Konak group, with modules from PowerShell's own folder only.
+fn firewall_removal_command() -> String {
+    crate::installer::elevation_launcher(&crate::installer::elevated_encoded("Remove-NetFirewallRule -Group Konak"))
+}
+
 fn remove_firewall_rules() -> Result<String, String> {
     let n = firewall_rule_count()?;
     if n == 0 {
         return Ok("no Konak rules".into());
     }
-    // One UAC prompt; the elevated child only removes the Konak group.
-    let cmd = "try { $p = Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -Command Remove-NetFirewallRule -Group Konak'; exit $p.ExitCode } catch { exit 1223 }";
-    let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", cmd]);
+    let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &firewall_removal_command()]);
     if out.code == Some(1223) {
         return Err("UAC prompt declined".into());
     }
@@ -865,5 +869,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(trusted, Ok(false));
         assert!(!machine);
+    }
+
+    /// The uninstall's elevated step: PowerShell by its full path, and modules only from
+    /// PowerShell's own folder (see `installer::elevated_encoded`).
+    #[test]
+    fn the_elevated_firewall_removal_loads_only_system_modules() {
+        use base64::Engine;
+        let cmd = firewall_removal_command();
+        let ps = shell::system_tool("powershell.exe").to_string_lossy().into_owned();
+        assert!(cmd.contains(&format!("-FilePath '{ps}' -Verb RunAs")), "{cmd}");
+        let encoded = cmd.split_once("-EncodedCommand ").map(|(_, r)| r.split('\'').next().unwrap_or_default()).unwrap_or_else(|| panic!("no -EncodedCommand: {cmd}"));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let text = String::from_utf16(&bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
+        assert_eq!(text, "$env:PSModulePath = \"$PSHOME\\Modules\"\nRemove-NetFirewallRule -Group Konak");
     }
 }

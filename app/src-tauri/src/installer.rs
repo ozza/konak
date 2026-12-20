@@ -337,19 +337,29 @@ fn encode_command(text: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// The first line of every elevated command: modules load only from PowerShell's own folder. The
+/// default path starts with the user's Documents, where a same-user program could put a
+/// `NetSecurity` (or `Dism`) module that would then run elevated at the first firewall cmdlet.
+const SYSTEM_MODULES_ONLY: &str = "$env:PSModulePath = \"$PSHOME\\Modules\"\n";
+
+/// An elevated process's `-EncodedCommand`: `SYSTEM_MODULES_ONLY`, then `body`.
+pub(crate) fn elevated_encoded(body: &str) -> String {
+    encode_command(&format!("{SYSTEM_MODULES_ONLY}{body}"))
+}
+
 /// The elevated process's `-EncodedCommand`: `script` as a script block, called with `params` as an
 /// inline base64 JSON argument. The elevated process reads no file a same-user process could swap
 /// while the UAC prompt is open (base64 has no quote characters, so the argument needs no escaping).
 fn elevated_command(script: &str, params: &serde_json::Value) -> String {
     use base64::Engine;
     let p = base64::engine::general_purpose::STANDARD.encode(params.to_string());
-    encode_command(&format!("& {{\n{script}\n}} -ParamsB64 '{p}'"))
+    elevated_encoded(&format!("& {{\n{script}\n}} -ParamsB64 '{p}'"))
 }
 
 /// The non-elevated launcher: one UAC prompt, waits, and exits with the elevated exit code (1223
 /// when the prompt was declined). PowerShell is named by its full System32 path: Start-Process would
 /// otherwise search App Paths, the working folder and the PATH for it.
-fn elevation_launcher(encoded: &str) -> String {
+pub(crate) fn elevation_launcher(encoded: &str) -> String {
     let ps = shell::ps_quote(&shell::system_tool("powershell.exe").to_string_lossy());
     format!("try {{ $p = Start-Process -FilePath {ps} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}'; exit $p.ExitCode }} catch {{ exit 1223 }}")
 }
@@ -1181,7 +1191,7 @@ some other line";
         let p = params("konak-elevated-00112233445566778899aabbccddeeff", &bin, &[bin.join("caddy.exe"), bin.join("mdns-responder.exe")]);
         let encoded = elevated_command(ELEVATED_PS1, &p);
         let text = decode_command(&encoded);
-        assert!(text.starts_with("& {\n") && text.contains(ELEVATED_PS1));
+        assert!(text.starts_with(&format!("{SYSTEM_MODULES_ONLY}& {{\n")) && text.contains(ELEVATED_PS1));
         let arg = text.rsplit_once("-ParamsB64 '").unwrap().1.strip_suffix('\'').unwrap();
         let back: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(arg).unwrap()).unwrap();
         assert_eq!(back, p);
@@ -1202,6 +1212,34 @@ some other line";
         let launcher = elevation_launcher("X").to_lowercase();
         assert!(launcher.contains(&format!("-filepath '{}' ", ps.to_string_lossy().to_lowercase())), "{launcher}");
         assert!(!ELEVATED_PS1.contains("& wsl.exe") && ELEVATED_PS1.contains("& (Join-Path ([Environment]::SystemDirectory) 'wsl.exe')"));
+    }
+
+    /// The elevated PowerShell loads modules only from its own folder: a `NetSecurity` (or `Dism`)
+    /// module a same-user program put in the user's Documents would otherwise run elevated when the
+    /// script first calls a firewall cmdlet. Proved on a real, unelevated PowerShell that only looks
+    /// a command up: a planted module first in the path wins without the command's first line, and
+    /// loses with it.
+    #[test]
+    fn the_elevated_step_loads_modules_only_from_powershell_s_own_folder() {
+        let bin = std::path::PathBuf::from(r"C:\k\bin");
+        let text = decode_command(&elevated_command(ELEVATED_PS1, &params("konak-elevated-00112233445566778899aabbccddeeff", &bin, &[])));
+        let prefix = text.split_once("& {\n").unwrap().0;
+        assert_eq!(prefix, "$env:PSModulePath = \"$PSHOME\\Modules\"\n");
+
+        let dir = std::env::temp_dir().join(format!("konak-psmodules-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("NetSecurity")).unwrap();
+        std::fs::write(dir.join("NetSecurity").join("NetSecurity.psm1"), "function Get-NetFirewallRule { 'planted' }\n").unwrap();
+        let path = format!("{};{}", dir.display(), std::env::var("PSModulePath").unwrap_or_default());
+        let module_of = |body: &str| {
+            let out = shell::hidden("powershell.exe").env("PSModulePath", &path).args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encode_command(body)]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_lowercase()
+        };
+        let probe = "(Get-Command Get-NetFirewallRule).Module.ModuleBase";
+        let planted = module_of(probe);
+        let guarded = module_of(&format!("{prefix}{probe}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(planted.starts_with(&dir.to_string_lossy().to_lowercase()), "the plant works: {planted}");
+        assert!(guarded.ends_with(r"\windowspowershell\v1.0\modules\netsecurity"), "{guarded}");
     }
 
     #[test]

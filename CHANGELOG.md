@@ -38,6 +38,10 @@ Every change goes under **Unreleased** until the release that ships it.
   before you answer now counts toward the 10-minute pause, like a declined request.
 - **You see when AI agents cannot make changes.** If another program takes the connection name Konak's AI
   agent tools use, the panel says so (agents can still read) and Konak tries again every 30 seconds.
+- **Konak runs only Windows' own tools.** PowerShell, WSL and the other Windows tools Konak starts are taken
+  from the Windows folder by their full path, and the step that runs as administrator loads PowerShell's
+  modules only from Windows' own folder, so a program dropped into Konak's install folder or your Documents
+  cannot run in their place.
 
 ## [0.1.1] - 2026-12-12
 
