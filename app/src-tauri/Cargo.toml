@@ -19,7 +19,9 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: a number read and written again keeps its text (a backup proof hashes records
+# kept as JSON values).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 rcgen = "0.14"
 # Checks a root CA brought back by a restore (already in the tree through rcgen).
 x509-parser = { version = "0.18", features = ["verify"] }

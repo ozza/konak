@@ -1628,4 +1628,28 @@ KONAK_PORT=
             assert!(in_home.iter().any(|h| h == n), "{n}: {in_home:?}");
         }
     }
+
+    /// A record Konak keeps as JSON values (a newer Konak's, in a backup's manifest) is read and
+    /// written again before its proof is checked: every number must come back as the same text, or
+    /// the backup reads as not this PC's own.
+    #[test]
+    fn a_float_in_a_record_survives_a_json_round_trip() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut bad = vec![];
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let f = f64::from_bits(x);
+            if !f.is_finite() {
+                continue;
+            }
+            let once = serde_json::to_string(&serde_json::json!({"v": f})).unwrap();
+            let again = serde_json::to_string(&serde_json::from_str::<serde_json::Value>(&once).unwrap()).unwrap();
+            if once != again {
+                bad.push(once);
+            }
+        }
+        assert!(bad.is_empty(), "{} of them, first {:?}", bad.len(), bad.first());
+    }
 }
