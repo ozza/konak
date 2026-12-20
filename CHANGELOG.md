@@ -8,6 +8,8 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-20
+
 ### Fixed
 - **The konak.local page is never an old copy.** Browsers ask for the page again each time, so a newly
   installed or removed app shows up without clearing the browser's cache.
