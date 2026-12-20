@@ -1,7 +1,10 @@
 //! Local channel from `konak.exe --mcp` to the running Konak window, for the MCP write tools. One
 //! JSON request line, one JSON reply line per connection.
 //!
-//! Security: the name carries a hash of the user's SID, so each Windows user has their own pipe.
+//! Security: the name carries a hash of the user's SID, so each Windows user has their own pipe,
+//! and a random id Konak picks each time it creates the pipe, kept for the MCP process in a file of
+//! the user's Konak data folder that only the user can read: another Windows account can list pipe
+//! names, but cannot predict the next one, so it cannot take the name before Konak starts.
 //! The DACL allows only the current user's SID, with read and write-data rights but not
 //! `FILE_CREATE_PIPE_INSTANCE`, and an Owner Rights entry takes away the owner's implicit
 //! `WRITE_DAC`, so no new open of the pipe can add instances or loosen the DACL; Konak keeps no
@@ -24,15 +27,16 @@
 
 use crate::catalog::AppDefinition;
 use crate::installer::State;
+use crate::paths::Paths;
 use crate::updates::{self, Step};
 use crate::{apps, catalog, mcp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    CloseHandle, DuplicateHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -43,7 +47,7 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, ReadFile, WriteFile, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    CreateFileW, GetFileInformationByHandle, ReadFile, WriteFile, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WRITE_DAC,
 };
 use windows_sys::Win32::System::Pipes::{
@@ -213,18 +217,72 @@ impl UpdatePlan {
     }
 }
 
-/// The pipe for a user and a distro, `\\.\pipe\konak-<sid-hash8>-<distro>`, so other Windows users
-/// and isolated dev runs (`KONAK_DISTRO`) do not collide. The hash is the first 8 hex digits of the
-/// SHA-256 of the SID string. Characters a pipe name cannot carry become `_`.
-pub fn name(sid: &str, distro: &str) -> String {
+/// The pipe for a user, a start of the pipe and a distro, `\\.\pipe\konak-<sid-hash8>-<id>-<distro>`,
+/// so other Windows users and isolated dev runs (`KONAK_DISTRO`) do not collide, and nobody can
+/// predict the name (`id`: 128 random bits, new at every `listen`). The hash is the first 8 hex
+/// digits of the SHA-256 of the SID string. Characters a pipe name cannot carry become `_`.
+pub fn name(sid: &str, id: &str, distro: &str) -> String {
     let hash: String = Sha256::digest(sid.as_bytes())[..4].iter().map(|b| format!("{b:02x}")).collect();
     let safe: String = distro.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-    format!(r"\\.\pipe\konak-{hash}-{safe}")
+    format!(r"\\.\pipe\konak-{hash}-{id}-{safe}")
 }
 
-/// `name` for the user this process runs as; the server and the client both derive it this way.
-pub fn name_for(distro: &str) -> Result<String, String> {
-    Ok(name(&current_user_sid()?, distro))
+/// The file in Konak's data folder (`Paths::home`, the same for the window and `--mcp`) that holds
+/// the id of the pipe Konak created last.
+pub fn id_file(home: &Path) -> PathBuf {
+    home.join("mcp-pipe.id")
+}
+
+/// Publishes `id` as the current pipe's: written to a new file that grants this user alone, then
+/// renamed over the old one, so a reader sees the old id or the new one, never part of one.
+fn write_id(home: &Path, id: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::windows::io::FromRawHandle;
+    let only_me = Descriptor::from_sddl(&format!("D:P(A;;FA;;;{})", current_user_sid()?))?;
+    let tmp = home.join(format!("mcp-pipe.id.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: only_me.0, bInheritHandle: 0 };
+    // SAFETY: NUL-terminated name; `sa` and the descriptor outlive the call; the handle is owned by the File.
+    let h = unsafe { CreateFileW(wide(&tmp.to_string_lossy()).as_ptr(), FILE_GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(format!("cannot create {} (error {})", tmp.display(), last_error()));
+    }
+    let mut f = unsafe { std::fs::File::from_raw_handle(h) };
+    let written = f.write_all(id.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    let done = written.and_then(|()| std::fs::rename(&tmp, id_file(home)));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.map_err(|e| format!("cannot write {}: {e}", id_file(home).display()))
+}
+
+/// The id Konak published last; `NOT_RUNNING` when it never created its pipe here.
+fn read_id(home: &Path) -> Result<String, String> {
+    let id = match std::fs::read_to_string(id_file(home)) {
+        Ok(id) => id,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NOT_RUNNING.into()),
+        Err(e) => return Err(format!("cannot reach Konak: cannot read {}: {e}", id_file(home).display())),
+    };
+    if id.len() != 32 || !id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+        return Err(format!("cannot reach Konak: {} is damaged; restart Konak", id_file(home).display()));
+    }
+    Ok(id)
+}
+
+/// The name of the pipe the running Konak serves, as the MCP process finds it.
+pub fn current_name(paths: &Paths) -> Result<String, String> {
+    Ok(name(&current_user_sid()?, &read_id(&paths.home)?, &paths.distro))
+}
+
+/// Creates the pipe under a new random name (`Listener::bind`), then publishes the name's id
+/// (`write_id`), so the file only ever names a pipe Konak created.
+pub fn listen(paths: &Paths, count: u32) -> Result<Listener, BindError> {
+    let sid = current_user_sid().map_err(BindError::Failed)?;
+    let id = crate::confirm::new_id().map_err(BindError::Failed)?;
+    let listener = Listener::bind(&name(&sid, &id, &paths.distro), count)?;
+    write_id(&paths.home, &id).map_err(BindError::Failed)?;
+    Ok(listener)
 }
 
 pub fn parse(line: &[u8]) -> Result<Request, String> {
@@ -596,30 +654,61 @@ pub struct Listener {
     pub instances: Vec<Pipe>,
 }
 
+/// Why the pipe could not be created.
+#[derive(Debug, PartialEq)]
+pub enum BindError {
+    /// Another process created the name first (the first instance was refused, error 5).
+    Taken(String),
+    /// Anything else; the text says what.
+    Failed(String),
+}
+
+impl BindError {
+    /// What the panel says: `taken` (another program holds the name) or `failed` (see the log).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BindError::Taken(_) => "taken",
+            BindError::Failed(_) => "failed",
+        }
+    }
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BindError::Taken(e) | BindError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 impl Listener {
     /// Creates `count` instances, then makes the DACL final (`sddl`): from then on nobody, Konak
     /// included, can create another instance. Fails when the name already exists (another process
     /// holds it).
-    pub fn bind(name: &str, count: u32) -> Result<Self, String> {
-        let sid = current_user_sid()?;
+    pub fn bind(name: &str, count: u32) -> Result<Self, BindError> {
+        use BindError::{Failed, Taken};
+        let sid = current_user_sid().map_err(Failed)?;
         let w = wide(name);
         // Only while the instances are created. Each further instance is access-checked against the
         // pipe's DACL for what a duplex server end asks (`GENERIC_READ | GENERIC_WRITE`, which on a
         // pipe includes `FILE_CREATE_PIPE_INSTANCE`), so the user gets that much for now.
-        let setup = Descriptor::from_sddl(&sddl_with(&sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE))?;
-        let first = create(&w, &setup, FILE_FLAG_FIRST_PIPE_INSTANCE | WRITE_DAC).map_err(|e| format!("cannot create {name} (error {e}); is another process holding it?"))?;
+        let setup = Descriptor::from_sddl(&sddl_with(&sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE)).map_err(Failed)?;
+        let first = create(&w, &setup, FILE_FLAG_FIRST_PIPE_INSTANCE | WRITE_DAC).map_err(|e| match e {
+            ERROR_ACCESS_DENIED => Taken(format!("cannot create {name} (error {e}); is another process holding it?")),
+            e => Failed(format!("cannot create {name} (error {e})")),
+        })?;
         let mut instances = vec![first];
         for _ in 1..count {
-            instances.push(create(&w, &setup, 0).map_err(|e| format!("cannot create an instance of {name} (error {e})"))?);
+            instances.push(create(&w, &setup, 0).map_err(|e| Failed(format!("cannot create an instance of {name} (error {e})")))?);
         }
-        let last = Descriptor::current_user_only()?;
+        let last = Descriptor::current_user_only().map_err(Failed)?;
         // SAFETY: the first instance's handle was opened with WRITE_DAC; the descriptor is valid.
         // The DACL belongs to the pipe, so this applies to every instance.
         if unsafe { SetKernelObjectSecurity(instances[0].0, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, last.0) } == 0 {
-            return Err(format!("cannot restrict {name} (error {})", last_error()));
+            return Err(Failed(format!("cannot restrict {name} (error {})", last_error())));
         }
         // That was the only use of WRITE_DAC: keep the first instance through a handle without it.
-        instances[0] = without_write_dac(&instances[0]).map_err(|e| format!("cannot reopen {name} (error {e})"))?;
+        instances[0] = without_write_dac(&instances[0]).map_err(|e| Failed(format!("cannot reopen {name} (error {e})")))?;
         Ok(Listener { instances })
     }
 }
@@ -787,12 +876,34 @@ fn exchange(pipe: &Pipe, req: &Request) -> Result<Reply, String> {
     serde_json::from_slice(&line).map_err(|e| format!("bad reply: {e}"))
 }
 
+/// How many times `call` opens the pipe when the server it reached was refused: a process of this
+/// user may have added an instance of the name while Konak created it, and each open reaches
+/// another listening instance, most of them Konak's.
+const CONNECT_TRIES: usize = 5;
+
 /// Sends one request to the running Konak and blocks until its reply: after the user's answer and,
 /// when approved, the operation (or the server's wait cap).
-pub fn call(distro: &str, req: &Request) -> Result<Reply, String> {
-    let pipe = connect(&name_for(distro)?)?;
-    verify_server(&pipe)?;
-    exchange(&pipe, req)
+pub fn call(paths: &Paths, req: &Request) -> Result<Reply, String> {
+    call_with(&current_name(paths)?, req, &verify_server)
+}
+
+/// `call` on pipe `name`, with `verify` checking each server reached before a byte is written. A
+/// refused one is left and the pipe opened again, up to `CONNECT_TRIES` times; then the refusal is
+/// the error.
+fn call_with(name: &str, req: &Request, verify: &dyn Fn(&Pipe) -> Result<(), String>) -> Result<Reply, String> {
+    let mut refused = String::new();
+    for _ in 0..CONNECT_TRIES {
+        let pipe = match connect(name) {
+            Ok(p) => p,
+            Err(e) if refused.is_empty() => return Err(e),
+            Err(_) => break,
+        };
+        match verify(&pipe) {
+            Ok(()) => return exchange(&pipe, req),
+            Err(e) => refused = e,
+        }
+    }
+    Err(refused)
 }
 
 /// The SID as Windows writes it in SDDL: the local Administrator (RID 500, the CI runner's user)
@@ -1005,15 +1116,74 @@ mod tests {
 
     #[test]
     fn pipe_names() {
-        let sid = "S-1-5-21-1-2-3-1001";
-        let n = name(sid, "konak");
-        let hash = n.strip_prefix(r"\\.\pipe\konak-").unwrap().strip_suffix("-konak").unwrap();
+        let (sid, id) = ("S-1-5-21-1-2-3-1001", "0123456789abcdef0123456789abcdef");
+        let n = name(sid, id, "konak");
+        let hash = n.strip_prefix(r"\\.\pipe\konak-").unwrap().strip_suffix(&format!("-{id}-konak")).unwrap();
         assert!(hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()), "{n}");
-        assert_eq!(name(sid, "konak"), n, "stable");
-        assert_ne!(name("S-1-5-21-1-2-3-1002", "konak"), n, "per user");
-        assert_eq!(name(sid, "konak-dev.1"), format!(r"\\.\pipe\konak-{hash}-konak-dev.1"));
-        assert_eq!(name(sid, r"a\b c"), format!(r"\\.\pipe\konak-{hash}-a_b_c"));
-        assert_eq!(name_for("konak").unwrap(), name(&current_user_sid().unwrap(), "konak"));
+        assert_eq!(name(sid, id, "konak"), n, "stable");
+        assert_ne!(name("S-1-5-21-1-2-3-1002", id, "konak"), n, "per user");
+        assert_ne!(name(sid, "fedcba9876543210fedcba9876543210", "konak"), n, "per id");
+        assert_eq!(name(sid, id, "konak-dev.1"), format!(r"\\.\pipe\konak-{hash}-{id}-konak-dev.1"));
+        assert_eq!(name(sid, id, r"a\b c"), format!(r"\\.\pipe\konak-{hash}-{id}-a_b_c"));
+    }
+
+    fn test_paths(tag: &str) -> crate::paths::Paths {
+        let mut p = crate::settings::tests::temp_paths(tag);
+        p.distro = format!("test-{tag}-{}-{}", std::process::id(), crate::confirm::new_id().unwrap());
+        p
+    }
+
+    /// Each start of the pipe gets a new random id (128 bits), kept in the data folder for the
+    /// MCP process: the name cannot be predicted by another Windows account, which can list pipe
+    /// names but not read this user's folder, so it cannot take the name before Konak starts
+    /// (audit 12-20 M-F2).
+    #[test]
+    fn every_start_of_the_pipe_gets_a_new_random_name() {
+        let paths = test_paths("pipe-id");
+        let first = listen(&paths, 1).unwrap();
+        let (id1, name1) = (std::fs::read_to_string(id_file(&paths.home)).unwrap(), current_name(&paths).unwrap());
+        drop(first);
+        let _second = listen(&paths, 1).unwrap();
+        let (id2, name2) = (std::fs::read_to_string(id_file(&paths.home)).unwrap(), current_name(&paths).unwrap());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for id in [&id1, &id2] {
+            assert!(id.len() == 32 && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "{id}");
+        }
+        assert_ne!(id1, id2);
+        assert_eq!(name1, name(&current_user_sid().unwrap(), &id1, &paths.distro));
+        assert_eq!(name2, name(&current_user_sid().unwrap(), &id2, &paths.distro));
+        // The pipe holds the published name.
+        assert!(connect(&name2).is_ok());
+    }
+
+    /// The id file grants this user alone, whatever the folder lets others do.
+    #[test]
+    fn the_pipe_id_is_readable_only_by_this_user() {
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        let paths = test_paths("pipe-id-acl");
+        let _l = listen(&paths, 1).unwrap();
+        let file = wide(&id_file(&paths.home).to_string_lossy());
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: the system allocates `sd`; freed below.
+        let err = unsafe { GetNamedSecurityInfoW(file.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sd) };
+        assert_eq!(err, 0);
+        let acl = to_sddl(sd).unwrap();
+        unsafe { LocalFree(sd) };
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(acl, format!("D:P(A;;FA;;;{})", written_sid(&current_user_sid().unwrap())));
+    }
+
+    /// No id file (Konak never created its pipe there) means Konak is not running; a damaged one
+    /// is refused.
+    #[test]
+    fn a_missing_or_damaged_id_file_is_not_followed() {
+        let paths = test_paths("pipe-id-missing");
+        let req = Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None };
+        assert_eq!(call(&paths, &req).unwrap_err(), NOT_RUNNING);
+        std::fs::write(id_file(&paths.home), r"..\..\x").unwrap();
+        let damaged = call(&paths, &req).unwrap_err();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(damaged.starts_with("cannot reach Konak"), "{damaged}");
     }
 
     #[test]
@@ -1122,7 +1292,7 @@ mod tests {
         let server = &l.instances[0];
         // Another first instance under the same name is refused (by the first-instance flag or the
         // final DACL, both error 5; `a_squatted_name_is_refused` isolates the flag).
-        assert!(Listener::bind(&name, 1).err().unwrap().contains("(error 5)"));
+        assert!(Listener::bind(&name, 1).err().unwrap().to_string().contains("(error 5)"));
         // No handle Konak keeps may change the DACL.
         assert_eq!(set_dacl(server), Err(ERROR_ACCESS_DENIED));
         let sid = current_user_sid().unwrap();
@@ -1249,9 +1419,9 @@ mod tests {
     /// `call` end to end: the server here is this same executable and user, so both checks pass.
     #[test]
     fn call_checks_the_server_and_returns_its_reply() {
-        let distro = format!("test-call-{}-{}", std::process::id(), crate::confirm::new_id().unwrap());
-        let l = Listener::bind(&name_for(&distro).unwrap(), 1).unwrap();
-        let client = std::thread::spawn(move || call(&distro, &Request { op: Op::Remove, app: "git".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None, include: None }));
+        let paths = test_paths("call");
+        let l = listen(&paths, 1).unwrap();
+        let client = std::thread::spawn(move || call(&paths, &Request { op: Op::Remove, app: "git".into(), name: None, delete_data: Some(true), to: None, accept_breaking: None, include: None }));
         let server = &l.instances[0];
         assert!(server.accept());
         let got = parse(&server.read_line(MAX_REQUEST, Some(Instant::now() + REQUEST_TIMEOUT)).ok().unwrap()).unwrap();
@@ -1259,6 +1429,54 @@ mod tests {
         server.write_line(br#"{"outcome":"failed","error":"remove of forgejo failed"}"#).unwrap();
         server.linger(Duration::from_secs(5));
         assert_eq!(client.join().unwrap().unwrap(), Reply::new(Outcome::Failed, Some("remove of forgejo failed".into())));
+    }
+
+    /// A refused server (a process of this user may have planted an instance of the name) is left,
+    /// and the pipe opened again: the next open reaches another listening instance (audit 12-20
+    /// M-F1). After `CONNECT_TRIES` refusals the refusal is the error.
+    #[test]
+    fn a_refused_server_is_left_and_the_pipe_opened_again() {
+        let serve = |name: &str| {
+            let l = Listener::bind(name, 1).unwrap();
+            std::thread::spawn(move || loop {
+                let server = &l.instances[0];
+                // A client that left before the accept: the instance is freed for the next.
+                if !server.accept() {
+                    server.disconnect();
+                    continue;
+                }
+                match server.read_line(MAX_REQUEST, Some(Instant::now() + REQUEST_TIMEOUT)) {
+                    Ok(_) => {
+                        server.write_line(br#"{"outcome":"done"}"#).unwrap();
+                        server.linger(Duration::from_secs(5));
+                        server.disconnect();
+                        return;
+                    }
+                    Err(_) => server.disconnect(),
+                }
+            })
+        };
+        let req = Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None };
+        let name = test_name("retry");
+        let server = serve(&name);
+        let checks = std::cell::Cell::new(0);
+        let refuse_twice = |_: &Pipe| {
+            checks.set(checks.get() + 1);
+            if checks.get() <= 2 { Err("refused: the pipe is served by [planted]".to_string()) } else { Ok(()) }
+        };
+        assert_eq!(call_with(&name, &req, &refuse_twice), Ok(Reply::new(Outcome::Done, None)));
+        assert_eq!(checks.get(), 3);
+        server.join().unwrap();
+        // Refused every time: the refusal, after CONNECT_TRIES opens.
+        let name = test_name("retry-all");
+        let _server = serve(&name);
+        let checks = std::cell::Cell::new(0);
+        let refuse = |_: &Pipe| {
+            checks.set(checks.get() + 1);
+            Err("refused: the pipe is served by [planted]".to_string())
+        };
+        assert_eq!(call_with(&name, &req, &refuse).unwrap_err(), "refused: the pipe is served by [planted]");
+        assert_eq!(checks.get(), CONNECT_TRIES);
     }
 
     /// A process of this user that created the name first, with a DACL that would let Konak add
@@ -1270,7 +1488,16 @@ mod tests {
         let _squatter = create(&wide(&name), &open, 0).unwrap();
         assert!(create(&wide(&name), &open, 0).is_ok(), "the squatter's DACL lets anyone of this user add instances");
         let err = Listener::bind(&name, 1).err().unwrap();
-        assert!(err.starts_with("cannot create ") && err.contains("(error 5)"), "{err}");
+        assert!(matches!(&err, BindError::Taken(e) if e.starts_with("cannot create ") && e.contains("(error 5)")), "{err:?}");
+    }
+
+    /// Only a name another process holds is `Taken`; any other failure is `Failed`, so the panel
+    /// does not blame another program for it (audit 12-20 M-F4).
+    #[test]
+    fn a_bind_that_fails_otherwise_is_not_a_taken_name() {
+        let err = Listener::bind(r"\\.\notapipe\konak-test", 1).err().unwrap();
+        assert!(matches!(err, BindError::Failed(_)), "{err:?}");
+        assert_eq!((err.kind(), BindError::Taken(String::new()).kind()), ("failed", "taken"));
     }
 
     /// The client's handle carries identification-level impersonation, so a server learns who the
@@ -1317,8 +1544,10 @@ mod tests {
     #[test]
     fn call_refuses_a_server_that_is_not_this_exe() {
         use std::io::BufRead;
-        let distro = format!("test-rogue-{}-{}", std::process::id(), crate::confirm::new_id().unwrap());
-        let full = name_for(&distro).unwrap();
+        let paths = test_paths("rogue");
+        let id = crate::confirm::new_id().unwrap();
+        write_id(&paths.home, &id).unwrap();
+        let full = current_name(&paths).unwrap();
         let short = full.strip_prefix(r"\\.\pipe\").unwrap();
         let script = format!(
             "$s = New-Object System.IO.Pipes.NamedPipeServerStream('{short}', 'InOut', 1, 'Byte', 'Asynchronous'); \
@@ -1332,11 +1561,12 @@ mod tests {
             .unwrap();
         let mut out = std::io::BufReader::new(ps.stdout.take().unwrap()).lines();
         assert_eq!(out.next().unwrap().unwrap(), "ready");
-        let err = call(&distro, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None }).unwrap_err();
+        let err = call(&paths, &Request { op: Op::Start, app: "movies".into(), name: None, delete_data: None, to: None, accept_breaking: None, include: None }).unwrap_err();
         assert!(err.starts_with("refused: the pipe is served by ") && err.to_lowercase().ends_with("powershell.exe, not by this konak"), "{err}");
         // The server saw the connection end without a single byte of the request.
         assert_eq!(out.next().unwrap().unwrap(), "read -1");
         ps.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&paths.home);
     }
 
     #[test]

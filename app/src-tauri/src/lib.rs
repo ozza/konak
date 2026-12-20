@@ -60,8 +60,9 @@ struct Runtime {
     /// Set at start when the app storage cannot be used (`storage_legacy_layout`, or technical
     /// text); services stay off.
     storage_error: Option<String>,
-    /// Another process holds the MCP pipe name, so the MCP write tools are off (`serve_pipe`).
-    mcp_pipe_off: bool,
+    /// The MCP write tools are off because the pipe could not be created (`serve_pipe`): `taken`
+    /// (another process holds the name) or `failed` (anything else; the log says what).
+    mcp_pipe_off: Option<&'static str>,
 }
 
 struct Konak {
@@ -106,8 +107,9 @@ struct Status {
     /// `{http, https, port80_owner}`: 80/443, or a fallback pair such as 18080/18443 while another program holds port 80
     /// (then `port80_owner` names it when known, e.g. `httpd.exe (pid 1234)`).
     web_ports: services::WebStatus,
-    /// The MCP write tools are off: another process holds the pipe name; Konak keeps trying.
-    mcp_pipe_off: bool,
+    /// The MCP write tools are off, `taken` (another process holds the pipe name) or `failed`; Konak
+    /// keeps trying.
+    mcp_pipe_off: Option<&'static str>,
 }
 
 fn build_status(k: &Konak) -> Status {
@@ -677,7 +679,7 @@ const PIPE_RETRY: Duration = Duration::from_secs(30);
 
 /// Calls `bind` until it succeeds, calling `wait` between tries. `off` hears the first failure,
 /// and `None` once a bind succeeds after failures.
-fn bind_until_free<L>(mut bind: impl FnMut() -> Result<L, String>, mut off: impl FnMut(Option<&str>), mut wait: impl FnMut()) -> L {
+fn bind_until_free<L, E>(mut bind: impl FnMut() -> Result<L, E>, mut off: impl FnMut(Option<&E>), mut wait: impl FnMut()) -> L {
     let mut failed = false;
     loop {
         match bind() {
@@ -699,18 +701,14 @@ fn bind_until_free<L>(mut bind: impl FnMut() -> Result<L, String>, mut off: impl
 }
 
 /// Serves the MCP pipe for the life of the process, one thread per instance; without it the MCP
-/// write tools report that Konak is not running. While another process holds the name, the panel
-/// says the write tools are off and the name is tried again every `PIPE_RETRY`.
+/// write tools report that Konak is not running. While the pipe cannot be created, the panel says
+/// the write tools are off and it is tried again (under a new name) every `PIPE_RETRY`.
 fn serve_pipe(app: AppHandle) {
     let paths = app.state::<Konak>().paths.clone();
     let listener = bind_until_free(
-        || pipe::name_for(&paths.distro).and_then(|n| pipe::Listener::bind(&n, PIPE_HANDLERS as u32 + PIPE_SPARE)),
+        || pipe::listen(&paths, PIPE_HANDLERS as u32 + PIPE_SPARE),
         |off| {
-            match off {
-                Some(e) => log(&paths, &format!("mcp pipe: {e}; the MCP write tools are off until Konak can create it")),
-                None => log(&paths, "mcp pipe: created; the MCP write tools are on"),
-            }
-            app.state::<Konak>().rt.lock().unwrap().mcp_pipe_off = off.is_some();
+            note_pipe(&app.state::<Konak>().rt, &paths, off);
             emit(&app);
         },
         || std::thread::sleep(PIPE_RETRY),
@@ -733,6 +731,16 @@ fn serve_pipe(app: AppHandle) {
             conn.disconnect();
         });
     }
+}
+
+/// The pipe could not be created (`Some`), or is created after that: logged, and the panel's
+/// notice set to what failed.
+fn note_pipe(rt: &Mutex<Runtime>, paths: &Paths, off: Option<&pipe::BindError>) {
+    match off {
+        Some(e) => log(paths, &format!("mcp pipe: {e}; the MCP write tools are off until Konak can create it")),
+        None => log(paths, "mcp pipe: created; the MCP write tools are on"),
+    }
+    rt.lock().unwrap().mcp_pipe_off = off.map(pipe::BindError::kind);
 }
 
 /// One connection: handled, or `busy` past the cap; then the reply and its audit line. A client
@@ -2179,7 +2187,6 @@ mod tests {
         }
     }
 
-    /// The setup program shows Konak's own icon, not NSIS's default.
     /// A process holding the pipe name turns the MCP write tools off: the panel is told once, the
     /// bind is tried again until the name is free, and the notice ends then (audit 11-26 01-F2).
     #[test]
@@ -2192,7 +2199,7 @@ mod tests {
                 tries += 1;
                 if tries < 3 { Err(format!("taken {tries}")) } else { Ok("listener") }
             },
-            |off: Option<&str>| notices.push(off.map(str::to_owned)),
+            |off: Option<&String>| notices.push(off.cloned()),
             || waits += 1,
         );
         assert_eq!(got, "listener");
@@ -2204,6 +2211,24 @@ mod tests {
         assert_eq!(notices, 0);
     }
 
+    /// The panel's notice says what kept the pipe from being created: a name another program holds,
+    /// or a failure the log tells (audit 12-20 M-F4); it ends once the pipe is created.
+    #[test]
+    fn the_pipe_notice_says_what_failed() {
+        let paths = settings::tests::temp_paths("pipe-notice");
+        let rt = Mutex::new(Runtime::default());
+        let mut seen = vec![];
+        for off in [Some(pipe::BindError::Taken("cannot create x (error 5)".into())), Some(pipe::BindError::Failed("GetTokenInformation failed (8)".into())), None] {
+            note_pipe(&rt, &paths, off.as_ref());
+            seen.push(rt.lock().unwrap().mcp_pipe_off);
+        }
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(seen, [Some("taken"), Some("failed"), None]);
+        assert!(log.contains("mcp pipe: GetTokenInformation failed (8); the MCP write tools are off") && log.contains("mcp pipe: created"), "{log}");
+    }
+
+    /// The setup program shows Konak's own icon, not NSIS's default.
     #[test]
     fn the_installer_has_konaks_icon() {
         let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();

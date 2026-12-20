@@ -169,7 +169,7 @@ fn pending_updates(paths: &Paths) -> Value {
 
 /// Forwards a write request to the running Konak and turns its reply into a tool result.
 fn forward(paths: &Paths, req: Request) -> Result<Value, String> {
-    let reply = pipe::call(&paths.distro, &req)?;
+    let reply = pipe::call(paths, &req)?;
     let mut what = json!({"op": req.op.as_str(), "app": req.app});
     if let Some(to) = req.to {
         what["to"] = json!(to);
@@ -565,7 +565,7 @@ impl Server {
     async fn backup_now(&self, Parameters(args): Parameters<BackupArgs>) -> Result<String, String> {
         off_thread(self.paths.clone(), move |paths| {
             let req = backup_request(args);
-            reply_after_write(paths, || pipe::call(&paths.distro, &req).and_then(backup_result), diag::distro, shell::STATUS_LIMIT)
+            reply_after_write(paths, || pipe::call(paths, &req).and_then(backup_result), diag::distro, shell::STATUS_LIMIT)
         })
         .await
     }
