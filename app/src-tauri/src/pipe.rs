@@ -1245,6 +1245,13 @@ mod tests {
         };
         let walked: Vec<Op> = std::iter::successors(Some(Op::Install), |op| next(*op)).collect();
         assert_eq!(walked, Op::ALL);
+        // Audit X11 (45.6): an op given a `None` arm above and left out of ALL ends the walk early
+        // unseen; the variants as declared must be ALL too.
+        let src = include_str!("pipe.rs");
+        let decl = &src[src.find("pub enum Op {").unwrap()..];
+        let decl = &decl[..decl.find('}').unwrap()];
+        let declared: Vec<&str> = decl.lines().skip(1).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).map(|l| l.trim_end_matches(',')).collect();
+        assert_eq!(declared, Op::ALL.map(|op| format!("{op:?}")));
         for op in Op::ALL {
             assert_eq!(serde_json::to_value(op).unwrap(), op.as_str(), "{op:?}");
             assert_eq!(serde_json::from_value::<Op>(op.as_str().into()).unwrap(), op);
