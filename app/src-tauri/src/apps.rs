@@ -1038,7 +1038,14 @@ fn mounts_differ(paths: &Paths, id: &str) -> Result<bool, String> {
 /// app's containers would leave them on the bare mount point. Failures are logged.
 pub(crate) fn refresh_changed_mounts(paths: &Paths, ids: &[String], busy: &std::sync::Mutex<std::collections::HashSet<String>>) {
     let mut waited = false;
+    // An unfinished update or restore may have rendered a revision other than the record's on disk
+    // (its save failed); its own recovery puts that right, so its units are left as they are.
+    let unfinished = [crate::update::inflight_app(paths), crate::restore::inflight_app(paths)];
     for id in ids {
+        if unfinished.iter().any(|u| u.as_deref() == Some(id.as_str())) {
+            crate::log(paths, &format!("mounts of {id} not refreshed: its update or restore did not finish"));
+            continue;
+        }
         match mounts_differ(paths, id) {
             Ok(true) => {}
             Ok(false) => continue,
@@ -4443,11 +4450,22 @@ c");
         let done = run(true, &[]);
         let slow = run(false, &[]);
         let held = run(true, &["jellyfin"]);
+        // Audit X2: an app whose update or restore did not finish keeps the new revision's units;
+        // its record on disk may still be the old one's.
+        let mut unfinished = vec![];
+        for file in ["update-inflight.json", "restore-inflight.json"] {
+            std::fs::write(paths.home.join(file), r#"{"id":"jellyfin","app":"jellyfin"}"#).unwrap();
+            unfinished.push(run(true, &[]));
+            std::fs::remove_file(paths.home.join(file)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&paths.home);
         let expected = ["check jellyfin", "wait", "mounts-write jellyfin busy=true", "check vaultwarden"].map(String::from).to_vec();
         assert_eq!(done, (expected.clone(), vec![]));
         assert_eq!(slow, (expected, vec![]), "a boot still running at the end of the wait: written anyway");
         assert_eq!(held, (["check jellyfin", "check vaultwarden"].map(String::from).to_vec(), vec!["jellyfin".to_string()]));
+        for u in unfinished {
+            assert_eq!(u, (vec!["check vaultwarden".to_string()], vec![]));
+        }
     }
 
     #[test]
