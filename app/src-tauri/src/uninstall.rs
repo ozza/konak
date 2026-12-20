@@ -126,7 +126,7 @@ fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool) -> Result<Stri
         &["-NoProfile", "-NonInteractive", "-Command", "@(Get-CimInstance Win32_Process | Select-Object ProcessId, ExecutablePath, CommandLine) | ConvertTo-Json -Compress"],
     );
     let procs: Vec<Proc> = serde_json::from_str(out.text.trim()).map_err(|e| format!("cannot list processes: {e}: {}", tail(&out.text, 2)))?;
-    let wsl = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\wsl.exe");
+    let wsl = shell::system_tool("wsl.exe");
     let mut targets = owned_processes(&procs, std::process::id(), exe, paths, &wsl);
     targets.retain(|(_, what)| with_konak || !what.starts_with("konak"));
     if targets.is_empty() {

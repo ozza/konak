@@ -347,9 +347,11 @@ fn elevated_command(script: &str, params: &serde_json::Value) -> String {
 }
 
 /// The non-elevated launcher: one UAC prompt, waits, and exits with the elevated exit code (1223
-/// when the prompt was declined).
+/// when the prompt was declined). PowerShell is named by its full System32 path: Start-Process would
+/// otherwise search App Paths, the working folder and the PATH for it.
 fn elevation_launcher(encoded: &str) -> String {
-    format!("try {{ $p = Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}'; exit $p.ExitCode }} catch {{ exit 1223 }}")
+    let ps = shell::ps_quote(&shell::system_tool("powershell.exe").to_string_lossy());
+    format!("try {{ $p = Start-Process -FilePath {ps} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}'; exit $p.ExitCode }} catch {{ exit 1223 }}")
 }
 
 /// One UAC prompt for everything that needs admin. Returns whether a reboot is required.
@@ -1189,6 +1191,17 @@ some other line";
         assert!(launcher.len() < 24_000, "{}", launcher.len());
         // The script writes no file at all.
         assert!(!ELEVATED_PS1.contains("Set-Content") && !ELEVATED_PS1.contains("IO.File]") && !ELEVATED_PS1.contains("Out-File"));
+    }
+
+    /// The UAC prompt starts PowerShell by its full System32 path (Start-Process would otherwise
+    /// search App Paths, the working folder and the PATH), and the elevated script starts wsl.exe
+    /// from System32 too.
+    #[test]
+    fn the_elevated_step_runs_system_tools_by_full_path() {
+        let ps = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let launcher = elevation_launcher("X").to_lowercase();
+        assert!(launcher.contains(&format!("-filepath '{}' ", ps.to_string_lossy().to_lowercase())), "{launcher}");
+        assert!(!ELEVATED_PS1.contains("& wsl.exe") && ELEVATED_PS1.contains("& (Join-Path ([Environment]::SystemDirectory) 'wsl.exe')"));
     }
 
     #[test]
