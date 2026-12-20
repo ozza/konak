@@ -85,7 +85,8 @@
     const id = pending.id;
     pending = null;
     answerError = null;
-    invoke("mcp_answer", { id, approve }).catch((e) => {
+    // The ticked breaking steps go along: Konak checks them again before an update runs.
+    invoke("mcp_answer", { id, approve, ticked: approve ? [...ticked] : [] }).catch((e) => {
       // Too late (expired or withdrawn): say so, so an approval is never assumed to have gone through.
       if (approve) answerError = String(e);
     });

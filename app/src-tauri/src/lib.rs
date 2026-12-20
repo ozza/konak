@@ -995,8 +995,8 @@ fn mcp_pending(k: tauri::State<Konak>) -> Option<confirm::Payload> {
 
 /// The user's answer to MCP write request `id`. Only the current request's id is accepted.
 #[tauri::command]
-fn mcp_answer(k: tauri::State<Konak>, id: String, approve: bool) -> Result<(), String> {
-    confirm::lock(&k.confirm).answer(&id, approve, installer::now())
+fn mcp_answer(k: tauri::State<Konak>, id: String, approve: bool, ticked: Option<Vec<u32>>) -> Result<(), String> {
+    confirm::lock(&k.confirm).answer(&id, approve, &ticked.unwrap_or_default(), installer::now())
 }
 
 #[tauri::command]

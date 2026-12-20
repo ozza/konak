@@ -156,21 +156,28 @@ impl Slot {
         self.pending.as_ref().map(|p| p.payload.clone()).filter(|p| now <= p.expires_unix)
     }
 
-    /// The user's answer. Accepted only for the current, unexpired id; anything else is an error and
-    /// changes nothing. The answer is sent while the caller holds the slot's lock, so a handler that
+    /// The user's answer, with the breaking update steps the person `ticked`. Accepted only for the
+    /// current, unexpired id; anything else is an error and changes nothing. The answer is sent while the caller holds the slot's lock, so a handler that
     /// fails to `withdraw` finds it already in its receiver.
-    pub fn answer(&mut self, id: &str, approve: bool, now: u64) -> Result<(), String> {
+    pub fn answer(&mut self, id: &str, approve: bool, ticked: &[u32], now: u64) -> Result<(), String> {
         match &self.pending {
             Some(p) if p.payload.id == id && now <= p.payload.expires_unix => {}
             Some(p) if p.payload.id == id => return Err("expired".into()),
             _ => return Err("no_such_request".into()),
         }
         let p = self.pending.take().expect("checked above");
+        // The panel lets an update be approved only with every breaking step ticked; an approval
+        // without them (a panel fault) is taken as a denial.
+        let unticked = approve && p.payload.update.as_ref().is_some_and(|u| u.steps.iter().any(|s| s.breaking && !ticked.contains(&s.to)));
+        let approve = approve && !unticked;
         if !approve {
             self.denied(Key::of(&p.payload), now);
         }
         // The handler may have stopped listening (client gone); then nothing runs either way.
         let _ = p.answer.send(approve);
+        if unticked {
+            return Err("breaking_not_ticked".into());
+        }
         Ok(())
     }
 
@@ -409,24 +416,45 @@ mod tests {
         // A second request while one is pending.
         assert_eq!(s.open(payload("b2", 100), 10).unwrap_err(), "busy");
         // Wrong id: error, nothing sent, still pending.
-        assert_eq!(s.answer("b2", true, 10).unwrap_err(), "no_such_request");
-        assert_eq!(s.answer("", true, 10).unwrap_err(), "no_such_request");
+        assert_eq!(s.answer("b2", true, &[], 10).unwrap_err(), "no_such_request");
+        assert_eq!(s.answer("", true, &[], 10).unwrap_err(), "no_such_request");
         assert!(rx.try_recv().is_err());
         assert!(s.current(10).is_some());
         // The right id: one answer, then the slot is free.
-        s.answer("a1", false, 10).unwrap();
+        s.answer("a1", false, &[], 10).unwrap();
         assert!(!rx.try_recv().unwrap());
         assert!(s.current(10).is_none());
         // Double answer.
-        assert_eq!(s.answer("a1", true, 10).unwrap_err(), "no_such_request");
+        assert_eq!(s.answer("a1", true, &[], 10).unwrap_err(), "no_such_request");
         assert!(rx.try_recv().is_err());
+    }
+
+    /// An update is approved only with every breaking step ticked by the person, checked here as
+    /// well as in the panel: an approval without them counts as a denial.
+    #[test]
+    fn an_update_is_approved_only_with_every_breaking_step_ticked() {
+        use crate::updates::Step;
+        let steps = vec![Step { from: Some(1), to: 2, breaking: true, security: false }, Step { from: Some(2), to: 3, breaking: false, security: true }, Step { from: Some(3), to: 4, breaking: true, security: false }];
+        let update = |id: &str| Payload { op: "update", update: Some(UpdatePlan { from: Some(1), to: 4, steps: steps.clone(), accepted_breaking: vec![2, 4], downtime_s: 60 }), ..payload(id, 10_000) };
+        let mut s = Slot::default();
+        let rx = s.open(update("u1"), 10).unwrap();
+        assert_eq!(s.answer("u1", true, &[2], 20).unwrap_err(), "breaking_not_ticked");
+        assert!(!rx.try_recv().unwrap(), "refused as a denial");
+        assert!(s.current(20).is_none());
+        let rx = s.open(update("u2"), 300).unwrap();
+        s.answer("u2", true, &[4, 2], 310).unwrap();
+        assert!(rx.try_recv().unwrap());
+        // A denial needs no ticks.
+        let rx = s.open(update("u3"), 600).unwrap();
+        s.answer("u3", false, &[], 610).unwrap();
+        assert!(!rx.try_recv().unwrap());
     }
 
     #[test]
     fn approval_reaches_only_its_receiver() {
         let mut s = Slot::default();
         let rx = s.open(payload("a1", 100), 10).unwrap();
-        s.answer("a1", true, 50).unwrap();
+        s.answer("a1", true, &[], 50).unwrap();
         assert!(rx.try_recv().unwrap());
         assert!(!s.withdraw("a1", 50, true), "already answered");
     }
@@ -436,14 +464,14 @@ mod tests {
         let mut s = Slot::default();
         let rx = s.open(payload("a1", 100), 10).unwrap();
         assert!(s.current(101).is_none());
-        assert_eq!(s.answer("a1", true, 101).unwrap_err(), "expired");
+        assert_eq!(s.answer("a1", true, &[], 101).unwrap_err(), "expired");
         assert!(rx.try_recv().is_err());
         // The handler withdraws on timeout; a late answer then finds nothing.
         assert!(!s.withdraw("other", 101, true), "only its own id");
         assert!(s.current(50).is_some());
         assert!(s.withdraw("a1", 101, true));
         assert!(!s.withdraw("a1", 101, true));
-        assert_eq!(s.answer("a1", true, 50).unwrap_err(), "no_such_request");
+        assert_eq!(s.answer("a1", true, &[], 50).unwrap_err(), "no_such_request");
         assert!(rx.try_recv().is_err());
         // A timeout starts the cooldown; a client that left does not.
         assert_eq!(s.open(payload("c3", 900), 102).unwrap_err(), DECLINED_RECENTLY);
@@ -457,7 +485,7 @@ mod tests {
     fn a_denied_request_is_refused_for_two_minutes() {
         let mut s = Slot::default();
         let _rx = s.open(payload("a1", 400), 100).unwrap();
-        s.answer("a1", false, 100).unwrap();
+        s.answer("a1", false, &[], 100).unwrap();
         // The same request: refused without a dialog, until the cooldown ends.
         assert_eq!(s.open(payload("b2", 500), 101).unwrap_err(), DECLINED_RECENTLY);
         assert_eq!(s.open(payload("b2", 500), 100 + COOLDOWN_S - 1).unwrap_err(), DECLINED_RECENTLY);
@@ -475,7 +503,7 @@ mod tests {
         }
         // An approval starts no cooldown.
         let _rx = s.open(payload("d1", 900), 100 + COOLDOWN_S).unwrap();
-        s.answer("d1", true, 230).unwrap();
+        s.answer("d1", true, &[], 230).unwrap();
         assert!(s.open(payload("d2", 900), 231).is_ok());
     }
 
@@ -488,7 +516,7 @@ mod tests {
         let deny = |s: &mut Slot, id: &str, app: &str, at: u64, how: u8| {
             let _rx = s.open(Payload { app: app.into(), ..payload(id, at + 400) }, at).unwrap();
             match how {
-                0 => s.answer(id, false, at).unwrap(),
+                0 => s.answer(id, false, &[], at).unwrap(),
                 1 => assert!(s.withdraw(id, at, true)),
                 _ => assert!(s.deny_current(at)),
             }
@@ -533,7 +561,7 @@ mod tests {
         assert!(s.deny_current(20));
         assert!(!rx.recv().unwrap());
         assert!(s.current(20).is_none());
-        assert_eq!(s.answer("a1", true, 21).unwrap_err(), "no_such_request");
+        assert_eq!(s.answer("a1", true, &[], 21).unwrap_err(), "no_such_request");
         assert_eq!(s.open(payload("b2", 500), 21).unwrap_err(), DECLINED_RECENTLY);
     }
 
@@ -619,7 +647,7 @@ mod tests {
         fn connected(&self) -> bool {
             if let (Some(approve), true) = (self.answer_on_hangup, self.connected.get()) {
                 let id = self.shown.borrow()[0].id.clone();
-                self.slot.lock().unwrap().answer(&id, approve, NOW).unwrap();
+                self.slot.lock().unwrap().answer(&id, approve, &[], NOW).unwrap();
                 self.connected.set(false);
             }
             self.connected.get()
@@ -628,7 +656,9 @@ mod tests {
             self.shown.borrow_mut().push(payload.clone());
             assert!(!self.panic_on_shown, "host failed");
             if let Some(approve) = self.answer {
-                self.slot.lock().unwrap().answer(&payload.id, approve, NOW).unwrap();
+                // Ticks every breaking step, as the person must in the panel.
+                let ticked: Vec<u32> = payload.update.iter().flat_map(|u| u.steps.iter().filter(|s| s.breaking).map(|s| s.to)).collect();
+                self.slot.lock().unwrap().answer(&payload.id, approve, &ticked, NOW).unwrap();
             }
         }
         fn closed(&self, id: &str) {
@@ -869,7 +899,7 @@ mod tests {
         // A different estimate alone is the same request.
         let mut s = Slot::default();
         let _rx = s.open(shown.clone(), NOW).unwrap();
-        s.answer(&shown.id, false, NOW).unwrap();
+        s.answer(&shown.id, false, &[], NOW).unwrap();
         let same = Payload { id: "b3".into(), backup: Some(BackupChoice { estimate_bytes: Some(1), ..choice(&["jellyfin"], &["photos"]) }), ..shown };
         assert_eq!(s.open(same, NOW + 1).unwrap_err(), DECLINED_RECENTLY);
         // Approved and unchanged (the estimate is not part of the check): runs once, as shown.
