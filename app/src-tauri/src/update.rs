@@ -131,6 +131,9 @@ pub trait UpdateTarget {
     /// Takes the app's site out of Caddy and mDNS until `resume_route`.
     fn pause_route(&self, id: &str);
     fn resume_route(&self, id: &str);
+    /// `resume_route` without the re-render a web-port change postponed: for an app whose record
+    /// on disk is not (yet) the one its containers run.
+    fn open_route(&self, id: &str);
     /// Stops the app's containers (kept, so `start_old` starts them again).
     fn stop(&self, id: &str) -> Result<(), String>;
     /// Starts the app again from what it ran before the update.
@@ -824,10 +827,14 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
                 }
                 Err(e) => crate::log(paths, &format!("update {id}: the record of revision {} could not be saved at start: {e}", m.to)),
             }
-            t.resume_route(&id);
-            // A save that failed is tried again at the next start.
+            // A save that failed is tried again at the next start. Until then the record on disk
+            // is the old revision's: a re-render a web-port change postponed would render it over
+            // the migrated state, so it waits for the save (the app stays listed for it).
             if saved.is_ok() {
+                t.resume_route(&id);
                 unmark(paths);
+            } else {
+                t.open_route(&id);
             }
         }
         // An Undo that did not finish: its rewind runs again (or, once it is done, only the
@@ -964,6 +971,10 @@ impl UpdateTarget for DistroUpdateTarget<'_> {
         // A web-port re-render skipped the app while its update held it: rendered now, before its
         // route opens again.
         crate::apps::rerender_postponed(self.0, id);
+        self.1.resume_route(id);
+        self.1.tick();
+    }
+    fn open_route(&self, id: &str) {
         self.1.resume_route(id);
         self.1.tick();
     }
@@ -1125,6 +1136,9 @@ mod tests {
                 self.calls.borrow_mut().push(format!("phase {phase}"));
             }
             let _ = self.call(format!("resume {id}"));
+        }
+        fn open_route(&self, id: &str) {
+            let _ = self.call(format!("open {id}"));
         }
         fn stop(&self, _id: &str) -> Result<(), String> {
             self.call("stop".into())
@@ -1500,6 +1514,7 @@ mod tests {
             fn pull(&self, d: &Manifest) -> Result<(), String> { self.0.pull(d) }
             fn pause_route(&self, id: &str) { self.0.pause_route(id) }
             fn resume_route(&self, id: &str) { self.0.resume_route(id) }
+            fn open_route(&self, id: &str) { self.0.open_route(id) }
             fn stop(&self, id: &str) -> Result<(), String> { self.0.stop(id) }
             fn start_old(&self, id: &str) -> Result<(), String> { self.0.start_old(id) }
             fn snapshot(&self, id: &str, name: &str) -> Result<(), String> { self.0.snapshot(id, name) }
@@ -1860,7 +1875,9 @@ mod tests {
     }
 
     /// At start, a commit whose record cannot be saved keeps its operation record (the next start
-    /// saves it) and opens the route (every step passed); once the save works it is finished.
+    /// saves it) and opens the route (every step passed) without the postponed re-render, which
+    /// would render the record still on disk (the old revision's) over the migrated state; once
+    /// the save works it is finished, and its route resumes with the re-render.
     #[test]
     fn a_commit_whose_record_save_fails_at_start_is_retried() {
         let defs = chain();
@@ -1879,7 +1896,8 @@ mod tests {
         let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(kept, "a failed save is tried again at the next start");
-        assert_eq!(t.calls(), s(&["resume jellyfin"]));
+        assert_eq!(t.calls(), s(&["open jellyfin"]), "no re-render from the old record");
+        assert_eq!(t2.calls(), s(&["resume jellyfin"]));
         assert!(!left);
         assert_eq!(rev, Some(3));
     }
