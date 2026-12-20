@@ -741,6 +741,16 @@ pub fn component_ok(c: &str) -> bool {
         && !c.chars().any(|ch| ch < ' ' || "<>:\"/\\|?*".contains(ch))
 }
 
+/// `rel` with `.disabled` added when its name is one Explorer acts on by itself when it shows the
+/// folder: `desktop.ini`, shortcuts and search links. Their icon or target can name a network
+/// host, and Explorer then signs in to it with the user's account; a backup can hold them, so a
+/// restore into a user folder writes them inert.
+pub fn disarmed(rel: &str) -> Option<String> {
+    const ACTIVE: [&str; 5] = [".lnk", ".url", ".scf", ".library-ms", ".searchconnector-ms"];
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    (name == "desktop.ini" || ACTIVE.iter().any(|e| name.ends_with(e))).then(|| format!("{rel}.disabled"))
+}
+
 /// The file `rel` (`/`-separated, from the format's strict parser) under `root`, with its parent
 /// folders created. Refused (`restore_path_refused`) when a component is not a plain name, when a
 /// folder on the way is a link or junction, or when the parent's real path is not under the
@@ -1762,6 +1772,7 @@ impl Walk<'_> {
                 if self.req.libraries.contains(library) {
                     let root = self.ctx.paths.library(library).cloned().ok_or_else(|| format!("unknown library {library}"));
                     let replace = self.req.replace_libraries.contains(library);
+                    let rel = &self.user_file_name(rel);
                     let result = root.and_then(|root| if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) });
                     if let Some(read) = t.error.take() {
                         return Err(read);
@@ -1778,6 +1789,7 @@ impl Walk<'_> {
                         None => Err("restore_app_not_in_backup".into()),
                     };
                     let replace = self.req.replace_content.contains(app);
+                    let rel = &self.user_file_name(rel);
                     let result = root.and_then(|root| {
                         let root = PathBuf::from(root);
                         if replace { replace_file(&root, rel, &mut t) } else { merge_file(&root, rel, &mut t) }
@@ -1791,6 +1803,17 @@ impl Walk<'_> {
             _ => self.end_current(),
         }
         io::copy(&mut t, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// The name a backed-up user file is written under: `disarmed`'s, with a note in the summary
+    /// (once) and the name in the log, or its own.
+    fn user_file_name(&mut self, rel: &str) -> String {
+        let Some(inert) = disarmed(rel) else { return rel.to_string() };
+        log(self.ctx.paths, &format!("restore: {rel} is restored as {inert} (Explorer would act on it by itself)"));
+        if !self.summary.notes.contains(&"restore_shell_files_disabled") {
+            self.summary.notes.push("restore_shell_files_disabled");
+        }
+        inert
     }
 
     /// One user file's result in its folder's `FolderResult` (`summary.content` for an app's
@@ -4474,6 +4497,32 @@ mod tests {
         assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
+    }
+
+    /// Files Explorer acts on by itself when it shows a folder (folder settings, shortcuts and
+    /// search links, which can name a network host and leak the user's sign-in to it) come back
+    /// with `.disabled` added, and the summary says so; other files keep their names.
+    #[test]
+    fn explorer_active_files_are_restored_disabled() {
+        let (paths, file) = setup("photos-shell", &[]);
+        let files: [(&str, &[u8]); 7] = [
+            ("desktop.ini", b"[.ShellClassInfo]"),
+            ("2026/Desktop.INI", b"i"),
+            ("2026/Trip.LNK", b"l"),
+            ("x.url", b"u"),
+            ("y.scf", b"s"),
+            ("z.library-ms", b"m"),
+            ("ok.jpg", b"j"),
+        ];
+        write_backup(&file, &[app("nextcloud", "git-ph", false, &[])], None, &files);
+        let (host, target) = (FakeHost::default(), FakeTarget::default());
+        let done = restore(&paths, &host, &target, &request(&file, &[], false, true)).unwrap();
+        let (top, sub) = (names_in(&paths.photos), names_in(&paths.photos.join("2026")));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(top, ["2026", "desktop.ini.disabled", "ok.jpg", "x.url.disabled", "y.scf.disabled", "z.library-ms.disabled"]);
+        assert_eq!(sub, ["Desktop.INI.disabled", "Trip.LNK.disabled"]);
+        assert_eq!(done.libraries.get("photos").map(|f| f.written), Some(7));
+        assert_eq!(done.notes.iter().filter(|n| **n == "restore_shell_files_disabled").count(), 1, "{:?}", done.notes);
     }
 
     /// An app with user files of its own runs its `after_state_rewind` whenever its state comes

@@ -17,6 +17,10 @@ Every change goes under **Unreleased** until the release that ships it.
 - **AI agent replies stay redacted when an action starts Konak's Linux side.** When an approved start,
   install or backup started Konak's stopped Linux environment, its reply was masked with known secret
   patterns only; it is now checked against the apps' real secret values.
+- **Restored shortcuts cannot reach out on their own.** Shortcuts, internet links and `desktop.ini` files
+  restored into the Photos, Media or an app's files folder get `.disabled` added to their names, so Windows
+  Explorer does not act on them (one in a tampered backup could make the PC sign in to another computer).
+  The restore summary says when this happened.
 
 ## [0.1.1] - 2026-12-12
 
