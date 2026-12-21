@@ -491,8 +491,16 @@ fn autostart_off_result(removed: Result<String, String>) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The files `write_atomic` was asked for on this thread and the temp files it wrote.
+    pub(crate) static WRITTEN: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(vec![]) };
+}
+
 /// Writes a temporary file, flushes it and renames it over `path`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    WRITTEN.with(|w| w.borrow_mut().push(path.to_path_buf()));
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -502,6 +510,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
+    #[cfg(test)]
+    WRITTEN.with(|w| w.borrow_mut().push(tmp.clone()));
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;

@@ -1038,7 +1038,14 @@ fn mounts_differ(paths: &Paths, id: &str) -> Result<bool, String> {
 /// app's containers would leave them on the bare mount point. Failures are logged.
 pub(crate) fn refresh_changed_mounts(paths: &Paths, ids: &[String], busy: &std::sync::Mutex<std::collections::HashSet<String>>) {
     let mut waited = false;
+    // An unfinished update or restore may have rendered a revision other than the record's on disk
+    // (its save failed); its own recovery puts that right, so its units are left as they are.
+    let unfinished = [crate::update::inflight_app(paths), crate::restore::inflight_app(paths)];
     for id in ids {
+        if unfinished.iter().any(|u| u.as_deref() == Some(id.as_str())) {
+            crate::log(paths, &format!("mounts of {id} not refreshed: its update or restore did not finish"));
+            continue;
+        }
         match mounts_differ(paths, id) {
             Ok(true) => {}
             Ok(false) => continue,
@@ -1718,7 +1725,9 @@ pub struct Installed {
 /// it; its rollback failed): the next start's rollback would replace whatever the app wrote
 /// meanwhile. Panel and MCP both come through here (install, start, stop, restart, rename, claim).
 fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
-    if crate::update::inflight_app(paths).as_deref() == Some(id) {
+    // An update at its commit whose record could not be saved at start is finished first, when
+    // the save works now (`retry_commit`).
+    if crate::update::inflight_app(paths).as_deref() == Some(id) && !crate::update::retry_commit(paths, id) {
         return Err("update_unfinished".into());
     }
     if crate::restore::inflight_app(paths).as_deref() == Some(id) {
@@ -1821,7 +1830,7 @@ pub fn forget_kept(paths: &Paths, id: &str) -> Result<(), String> {
 /// Why Start afresh is refused while `op` holds the run guard: Konak's own upkeep
 /// (`backup_housekeeping`), else a backup, restore or update (`forget_run_running`).
 fn forget_refusal(op: Option<&str>) -> &'static str {
-    if op == Some("recover") {
+    if op == Some(crate::backup::RECOVER_OP) {
         "backup_housekeeping"
     } else {
         "forget_run_running"
@@ -2673,6 +2682,46 @@ pub(crate) mod tests {
         assert_eq!(refused.unwrap_err(), "update_unfinished");
         assert_eq!(refused_restore.unwrap_err(), "restore_unfinished");
         assert!(!stopped);
+    }
+
+    /// Audit X4: an update of the app at its commit, whose record could not be saved at start, is
+    /// finished by the next operation on the app when the save works now; it is not refused.
+    #[test]
+    fn an_operation_finishes_an_update_whose_commit_record_was_not_saved() {
+        let paths = crate::settings::tests::temp_paths("unfinished-commit-retried");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let def = catalog::get("jellyfin").unwrap();
+        let old = serde_json::to_value(crate::records::from_catalog(def)).unwrap();
+        let body = serde_json::json!({"id": "jellyfin", "from": def.revision(), "to": def.revision(), "steps_done": [], "phase": "commit", "snapshot": null, "old_record": old});
+        std::fs::write(paths.home.join("update-inflight.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+        // The run guard is the whole process's: other tests take it for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let guard = loop {
+            match crate::backup::Guard::acquire("update") {
+                Ok(g) => break g,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+            assert!(std::time::Instant::now() < deadline, "the run guard stays held");
+        };
+        // Another app's update may be finishing this one right now (item 33): still refused.
+        let during_a_run = refuse_unfinished(&paths, "jellyfin");
+        let kept = paths.home.join("update-inflight.json").exists();
+        drop(guard);
+        let allowed = loop {
+            let r = refuse_unfinished(&paths, "jellyfin");
+            if r.is_ok() || std::time::Instant::now() >= deadline {
+                break r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let left = paths.home.join("update-inflight.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(during_a_run, Err("update_unfinished".into()));
+        assert!(kept);
+        assert_eq!(allowed, Ok(()));
+        assert!(!left);
     }
 
     /// Removing an app with its data (the way out of a restore whose rollback failed) cancels that
@@ -4443,11 +4492,22 @@ c");
         let done = run(true, &[]);
         let slow = run(false, &[]);
         let held = run(true, &["jellyfin"]);
+        // Audit X2: an app whose update or restore did not finish keeps the new revision's units;
+        // its record on disk may still be the old one's.
+        let mut unfinished = vec![];
+        for file in ["update-inflight.json", "restore-inflight.json"] {
+            std::fs::write(paths.home.join(file), r#"{"id":"jellyfin","app":"jellyfin"}"#).unwrap();
+            unfinished.push(run(true, &[]));
+            std::fs::remove_file(paths.home.join(file)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&paths.home);
         let expected = ["check jellyfin", "wait", "mounts-write jellyfin busy=true", "check vaultwarden"].map(String::from).to_vec();
         assert_eq!(done, (expected.clone(), vec![]));
         assert_eq!(slow, (expected, vec![]), "a boot still running at the end of the wait: written anyway");
         assert_eq!(held, (["check jellyfin", "check vaultwarden"].map(String::from).to_vec(), vec!["jellyfin".to_string()]));
+        for u in unfinished {
+            assert_eq!(u, (vec!["check vaultwarden".to_string()], vec![]));
+        }
     }
 
     #[test]

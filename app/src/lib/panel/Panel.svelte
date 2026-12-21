@@ -99,7 +99,8 @@
   const loadRestoreNotice = () => invoke<RestoreNotice | null>("restore_notice").then((r) => (restoreNotice = r)).catch(() => {});
   const dismissRestoreNotice = () => {
     restoreNotice = null;
-    invoke("dismiss_restore_notice").catch(() => {});
+    // Only the notice shown is cleared: another one may be waiting behind it.
+    invoke("dismiss_restore_notice").then(loadRestoreNotice).catch(() => {});
   };
   let logsFor = $state<AppInfo | null>(null);
   let removeFor = $state<AppInfo | null>(null);

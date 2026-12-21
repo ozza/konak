@@ -50,6 +50,10 @@ const HISTORY_MAX: usize = settings::MAX_KEEP as usize + 30;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// The op of Konak's own upkeep: the start-up recovery of an unfinished run, the records' backfill
+/// and the snapshot prune.
+pub const RECOVER_OP: &str = "recover";
+
 /// Held for a backup's (and later a restore's) whole run; never two at once.
 pub struct Guard(());
 
@@ -91,7 +95,7 @@ pub fn busy_code_for(op: Option<&str>) -> &'static str {
     match op {
         Some("restore") => "restore_running",
         Some("update") => "update_running",
-        Some("recover") => "backup_housekeeping",
+        Some(RECOVER_OP) => "backup_housekeeping",
         Some("forget") => "forget_running",
         Some("konak-update") => "konak_update_running",
         _ => "backup_running",
@@ -104,7 +108,12 @@ pub fn running_op() -> Option<String> {
     if !running() {
         return None;
     }
-    Some(CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "recover".into()))
+    Some(CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| RECOVER_OP.into()))
+}
+
+/// Whether Konak's own upkeep (`RECOVER_OP`) holds the run guard.
+pub fn recovering() -> bool {
+    running_op().as_deref() == Some(RECOVER_OP)
 }
 
 /// While a backup or restore runs, `op-running.json` in the Konak home names this process, so an
@@ -211,6 +220,21 @@ pub fn cancel() -> Result<(), String> {
 
 fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
+}
+
+/// The apps this process stopped (`DistroApps::stop`), and whether each answered on its port just
+/// before.
+static ANSWERED_BEFORE_STOP: std::sync::Mutex<BTreeMap<String, bool>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn note_answered(id: &str, answered: bool) {
+    ANSWERED_BEFORE_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string(), answered);
+}
+
+/// Whether a start of app `id` waits until it answers on its port: only when this process saw it
+/// answer just before it stopped it (the note is used once). One that did not answer then comes
+/// back as it was, and an app Konak's start brings back (`recover`) is not waited for.
+fn wait_after_start(id: &str) -> bool {
+    ANSWERED_BEFORE_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id) == Some(true)
 }
 
 /// A reader that fails with `CANCELLED` once its run's cancel flag is set.
@@ -363,15 +387,19 @@ impl Apps for DistroApps<'_> {
         Ok(out.text.lines().any(|l| !l.trim().is_empty() && l.trim().bytes().all(|b| b.is_ascii_hexdigit())))
     }
     fn stop(&self, id: &str) -> Result<(), String> {
+        if let Some(d) = definition_of(self.0, id).filter(|d| d.port() != 0) {
+            note_answered(id, crate::diag::port_answers(d.port(), Duration::from_secs(3)));
+        }
         // Up to a minute per container for a clean database shutdown.
         let out = crate::apps::compose(self.0, id, "stop -t 60");
         out.ok.then_some(()).ok_or_else(|| format!("stop of {id} failed: {}", shell::tail(&out.text, 4)))
     }
     fn start(&self, id: &str) -> Result<(), String> {
         crate::apps::compose_start(self.0, id, "start", "start")?;
-        // Back only once it answers on its port, as after an install (the same probe Caddy's path takes).
-        match definition_of(self.0, id).filter(|d| d.port() != 0) {
-            Some(d) => answering(id, d.port(), Duration::from_secs(u64::from(d.health_timeout_s())), Duration::from_secs(2), &|p| crate::diag::port_answers(p, Duration::from_secs(3))),
+        // Back only once it answers on its port, as after an install (the same probe Caddy's path
+        // takes), when it answered before its stop (`wait_after_start`).
+        match definition_of(self.0, id).filter(|d| d.port() != 0 && wait_after_start(id)) {
+            Some(d) => answering(id, d.port(), Duration::from_secs(u64::from(d.health_timeout_s())), Duration::from_secs(2), &|p| crate::diag::port_answers(p, Duration::from_secs(3)), &cancelled),
             None => Ok(()),
         }
     }
@@ -402,10 +430,11 @@ impl Apps for DistroApps<'_> {
 }
 
 /// Waits until `answers(port)` holds, trying every `every` for up to `window` (at least once).
-fn answering(id: &str, port: u16, window: Duration, every: Duration, answers: &dyn Fn(u16) -> bool) -> Result<(), String> {
+/// A Cancel of the run ends the wait (the app was started).
+fn answering(id: &str, port: u16, window: Duration, every: Duration, answers: &dyn Fn(u16) -> bool, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     let deadline = Instant::now() + window;
     loop {
-        if answers(port) {
+        if answers(port) || cancelled() {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -933,7 +962,7 @@ pub struct Inspected {
 /// files come right after the manifest (after the apps in files written before Photos and Media
 /// came first), so this reads (and decrypts) up to them; the rest of the file is not checked here,
 /// a restore verifies all of it first.
-pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, String> {
+pub fn inspect(paths: &Paths, path: &str, password: &SecretString) -> Result<Inspected, String> {
     // Before anything opens the path (`wsl_path` resolves it): opening a share signs in to its host.
     if settings::remote_unc(path) {
         return Err("backup_path_not_lan".into());
@@ -941,7 +970,7 @@ pub fn inspect(paths: &Paths, path: &str, password: &str) -> Result<Inspected, S
     if settings::wsl_path(path) {
         return Err("backup_path_refused".into());
     }
-    let pw = if password.is_empty() { settings::password(paths)?.ok_or("backup_no_password")? } else { SecretString::from(password.to_string()) };
+    let pw = if password.expose_secret().is_empty() { settings::password(paths)?.ok_or("backup_no_password")? } else { password.clone() };
     let b = fmt::open(Path::new(path), &pw).map_err(|e| {
         crate::log(paths, &format!("inspect backup: {e}"));
         e.code.to_string()
@@ -1101,7 +1130,7 @@ fn read_install_key(paths: &Paths) -> Result<Option<InstallKey>, String> {
 /// hard-linked to the name), so two processes never make two keys: the one that loses uses the
 /// winner's. A key file that exists but cannot be read or unprotected is never replaced: `None`
 /// (no proof made, no backup own) until it can be read again.
-fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
+pub(crate) fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
     match read_install_key(paths) {
         Ok(Some(key)) => return Some(key),
         Ok(None) if !create => return None,
@@ -2565,10 +2594,35 @@ pub(crate) mod tests {
             tries.set(tries.get() + 1);
             tries.get() >= 3
         };
-        assert_eq!(answering("nextcloud", 17100, Duration::from_secs(30), Duration::ZERO, &third), Ok(()));
+        assert_eq!(answering("nextcloud", 17100, Duration::from_secs(30), Duration::ZERO, &third, &|| false), Ok(()));
         assert_eq!(tries.get(), 3);
-        let e = answering("nextcloud", 17100, Duration::ZERO, Duration::ZERO, &|_| false).unwrap_err();
+        let e = answering("nextcloud", 17100, Duration::ZERO, Duration::ZERO, &|_| false, &|| false).unwrap_err();
         assert!(e.contains("did not answer") && e.contains("17100"), "{e}");
+    }
+
+    /// Audit X5 (a): a Cancel ends the wait at the next try; the app was started.
+    #[test]
+    fn a_cancel_ends_the_wait_for_a_restarted_app() {
+        let t0 = Instant::now();
+        let r = answering("nextcloud", 17100, Duration::from_secs(5), Duration::from_millis(10), &|_| false, &|| true);
+        assert_eq!(r, Ok(()));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    /// Audit X5 (b, c): a start waits for the app's port only when this process saw it answer just
+    /// before it stopped it. One that did not answer then (it was unhealthy before the backup) is not
+    /// held for its whole health time, nor reported as not started; an app Konak's start brings
+    /// back after a cut-off backup (`recover`) is not waited for under the run guard.
+    #[test]
+    fn a_start_waits_only_for_an_app_that_answered_before_its_stop() {
+        note_answered("x5-healthy", true);
+        note_answered("x5-unhealthy", false);
+        let healthy = wait_after_start("x5-healthy");
+        let again = wait_after_start("x5-healthy");
+        assert!(healthy, "it answered before the stop");
+        assert!(!again, "the note is used once");
+        assert!(!wait_after_start("x5-unhealthy"));
+        assert!(!wait_after_start("x5-never-stopped"), "nothing noted: Konak's start");
     }
 
     fn sched(kind: &str, time: &str, weekday: u8) -> Schedule {
@@ -3076,8 +3130,8 @@ pub(crate) mod tests {
         let file = r.unwrap();
         let (m, sums) = fmt::verify(&file, &SecretString::from("a long enough secret".to_string())).unwrap();
         let listed = list(&paths);
-        let inspected = inspect(&paths, &file.to_string_lossy(), "").unwrap();
-        let wrong = inspect(&paths, &file.to_string_lossy(), "wrong password!");
+        let inspected = inspect(&paths, &file.to_string_lossy(), &SecretString::from(String::new())).unwrap();
+        let wrong = inspect(&paths, &file.to_string_lossy(), &SecretString::from("wrong password!".to_string()));
         let names: Vec<String> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         // Files this PC has no record of: one the stored password opens (copied from another
         // install), one it does not.
@@ -3432,14 +3486,19 @@ pub(crate) mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let g = take("recover");
-        let upkeep = precheck(&paths);
+        let g = take(RECOVER_OP);
+        // Audit T-F4: what the panel's busy list asks (`busy_apps`).
+        let (upkeep, recovers) = (precheck(&paths), recovering());
+        drop(g);
+        let g = take("restore");
+        let restore_recovers = recovering();
         drop(g);
         let g = take("update");
         let other = precheck(&paths);
         drop(g);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "update_running"));
+        assert!(recovers && !restore_recovers, "only the upkeep reads as recovering");
     }
 
     /// An app from an older install record with named volumes (a database volume) has them
@@ -3630,7 +3689,7 @@ pub(crate) mod tests {
         let (_, sums) = fmt::verify(&file, &SecretString::from(PW.to_string())).unwrap();
         let listed = list(&paths);
         let history = load_history(&paths);
-        let inspected = inspect(&paths, &file.to_string_lossy(), PW).unwrap().manifest;
+        let inspected = inspect(&paths, &file.to_string_lossy(), &SecretString::from(PW.to_string())).unwrap().manifest;
         let offered: Vec<String> = inspected.apps.iter().map(|a| a.id.clone()).collect();
         let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
         cleanup(&paths, &out);
@@ -3811,7 +3870,8 @@ pub(crate) mod tests {
     #[test]
     fn a_marker_whose_pid_was_reused_is_not_a_run() {
         let paths = crate::settings::tests::temp_paths("marker-reused");
-        let exe = Path::new(r"C:\Windows\System32\PING.EXE");
+        // Wherever this Windows is installed (audit T-F9).
+        let exe = &crate::shell::system_dir().join("PING.EXE");
         let mut child = std::process::Command::new(exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let pid = child.id();
         let started = crate::diag::process_started(pid).unwrap();

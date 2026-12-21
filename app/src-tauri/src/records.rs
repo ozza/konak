@@ -1592,6 +1592,25 @@ KONAK_PORT=
         assert_eq!(names, [format!("{}.json", id()), format!("{}.json.prev", id())]);
     }
 
+    /// Audit X11 (41.2 pin): the `.prev` is written whole under a temporary name and renamed into
+    /// place, never written over in place (`fs::copy`): a file the old `.prev` is linked to keeps
+    /// its content, as a reader holding the old `.prev` would.
+    #[test]
+    fn the_prev_record_is_replaced_not_written_over() {
+        let paths = temp_paths("rec-prev-replaced");
+        save(&paths, &rec(1)).unwrap();
+        save(&paths, &rec(2)).unwrap();
+        let prev = prev_file(&path(&paths));
+        let before = std::fs::read(&prev).unwrap();
+        let witness = paths.home.join("witness");
+        std::fs::hard_link(&prev, &witness).unwrap();
+        save(&paths, &rec(3)).unwrap();
+        let (witnessed, now) = (std::fs::read(&witness).unwrap(), std::fs::read(&prev).unwrap());
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(witnessed, before, "the old .prev was written over in place");
+        assert_ne!(now, before);
+    }
+
     /// An unreadable record is logged once by its loader with the reason; the backfill at each start
     /// adds no line of its own for it.
     #[test]
@@ -1674,6 +1693,34 @@ KONAK_PORT=
         for n in home_kept {
             assert!(in_home.iter().any(|h| h == n), "{n}: {in_home:?}");
         }
+    }
+
+    /// Audit T-F5: the sweep knows the temp names the writers really use: every one that `save`
+    /// (with its `.prev`), `save_new` and the install key's creation write is planted as another
+    /// process's leftover, and removed.
+    #[test]
+    fn the_sweep_removes_every_temp_name_the_writers_use() {
+        use crate::settings::WRITTEN;
+        let paths = temp_paths("rec-sweep-writers");
+        WRITTEN.take();
+        assert_eq!(save_new(&paths, &rec(1)), Ok(true));
+        save(&paths, &rec(2)).unwrap();
+        assert!(crate::backup::install_key(&paths, true).is_some());
+        let temps: Vec<PathBuf> = WRITTEN.take().into_iter().filter(|p| !p.exists()).collect();
+        let own = format!("{}-", std::process::id());
+        let planted: Vec<PathBuf> = temps.iter().map(|p| p.with_file_name(p.file_name().unwrap().to_string_lossy().replace(&own, "4000000001-"))).collect();
+        for p in &planted {
+            std::fs::write(p, "x").unwrap();
+        }
+        sweep_temp_files(&paths);
+        let left: Vec<&PathBuf> = planted.iter().filter(|p| p.exists()).collect();
+        let record_kept = path(&paths).is_file();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        // `save_new` and the key: a link's temp and its own temp; `save`: the `.prev`'s and the record's.
+        assert_eq!(planted.len(), 6, "{temps:?}");
+        assert!(temps.iter().all(|p| p.to_string_lossy().contains(&own)), "{temps:?}");
+        assert!(left.is_empty(), "{left:?}");
+        assert!(record_kept);
     }
 
     /// A record Konak keeps as JSON values (a newer Konak's, in a backup's manifest) is read and

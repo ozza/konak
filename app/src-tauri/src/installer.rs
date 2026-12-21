@@ -1086,7 +1086,17 @@ mod tests {
         let old = State { boot_id: None, ..paused.clone() };
         assert!(rebooted(&old, Some(42), 1_000_000 + 300) && !rebooted(&old, Some(42), 1_000_000 + 60));
         assert!(rebooted(&paused, None, 1_000_000 + 300) && !rebooted(&paused, None, 1_000_000));
-        assert!(boot_id().is_some(), "Windows' boot counter is readable");
+    }
+
+    /// Audit T-F8: `boot_id` reads the value Windows keeps, or `None` on a PC without it (a
+    /// Windows Server, the prefetcher off), as reg.exe reports it.
+    #[test]
+    fn the_boot_counter_is_the_registry_value_when_there_is_one() {
+        let key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+        let out = std::process::Command::new(shell::system_tool("reg.exe")).args(["query", key, "/v", "BootId"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let told = text.split_whitespace().last().and_then(|v| v.strip_prefix("0x")).and_then(|v| u32::from_str_radix(v, 16).ok());
+        assert_eq!(boot_id(), told, "{text}");
     }
 
     /// What `ensure` removed at start, or could not, goes into Konak's log; the store is ready

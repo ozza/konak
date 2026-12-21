@@ -353,7 +353,7 @@ fn run_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, _guard: 
         let _ = mark(paths, &m);
         return Err(roll_back(paths, host, t, &m, &app, fail("commit", e)));
     }
-    record_last_update(paths, t, id, old.revision, req.to, &snapshot, &m.old_record, now());
+    record_last_update(paths, &|i, n| t.drop_snapshot(i, n), id, old.revision, req.to, &snapshot, &m.old_record, now());
     t.resume_route(id);
     unmark(paths);
     crate::log(paths, &format!("update {id}: {:?} -> {} done; snapshot {snapshot} kept", old.revision, req.to));
@@ -470,7 +470,7 @@ pub(crate) fn update_snapshot_unix(name: &str) -> Option<u64> {
 /// snapshot goes (its Undo would rewind past this update). `unix`: when the update committed,
 /// where the Undo window starts.
 #[allow(clippy::too_many_arguments)]
-fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value, unix: u64) {
+fn record_last_update(paths: &Paths, drop_snapshot: &dyn Fn(&str, &str), id: &str, from: Option<u32>, to: u32, snapshot: &str, old_record: &serde_json::Value, unix: u64) {
     let mut previous = None;
     let saved = crate::apps::update_state(paths, |s| {
         if let Some(a) = s.apps.iter_mut().find(|a| a.id == id) {
@@ -484,7 +484,7 @@ fn record_last_update(paths: &Paths, t: &dyn UpdateTarget, id: &str, from: Optio
     match saved {
         Ok(()) => {
             if let Some(old) = previous.filter(|o| o != snapshot) {
-                t.drop_snapshot(id, &old);
+                drop_snapshot(id, &old);
             }
         }
         Err(e) => crate::log(paths, &format!("update {id}: the snapshot for Undo could not be recorded: {e}")),
@@ -752,6 +752,63 @@ fn inflight_offline_with(paths: &Paths, known: &dyn Fn(&str, u32) -> bool) -> Op
     Some((m.id, cause))
 }
 
+/// While Konak runs, before an operation on app `id` is refused with `update_unfinished`: an update
+/// of it that reached its commit, but whose record could not be saved at start, saves it now and is
+/// finished. Its route is open already (`open_route`); a re-render a web-port change postponed
+/// stays listed for the next start. Any other phase waits for the next start. Not while a run holds
+/// the run guard: another app's update may be finishing this one. Whether it finished.
+pub fn retry_commit(paths: &Paths, id: &str) -> bool {
+    let Ok(_guard) = crate::backup::Guard::acquire(crate::backup::RECOVER_OP) else { return false };
+    let drop = |i: &str, name: &str| {
+        if let Err(e) = crate::apps::snapshot_delete(paths, i, name) {
+            crate::log(paths, &format!("update {i}: snapshot {name} not deleted: {e}"));
+        }
+    };
+    retry_commit_with(paths, id, &|i, rev| crate::catalog::definition(i, rev).cloned(), &drop)
+}
+
+fn retry_commit_with(paths: &Paths, id: &str, def_of: &dyn Fn(&str, u32) -> Option<Manifest>, drop: &dyn Fn(&str, &str)) -> bool {
+    let Some(m) = std::fs::read(inflight_file(paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok()) else { return false };
+    if m.id != id || m.phase != "commit" {
+        return false;
+    }
+    let old_port = records::decode(m.old_record.clone()).ok().map(|r| r.definition.port());
+    let def = def_of(id, m.to).map(|d| match old_port {
+        Some(p) => d.with_port(p),
+        None => d,
+    });
+    if let Err(e) = save_commit(paths, &m, def) {
+        crate::log(paths, &format!("update {id}: the record of revision {} could not be saved again: {e}", m.to));
+        return false;
+    }
+    if let Some(snapshot) = &m.snapshot {
+        let unix = update_snapshot_unix(snapshot).unwrap_or_else(now);
+        record_last_update(paths, drop, id, m.from, m.to, snapshot, &m.old_record, unix);
+    }
+    crate::log(paths, &format!("update {id}: an update had reached its commit; the record of revision {} is saved now", m.to));
+    unmark(paths);
+    true
+}
+
+/// The record of revision `m.to` (`def`) saved for an update at its commit, keeping the content
+/// folders of the record from before it.
+fn save_commit(paths: &Paths, m: &Inflight, def: Option<Manifest>) -> Result<(), String> {
+    let id = &m.id;
+    let d = def.ok_or_else(|| format!("revision {} is not in this catalog", m.to))?;
+    let rec = records::from_catalog(&d);
+    let (rec, _lease) = match records::decode(m.old_record.clone()) {
+        Ok(old) => (rec.keeping(paths, &old), None),
+        Err(e) => {
+            crate::log(paths, &format!("update {id}: the old install record in the operation record is unreadable ({e}); the content folders start from the defaults"));
+            // The record file still holds the app's record from before the update, whose
+            // port `port_for` keeps.
+            let lease = crate::apps::port_for(paths, id, None)?;
+            (records::InstallRecord { definition: rec.definition.with_port(lease.port), ..rec }, Some(lease))
+        }
+    };
+    records::save(paths, &rec)
+}
+
 /// `def_of`: a catalog definition by app and revision; it is given the port of the operation
 /// record's old record here (the catalog's have none).
 fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_of: &dyn Fn(&str, u32) -> Option<Manifest>) -> Option<String> {
@@ -805,27 +862,13 @@ fn recover_with(paths: &Paths, host: &dyn UpdateHost, t: &dyn UpdateTarget, def_
         }
         ("commit", _) => {
             // Every step passed: only the record of the last one may be missing.
-            let saved = def_of(&id, m.to).ok_or_else(|| format!("revision {} is not in this catalog", m.to)).and_then(|d| {
-                // The content folders of the record from before the update stay the app's.
-                let rec = records::from_catalog(&d);
-                let (rec, _lease) = match records::decode(m.old_record.clone()) {
-                    Ok(old) => (rec.keeping(paths, &old), None),
-                    Err(e) => {
-                        crate::log(paths, &format!("update {id}: the old install record in the operation record is unreadable ({e}); the content folders start from the defaults"));
-                        // The record file still holds the app's record from before the update, whose
-                        // port `port_for` keeps.
-                        let lease = crate::apps::port_for(paths, &id, None)?;
-                        (records::InstallRecord { definition: rec.definition.with_port(lease.port), ..rec }, Some(lease))
-                    }
-                };
-                records::save(paths, &rec)
-            });
+            let saved = save_commit(paths, &m, def_of(&id, m.to));
             match &saved {
                 Ok(()) => {
                     if let Some(snapshot) = &m.snapshot {
                         // The update committed before this start: the window runs from its snapshot.
                         let unix = update_snapshot_unix(snapshot).unwrap_or_else(now);
-                        record_last_update(paths, t, &id, m.from, m.to, snapshot, &m.old_record, unix);
+                        record_last_update(paths, &|i, n| t.drop_snapshot(i, n), &id, m.from, m.to, snapshot, &m.old_record, unix);
                     }
                     crate::log(paths, &format!("update {id}: an update had reached its commit; the record of revision {} is saved now", m.to));
                 }
@@ -1705,6 +1748,28 @@ mod tests {
         }
     }
 
+    /// Audit T-F3: the real target's pull masks with the installed apps' own secret values (read
+    /// from the distro), not only with the generic patterns.
+    #[test]
+    fn the_distro_targets_pull_masks_the_apps_secrets() {
+        let paths = konak("pull-redact-wired");
+        let name = crate::redact::secret_names(&paths).remove(0);
+        // The shape Konak generates (`redact::env_values`).
+        let secret = "a0b1c2d3".repeat(8);
+        let (env, said) = (format!("{name}={secret}\n"), format!("Error: denied for {secret}\n"));
+        let _fake = shell::fake::distro(move |script, _| match script == PULL_SH {
+            true => shell::Out { ok: false, code: Some(125), text: said.clone() },
+            false => shell::Out { ok: true, code: Some(0), text: env.clone() },
+        });
+        let target = DistroUpdateTarget(&paths, Supervisor::new(paths.clone()));
+        let err = target.pull(&chain()[1]).unwrap_err();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for text in [log.as_str(), err.as_str()] {
+            assert!(text.contains("Error: denied") && !text.contains(&secret), "{text}");
+        }
+    }
+
     /// An app with no state needs room for the images only: `images + MARGIN` and the distro's
     /// margin free is enough in the distro, one byte less is not.
     #[test]
@@ -1928,6 +1993,57 @@ mod tests {
         assert_eq!(t2.calls(), s(&["resume jellyfin"]));
         assert!(!left);
         assert_eq!(rev, Some(3));
+    }
+
+    /// Audit X4: while Konak runs, an operation on an app whose commit could not save its record at
+    /// start tries the save again (`retry_commit`) instead of waiting for the next start. Another
+    /// app, or an update before its commit, is not touched.
+    #[test]
+    fn a_commit_whose_record_save_failed_is_retried_while_konak_runs() {
+        let defs = chain();
+        let def_of = |_: &str, rev: u32| defs.iter().find(|d| d.revision() == rev).cloned();
+        let paths = konak("commit-retry-running");
+        mark_phase(&paths, "commit", true);
+        let file = records::path(&paths, ID).unwrap();
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, br#"{"format":99,"definition":{"port":17150,"health_path":"/"}}"#).unwrap();
+        let dropped = std::cell::RefCell::new(vec![]);
+        let drop = |i: &str, n: &str| dropped.borrow_mut().push(format!("{i} {n}"));
+        let still_failing = retry_commit_with(&paths, ID, &def_of, &drop);
+        let kept = inflight_file(&paths).exists();
+        std::fs::write(&file, &good).unwrap();
+        let other = retry_commit_with(&paths, "nextcloud", &def_of, &drop);
+        let retried = retry_commit_with(&paths, ID, &def_of, &drop);
+        let (left, rev) = (inflight_file(&paths).exists(), revision(&paths));
+        let last = State::load(&paths).apps[0].last_update.as_ref().map(|l| (l.from, l.to, l.snapshot.clone()));
+        mark_phase(&paths, "rendered", true);
+        let before_commit = retry_commit_with(&paths, ID, &def_of, &drop);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(!still_failing && kept, "a save that still fails keeps the operation record");
+        assert!(!other, "another app's operation does not finish it");
+        assert!(retried && !left, "the save works now: finished");
+        assert_eq!(rev, Some(3));
+        assert_eq!(last, Some((Some(1), 3, "update-1".to_string())), "Undo is offered from its snapshot");
+        assert!(!before_commit, "only a commit is finished here; a rollback waits for the next start");
+        assert!(dropped.borrow().is_empty());
+    }
+
+    /// Audit T-F1 (item 32 at the adapter): the real target's `open_route` opens the route without
+    /// the postponed re-render, which would render the record on disk (the old revision's) over the
+    /// migrated state; `resume_route` does it. The fake target cannot tell them apart.
+    #[test]
+    fn the_distro_targets_open_route_does_not_rerender() {
+        let src = include_str!("update.rs");
+        let adapter = &src[src.find("impl UpdateTarget for DistroUpdateTarget<'_> {").unwrap()..];
+        let body = |f: &str| -> Vec<String> {
+            let start = &adapter[adapter.find(f).unwrap_or_else(|| panic!("{f} missing"))..];
+            let end = start.find("\n    }\n").unwrap();
+            start[..end].lines().skip(1).map(str::trim).filter(|l| !l.starts_with("//")).map(String::from).collect()
+        };
+        let (open, resume) = (body("fn open_route(&self, id: &str) {"), body("fn resume_route(&self, id: &str) {"));
+        assert!(!open.iter().any(|l| l.contains("rerender_postponed")), "{open:?}");
+        assert!(resume.iter().any(|l| l == "crate::apps::rerender_postponed(self.0, id);"), "{resume:?}");
+        assert!(open.iter().any(|l| l == "self.1.resume_route(id);"), "{open:?}");
     }
 
     /// Konak ended after the snapshot (or mid-render): the next start rewinds the app to it, with

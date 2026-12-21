@@ -24,6 +24,9 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { appMeta, appTexts } from "#lib/catalog.ts";
 import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "#lib/panel/api.ts";
 
+/** How many restore notices were dismissed since the page loaded (`restore_notice`). */
+let restoreNoticesDismissed = 0;
+
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -462,9 +465,14 @@ export function installMock() {
           throw "backup_not_running";
         case "restore_notice": {
           const q = new URLSearchParams(location.search);
-          return q.has("rolledback") ? { app: "nextcloud", kind: "rolled_back" } : q.has("recordnotsaved") ? { app: "nextcloud", kind: "record_not_saved" } : null;
+          const waiting = [
+            ...(q.has("rolledback") ? [{ app: "nextcloud", kind: "rolled_back" }] : []),
+            ...(q.has("recordnotsaved") ? [{ app: "nextcloud", kind: "record_not_saved" }] : []),
+          ];
+          return waiting[restoreNoticesDismissed] ?? null;
         }
         case "dismiss_restore_notice":
+          restoreNoticesDismissed++;
           return null;
         case "last_scheduled_backup":
           return new URLSearchParams(location.search).has("backupfail")

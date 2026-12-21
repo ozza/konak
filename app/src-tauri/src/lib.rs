@@ -1136,11 +1136,14 @@ fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     Menu::with_items(app, &[&open, &quit])
 }
 
-/// `current` is required once a password is set. The password is never logged or returned.
+/// `current` is required once a password is set. The password is never logged or returned; it is
+/// kept as a secret (wiped when dropped) from the command's first step.
 #[tauri::command]
 async fn set_backup_password(app: AppHandle, current: Option<String>, new: String) -> Result<(), String> {
+    let (current, new) = (current.map(age::secrecy::SecretString::from), age::secrecy::SecretString::from(new));
     blocking(app, move |p| {
-        let r = settings::set_password(p, current.as_deref(), &new);
+        use age::secrecy::ExposeSecret;
+        let r = settings::set_password(p, current.as_ref().map(|c| c.expose_secret()), new.expose_secret());
         log(p, &format!("backup password {}", if r.is_ok() { "set" } else { "not changed" }));
         r
     })
@@ -1574,6 +1577,7 @@ async fn list_backups(app: AppHandle) -> Result<Vec<backup::BackupEntry>, String
 /// The manifest of a backup file; an empty `password` uses the stored one.
 #[tauri::command]
 async fn inspect_backup(app: AppHandle, path: String, password: String) -> Result<backup::Inspected, String> {
+    let password = age::secrecy::SecretString::from(password);
     blocking(app, move |p| backup::inspect(p, &path, &password)).await?
 }
 
@@ -1662,10 +1666,9 @@ async fn restore_backup(
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| restore::run(&k.paths, &host, &target, &guard, &req)));
             if r.is_err() {
                 log(&k.paths, "restore: the run panicked");
-                // The app whose turn was cut short goes back to its previous data, as at the next start.
-                restore::recover(&k.paths, &target);
-                // The failed run's own message says it; no second notice.
-                restore::clear_rolled_back(&k.paths);
+                // The app whose turn was cut short goes back to its previous data, as at the next
+                // start; the failed run's own message says it, so no notice.
+                restore::recover_after_panic(&k.paths, &target);
                 let held = host.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 for id in held {
                     restore::Host::release(&host, &id, &Err("internal error".into()));
@@ -1725,7 +1728,7 @@ fn busy_list(busy: &Mutex<HashSet<String>>, recovering: bool) -> Vec<(String, &'
 /// `busy_list` for the panel.
 #[tauri::command]
 fn busy_apps(app: AppHandle) -> Vec<(String, &'static str)> {
-    busy_list(&app.state::<Konak>().busy, backup::running_op().as_deref() == Some("recover"))
+    busy_list(&app.state::<Konak>().busy, backup::recovering())
 }
 
 /// Marks `ids` busy; returns those it marked (an id already busy is left to its holder).
@@ -1756,7 +1759,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
     let paths = k.paths.clone();
     // Only with something to recover: otherwise Quit and "Back up now" would be refused meanwhile
     // (the same for the record and copy upkeep below).
-    let guard = if has_unfinished_run(&paths) { backup::Guard::acquire("recover").ok() } else { None };
+    let guard = if has_unfinished_run(&paths) { backup::Guard::acquire(backup::RECOVER_OP).ok() } else { None };
     let held = if guard.is_some() { hold_busy(&k.busy, &recovery_apps(&paths)) } else { vec![] };
     // Before the thread, so a Konak update never sees the start sequence as finished early.
     let starting = konak_update::starting();
@@ -1800,7 +1803,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
                 let _awake = backup::KeepAwake::new();
                 // Seen by an uninstall or the installer's `--stop`, which wait for it instead of
                 // cutting a rollback in the middle.
-                let _marker = backup::RunMarker::new(&paths, "recover");
+                let _marker = backup::RunMarker::new(&paths, backup::RECOVER_OP);
                 // An app a backup stopped before Konak ended is started again, and one a restore
                 // left half done goes back to its previous data.
                 backup::recover(&paths, &backup::DistroApps(&paths));
@@ -1819,7 +1822,7 @@ fn start_services_and_recover(app: AppHandle, sup: Arc<Supervisor>, retry: bool,
         // now, and only when they have something to do (a cheap look at the files, no distro call),
         // and waited for when an operation already holds it.
         if started.is_ok() && (guard.is_some() || records::backfill_due(&paths) || update::snapshots_to_prune(&paths, installer::now())) {
-            let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting("recover")) };
+            let _records_guard = if guard.is_some() { None } else { Some(acquire_guard_waiting(backup::RECOVER_OP)) };
             // Apps installed before install records existed get one from the compose file they run.
             records::backfill_all(&paths, &|id| records::read_installed_compose(&paths, id));
             // Snapshots kept for Undo expire after `update::UNDO_DAYS`, and so does one no update names.
@@ -1998,7 +2001,7 @@ pub fn run() {
                 if installer::storage_known_ready() && update::tick_prune_due(&k.paths, installer::now(), &PRUNE_TRY) {
                     let (paths, sup) = (k.paths.clone(), k.sup.clone());
                     std::thread::spawn(move || {
-                        let Ok(_guard) = backup::Guard::acquire("recover") else { return };
+                        let Ok(_guard) = backup::Guard::acquire(backup::RECOVER_OP) else { return };
                         update::prune_snapshots(&paths, &update::DistroUpdateTarget(&paths, sup.clone()), installer::now());
                     });
                 }
@@ -2180,6 +2183,10 @@ mod tests {
         assert_eq!(busy_list(&busy, false), vec![("audiobookshelf".to_string(), "busy"), ("vikunja".to_string(), "busy")]);
         assert_eq!(busy_list(&busy, true), vec![("audiobookshelf".to_string(), "recover"), ("vikunja".to_string(), "recover")]);
         assert!(busy_list(&Mutex::new(HashSet::new()), true).is_empty());
+        // Audit T-F4: the command asks for the op the start-up recovery holds, by its one name.
+        let src = include_str!("lib.rs");
+        let command = &src[src.find("\nfn busy_apps(").unwrap()..];
+        assert_eq!(command.lines().nth(2).unwrap().trim(), "busy_list(&app.state::<Konak>().busy, backup::recovering())");
     }
 
     #[test]
@@ -2374,16 +2381,44 @@ mod tests {
         let body = &src[src.find("fn start_services_and_recover(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         let step = &body[body.find("if guard.is_none() {").expect("the recovery needs the guard")..];
-        let at = |s: &str| step.find(s).unwrap_or_else(|| panic!("{s} missing from the recovery step"));
+        // Audit X11 (45.10, T-F7): a whole line, so a statement commented out is missing.
+        let at = |s: &str| line_at(step, s).unwrap_or_else(|| panic!("{s} missing from the recovery step"));
         let order = [
             at("return;"),
-            at(r#"let _marker = backup::RunMarker::new(&paths, "recover");"#),
+            at("let _marker = backup::RunMarker::new(&paths, backup::RECOVER_OP);"),
             at("backup::recover(&paths, &backup::DistroApps(&paths));"),
             at("restore::recover(&paths, &restore::DistroTarget(&paths));"),
             at("update::recover(&paths, &update::Quiet, &update::DistroUpdateTarget(&paths, sup.clone()));"),
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
-        assert!(order[4] < at("},"), "all inside the step");
+        assert!(order[4] < step.find("},").unwrap(), "all inside the step");
+    }
+
+    /// The byte offset in `body` of a line that is exactly `stmt` once its indentation is taken off.
+    fn line_at(body: &str, stmt: &str) -> Option<usize> {
+        let mut at = 0;
+        for line in body.split_inclusive('\n') {
+            if line.trim() == stmt {
+                return Some(at);
+            }
+            at += line.len();
+        }
+        None
+    }
+
+    /// Audit X9: the backup password the panel sends to open a backup or to set it is moved into a
+    /// secret (wiped when dropped) as the command's first step; no plain `String` copy stays in
+    /// Konak. What Tauri's IPC parsing held before the command runs is out of Konak's reach.
+    #[test]
+    fn the_password_commands_keep_the_password_as_a_secret() {
+        let src = include_str!("lib.rs");
+        let first_line = |sig: &str| {
+            let body = &src[src.find(sig).unwrap_or_else(|| panic!("{sig} missing"))..];
+            body.lines().nth(1).unwrap().trim_start().to_string()
+        };
+        assert_eq!(first_line("async fn inspect_backup(app: AppHandle, path: String, password: String)"), "let password = age::secrecy::SecretString::from(password);");
+        assert_eq!(first_line("async fn set_backup_password(app: AppHandle, current: Option<String>, new: String)"), "let (current, new) = (current.map(age::secrecy::SecretString::from), age::secrecy::SecretString::from(new));");
+        let _: fn(&Paths, &str, &age::secrecy::SecretString) -> Result<backup::Inspected, String> = backup::inspect;
     }
 
     /// Every start brings konak-boot's script and unit up to date before the services start.
@@ -2576,12 +2611,13 @@ mod tests {
         let src = include_str!("lib.rs");
         let close = &src[src.find("if let WindowEvent::CloseRequested").unwrap()..];
         let close = &close[..close.find("\n        })").unwrap()];
+        // Audit X11 (T-F7): whole lines, so a statement commented out is missing.
         for line in ["api.prevent_close();", "let _ = window.hide();", "confirm::lock(&k.confirm).deny_current(installer::now());"] {
-            assert!(close.contains(line), "{line}: {close}");
+            assert!(line_at(close, line).is_some(), "{line}: {close}");
         }
         let answer = &src[src.find("fn mcp_answer(").unwrap()..];
         let answer = &answer[..answer.find("\n}\n").unwrap()];
-        assert!(answer.contains("confirm::lock(&k.confirm).answer(&id, approve, &ticked.unwrap_or_default(), installer::now())"), "{answer}");
+        assert!(line_at(answer, "confirm::lock(&k.confirm).answer(&id, approve, &ticked.unwrap_or_default(), installer::now())").is_some(), "{answer}");
         assert_eq!(answer.matches("approve").count(), 2, "approve is passed as given: {answer}");
     }
 
