@@ -1130,7 +1130,7 @@ fn read_install_key(paths: &Paths) -> Result<Option<InstallKey>, String> {
 /// hard-linked to the name), so two processes never make two keys: the one that loses uses the
 /// winner's. A key file that exists but cannot be read or unprotected is never replaced: `None`
 /// (no proof made, no backup own) until it can be read again.
-fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
+pub(crate) fn install_key(paths: &Paths, create: bool) -> Option<InstallKey> {
     match read_install_key(paths) {
         Ok(Some(key)) => return Some(key),
         Ok(None) if !create => return None,
