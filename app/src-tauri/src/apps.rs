@@ -591,16 +591,22 @@ pub(crate) fn port_free(port: u16) -> bool {
 }
 
 /// Whether app `port` can be used on Windows: nothing holds it on 127.0.0.1 (where Caddy reaches the
-/// app), and nothing holds its IP port (`catalog::lan_port`) on the wildcard address or the LAN IP
-/// (where Caddy serves the app by IP). Windows lets a specific address be bound over a wildcard
-/// holder, and under mirrored WSL a distro listener holds a port without a Windows listener, so only
-/// a bind on each address shows it. Off loopback the probe binds and never listens
+/// app), nor on the wildcard address or the LAN IP (in mirrored WSL the app's distro listener takes
+/// those too), and nothing holds its IP port (`catalog::lan_port`) on the wildcard address or the
+/// LAN IP (where Caddy serves the app by IP). Windows lets a specific address be bound over a
+/// wildcard holder, and under mirrored WSL a distro listener holds a port without a Windows
+/// listener, so only a bind on each address shows it. Off loopback the probe binds and never listens
 /// (`services::can_bind`), so the firewall never asks.
 pub(crate) fn port_free_on(port: u16, lan_ip: Option<&str>) -> bool {
     let ip_port = catalog::lan_port(port);
+    let off_loopback = |p: u16| crate::services::can_bind("0.0.0.0", p) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, p));
+    // Probed before the loopback listener below, which would hold the app port itself.
+    if !off_loopback(port) {
+        return false;
+    }
     // Held, by name, for the whole probe.
     let loopback = std::net::TcpListener::bind(("127.0.0.1", port));
-    let free = loopback.is_ok() && crate::services::can_bind("0.0.0.0", ip_port) && lan_ip.is_none_or(|ip| crate::services::can_bind(ip, ip_port));
+    let free = loopback.is_ok() && off_loopback(ip_port);
     drop(loopback);
     free
 }
@@ -1032,7 +1038,14 @@ fn mounts_differ(paths: &Paths, id: &str) -> Result<bool, String> {
 /// app's containers would leave them on the bare mount point. Failures are logged.
 pub(crate) fn refresh_changed_mounts(paths: &Paths, ids: &[String], busy: &std::sync::Mutex<std::collections::HashSet<String>>) {
     let mut waited = false;
+    // An unfinished update or restore may have rendered a revision other than the record's on disk
+    // (its save failed); its own recovery puts that right, so its units are left as they are.
+    let unfinished = [crate::update::inflight_app(paths), crate::restore::inflight_app(paths)];
     for id in ids {
+        if unfinished.iter().any(|u| u.as_deref() == Some(id.as_str())) {
+            crate::log(paths, &format!("mounts of {id} not refreshed: its update or restore did not finish"));
+            continue;
+        }
         match mounts_differ(paths, id) {
             Ok(true) => {}
             Ok(false) => continue,
@@ -1300,15 +1313,27 @@ fn backfill_now(paths: &Paths, id: &str, read_compose: &records::ReadCompose) ->
 }
 
 /// What routing and health checks need of an installed app. A newer record still serves; a legacy
-/// one does not (its layout is refused). Only a record knows the app's port: a missing or unreadable
-/// one, or one without a port, serves nothing (port 0 never reaches Caddy or the panel).
+/// one does not (its layout is refused). Only a record knows the app's port: a missing one, or one
+/// without a port, serves nothing (port 0 never reaches Caddy or the panel). An unreadable one
+/// serves from its `definition` when its JSON still reads (`records::serve_lenient`), else what it
+/// served last in this process: a read that fails a moment never drops the route (and restarts
+/// Caddy and mDNS for it).
 pub fn serve(paths: &Paths, id: &str) -> Option<Serve> {
-    match records::load(paths, id) {
+    static LAST: std::sync::Mutex<Vec<(std::path::PathBuf, String, Serve)>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = |l: &(std::path::PathBuf, String, Serve)| l.0 == paths.home && l.1 == id;
+    let got = match records::load(paths, id) {
         Ok(Loaded::Known(r)) => Some(Serve::from(&r.definition)),
         Ok(Loaded::Newer { serve, .. }) => Some(serve),
-        Ok(Loaded::Legacy { .. } | Loaded::Missing) | Err(_) => None,
+        Ok(Loaded::Legacy { .. } | Loaded::Missing) => None,
+        Err(_) => return records::serve_lenient(paths, id).or_else(|| last.iter().find(|l| slot(l)).map(|l| l.2.clone())).filter(|s| s.port != 0),
     }
-    .filter(|s| s.port != 0)
+    .filter(|s| s.port != 0);
+    last.retain(|l| !slot(l));
+    if let Some(s) = &got {
+        last.push((paths.home.clone(), id.to_string(), s.clone()));
+    }
+    got
 }
 
 fn installed(paths: &Paths, id: &str) -> Result<InstalledApp, String> {
@@ -1698,9 +1723,11 @@ pub struct Installed {
 /// a fresh install or a repair. Removing the app cancels that recovery instead (`remove`).
 /// `restore_unfinished` while a restore of the app did not finish (`restore-inflight.json` names
 /// it; its rollback failed): the next start's rollback would replace whatever the app wrote
-/// meanwhile. Panel and MCP both come through here (install, start, restart, rename, claim).
+/// meanwhile. Panel and MCP both come through here (install, start, stop, restart, rename, claim).
 fn refuse_unfinished(paths: &Paths, id: &str) -> Result<(), String> {
-    if crate::update::inflight_app(paths).as_deref() == Some(id) {
+    // An update at its commit whose record could not be saved at start is finished first, when
+    // the save works now (`retry_commit`).
+    if crate::update::inflight_app(paths).as_deref() == Some(id) && !crate::update::retry_commit(paths, id) {
         return Err("update_unfinished".into());
     }
     if crate::restore::inflight_app(paths).as_deref() == Some(id) {
@@ -1803,7 +1830,7 @@ pub fn forget_kept(paths: &Paths, id: &str) -> Result<(), String> {
 /// Why Start afresh is refused while `op` holds the run guard: Konak's own upkeep
 /// (`backup_housekeeping`), else a backup, restore or update (`forget_run_running`).
 fn forget_refusal(op: Option<&str>) -> &'static str {
-    if op == Some("recover") {
+    if op == Some(crate::backup::RECOVER_OP) {
         "backup_housekeeping"
     } else {
         "forget_run_running"
@@ -2171,6 +2198,8 @@ fn set_stopped(paths: &Paths, id: &str, stopped: bool) -> Result<(), String> {
 /// is merely stopped would come back after a distro restart or a reboot. With none left there is
 /// nothing to start, and this needs no change to the boot unit already written into existing distros.
 pub fn stop(paths: &Paths, id: &str) -> Result<(), String> {
+    // Another app's update may be running this app's recovery outside the busy set.
+    refuse_unfinished(paths, id)?;
     installed(paths, id)?;
     let out = shell::distro_script(&paths.distro, REMOVE_SH, &[id, "keep"]);
     crate::log(paths, &format!("stop {id}: {}", redacted(paths, &tail(&out.text, 2))));
@@ -2631,6 +2660,68 @@ pub(crate) mod tests {
         for r in refused {
             assert_eq!(r.unwrap_err(), "restore_unfinished");
         }
+    }
+
+    /// Stop is refused too while an update of the app did not finish: another app's update runs
+    /// that recovery outside the busy set, and a stop would take the containers down under its
+    /// render or rewind. Other apps are not affected (their stop reaches the distro).
+    #[test]
+    fn an_unfinished_update_refuses_the_apps_stop() {
+        let paths = crate::settings::tests::temp_paths("unfinished-update-stop");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let body = serde_json::json!({"id": "jellyfin", "from": 1, "to": 2, "steps_done": [], "phase": "rendered", "snapshot": "update-1", "old_record": null});
+        std::fs::write(paths.home.join("update-inflight.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+        let refused = stop(&paths, "jellyfin");
+        std::fs::write(paths.home.join("restore-inflight.json"), r#"{"app":"jellyfin","had_old":true,"old":null,"phase":"restore"}"#).unwrap();
+        std::fs::remove_file(paths.home.join("update-inflight.json")).unwrap();
+        let refused_restore = stop(&paths, "jellyfin");
+        let stopped = State::load(&paths).apps[0].stopped;
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(refused.unwrap_err(), "update_unfinished");
+        assert_eq!(refused_restore.unwrap_err(), "restore_unfinished");
+        assert!(!stopped);
+    }
+
+    /// Audit X4: an update of the app at its commit, whose record could not be saved at start, is
+    /// finished by the next operation on the app when the save works now; it is not refused.
+    #[test]
+    fn an_operation_finishes_an_update_whose_commit_record_was_not_saved() {
+        let paths = crate::settings::tests::temp_paths("unfinished-commit-retried");
+        let mut st = state_with(&[("jellyfin", "media")]);
+        st.done = true;
+        st.save(&paths);
+        let def = catalog::get("jellyfin").unwrap();
+        let old = serde_json::to_value(crate::records::from_catalog(def)).unwrap();
+        let body = serde_json::json!({"id": "jellyfin", "from": def.revision(), "to": def.revision(), "steps_done": [], "phase": "commit", "snapshot": null, "old_record": old});
+        std::fs::write(paths.home.join("update-inflight.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+        // The run guard is the whole process's: other tests take it for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let guard = loop {
+            match crate::backup::Guard::acquire("update") {
+                Ok(g) => break g,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+            assert!(std::time::Instant::now() < deadline, "the run guard stays held");
+        };
+        // Another app's update may be finishing this one right now (item 33): still refused.
+        let during_a_run = refuse_unfinished(&paths, "jellyfin");
+        let kept = paths.home.join("update-inflight.json").exists();
+        drop(guard);
+        let allowed = loop {
+            let r = refuse_unfinished(&paths, "jellyfin");
+            if r.is_ok() || std::time::Instant::now() >= deadline {
+                break r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let left = paths.home.join("update-inflight.json").exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(during_a_run, Err("update_unfinished".into()));
+        assert!(kept);
+        assert_eq!(allowed, Ok(()));
+        assert!(!left);
     }
 
     /// Removing an app with its data (the way out of a restore whose rollback failed) cancels that
@@ -3547,6 +3638,46 @@ pub(crate) mod tests {
         assert_eq!(definition(&paths, "nextcloud"), Err("record_unreadable".to_string()));
     }
 
+    /// Item 45.15 (T6-b): an app whose record a newer Konak wrote can still be stopped, started,
+    /// read (logs) and removed, offline (a fake distro): none of them needs its definition. Keep
+    /// data leaves the record byte for byte; delete data removes it.
+    #[test]
+    fn a_newer_record_can_be_stopped_started_read_and_removed() {
+        let paths = crate::settings::tests::temp_paths("newer-ops");
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        write_newer_record(&paths, "jellyfin");
+        let file = paths.records_dir().join("jellyfin.json");
+        let before = std::fs::read(&file).unwrap();
+        let calls: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let c = calls.clone();
+        let fake = shell::fake::distro(move |script, args| {
+            if script != REMOVE_SH && script != crate::installer::STORAGE_SH && !args.is_empty() {
+                c.borrow_mut().push(format!("compose {}", args.join(" ")));
+            } else if !args.is_empty() {
+                c.borrow_mut().push(format!("{} {}", script_name(script), args.join(" ")));
+            }
+            shell::Out { ok: true, code: Some(0), text: "web-1  | 2026-11-22T10:00:00Z hello\n".into() }
+        });
+        let stopped = stop(&paths, "jellyfin").map(|()| State::load(&paths).apps[0].stopped);
+        let started = start(&paths, "jellyfin").map(|()| State::load(&paths).apps[0].stopped);
+        let log = logs(&paths, "jellyfin", 10);
+        let kept = remove(&paths, "jellyfin", false).map(|()| (State::load(&paths).apps.len(), std::fs::read(&file).ok()));
+        let ran_before_delete = calls.borrow().len();
+        state_with(&[("jellyfin", "movies")]).save(&paths);
+        let deleted = remove(&paths, "jellyfin", true).map(|()| file.exists());
+        drop(fake);
+        let calls = calls.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(stopped, Ok(true));
+        assert_eq!(started, Ok(false));
+        assert_eq!(log, Ok("web-1  | 2026-11-22T10:00:00Z hello".to_string()));
+        assert_eq!(kept, Ok((0, Some(before))), "keep data keeps the newer record as it is");
+        assert_eq!(deleted, Ok(false), "delete data removes it");
+        assert_eq!(&calls[..2], ["remove jellyfin keep", "storage mounts-start jellyfin"], "{calls:?}");
+        assert!(calls[..ran_before_delete].iter().any(|c| c.starts_with("compose jellyfin")), "{calls:?}");
+        assert_eq!(&calls[ran_before_delete..], ["remove jellyfin --delete-data", "storage mounts-remove jellyfin", "storage app-delete jellyfin"], "{calls:?}");
+    }
+
     #[test]
     fn serve_survives_newer_and_unreadable() {
         let paths = crate::settings::tests::temp_paths("serve-survive");
@@ -3556,6 +3687,31 @@ pub(crate) mod tests {
         // Its port cannot be read: nothing to route to (the catalog's entry has no port).
         assert_eq!(serve(&paths, "nextcloud"), None);
         assert_eq!(serve(&paths, "no-such-app"), None);
+    }
+
+    /// A record that turns unreadable keeps its app's route: a transient read error (a file another
+    /// program holds a moment) must not drop the site and restart Caddy and mDNS twice. One whose
+    /// JSON still reads but no longer decodes serves from its `definition`, as a newer record does.
+    /// A record that is gone, or legacy, serves nothing.
+    #[test]
+    fn an_unreadable_record_keeps_its_route() {
+        let paths = crate::settings::tests::temp_paths("serve-keeps");
+        crate::records::save(&paths, &crate::records::from_catalog(&catalog::get("jellyfin").unwrap().with_port(17124))).unwrap();
+        let good = serve(&paths, "jellyfin");
+        write_record(&paths, "jellyfin", "{oops");
+        let broken = serve(&paths, "jellyfin");
+        crate::records::remove(&paths, "jellyfin").unwrap();
+        let gone = serve(&paths, "jellyfin");
+        write_record(&paths, "jellyfin", "{oops");
+        let after_gone = serve(&paths, "jellyfin");
+        let undecodable = format!(r#"{{"format":{},"revision":1,"definition":{{"port":17125,"health_path":"/h","https":true,"not_a_field":1}}}}"#, records::FORMAT);
+        write_record(&paths, "nextcloud", &undecodable);
+        let lenient = serve(&paths, "nextcloud");
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(good.as_ref().map(|s| s.port), Some(17124));
+        assert_eq!(broken, good, "the route stays");
+        assert_eq!((gone, after_gone), (None, None), "a removed record forgets it");
+        assert_eq!(lenient.map(|s| (s.port, s.https)), Some((17125, true)));
     }
 
     /// Port 0 never reaches Caddy or the panel: a record without a port, or no record (the catalog's
@@ -3628,12 +3784,17 @@ pub(crate) mod tests {
         s.apps.push(InstalledApp { id: "nextcloud".into(), name: "git".into(), installed_unix: 1, claimed: false, stopped: false, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = claim(&paths, "immich").unwrap_err();
-        // The distro does not exist, so the re-render with claimed_env fails.
+        // Item 45.5: its install record with its port (without one the claim fails before any
+        // render, `install_no_port`), and a fake distro whose every script fails with a known text,
+        // so the re-render with claimed_env fails for that reason (no wsl.exe runs).
+        records::save(&paths, &records::from_catalog(&catalog::get("nextcloud").unwrap().with_port(17110))).unwrap();
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: false, code: Some(1), text: "fake distro refused".into() });
         let failed = claim(&paths, "nextcloud");
+        drop(fake);
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
-        assert!(failed.is_err());
+        assert_eq!(failed, Err("storage_mounts_failed: fake distro refused".to_string()));
         assert!(!after.apps[0].claimed, "claimed only after a successful re-render");
     }
 
@@ -3862,8 +4023,9 @@ pub(crate) mod tests {
 
     /// The app port must be free on 127.0.0.1, where Caddy reaches the app; its IP port (app port +
     /// 100) must be free on the wildcard address, where another program or (in mirrored WSL) a
-    /// distro listener holds it. A holder of the app port on the wildcard alone does not matter:
-    /// Caddy never binds the app port off loopback. The test holds ports of its own.
+    /// distro listener holds it. The app port must be free on the wildcard address too (item 42.15):
+    /// in mirrored WSL the app's own distro listener takes it off loopback as well. The test holds
+    /// ports of its own.
     #[test]
     fn the_ip_port_must_be_free_on_the_wildcard_address() {
         let (held, ip_port) = hold_ip_port("0.0.0.0");
@@ -3873,7 +4035,7 @@ pub(crate) mod tests {
         drop(held);
         assert!(port_free_on(app_port, None));
         let (held, port) = hold_port("0.0.0.0", catalog::lan_port, "0.0.0.0");
-        assert!(port_free_on(port, None), "the app port {port} held on 0.0.0.0 only");
+        assert!(!port_free_on(port, None), "the app port {port} held on 0.0.0.0");
         drop(held);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -3885,7 +4047,7 @@ pub(crate) mod tests {
     #[test]
     fn the_ip_port_must_be_free_on_the_lan_ip() {
         let Some(ip) = crate::services::lan_ip() else {
-            eprintln!("skipped: this PC has no non-loopback IPv4 address");
+            crate::restore::script_tests::skip_or_fail("this PC has no non-loopback IPv4 address");
             return;
         };
         let (held, ip_port) = hold_ip_port(&ip);
@@ -3895,6 +4057,13 @@ pub(crate) mod tests {
         drop(held);
         assert!(without_lan_leg, "only the LAN IP leg may see {ip}:{ip_port}");
         assert!(!with_lan_leg, "IP port held on {ip}:{ip_port}");
+        // The app port held on the LAN IP alone (item 42.15).
+        let (held, port) = hold_port(&ip, catalog::lan_port, "0.0.0.0");
+        let without_lan_leg = port_free_on(port, None);
+        let with_lan_leg = port_free_on(port, Some(&ip));
+        drop(held);
+        assert!(without_lan_leg, "only the LAN IP leg may see {ip}:{port}");
+        assert!(!with_lan_leg, "app port held on {ip}:{port}");
     }
 
     /// An update's rewind reaches the revert even when the app folder is gone (Konak ended inside
@@ -4084,16 +4253,27 @@ backup-2
         s.apps.push(InstalledApp { id: "jellyfin".into(), name: "movies".into(), installed_unix: 1, claimed: true, stopped: true, last_update: None, skipped_revision: None });
         s.save(&paths);
         let not_installed = stop(&paths, "immich").unwrap_err();
-        // The distro does not exist, so `down` and `up -d` fail.
-        let stop_failed = stop(&paths, "nextcloud").is_err();
-        let start_failed = start(&paths, "jellyfin").is_err();
+        // Item 45.5: a fake distro whose every script fails with a known text, so `down` and
+        // `up -d` fail for that reason (no wsl.exe runs).
+        let fake = shell::fake::distro(|_, _| shell::Out { ok: false, code: Some(1), text: "fake distro refused".into() });
+        let stop_failed = stop(&paths, "nextcloud");
+        let start_failed = start(&paths, "jellyfin");
         let restart_failed = restart(&paths, "jellyfin").unwrap_err();
+        let failed_state = State::load(&paths);
+        drop(fake);
+        let fake = shell::fake::distro(|_, _| ran_ok());
+        let stop_ok = stop(&paths, "nextcloud");
+        let start_ok = start(&paths, "jellyfin");
+        drop(fake);
         let after = State::load(&paths);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(not_installed, "not_installed");
-        assert!(stop_failed && start_failed);
-        assert!(restart_failed.starts_with("start of jellyfin failed"), "restart of a stopped app starts it: {restart_failed}");
-        assert!(!after.apps[0].stopped && after.apps[1].stopped);
+        assert_eq!(stop_failed, Err("stop of nextcloud failed: fake distro refused".to_string()));
+        assert_eq!(start_failed, Err("start of jellyfin failed: storage_mounts_failed: fake distro refused".to_string()));
+        assert_eq!(restart_failed, "start of jellyfin failed: storage_mounts_failed: fake distro refused", "restart of a stopped app starts it");
+        assert!(!failed_state.apps[0].stopped && failed_state.apps[1].stopped, "a failure changes no flag");
+        assert_eq!((stop_ok, start_ok), (Ok(()), Ok(())));
+        assert!(after.apps[0].stopped && !after.apps[1].stopped, "a success changes it");
     }
 
     /// The reservations are process-wide: the test's own ids and names, which no other test uses,
@@ -4312,11 +4492,22 @@ c");
         let done = run(true, &[]);
         let slow = run(false, &[]);
         let held = run(true, &["jellyfin"]);
+        // Audit X2: an app whose update or restore did not finish keeps the new revision's units;
+        // its record on disk may still be the old one's.
+        let mut unfinished = vec![];
+        for file in ["update-inflight.json", "restore-inflight.json"] {
+            std::fs::write(paths.home.join(file), r#"{"id":"jellyfin","app":"jellyfin"}"#).unwrap();
+            unfinished.push(run(true, &[]));
+            std::fs::remove_file(paths.home.join(file)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&paths.home);
         let expected = ["check jellyfin", "wait", "mounts-write jellyfin busy=true", "check vaultwarden"].map(String::from).to_vec();
         assert_eq!(done, (expected.clone(), vec![]));
         assert_eq!(slow, (expected, vec![]), "a boot still running at the end of the wait: written anyway");
         assert_eq!(held, (["check jellyfin", "check vaultwarden"].map(String::from).to_vec(), vec!["jellyfin".to_string()]));
+        for u in unfinished {
+            assert_eq!(u, (vec!["check vaultwarden".to_string()], vec![]));
+        }
     }
 
     #[test]
@@ -5455,6 +5646,14 @@ time="2026-11-24" level=warning msg="something""#;
     /// (which probe for real and take ports from the bottom) never meet these.
     fn high(port: u16) -> bool {
         port >= 17180
+    }
+
+    /// Item 45.22: `high` and the `port_for_*` tests name ports of this block (17101, 17180-17191),
+    /// so a changed block fails here, with the reason, rather than in those tests or not at all.
+    #[test]
+    fn the_port_tests_hold_for_this_block() {
+        assert_eq!(catalog::PORT_RANGE, 17100..=17199, "the port_for_* tests name ports of the block: move them with it");
+        assert!((17180..=17199).all(|p| high(p) && catalog::PORT_RANGE.contains(&p)) && !high(17179));
     }
 
     fn save_with_port(paths: &Paths, id: &str, port: u16) {

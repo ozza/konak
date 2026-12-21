@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { t } from "$lib/i18n";
-  import { appMeta } from "$lib/catalog";
+  import { t } from "#lib/i18n.ts";
+  import { appMeta } from "#lib/catalog.ts";
   import { appDescription, appName, dataOnlyInKonak, formatBytes, type AppInfo, type Failure, type HostInfo, type InstallChoices, type KeptApp, type Manifest, type Op } from "./api";
   import AfreshDialog from "./AfreshDialog.svelte";
   import AppTile from "./AppTile.svelte";
@@ -200,7 +200,7 @@
           <p role="status" class="text-[13px]">{t("panel.busy.forget_kept")}</p>
         {:else}
           {#if keptOf(pick.id)}
-            {@const id = pick.id}
+            {const id = $derived(pick.id)}
             <div class="flex flex-col items-start gap-2 rounded-[10px] bg-raised px-3.5 py-3">
               <p class="text-[13px] font-semibold">{t("panel.add.kept_badge")}</p>
               <p class="text-[13px] text-text-2">{t("panel.add.kept_note", { name: appName(id) })}</p>
@@ -243,7 +243,7 @@
 </section>
 
 {#if wizard}
-  {@const id = wizard.id}
+  {const id = $derived(wizard.id)}
   <InstallWizard
     entry={wizard}
     {apps}

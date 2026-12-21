@@ -8,6 +8,114 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-21
+
+### Fixed
+- **An interrupted backup no longer blocks an uninstall.** When Konak ended in the middle of a backup or
+  restore and Windows later gave its process number to another Konak process, the uninstall could wait
+  for a backup that was not running and then refuse.
+- **The window shows apps that are busy when it opens.** An app Konak was still working on when the window
+  opened or reloaded (after a language change, or while Konak finished an interrupted backup, restore or
+  update) now shows as busy until it is done, and its update section no longer warns that it is offline
+  meanwhile.
+- **The window opens even when Konak's settings do not answer.** It waits at most a few seconds for them,
+  and the theme can be changed when the settings cannot be read. The Settings page also stops waiting after a
+  few seconds and says so, instead of showing "Loading" for as long as they do not answer.
+- **Backup and restore details are easier to follow.** The backup history shows the details of a failed
+  run and writes out "Not checked" for a backup this PC has no record of; the restore summary says why a
+  folder could not be restored; after opening a backup the keyboard focus moves to what it holds; and the
+  restore warns when an app keeps files in the Photos or Media folder that the backup does not hold.
+- **Smaller fixes in the window:** an empty size shows as 0 KB, every checkbox, option and password field
+  shows where the keyboard is, the sidebar group with This PC and Updates is called "Konak", and two
+  backup settings texts are clearer.
+- **An update finished at start never puts the old settings back over the updated data.** When Konak
+  ended at the very end of an app update and could not save the new install record at the next start,
+  the app could be set up again from its old revision, or restarted on its old revision's folders; it now
+  keeps running as updated, on the updated folders, until the record is saved. The next Stop, Start or other
+  action on the app tries the save again, so it no longer waits for Konak to be restarted.
+- **Undo keeps its full time after an interrupted update.** An update that Konak finished at its next
+  start counted the Undo days from that start instead of from the update.
+- **Stop waits for an unfinished update or restore.** Stopping an app whose update or restore Konak had
+  not finished yet could take the app down in the middle of Konak putting it right; it is now refused
+  with the same message as Start.
+- **An app keeps its address when its install record cannot be read for a moment.** Its site no longer
+  disappears, and the address names on the network no longer restart, each time the record cannot be
+  read.
+- **Backup and restore folder warnings cover every app.** The notes about Photos, Media and an app's own
+  folders also name apps that Konak's catalog no longer has.
+- **The restore note about an older backup says "revision"** and promises an update only for apps
+  Konak still offers. An app installed by a newer Konak now says so on its update page, also when
+  this Konak no longer offers the app.
+- **A backup is never mistaken for one made on another PC** because of a decimal number in an install
+  record.
+- **Leftover temporary files are cleaned up.** Files a crash left while Konak saved an install record
+  or its backup key are removed at the next start.
+- **A restore never half-finishes an app.** When Konak could not note that an app's restore was about to be
+  completed, it went on anyway, and a Konak closed right then could later undo that app to data already deleted.
+  The app's restore now fails instead, and the app keeps the data it had. When the drive is too full for
+  Konak to put its list of apps back as well, the next start puts it back, and no later app is restored meanwhile.
+- **An undone restore puts back an app's pending setup steps.** When a restore of an app was undone, a
+  set-up Konak still owed the app (after a rename or an update) was forgotten, and a step meant for the
+  restored data could run on the old data instead.
+- **Opening a backup file in the restore dialog stays quick.** Looking for the backup's certificate no longer
+  reads through all of a large backup made by an earlier Konak; past a limit the dialog shows it without it.
+- **A restore that Konak finished at its start says when the app's install record could not be saved.**
+  The window shows a notice naming the app, instead of only a line in the log. Dismissing another restore
+  notice shown before it no longer hides it, and a restore that failed while Konak was running no longer
+  shows it as cut short by Konak closing.
+- **A backup cut short is in the backup history.** When Konak was closed or the PC turned off during a
+  backup, the run left no trace; it is now listed as a backup that did not finish.
+- **A cancelled backup lists only the apps it got to.** Its row in the backup history named every app chosen,
+  also those it never reached.
+- **A restore that stops at its first checks says when it changed something.** If it first had to undo or
+  complete an earlier restore that had not finished, it now says so instead of reading as if nothing changed.
+- **Files with long non-English names are restored.** A file whose name has many accented or Turkish letters
+  was refused although Windows accepts the name. A file name too close to Windows' limit of 255 characters
+  for the restore to write it safely is reported as a name the restore refused, instead of a system error.
+- **Restored photos and files keep their dates.** Files a restore writes into Photos, Media or an app's folder
+  get the date they had when they were backed up, instead of the day of the restore. A file whose date the
+  target cannot hold (a USB drive refuses dates before 1980) is still restored, with the day of the restore.
+- **A restore says when a file may be incomplete.** A file that was being changed while the backup read it is
+  still restored, but the restore now says its copy may be incomplete instead of passing it off as whole.
+- **No leftover temporary files from a cut-short restore.** The hidden temporary files a restore leaves when
+  Konak ends in the middle of it are removed by the next restore into the same folders.
+- **A stopped app stays stopped after an interrupted backup.** An app that was not running when a backup reached
+  it was started by Konak's next start if the backup had been cut short.
+- **A backup says when an app did not come back.** After its snapshot, an app counts as running again only once
+  it answers, as after an install; one that does not is reported instead of being taken as fine. An app that
+  did not answer before the backup either is not waited for, and Cancel ends the wait.
+- **An uninstall waits for a backup that starts at the last moment.** A backup, restore or app install that
+  started while the uninstall was getting ready to stop Konak is now waited for instead of being cut off. If
+  one keeps starting, the uninstall stops without changing anything, as it does while a long backup runs.
+- **An AI agent is told when Konak's settings file is damaged.** The status, logs and name check tools
+  reported a damaged file as "setup not done, no apps"; they now say the file cannot be read. The backup
+  info tool says so too, instead of estimating a backup of no apps.
+- **The setup tells a restart by Windows' boot counter.** A clock change while the setup waited for its
+  restart could make it think the PC had restarted, or miss that it had.
+- **Apps stay off after an uninstall that keeps the data.** Their containers no longer start again when
+  Konak's Linux environment is started later; reinstalling Konak starts them as before.
+- **An AI agent's restart of a stopped app is refused, as in the Konak window.** It used to ask you to
+  approve a restart that then started the app; the agent is now told to start it instead.
+- **A new app gets a port no other program uses on any address of the PC**, not only on 127.0.0.1, so it
+  cannot clash with a program that listens on all addresses.
+- **An AI agent that names an app by its address reaches that app.** When an app was renamed to another
+  app's id, `<name>.local` led the agent's tools to the other app.
+- **A backup folder on a network share can be written with forward slashes** (`//nas/backups`); it was
+  refused as not a full path. The share must still be on the local network.
+- **The network check gives up after 30 seconds** when Windows does not answer, instead of waiting
+  forever; this also covers Konak's lookup of the program that holds port 80.
+
+### Security
+- **Image download errors are masked in the log.** What the image download printed during an update
+  is checked for secrets before it is written to the log or shown.
+- **Error details of a backup or restore never show an app's secrets.** The technical details of a failed
+  backup, restore or app restore are masked with the app's own secret values, not only by common patterns.
+- **A restore's backup password is kept as a secret in memory.** It is wiped once the restore is done and never
+  shown in any technical output. The same holds for the password typed to open a backup and for a new or
+  current password in the backup settings.
+- **A restore accepts only Konak's own local certificate authority.** A certificate in a backup is now
+  also refused when it is valid for longer than Konak's ten years or names another owner.
+
 ## [0.1.2] - 2026-12-20
 
 ### Fixed

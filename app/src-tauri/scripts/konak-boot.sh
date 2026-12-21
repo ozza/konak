@@ -58,8 +58,9 @@ podman network reload --all >/dev/null || echo "konak-boot: podman network reloa
 # The WSL VM's kernel keeps its netfilter rules when only the distro restarts (`wsl --terminate`),
 # and neither netavark nor the reload removes the old port forwards: one to a container's old
 # address can come before the one to its new address, and the app is then unreachable. Deleted
-# by handle: only rules in netavark's table that forward one of Konak's app ports (17100-17199)
-# to an address in Konak's pool (10.234.0.0/16) that no container has. Every container is asked
+# by handle: only rules in netavark's table that forward one of Konak's app ports (17100-17199, or
+# 47100-47199 that installs made before 2026-11-27 keep; catalog.rs PORT_RANGE and OLD_PORT_RANGE,
+# tied by a test) to an address in Konak's pool (10.234.0.0/16) that no container has. Every container is asked
 # (`ps -a`): one that is starting has its forward before it counts as running, and a stopped one
 # has no address. Other tables, subnets and ports belong to other distros that share the kernel,
 # and are never touched. The rules are listed before the addresses are read: a container started in between already has
@@ -76,7 +77,7 @@ prune_stale_forwards() {
   fi
   for a in $addrs; do current[$a]=1; done
   local chain_re='^[[:space:]]*chain ([A-Za-z0-9_.-]+) [{]'
-  local dnat_re='dport (171[0-9][0-9]) .*dnat ip to (10[.]234[.][0-9]{1,3}[.][0-9]{1,3})(:[0-9]+)? .*# handle ([0-9]+)$'
+  local dnat_re='dport (171[0-9][0-9]|471[0-9][0-9]) .*dnat ip to (10[.]234[.][0-9]{1,3}[.][0-9]{1,3})(:[0-9]+)? .*# handle ([0-9]+)$'
   chain=""
   while IFS= read -r line; do
     if [[ "$line" =~ $chain_re ]]; then chain=${BASH_REMATCH[1]}; continue; fi

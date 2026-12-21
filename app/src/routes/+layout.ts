@@ -5,15 +5,15 @@
 export const ssr = false;
 
 import { invoke } from "@tauri-apps/api/core";
-import { setLanguage } from "$lib/i18n";
-import type { Settings } from "$lib/panel/api";
-import { applyTheme, loadTheme } from "$lib/theme";
+import { setLanguage } from "#lib/i18n.ts";
+import { within, type Settings } from "#lib/panel/api.ts";
+import { applyTheme, loadTheme } from "#lib/theme.ts";
 
 export async function load() {
   applyTheme(loadTheme());
   // `npm run dev` in a plain browser: a mocked backend. Compiled out of production builds.
-  if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) (await import("$lib/dev/mock")).installMock();
-  // The Language setting applies before anything renders; without settings the Windows language stays.
-  const settings = await invoke<Settings>("get_settings").catch(() => null);
+  if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) (await import("#lib/dev/mock.ts")).installMock();
+  // The Language setting applies before anything renders; without settings (or after 3 s) the Windows language stays.
+  const settings = await within(invoke<Settings>("get_settings"), 3000, null);
   if (settings) setLanguage(settings.language);
 }

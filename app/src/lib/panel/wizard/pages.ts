@@ -1,5 +1,5 @@
 // The install wizard's pages, derived from a catalog entry, and its texts with per-app overrides.
-import { has, t } from "$lib/i18n";
+import { has, t } from "#lib/i18n.ts";
 import type { AppInfo, HostInfo, Manifest, Settings, Storage } from "../api";
 
 export type Page =

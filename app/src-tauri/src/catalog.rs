@@ -89,7 +89,8 @@ pub struct Entry<'a> {
 /// and from ports other software commonly holds (3000, 8080, 8096, ...).
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 17100..=17199;
 /// The app port block before 2026-11-27. Records made then hold one of its ports, and keep it: only a
-/// port Konak assigns comes from `PORT_RANGE`.
+/// port Konak assigns comes from `PORT_RANGE`. konak-boot.sh's stale-forward pattern names both blocks
+/// (test `boot_prunes_stale_forwards_of_both_port_blocks_only`).
 pub const OLD_PORT_RANGE: std::ops::RangeInclusive<u16> = 47100..=47199;
 /// An app served by the LAN IP (`lan_access`) is served there on its app port plus this, so
 /// `PORT_RANGE` maps to 17200-17299 (`lan_port`). Not on the app port itself: in mirrored WSL mode a
@@ -118,9 +119,9 @@ pub enum Storage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         seed: Vec<String>,
     },
-    /// Files the user puts into this one app: a Windows folder, mounted with this owner and mode.
+    /// Files the user puts into this one app: a Windows folder, mounted with this owner and mode; nothing in it can run (`noexec`, `nosuid`, `nodev`).
     Content { owner: u32, mode: String },
-    /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode.
+    /// A collection the user owns (one of `LIBRARIES`), mounted with this owner and mode; nothing in it can run (`noexec`, `nosuid`, `nodev`).
     Library { library: String, access: Access, owner: u32, mode: String },
 }
 
@@ -159,7 +160,9 @@ mod fields {
         pub format: u32,
         /// The name the app announces on the LAN until the user renames it: a DNS label other than `konak`.
         pub default_name: String,
-        /// Bumped whenever this definition changes in a way an installed app must be able to tell.
+        /// Bumped whenever this definition changes in a way an installed app must be able to tell;
+        /// starts at 1.
+        #[schemars(range(min = 1))]
         pub revision: u32,
         /// The host port on 127.0.0.1. 0 (left out of the JSON) in a published definition: Konak assigns it
         /// at install (`apps::port_for`) and the install record keeps it.
@@ -489,8 +492,9 @@ fn is_unassigned(port: &u16) -> bool {
 }
 
 /// Images whose data an update may have to migrate: a definition above revision 1 that runs one
-/// needs a `migration_probe`.
-const DB_IMAGES: [&str; 4] = ["postgres", "mariadb", "mysql", "mongo"];
+/// needs a `migration_probe`. The last part of the repository, exactly: the official names and the
+/// common ones that spell the name out or name a variant (`bitnami/postgresql`, `mongodb/mongodb-community-server`).
+const DB_IMAGES: [&str; 9] = ["postgres", "postgresql", "mariadb", "mariadb-galera", "mysql", "mongo", "mongodb", "mongodb-community-server", "mongodb-enterprise-server"];
 
 /// `.local` name rule, also used for app ids: a DNS label in lower case.
 pub fn valid_label(s: &str) -> bool {
@@ -584,7 +588,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     // 0: a published definition, whose port is assigned at install. A record made before 2026-11-27
     // holds a port of the old block (`OLD_PORT_RANGE`), which the app keeps.
     if m.0.port != 0 && !PORT_RANGE.contains(&m.0.port) && !OLD_PORT_RANGE.contains(&m.0.port) {
-        return err("port must be inside 17100-17199 (or 47100-47199, before 2026-11-27)");
+        return Err(format!("port must be inside {}-{} (or {}-{}, before 2026-11-27)", PORT_RANGE.start(), PORT_RANGE.end(), OLD_PORT_RANGE.start(), OLD_PORT_RANGE.end()));
     }
     // It ends up in a curl URL inside the distro: no query strings, quotes or shell characters.
     let path_char = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
@@ -625,6 +629,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         }
     }
     match (m.0.revision, m.0.from) {
+        (0, _) => return err("revision must be 1 or above"),
         (1, Some(_)) => return err("from must be empty for revision 1"),
         (r, Some(f)) if f == 0 || f >= r => return err("from must be a revision below this one"),
         _ => {}
@@ -641,7 +646,7 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
     }
     for line in m.0.compose.lines().map(str::trim) {
         if let Some(image) = line.strip_prefix("image:") {
-            if m.0.revision > 1 && m.0.migration_probe.is_none() && DB_IMAGES.iter().any(|db| image.contains(db)) {
+            if m.0.revision > 1 && m.0.migration_probe.is_none() && is_db_image(image_repository(image.trim().trim_matches(|c| c == '"' || c == '\''))) {
                 return err(&format!("a database image above revision 1 needs a migration_probe: {}", image.trim()));
             }
         }
@@ -1461,9 +1466,11 @@ fn image_repository(image: &str) -> &str {
     }
 }
 
-/// Whether image repository `repo` is a database's (`DB_IMAGES`).
+/// Whether image repository `repo` is a database's: its last part is one of `DB_IMAGES` exactly
+/// (`ghcr.io/x/postgres` is, `x/postgres-exporter` is not).
 pub(crate) fn is_db_image(repo: &str) -> bool {
-    DB_IMAGES.iter().any(|db| repo.contains(db))
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    DB_IMAGES.contains(&name)
 }
 
 /// The entries of every `ports:` list in a compose file (`- 127.0.0.1:${KONAK_PORT}:80`, quotes
@@ -1521,11 +1528,17 @@ pub fn diff_requires_breaking(from: &Manifest, to: &Manifest) -> Vec<String> {
         r
     };
     let (old_db, new_db) = (db_repos(from), db_repos(to));
-    for repo in new_db.iter().filter(|r| !old_db.contains(r)) {
-        reasons.push(format!("database image {repo} is added or replaces another repository"));
+    let added: Vec<&String> = new_db.iter().filter(|r| !old_db.contains(r)).collect();
+    let removed: Vec<&String> = old_db.iter().filter(|r| !new_db.contains(r)).collect();
+    // A repository switched for another is one change, told once.
+    for (old, new) in removed.iter().zip(&added) {
+        reasons.push(format!("database image {old} is replaced by {new}"));
     }
-    for repo in old_db.iter().filter(|r| !new_db.contains(r)) {
-        reasons.push(format!("database image {repo} is removed or replaced"));
+    for repo in added.iter().skip(removed.len()) {
+        reasons.push(format!("database image {repo} is added"));
+    }
+    for repo in removed.iter().skip(added.len()) {
+        reasons.push(format!("database image {repo} is removed"));
     }
     let old_vols = from.named_volumes();
     for v in to.named_volumes().iter().filter(|v| !old_vols.contains(v)) {
@@ -1620,6 +1633,23 @@ mod tests {
     fn the_moments_name_exactly_the_hook_files_the_build_allows() {
         let names: Vec<&str> = Moment::ALL.iter().map(|m| m.file_name()).collect();
         assert_eq!(names, HOOK_FILES);
+    }
+
+    /// Item 45.20: build.rs keeps its own copy of the hook file list (`HOOKS`, the files a `hooks/`
+    /// folder may hold) and embeds each by name (`hook("<name>")`), and the tests name the hooks in
+    /// `HOOK_NAMES`: all three are `HOOK_FILES`. A name only build.rs knows would be allowed and
+    /// then never embedded.
+    #[test]
+    fn build_rs_and_the_tests_list_the_same_hook_files() {
+        let build = include_str!("../build.rs");
+        let line = build.lines().find(|l| l.starts_with("const HOOKS:")).expect("build.rs has HOOKS");
+        let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        assert_eq!(listed, HOOK_FILES, "{line}");
+        let names: Vec<&str> = HOOK_FILES.iter().map(|f| f.trim_end_matches(".sh")).collect();
+        assert_eq!(names, HOOK_NAMES);
+        for name in names {
+            assert!(build.contains(&format!("hook(\"{name}\")")), "build.rs embeds {name}");
+        }
     }
 
     #[test]
@@ -1799,8 +1829,10 @@ mod tests {
         for port in [*PORT_RANGE.start(), 17150, *PORT_RANGE.end(), *OLD_PORT_RANGE.start(), 47150, *OLD_PORT_RANGE.end()] {
             assert_eq!(validate(&m.with_port(port)), Ok(()), "{port}");
         }
-        for port in [80, 8096, 17099, 17200, 47099, 47200] {
-            assert!(validate(&m.with_port(port)).unwrap_err().contains("17100-17199"), "{port}");
+        // Item 45.21: the message names the blocks as the constants hold them.
+        let blocks = format!("{}-{} (or {}-{}, ", PORT_RANGE.start(), PORT_RANGE.end(), OLD_PORT_RANGE.start(), OLD_PORT_RANGE.end());
+        for port in [80, 8096, PORT_RANGE.start() - 1, PORT_RANGE.end() + 1, OLD_PORT_RANGE.start() - 1, OLD_PORT_RANGE.end() + 1] {
+            assert!(validate(&m.with_port(port)).unwrap_err().contains(&blocks), "{port}");
         }
     }
 
@@ -1840,7 +1872,7 @@ mod tests {
         };
         assert!(bad(&|m| m.0.id = "../x".into()).contains("DNS label"));
         assert!(bad(&|m| m.0.default_name = "a/b".into()).contains("default_name"));
-        assert!(bad(&|m| m.0.port = 80).contains("17100-17199"));
+        assert!(bad(&|m| m.0.port = 80).contains(&format!("{}-{}", PORT_RANGE.start(), PORT_RANGE.end())));
         assert!(bad(&|m| m.0.compose = m.0.compose.replace("@sha256:", "@x:")).contains("not pinned"));
         assert!(bad(&|m| m.0.env.insert("A".into(), "x
 y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
@@ -1895,6 +1927,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         assert!(parse("other", GOOD, COMPOSE).is_err(), "id must match folder");
         assert!(bad(r#""default_name":"demo""#, r#""default_name":"konak""#));
         assert!(bad(r#""health_path":"/""#, r#""health_path":"health""#));
+        assert!(bad(r#""revision":1"#, r#""revision":0"#), "revision 0 (`from` and the lock start at 1)");
         for path in ["/a b", "/x?y=1", "/x&y", "/$(id)", "/a;b", "/a'b", "/a\\\"b", "/ü"] {
             assert!(bad(r#""health_path":"/""#, &format!(r#""health_path":"{path}""#)), "{path}");
         }
@@ -2342,6 +2375,20 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         m.0.migration_probe = None;
         m.0.compose = "services:\n  web:\n    image: example.test/demo:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".into();
         assert_eq!(validate(&m), Ok(()), "no database image, no probe needed");
+        // A repository whose last part only contains a database's name is not one.
+        for other in ["postgres-exporter", "mysqld-backup", "mongo-express", "mariadb/backup-tool"] {
+            let mut m = demo.clone();
+            m.0.migration_probe = None;
+            m.0.compose = format!("services:\n  web:\n    image: example.test/{other}:2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+            m.0.images = [(format!("example.test/{other}"), "2.0".to_string())].into();
+            assert_eq!(validate(&m), Ok(()), "{other}");
+            assert!(!is_db_image(&format!("example.test/{other}")), "{other}");
+        }
+        assert!(is_db_image("postgres") && is_db_image("ghcr.io/x/postgres") && is_db_image("registry.test:5000/mariadb"));
+        // The common repositories that spell the database's name out, or name a database's variant.
+        for db in ["bitnami/postgresql", "bitnami/mongodb", "mongodb/mongodb-community-server", "mongodb/mongodb-enterprise-server", "bitnami/mariadb-galera", "bitnami/mysql"] {
+            assert!(is_db_image(&format!("docker.io/{db}")), "{db}");
+        }
         assert_eq!(validate(cat.definition("demo", 1).unwrap()), Ok(()), "revision 1 needs no probe");
     }
 
@@ -2448,6 +2495,7 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         let schema = app_json_schema();
         assert_eq!(schema["additionalProperties"], false);
         let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties["revision"]["minimum"], 1);
         for removed in ["port", "compose", "after_state_rewind", "post_rename", "migration_probe"] {
             assert!(!properties.contains_key(removed), "{removed}");
         }
@@ -2617,8 +2665,8 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         };
         let other_repo = swap(&new, "docker.io/library/postgres:", "ghcr.io/immich-app/postgres:");
         let r = diff_requires_breaking(&old, &other_repo);
-        assert_eq!(r.len(), 2, "one reason for the added repository, one for the removed one: {r:?}");
-        assert!(r.iter().all(|x| x.contains("database")), "{r:?}");
+        assert_eq!(r.len(), 1, "one reason for a switched repository: {r:?}");
+        assert!(r[0].contains("database") && r[0].contains("docker.io/library/postgres") && r[0].contains("ghcr.io/immich-app/postgres"), "{r:?}");
         let removed = swap(&new, "docker.io/library/postgres:", "docker.io/library/nginx:");
         assert_eq!(diff_requires_breaking(&old, &removed).len(), 1);
         let mut added = old.clone();
@@ -3119,6 +3167,47 @@ y".into()).map(|_| ()).unwrap_or(())).contains("single-line"));
         for bad in ["", "-a", "a-", "A", "a_b", "a.b", &"a".repeat(64), "ü"] {
             assert!(!valid_label(bad), "{bad}");
         }
+    }
+
+    /// The app-id test the scripts make (`[[ "$id" =~ <this> ]]`), copied into every script that takes
+    /// an app id.
+    const SCRIPT_ID_RE: &str = "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$";
+
+    /// Item 45.19: every app-id test in the scripts (the files in `scripts/` and the scripts inside
+    /// the Rust files) is the same text, and that text accepts exactly what `valid_label` accepts.
+    #[test]
+    fn every_scripts_app_id_test_is_valid_label() {
+        let root = manifest_dir();
+        let mut found = 0;
+        for dir in ["scripts", "src"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = e.unwrap().path();
+                if !matches!(path.extension().and_then(|x| x.to_str()), Some("sh" | "rs")) || path.ends_with("catalog.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    for (at, _) in line.match_indices("=~ ^[a-z0-9]") {
+                        let re = line[at + 3..].split_whitespace().next().unwrap();
+                        assert_eq!(re, SCRIPT_ID_RE, "{}:{}", path.display(), n + 1);
+                        found += 1;
+                    }
+                }
+            }
+        }
+        // 5 script files and 8 scripts in the Rust files (2026-12-20).
+        assert!(found >= 13, "{found}");
+        let Some(bash) = crate::restore::script_tests::git_bash() else {
+            eprintln!("Git for Windows' bash not found: the bash half skipped");
+            return;
+        };
+        // No newline in a sample: Windows' command line does not carry one to Git's bash intact.
+        let samples = ["a", "jellyfin", "my-app2", "0", &"a".repeat(63), "", "-a", "a-", "A", "a_b", "a.b", "a b", &"a".repeat(64), "ü", "a/b"];
+        let script = format!("for id in \"$@\"; do if [[ \"$id\" =~ {SCRIPT_ID_RE} ]]; then echo 1; else echo 0; fi; done");
+        let out = std::process::Command::new(bash).env("LC_ALL", "C.UTF-8").arg("-c").arg(&script).arg("bash").args(samples).output().unwrap();
+        let got: Vec<bool> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l == "1").collect();
+        let want: Vec<bool> = samples.iter().map(|s| valid_label(s)).collect();
+        assert_eq!(got, want, "{samples:?}");
     }
 
     #[test]

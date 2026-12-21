@@ -1,6 +1,6 @@
 // Shapes of the Tauri commands the panel uses (see src-tauri/src/lib.rs and apps.rs).
-import { t, has } from "$lib/i18n";
-import { appMeta } from "$lib/catalog";
+import { t, has } from "#lib/i18n.ts";
+import { appMeta } from "#lib/catalog.ts";
 
 export type AppStatus = "running" | "starting" | "unhealthy" | "stopped" | "missing" | "unknown";
 /** One Windows folder of an installed app (`apps::AppFolder`); a folder two entries share is listed once. */
@@ -51,6 +51,33 @@ export type FolderCheck = { exists: boolean; holds_files: boolean; free_bytes: n
 export type FolderKind = "photos" | "media";
 export const LIBRARIES: FolderKind[] = ["photos", "media"];
 
+/** `catalog` with each app of `own` described by its own storage (its install record's, or the
+ *  record in a backup), so an app the catalog lacks, or whose record differs from the catalog, is
+ *  told by what it really mounts. Catalog order first; apps the catalog lacks after it. */
+export function withStorage(catalog: Manifest[], own: { id: string; storage: Storage[] }[]): Manifest[] {
+  const mine = (id: string) => own.find((o) => o.id === id)?.storage;
+  const listed = catalog.map((m) => ({ ...m, storage: mine(m.id) ?? m.storage }));
+  const extra = own.filter((o) => !catalog.some((m) => m.id === o.id)).map((o) => ({ id: o.id, default_name: o.id, https: false, min_ram_mb: 0, claim_at_install: false, storage: o.storage }));
+  return [...listed, ...extra];
+}
+
+/** An installed app's storage from its Windows folders (`AppInfo.folders`, from its install record). */
+export const folderStorage = (folders: AppFolder[]): Storage[] =>
+  folders.map((f) => (f.role === "library" ? { var: f.var, role: "library", library: f.library ?? undefined, access: f.access ?? undefined } : { var: f.var, role: "content" }));
+
+/** The content and library entries of a backup's install record (`definition.storage`, read
+ *  leniently: any format); null when the record has none. */
+export function recordStorage(record: unknown): Storage[] | null {
+  const storage = (record as { definition?: { storage?: unknown } } | null | undefined)?.definition?.storage;
+  if (!storage || typeof storage !== "object") return null;
+  const out: Storage[] = [];
+  for (const [v, e] of Object.entries(storage as Record<string, { role?: unknown; library?: unknown; access?: unknown }>)) {
+    if (e?.role === "content") out.push({ var: v, role: "content" });
+    else if (e?.role === "library" && typeof e.library === "string") out.push({ var: v, role: "library", library: e.library, access: e.access === "ro" || e.access === "rw" ? e.access : undefined });
+  }
+  return out;
+}
+
 /** The apps among `ids` whose catalog entry writes to the `kind` folder (their files there cannot be had again). */
 export function folderWriters(kind: FolderKind, ids: string[], catalog: Manifest[]): string[] {
   return catalog.filter((m) => ids.includes(m.id) && m.storage.some((s) => s.role === "library" && s.library === kind && s.access === "rw")).map((m) => m.id);
@@ -88,7 +115,37 @@ export type KeptApp = { id: string; folders: string[]; default_folders: string[]
 /** The app keeps everything the user made in it inside Konak (no content folder in Windows), so
  *  deleting its kept data deletes that too. An app the catalog does not know is told as this worst case. */
 export const dataOnlyInKonak = (m: Manifest | undefined): boolean => !m?.storage.some((s) => s.role === "content");
-export type Op = "install" | "remove" | "forget_kept" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo";
+export type Op = "install" | "remove" | "forget_kept" | "rename" | "restart" | "claim" | "stop" | "start" | "backup" | "restore" | "update" | "undo" | HeldOp;
+/** What `busy_apps` says of an app the panel saw no `app-progress` event for: working, or finishing an interrupted run. */
+export type HeldOp = "busy" | "recover";
+
+/** `busy` with the apps Konak holds (`busy_apps`) that it missed (a reload, a window opened late) added, and
+ *  those it added that are no longer held dropped (`ended`: their result came as no event). Operations
+ *  followed by their events stay as they are. */
+export function mergeBusy(busy: Record<string, Op>, held: [string, HeldOp][]): { next: Record<string, Op>; ended: string[] } {
+  const ids = new Set(held.map(([id]) => id));
+  const next: Record<string, Op> = {};
+  const ended: string[] = [];
+  for (const [id, op] of Object.entries(busy)) {
+    if ((op === "busy" || op === "recover") && !ids.has(id)) ended.push(id);
+    else next[id] = op;
+  }
+  for (const [id, op] of held) next[id] ??= op;
+  return { next, ended };
+}
+/** Orders `busy_apps` answers against `app-progress` events. `ask()` when the request is sent; its merge
+ *  (`mergeBusy`) leaves alone an app whose own event came since: the answer may predate the event's end. */
+export function busyClock() {
+  let now = 0;
+  const seen = new Map<string, number>();
+  return {
+    event: (id: string) => void seen.set(id, ++now),
+    ask: () => {
+      const asked = now;
+      return (busy: Record<string, Op>, held: [string, HeldOp][]) => mergeBusy(busy, held.filter(([id]) => (seen.get(id) ?? 0) <= asked));
+    },
+  };
+}
 export type AppStats = { id: string; cpu_percent: number; mem_bytes: number };
 type Usage = { used_bytes: number; total_bytes: number };
 /** A Windows drive (`letter` such as `D:`, null when Konak's folder has none) and its free room. */
@@ -148,7 +205,7 @@ export function newestOnly<T>(fetch: () => Promise<T>, apply: (value: T) => void
 /** The operation a failure is told as: an install of an app installed when it started is a repair. */
 export const failureOp = (op: Op, wasInstalled: boolean): Failure["op"] => (op === "install" && wasInstalled ? "repair" : op);
 
-// Settings and backups: the contract in .audit/plan-backup-settings.md.
+// Settings and backups: these types mirror `Settings` in src-tauri/src/settings.rs and the backup types in backup.rs.
 export type Language = "system" | "tr" | "en";
 export type Schedule = { kind: "off" | "daily" | "weekly"; time: string; weekday: number };
 export type Settings = {
@@ -175,10 +232,14 @@ export type BackupEntry = {
   /** location_not_lan: the saved location is a share off the local network; its files are not listed. */
   status: "ok" | "partial" | "failed" | "cancelled" | "unverified" | "other_password" | "location_not_lan";
   error: string | null;
+  /** A failed run's technical text, beside `error`'s locale code. */
+  detail?: string | null;
   /** How many items were left out, and the first notes on them (as the backend wrote them). */
   skipped?: number;
   notes?: string[];
 };
+/** What Konak's start did to a restore its end cut off (`restore_notice`); `app` is the app's id. */
+export type RestoreNotice = { app: string; kind: "rolled_back" | "record_not_saved" };
 /** The newest run the schedule started (`last_scheduled_backup`). */
 export type ScheduledRun = {
   created_unix: number;
@@ -202,8 +263,9 @@ export type BackupManifest = {
   format: number;
   konak_version: string;
   created_unix: number;
-  /** `older_than_installed`: the app's revision in the backup is older than the one installed here (absent: false). */
-  apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number; older_than_installed?: boolean }[];
+  /** `older_than_installed`: the app's revision in the backup is older than the one installed here (absent: false).
+   *  `record`: the app's install record in the file (any format; absent in older files). */
+  apps: { id: string; name: string; claimed: boolean; stopped: boolean; size_bytes: number; older_than_installed?: boolean; record?: unknown }[];
   /** The user files in the backup and their sizes: libraries by name, content by app id. */
   libraries: Record<string, number>;
   content: Record<string, number>;
@@ -239,7 +301,7 @@ export function restoreFolderChoices(placed: string[], folders: Record<string, R
   return out;
 }
 
-export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null };
+export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null; incomplete: number };
 export type BackupProgress = {
   state: "running" | "done" | "failed" | "cancelled";
   step: string;
@@ -350,9 +412,38 @@ export function appDescription(id: string): string | null {
 /** Tile color behind an app's initial, from its meta.json; white text passes 4.5:1 on each. */
 export const tileColor = (id: string) => appMeta[id]?.color ?? "#475569";
 
+/** `p`'s value, or `fallback` when it fails or takes longer than `ms` (a call the panel must not wait on forever). */
+export function within<T, F>(p: Promise<T>, ms: number, fallback: F): Promise<T | F> {
+  return Promise.race([p.catch(() => fallback), new Promise<F>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+}
+
+/** `get_settings`' answer, or the text to show when it fails or does not come within `ms` (a hang would
+ *  leave the Settings page loading, with no theme control). */
+export function settingsWithin(p: Promise<Settings>, ms: number): Promise<{ settings: Settings } | { error: string | null }> {
+  const answer = p.then(
+    (settings) => ({ settings }),
+    (e) => ({ error: errorText(e).message ?? errorText(e).details }),
+  );
+  return within(answer, ms, { error: t("panel.settings.not_answering") });
+}
+
+/** Why an app's update section says it is offline, or null. Not while its update runs or Konak holds it (after a
+ *  reload): it may be offline on purpose then; the notice is for what is left after. */
+export function offlineCause(info: PendingApp | undefined, run: UpdateRun | undefined, busy: Op | undefined): NonNullable<PendingApp["offline_cause"]> | null {
+  return info?.offline && run?.state !== "running" && !busy ? (info.offline_cause ?? "no_snapshot") : null;
+}
+
+/** The restore's note for a shared folder (Photos, Media) the apps `needing` it keep files in: "needs" when the
+ *  backup holds it but it is not chosen, "absent" when the backup does not hold it, null otherwise. */
+export function libraryWarning(needing: string[], inBackup: boolean, chosen: boolean): "needs" | "absent" | null {
+  if (!needing.length) return null;
+  if (!inBackup) return "absent";
+  return chosen ? null : "needs";
+}
+
 /** 1536 MiB -> "1.5 GB", 300 MiB -> "300 MB" (binary units, shown with the usual short names). */
 export function formatBytes(bytes: number): string {
-  if (bytes < 1_048_576) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1_048_576) return `${bytes > 0 ? Math.max(1, Math.round(bytes / 1024)) : 0} KB`;
   const mb = bytes / 1_048_576;
   if (mb < 1024) return `${Math.round(mb)} MB`;
   const gb = mb / 1024;

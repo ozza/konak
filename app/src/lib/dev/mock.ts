@@ -1,7 +1,7 @@
 // Dev-only stand-in for the Tauri backend, so the UI can be viewed in a plain browser with `npm run dev`.
 // Loaded from +layout.ts only when import.meta.env.DEV is true and the page is not inside Tauri; the
 // production build drops it. URL flags: ?setup (first-run flow), ?public (Public network notice),
-// ?empty (no apps installed), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error. ?showcase: eight apps set up and running (the README's screenshots).
+// ?empty (no apps installed), ?storage (storage failed, Try again clears it), ?held (an app held busy by the startup recovery for 6 s), ?port80 (port 80 taken, fallback port), ?firewall (missing firewall rules), ?stale (a failing diagnostic), ?mcp=<op> (an AI agent request waiting for confirmation, e.g. ?mcp=remove; ?mcp=backup shows a backup, add &run for a per-run choice; ?mcp=update shows the step list), ?noport (Vaultwarden's port unknown). Vaultwarden starts unclaimed (claim it to see an HTTPS app's page); newly installed apps are unclaimed too. Memos stands in for an app whose first account Konak set up at install (`first_login`): unclaimed, it shows the user and the password (Show, Copy; ?firstloginfail makes the read fail, ?clipboardbusy the copy) until it is claimed. Vaultwarden carries a `setup` text (an app's own words on its first sign-in, shown until the claim), added to its texts by this mock only. App page by IP address: Jellyfin has a live IP address, Nextcloud works only with its name. Rename to "taken" to see the LAN conflict error. ?showcase: eight apps set up and running (the README's screenshots).
 // Updates: Jellyfin has an update (a security step, then a breaking one), Nextcloud (running) and
 // Immich (stopped, and it stays stopped) can undo theirs, Vaultwarden has no path. ?upd=<kind> gives Jellyfin another state
 // (unknown_version, record_newer, not_in_catalog, up_to_date, skipped); ?updfail fails the update and
@@ -12,7 +12,7 @@
 // Install wizard (use ?empty to install any app): ?lowram (3 GB, too little for Immich), ?holdsfiles (the
 // suggested folder already holds files), ?folderproblem (every folder overlaps another), ?nametaken (the
 // suggested name is taken on the LAN, so the wizard starts from <name>-2; any name "taken" is too), ?settingsfail (the settings
-// cannot be read: the backup page offers no choice), ?installfail (the install fails). A folder
+// cannot be read: the backup page offers no choice), ?settingshang (they never answer), ?installfail (the install fails). A folder
 // picked in the wizard holds files (its size takes 3 s to count). ?someapps: backups include only Jellyfin;
 // ?nobackup: backups not set up; ?contentbackup: Nextcloud's files are in them. ?keptdata: Nextcloud was removed
 // with its data kept, its files in D:\Cloud (?keptmissing: that folder is gone; ?keptsensitive: that folder is now
@@ -21,8 +21,11 @@
 // ?keptlistfail: the list of kept apps cannot be read). App page: ?bothfolders gives Nextcloud a Photos library as well (content and library). ?lang=tr or ?lang=en sets the language.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { appMeta, appTexts } from "$lib/catalog";
-import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "$lib/panel/api";
+import { appMeta, appTexts } from "#lib/catalog.ts";
+import type { AppFolder, AppInfo, Manifest, Op, PendingApp, UpdateStep } from "#lib/panel/api.ts";
+
+/** How many restore notices were dismissed since the page loaded (`restore_notice`). */
+let restoreNoticesDismissed = 0;
 
 const q = new URLSearchParams(location.search);
 const port = q.has("port80") ? ":18080" : "";
@@ -191,6 +194,8 @@ function updateRun(id: string, op: "update" | "undo", steps: string[], failAt: s
 
 let firewallMissing = q.has("firewall");
 let repairing = false;
+// ?storage: Konak's storage could not be prepared (a raw failure text, so the generic message shows); "Try again" clears it.
+let storageError: string | null = q.has("storage") ? "mount failed: /mnt/konak: device busy" : null;
 const steps = ["preflight", "admin", "reboot", "distro", "systemd", "engine", "network"];
 const status = () => ({
   steps: steps.map((id) => ({ id, state: q.has("setup") ? "pending" : "done" })),
@@ -204,7 +209,7 @@ const status = () => ({
   firewall_missing: firewallMissing,
   repairing,
   repair_error: null,
-  storage_error: null,
+  storage_error: storageError,
   // `?pipeoff` (another program holds the name) or `?pipeoff=failed`.
   mcp_pipe_off: q.has("pipeoff") ? (q.get("pipeoff") === "failed" ? "failed" : "taken") : null,
   summary: q.has("setup") ? null : { minutes: 11.4, uac_prompts: 1, reboots: 1, download_mb: 612 },
@@ -237,7 +242,8 @@ let backups = q.has("showcase")
   ? [0, 1, 2].map((n) => ({ file: `konak-2026112${5 - n}-030000.konakbackup`, created_unix: new Date(2026, 10, 25 - n, 3, 0).getTime() / 1000, size_bytes: (14.2 - n * 0.3) * GB, apps: household, status: "ok", error: null }))
   : [
   { file: "konak-20261125-030000.konakbackup", created_unix: 1795575600, size_bytes: 3.2 * GB, apps: ["jellyfin", "nextcloud", "vaultwarden"], status: "ok", error: null },
-  { file: "", created_unix: 1795575600 - day, size_bytes: 0, apps: ["jellyfin", "nextcloud"], status: "failed", error: "backup_no_space" },
+  { file: "", created_unix: 1795575600 - day, size_bytes: 0, apps: ["jellyfin", "nextcloud"], status: "failed", error: "backup_no_space", detail: "write D:\\Backups\\konak.partial: There is not enough space on the disk. (os error 112)" },
+  { file: "konak-20261120-030000.konakbackup", created_unix: 1795575600 - 5 * day, size_bytes: 2.9 * GB, apps: ["jellyfin"], status: "unverified", error: null },
   ];
 
 function progress(event: string, steps: [string, string | null][], ms = 600) {
@@ -274,6 +280,14 @@ export function installMock() {
           await wait(1500);
           repairing = false;
           firewallMissing = false;
+          emit("status", status());
+          return null;
+        case "busy_apps":
+          // ?held: Jellyfin is held by the startup recovery for 6 s, with no app-progress event.
+          return q.has("held") && performance.now() < 6000 ? [["jellyfin", "recover"]] : [];
+        case "retry_storage":
+          if (storageError === null) return null;
+          storageError = null;
           emit("status", status());
           return null;
         case "list_catalog":
@@ -430,6 +444,7 @@ export function installMock() {
           return { libraries: { photos: 2.4 * GB, media: null }, content: { nextcloud: 830 * 1_048_576 } };
         case "get_settings":
           if (q.has("settingsfail")) throw "settings.json is unreadable: expected value at line 1 column 1";
+          if (q.has("settingshang")) await new Promise(() => {});
           return settings;
         case "save_settings":
           if (a.settings.backup.keep < 1 || a.settings.backup.keep > 100) throw "settings_keep";
@@ -448,9 +463,16 @@ export function installMock() {
           return { running: null };
         case "cancel_backup":
           throw "backup_not_running";
-        case "restore_rolled_back":
-          return new URLSearchParams(location.search).has("rolledback") ? "nextcloud" : null;
-        case "dismiss_restore_rollback":
+        case "restore_notice": {
+          const q = new URLSearchParams(location.search);
+          const waiting = [
+            ...(q.has("rolledback") ? [{ app: "nextcloud", kind: "rolled_back" }] : []),
+            ...(q.has("recordnotsaved") ? [{ app: "nextcloud", kind: "record_not_saved" }] : []),
+          ];
+          return waiting[restoreNoticesDismissed] ?? null;
+        }
+        case "dismiss_restore_notice":
+          restoreNoticesDismissed++;
           return null;
         case "last_scheduled_backup":
           return new URLSearchParams(location.search).has("backupfail")

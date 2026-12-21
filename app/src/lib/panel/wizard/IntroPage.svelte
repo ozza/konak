@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appDescription, appName, formatBytes, type HostInfo, type Manifest } from "../api";
   import Icon from "../Icon.svelte";
   import { contentOf, libraryName, librariesOf, memoryStatus } from "./pages";

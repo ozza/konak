@@ -2,8 +2,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
-  import { t } from "$lib/i18n";
-  import { advance, appName, errorText, failureOp, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HostInfo, type KeptApp, type KonakUpdate, type Manifest, type Op, type PendingApp, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
+  import { t } from "#lib/i18n.ts";
+  import { advance, appName, errorText, failureOp, busyClock, newestOnly, offered, oneAtATime, portSuffix, runRows, updateSteps, type AppInfo, type AppProgress, type AppStats, type Check, type Failure, type HeldOp, type HostInfo, type KeptApp, type KonakUpdate, type Manifest, type Op, type PendingApp, type RestoreNotice, type ScheduledRun, type UpdateProgress, type UpdateRun, type WebPorts } from "./api";
   import AddApp from "./AddApp.svelte";
   import AppDetail from "./AppDetail.svelte";
   import Header from "./Header.svelte";
@@ -93,12 +93,14 @@
   /** An app installed without its backup choice saved (`install-note`); cleared once the backup settings are opened. */
   let backupChoiceLost = $state<string | null>(null);
   const loadScheduled = () => invoke<ScheduledRun | null>("last_scheduled_backup").then((r) => (lastScheduled = r)).catch(() => {});
-  /** An app whose restore Konak's end cut off, rolled back to its earlier data at the next start. */
-  let restoreRolledBack = $state<string | null>(null);
-  const loadRolledBack = () => invoke<string | null>("restore_rolled_back").then((r) => (restoreRolledBack = r)).catch(() => {});
-  const dismissRolledBack = () => {
-    restoreRolledBack = null;
-    invoke("dismiss_restore_rollback").catch(() => {});
+  /** What Konak's start did to a restore its end cut off: the app rolled back to its earlier data,
+   *  or its restore completed without its install record saved. */
+  let restoreNotice = $state<RestoreNotice | null>(null);
+  const loadRestoreNotice = () => invoke<RestoreNotice | null>("restore_notice").then((r) => (restoreNotice = r)).catch(() => {});
+  const dismissRestoreNotice = () => {
+    restoreNotice = null;
+    // Only the notice shown is cleared: another one may be waiting behind it.
+    invoke("dismiss_restore_notice").then(loadRestoreNotice).catch(() => {});
   };
   let logsFor = $state<AppInfo | null>(null);
   let removeFor = $state<AppInfo | null>(null);
@@ -203,6 +205,21 @@
     heading?.focus({ preventScroll: true });
   }
 
+  /** Apps Konak holds busy that no `app-progress` event told the panel about: after a reload, or held before
+   *  the window listened (the startup recovery, a mount refresh). Read at the start and with each poll. */
+  const clock = busyClock();
+  const syncBusy = () => {
+    const merge = clock.ask();
+    return invoke<[string, HeldOp][]>("busy_apps")
+      .then((held) => {
+        const { next, ended } = merge(busy, held);
+        busy = next;
+        for (const id of ended) versions = { ...versions, [id]: (versions[id] ?? 0) + 1 };
+        if (ended.length) (refresh(), loadUpdates());
+      })
+      .catch(() => {});
+  };
+
   onMount(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c));
     loadKept();
@@ -215,14 +232,18 @@
     // Network category and firewall rules can change while Konak is not running; both reads are cheap.
     invoke("refresh_network");
     loadScheduled();
-    loadRolledBack();
+    loadRestoreNotice();
     loadUpdates();
     invoke<KonakUpdate>("konak_update_status").then((s) => (konakUpdate = s));
     const unlistenKonak = listen<KonakUpdate>("konak-update", ({ payload }) => (konakUpdate = payload));
     // Poll only while the window is visible; the tray keeps Konak running when it is hidden.
     const visible = () => document.visibilityState === "visible";
     // A poll still waiting for its answer (a hung distro) is not started again.
-    const pollApps = oneAtATime(refresh);
+    syncBusy();
+    // Each on its own: a list that hangs (a distro that does not answer) does not hold back the busy sync.
+    const pollList = oneAtATime(refresh);
+    const pollBusy = oneAtATime(syncBusy);
+    const pollApps = () => (pollList(), pollBusy());
     const pollHost = oneAtATime(refreshHost);
     const timer = setInterval(() => visible() && pollApps(), POLL_MS);
     const hostTimer = setInterval(() => visible() && pollHost(), HOST_POLL_MS);
@@ -234,6 +255,7 @@
         if (apps?.some((a) => a.id === p.id)) repairs.add(p.id);
         else repairs.delete(p.id);
       }
+      clock.event(p.id);
       busy = patch(busy, p.id, p.state === "running" ? p.op : null);
       // An update or Undo is followed from the steps the app's chain takes (also when an AI agent
       // started it); its failure comes from `update-progress`, whose text is redacted.
@@ -257,7 +279,7 @@
         refresh();
         if (["install", "remove", "restore", "update", "undo"].includes(p.op)) loadUpdates();
         if (["install", "remove", "forget_kept", "restore"].includes(p.op)) loadKept();
-        if (p.op === "restore") loadRolledBack();
+        if (p.op === "restore") loadRestoreNotice();
       }
     });
     const unlistenUpdate = listen<UpdateProgress>("update-progress", ({ payload: p }) => {
@@ -324,7 +346,7 @@
     <Sidebar {apps} selected={shown ?? ""} {host} {checks} {busy} {updateCount} onselect={select} />
 
     <main bind:this={mainEl} class="flex min-w-0 flex-[999_1_480px] flex-col gap-5 px-4 pt-6 pb-8 sm:px-7">
-      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} restoreRolledBack={restoreRolledBack ? appName(restoreRolledBack) : null} ondismissrollback={dismissRolledBack} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} {mcpPipeOff} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
+      <Notices backupChoiceLost={backupChoiceLost ? appName(backupChoiceLost) : null} restoreNotice={restoreNotice ? { ...restoreNotice, app: appName(restoreNotice.app) } : null} ondismissrestore={dismissRestoreNotice} lowDrive={host?.data_drive?.low ? host.data_drive : null} {networkCategory} {firewallMissing} {repairing} {repairError} {storageError} {webPorts} {mcpPipeOff} backupFailure={(lastScheduled?.status === "failed" || lastScheduled?.status === "partial") && shown !== "settings" ? lastScheduled : null} onbackup={() => select("settings")} />
 
       {#if shown === "add"}
         <AddApp

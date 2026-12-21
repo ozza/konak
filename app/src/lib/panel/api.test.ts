@@ -1,8 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { setLanguage, t } from "$lib/i18n";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setLanguage, t } from "#lib/i18n.ts";
 import tr from "../../locales/tr.json";
-import { appMeta, appTexts } from "$lib/catalog";
-import { newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, UNDO_DAYS, type AppInfo, type Manifest, type UpdateRun } from "./api";
+import { appMeta, appTexts } from "#lib/catalog.ts";
+import { withStorage, folderStorage, recordStorage, newestOnly, oneAtATime, appName, appDescription, releaseNotes, tileColor, appsAfterToggle, contentApps, dataOnlyInKonak, restoreFolderChoices, sharedFolderOwner, contentLeftOut, failureOp, errorText, backupLines, folderUsers, folderWriters, ipAccess, firstLoginUser, onRequest, setupText, claimLines, asBefore, certutilHash, pendingInstalls, undoDeadline, matchesQuery, networkKey, formatBytes, within, settingsWithin, mergeBusy, busyClock, offlineCause, libraryWarning, UNDO_DAYS, type AppInfo, type Manifest, type PendingApp, type Settings, type UpdateRun } from "./api";
 
 beforeEach(() => setLanguage("en"));
 
@@ -99,6 +99,35 @@ describe("folderWriters, folderUsers, contentApps", () => {
   });
   it("contentApps: apps with a content folder of their own", () => {
     expect(contentApps(["writer", "reader"], catalog)).toEqual(["writer"]);
+  });
+});
+
+describe("withStorage: what an app's own record says about its folders", () => {
+  const m = (id: string, storage: Manifest["storage"]): Manifest => ({ id, default_name: id, https: false, min_ram_mb: 0, claim_at_install: false, storage });
+  const catalog = [m("writer", [{ var: "P", role: "library", library: "photos", access: "rw" }]), m("other", [])];
+  it("an app the catalog lacks counts by its own storage; an app's own storage wins over its catalog entry", () => {
+    const own = [
+      { id: "ghost", storage: [{ var: "D", role: "content" as const }, { var: "P", role: "library" as const, library: "photos", access: "rw" as const }] },
+      { id: "writer", storage: [] },
+    ];
+    const known = withStorage(catalog, own);
+    expect(folderUsers("photos", ["writer", "ghost"], known)).toEqual(["ghost"]);
+    expect(folderWriters("photos", ["ghost"], known)).toEqual(["ghost"]);
+    expect(contentApps(["ghost", "other"], known)).toEqual(["ghost"]);
+    expect(folderUsers("photos", ["writer"], withStorage(catalog, []))).toEqual(["writer"]);
+  });
+  it("folderStorage reads an installed app's folders; recordStorage a backup's record", () => {
+    expect(folderStorage([{ var: "D", role: "content", library: null, access: null, path: "C:\\x" }, { var: "P", role: "library", library: "photos", access: "ro", path: "C:\\p" }])).toEqual([
+      { var: "D", role: "content" },
+      { var: "P", role: "library", library: "photos", access: "ro" },
+    ]);
+    const record = { definition: { storage: { D: { role: "content", owner: 1, mode: "0750" }, S: { role: "state", path: "db" }, P: { role: "library", library: "media", access: "rw", owner: 1, mode: "0750" } } } };
+    expect(recordStorage(record)).toEqual([
+      { var: "D", role: "content" },
+      { var: "P", role: "library", library: "media", access: "rw" },
+    ]);
+    expect(recordStorage(undefined)).toBeNull();
+    expect(recordStorage({ definition: {} })).toBeNull();
   });
 });
 
@@ -436,5 +465,98 @@ describe("networkKey", () => {
     expect(networkKey("Private")).toBe("panel.header.network_private");
     expect(networkKey("DomainAuthenticated")).toBe("panel.header.network_domain");
     expect(networkKey("Unknown"), "no connection profile: no label").toBeNull();
+  });
+});
+
+describe("formatBytes", () => {
+  it("shows nothing as 0 KB and a few bytes as 1 KB", () => {
+    expect(formatBytes(0)).toBe("0 KB");
+    expect(formatBytes(10)).toBe("1 KB");
+    expect(formatBytes(1536 * 1_048_576)).toBe("1.5 GB");
+  });
+});
+
+describe("settingsWithin", () => {
+  it("settings that do not answer in time give a text, not a page left loading", async () => {
+    vi.useFakeTimers();
+    try {
+      const hung = settingsWithin(new Promise(() => {}), 5000);
+      vi.advanceTimersByTime(5000);
+      expect(await hung).toEqual({ error: t("panel.settings.not_answering") });
+      const settings = { language: null } as unknown as Settings;
+      expect(await settingsWithin(Promise.resolve(settings), 5000)).toEqual({ settings });
+      expect(await settingsWithin(Promise.reject("settings_unreadable"), 5000)).toEqual({ error: errorText("settings_unreadable").message ?? errorText("settings_unreadable").details });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("within", () => {
+  it("gives the fallback when the promise takes too long, else its value", async () => {
+    vi.useFakeTimers();
+    try {
+      const slow = within(new Promise<string>(() => {}), 3000, "fallback");
+      vi.advanceTimersByTime(3000);
+      expect(await slow).toBe("fallback");
+      expect(await within(Promise.resolve("value"), 3000, "fallback")).toBe("value");
+      expect(await within(Promise.reject(new Error("x")), 3000, "fallback")).toBe("fallback");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("mergeBusy", () => {
+  it("adds the apps Konak holds that the panel missed, and drops only those it added once they end", () => {
+    const { next, ended } = mergeBusy({ a: "update", b: "busy", c: "recover" }, [["a", "busy"], ["c", "recover"], ["d", "recover"]]);
+    expect(next).toEqual({ a: "update", c: "recover", d: "recover" });
+    expect(ended).toEqual(["b"]);
+  });
+  it("keeps an operation the panel follows by its events, even when it is not held yet", () => {
+    expect(mergeBusy({ a: "install" }, []).next).toEqual({ a: "install" });
+  });});
+
+describe("busyClock", () => {
+  it("an answer asked for before an app's own event does not make it busy again", () => {
+    const clock = busyClock();
+    const merge = clock.ask();
+    // The app's done event came (and cleared it) while the answer was on its way.
+    clock.event("a");
+    expect(merge({}, [["a", "busy"], ["b", "recover"]])).toEqual({ next: { b: "recover" }, ended: [] });
+  });
+  it("an answer asked for after the event counts", () => {
+    const clock = busyClock();
+    clock.event("a");
+    expect(clock.ask()({}, [["a", "busy"]]).next).toEqual({ a: "busy" });
+  });
+  it("a stale answer still ends an app it no longer holds", () => {
+    const clock = busyClock();
+    const merge = clock.ask();
+    clock.event("b");
+    expect(merge({ a: "busy", b: "install" }, [])).toEqual({ next: { b: "install" }, ended: ["a"] });
+  });
+});
+
+describe("offlineCause (item 47.4)", () => {
+  const info = (offline_cause: PendingApp["offline_cause"]) => ({ offline: true, offline_cause }) as PendingApp;
+  it("names why an app is offline after an unfinished update", () => {
+    expect(offlineCause(info("update"), undefined, undefined)).toBe("update");
+    expect(offlineCause(info(null), undefined, undefined)).toBe("no_snapshot");
+    expect(offlineCause({ offline: false, offline_cause: null } as PendingApp, undefined, undefined)).toBeNull();
+  });
+  it("says nothing while an update runs or Konak holds the app: it may be offline on purpose", () => {
+    expect(offlineCause(info("update"), { state: "running" } as UpdateRun, undefined)).toBeNull();
+    expect(offlineCause(info("update"), undefined, "busy")).toBeNull();
+    expect(offlineCause(info("stuck"), undefined, "recover")).toBeNull();
+  });
+});
+
+describe("libraryWarning (item 42.9)", () => {
+  it("warns when apps need a shared folder the restore leaves out, or the backup does not hold", () => {
+    expect(libraryWarning(["a"], true, false)).toBe("needs");
+    expect(libraryWarning(["a"], false, false)).toBe("absent");
+    expect(libraryWarning(["a"], true, true)).toBeNull();
+    expect(libraryWarning([], false, false)).toBeNull();
   });
 });

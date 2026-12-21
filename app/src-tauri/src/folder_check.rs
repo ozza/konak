@@ -475,6 +475,42 @@ mod tests {
         assert_eq!(after, left, "nothing made");
     }
 
+    /// Item 45.18 (T2-5): a chosen folder that is a junction is checked as what it leads to: one into
+    /// the Konak home is a conflict; one to an empty folder elsewhere is that empty folder, and is not
+    /// made private. A folder this user may not write in is refused by the probe itself, not only by
+    /// `verdict`.
+    #[test]
+    fn a_chosen_junction_and_a_folder_denied_to_write_are_checked() {
+        crate::records::tests::no_sensitive_folders();
+        let paths = crate::settings::tests::temp_paths("fc-junction");
+        let base = temp("junction");
+        let elsewhere = temp("junction-target");
+        let junction = |link: &Path, to: &Path| std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(to).stdout(std::process::Stdio::null()).status().unwrap().success();
+        std::fs::create_dir_all(paths.home.join("inside")).unwrap();
+        let (to_home, to_elsewhere) = (base.join("ToHome"), base.join("ToElsewhere"));
+        let made = junction(&to_home, &paths.home.join("inside")) && junction(&to_elsewhere, &elsewhere);
+        let into_home = run(&paths, &to_home);
+        let other = run(&paths, &to_elsewhere);
+        let target_after = entries(&elsewhere);
+        // Everyone denied making files and folders in it.
+        let locked = base.join("Locked");
+        std::fs::create_dir(&locked).unwrap();
+        let icacls = |args: &[&str]| std::process::Command::new("icacls.exe").arg(&locked).args(args).stdout(std::process::Stdio::null()).status().unwrap().success();
+        let denied = icacls(&["/deny", "*S-1-1-0:(WD,AD)"]);
+        let locked_check = run(&paths, &locked);
+        let unlocked = icacls(&["/remove:d", "*S-1-1-0"]);
+        let _ = std::fs::remove_dir(&to_home);
+        let _ = std::fs::remove_dir(&to_elsewhere);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(made && denied && unlocked, "junctions and ACL set up");
+        assert_eq!(into_home.problem.as_deref(), Some("folder_conflict"), "{into_home:?}");
+        assert_eq!((other.exists, other.holds_files, other.problem.as_deref(), other.becomes_private), (true, false, None, false), "{other:?}");
+        assert!(target_after.is_empty(), "the probe leaves nothing in the target: {target_after:?}");
+        assert_eq!(locked_check.problem.as_deref(), Some("folder_not_writable"), "{locked_check:?}");
+    }
+
     #[test]
     fn the_probe_leaves_nothing_behind() {
         crate::records::tests::no_sensitive_folders();

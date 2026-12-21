@@ -101,6 +101,9 @@ pub struct State {
     pub skipped: Vec<String>,
     pub reboot_pending: bool,
     pub boot_time: u64,
+    /// Windows' boot counter when the install paused for its reboot (`boot_id`); `None` in older
+    /// state files and when it could not be read.
+    pub boot_id: Option<u32>,
     pub uac_prompts: u32,
     pub reboots: u32,
     pub started_unix: u64,
@@ -173,6 +176,27 @@ extern "system" {
 /// Approximate boot time, used to tell whether a reboot happened while paused.
 pub fn boot_time() -> u64 {
     now() - unsafe { GetTickCount64() } / 1000
+}
+
+/// Windows' boot counter (`BootId` under the prefetcher's key), one higher after every boot; `None`
+/// when it cannot be read.
+pub fn boot_id() -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters");
+    let (mut value, mut size) = (0u32, std::mem::size_of::<u32>() as u32);
+    let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), wide("BootId").as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size) };
+    (rc == 0).then_some(value)
+}
+
+/// Whether the PC booted since the install paused for its reboot: by the boot counter when both
+/// are known, so a clock changed while it waited is no reboot; by the boot time (wall clock minus
+/// uptime) for an older state file or an unreadable counter.
+pub fn rebooted(state: &State, boot_id: Option<u32>, boot_time: u64) -> bool {
+    match (state.boot_id, boot_id) {
+        (Some(then), Some(now)) => then != now,
+        _ => boot_time.abs_diff(state.boot_time) > 120,
+    }
 }
 
 impl State {
@@ -683,6 +707,9 @@ pub fn refresh_boot_files(paths: &Paths) {
     } else if !refreshed.is_empty() {
         crate::log(paths, &format!("boot files refreshed (used from the distro's next boot): {}", refreshed.join(", ")));
     }
+    if let Some(l) = out.text.lines().find(|l| l.contains("started again after an uninstall")) {
+        crate::log(paths, l.trim());
+    }
 }
 
 /// Clears the startup-ensure flag when dropped (`storage_ensure_pending`).
@@ -844,6 +871,7 @@ pub fn run_step(step: &str, paths: &Paths, state: &mut State, pre: &Preflight, s
             if elevate(paths, enable_wsl, iface)? {
                 state.reboot_pending = true;
                 state.boot_time = boot_time();
+                state.boot_id = boot_id();
             }
         }
         "reboot" => {
@@ -1046,6 +1074,30 @@ mod tests {
     }
 
     use super::*;
+
+    /// A reboot is told by Windows' boot counter, not by the wall clock: a clock changed while the
+    /// install waited is no reboot, and a reboot is one whatever the clock says (item 40.2).
+    #[test]
+    fn a_reboot_is_told_by_the_boot_counter() {
+        let paused = State { reboot_pending: true, boot_time: 1_000_000, boot_id: Some(41), ..State::default() };
+        assert!(!rebooted(&paused, Some(41), 1_000_000 + 3600), "clock moved an hour, same boot");
+        assert!(rebooted(&paused, Some(42), 1_000_000), "next boot, same clock");
+        // An older state file, or a counter that cannot be read: the clock rule.
+        let old = State { boot_id: None, ..paused.clone() };
+        assert!(rebooted(&old, Some(42), 1_000_000 + 300) && !rebooted(&old, Some(42), 1_000_000 + 60));
+        assert!(rebooted(&paused, None, 1_000_000 + 300) && !rebooted(&paused, None, 1_000_000));
+    }
+
+    /// Audit T-F8: `boot_id` reads the value Windows keeps, or `None` on a PC without it (a
+    /// Windows Server, the prefetcher off), as reg.exe reports it.
+    #[test]
+    fn the_boot_counter_is_the_registry_value_when_there_is_one() {
+        let key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+        let out = std::process::Command::new(shell::system_tool("reg.exe")).args(["query", key, "/v", "BootId"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let told = text.split_whitespace().last().and_then(|v| v.strip_prefix("0x")).and_then(|v| u32::from_str_radix(v, 16).ok());
+        assert_eq!(boot_id(), told, "{text}");
+    }
 
     /// What `ensure` removed at start, or could not, goes into Konak's log; the store is ready
     /// either way.

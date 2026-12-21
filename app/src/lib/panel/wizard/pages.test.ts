@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { has, setLanguage } from "$lib/i18n";
+import { has, setLanguage } from "#lib/i18n.ts";
 import type { AppInfo, HostInfo, Manifest, Settings } from "../api";
 import { backupContent, backupCoverage, backupMode, folderProblemKey, folderStateKey, memoryFits, memoryStatus, pages } from "./pages";
 

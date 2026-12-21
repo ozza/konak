@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, formatBytes, type ErrorText, type FolderCheck, type Manifest, type Storage } from "../api";
   import Icon from "../Icon.svelte";
   import { appText, folderProblemKey, folderStateKey } from "./pages";

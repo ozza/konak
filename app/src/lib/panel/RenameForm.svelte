@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { errorText, nameError, type AppInfo } from "./api";
 
   let { app, apps, ondone }: { app: AppInfo; apps: AppInfo[]; ondone: () => void } = $props();
@@ -57,7 +57,7 @@
   </div>
   <p id="{id}-hint" class="text-xs text-muted">{t("panel.rename.hint")}</p>
   {#if error}
-    {@const f = errorText(error)}
+    {const f = $derived(errorText(error))}
     <p id="{id}-error" class="text-sm text-error" role="alert">{f.message ?? f.details}</p>
   {/if}
 </form>

@@ -104,11 +104,11 @@ fn log(paths: &Paths, msg: &str) {
 
 // ---- Request, progress, result ---------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Request {
     pub path: String,
-    /// Empty: the stored backup password.
-    pub password: String,
+    /// Empty: the stored backup password. A secret: wiped when dropped, `[REDACTED]` when shown.
+    pub password: SecretString,
     pub apps: Vec<String>,
     /// The apps the user agreed to restore over what is here (an installed app, or data a removal
     /// kept), each named in the dialog's Replace box. Any other app with data here is refused.
@@ -128,6 +128,23 @@ pub struct Request {
     pub content_folders: BTreeMap<String, BTreeMap<String, String>>,
     /// Restore the backup's root CA too (an explicit choice; only on a Konak with no apps).
     pub ca: bool,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Request {
+            path: String::new(),
+            password: SecretString::from(String::new()),
+            apps: vec![],
+            replace: vec![],
+            libraries: vec![],
+            content: vec![],
+            replace_libraries: vec![],
+            replace_content: vec![],
+            content_folders: BTreeMap::new(),
+            ca: false,
+        }
+    }
 }
 
 /// `restore-progress` event payload: the contract's fields, plus `summary` on the final event.
@@ -166,7 +183,10 @@ pub struct Summary {
     /// `restore_after_state_rewind_failed` (the app's check of its files after its state came back
     /// failed; see the log), `restore_after_state_rewind_timed_out` (that check ran out of time),
     /// `restore_after_state_rewind_pending` (the app was restored stopped: the check runs when it
-    /// next starts).
+    /// next starts), `restore_earlier_rolled_back` / `restore_earlier_completed` (an earlier
+    /// restore's unfinished turn was undone or completed before this run's checks),
+    /// `restore_earlier_record_not_saved` (completed, but its install record could not be written),
+    /// `restore_files_incomplete` (user files the backup flagged as changed while it read them).
     pub notes: Vec<&'static str>,
     /// Per app whose turn ran (restored or failed), its user folders (content, a library it writes
     /// to) that this run brought nothing back into and that hold no file on this PC: the app may not
@@ -263,17 +283,19 @@ pub struct AppFailure {
     pub log: Option<String>,
 }
 
+/// The detail is masked with the secret values the restore knows (`REDACTOR`) besides the patterns.
 fn app_failure(id: &str, error: &str, log: Option<String>) -> AppFailure {
+    let known = |d: String| REDACTOR.with(|c| c.borrow().apply(&d));
     if error.starts_with(apps::FOLDER_MISSING) {
         // What the failure handling added after it goes to the details. Split on those suffixes
         // only: a Windows folder may hold "; " itself.
         let cut = ["; rolling back failed: ", "; the previous "].iter().filter_map(|m| error.find(m)).min().unwrap_or(error.len());
         let (missing, rest) = (&error[..cut], error[cut..].trim_start_matches("; "));
-        let detail = Some(rest).filter(|r| !r.is_empty()).map(|r| crate::redact::Redactor::new(vec![]).apply(r));
+        let detail = Some(rest).filter(|r| !r.is_empty()).map(|r| known(r.to_string()));
         return AppFailure { id: id.to_string(), error: missing.to_string(), detail, log };
     }
     let (error, detail) = crate::redact::code_and_detail(error, "restore_app_failed");
-    AppFailure { id: id.to_string(), error, detail, log }
+    AppFailure { id: id.to_string(), error, detail: detail.map(known), log }
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
@@ -291,6 +313,9 @@ pub struct FolderResult {
     pub failed: u64,
     /// The first failure's reason.
     pub error: Option<String>,
+    /// Of the files written: those the backup flagged as changed while it read them (`checksums.json`'s
+    /// `skipped`), which may be incomplete.
+    pub incomplete: u64,
 }
 
 /// Where a run failed as a whole (an app's failure is in `Summary::failed` instead).
@@ -582,6 +607,17 @@ struct Inflight {
     /// still ends with the right record. Absent in marks of the `restore` phase and in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     record: Option<serde_json::Value>,
+    /// Whether the app was waiting for a re-render or a rewind before the turn, put back with its
+    /// entry. Absent in older marks: the lists are left as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lists: Option<Lists>,
+}
+
+/// An app's place in `state.json`'s `rerender` and `rewind` lists.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+struct Lists {
+    rerender: bool,
+    rewind: bool,
 }
 
 fn inflight_file(paths: &Paths) -> PathBuf {
@@ -595,7 +631,21 @@ pub fn inflight_app(paths: &Paths) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["app"].as_str().map(String::from))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A `commit` mark that cannot be written, with `state.json` made read-only at that moment:
+    /// what a full drive does to both.
+    static COMMIT_MARK_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn mark(paths: &Paths, m: &Inflight) -> Result<(), String> {
+    #[cfg(test)]
+    if m.phase == "commit" && COMMIT_MARK_FAULT.get() {
+        let mut p = std::fs::metadata(paths.state_file()).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(paths.state_file(), p).unwrap();
+        return Err("cannot record the restore in progress: the drive is full".into());
+    }
     settings::write_atomic(&inflight_file(paths), &serde_json::to_vec(m).unwrap()).map_err(|e| format!("cannot record the restore in progress: {e}"))
 }
 
@@ -622,14 +672,29 @@ fn unmark(paths: &Paths) {
 /// At start (before the supervisor), and after a restore run panicked: an app whose turn did not
 /// finish is rolled back to its previous data and `state.json` entry, and started again if it was
 /// running; a turn that had reached its commit is committed. The marker stays when that fails, so
-/// the next start tries again (and a new restore of the app meets `restore_aside_exists`). Returns
-/// the app's id.
+/// the next start tries again (and a new restore of the app meets `restore_aside_exists`). A
+/// committed turn whose install record cannot be saved leaves the panel's notice (`restore_notice`):
+/// no run summary says it here. Returns the app's id.
 pub fn recover(paths: &Paths, target: &dyn Target) -> Option<String> {
-    recover_turn(paths, target).map(|(id, _)| id)
+    let (id, done) = recover_turn(paths, target, true)?;
+    if done == Ok("restore_earlier_record_not_saved") {
+        if let Err(e) = settings::write_atomic(&record_not_saved_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
+            log(paths, &format!("restore {id}: cannot save the notice that its install record was not saved: {e}"));
+        }
+    }
+    Some(id)
 }
 
-/// `recover`, with why the marker stays when it does.
-fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<(), String>)> {
+/// After a restore run panicked: `recover` without a panel notice, as the failed run's own
+/// message says it; a notice an earlier start left stays.
+pub fn recover_after_panic(paths: &Paths, target: &dyn Target) {
+    recover_turn(paths, target, false);
+}
+
+/// `recover`, with what it did (a summary note: `restore_earlier_completed`,
+/// `restore_earlier_record_not_saved`, `restore_earlier_rolled_back`) or why the marker stays.
+/// `notice`: a rollback leaves the panel's notice (`rolled_back_app`).
+fn recover_turn(paths: &Paths, target: &dyn Target, notice: bool) -> Option<(String, Result<&'static str, String>)> {
     let body = std::fs::read(inflight_file(paths)).ok()?;
     load_redactor(target, &[]);
     let Ok(m) = serde_json::from_slice::<Inflight>(&body) else {
@@ -639,10 +704,16 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
     };
     let id = m.app.clone();
     if m.phase == "commit" {
+        // Whether the turn's record is on disk now; a run tells it in its summary.
+        let mut saved = true;
         if let Some(value) = &m.record {
+            saved = false;
             match serde_json::from_value::<records::InstallRecord>(value.clone()) {
                 Ok(rec) => match records::save(paths, &rec) {
-                    Ok(()) => log(paths, &format!("restore {id}: the install record of an unfinished restore is saved now")),
+                    Ok(()) => {
+                        saved = true;
+                        log(paths, &format!("restore {id}: the install record of an unfinished restore is saved now"));
+                    }
                     Err(e) => log(paths, &format!("restore {id}: the install record of an unfinished restore was not saved: {e}")),
                 },
                 Err(e) => log(paths, &format!("restore {id}: the install record of an unfinished restore is unreadable: {e}")),
@@ -660,32 +731,58 @@ fn recover_turn(paths: &Paths, target: &dyn Target) -> Option<(String, Result<()
                 return Some((id, Err(format!("deleting the set-aside copy failed: {e}"))));
             }
         }
-        return Some((id, Ok(())));
+        return Some((id, Ok(if saved { "restore_earlier_completed" } else { "restore_earlier_record_not_saved" })));
     }
     if let Err(e) = target.roll_back(&id, m.had_old) {
         log(paths, &format!("restore {id}: rolling back an unfinished restore failed, the set-aside data stays in the distro: {e}"));
         return Some((id, Err(format!("rolling back failed: {e}"))));
     }
-    let old = m.old.clone();
-    let put_back = apps::update_state(paths, |s| match (s.apps.iter().position(|a| a.id == id), old) {
-        (Some(i), Some(o)) => s.apps[i] = o,
-        (Some(i), None) => {
-            s.apps.remove(i);
-        }
-        (None, Some(o)) => s.apps.push(o),
-        (None, None) => {}
-    });
+    let put_back = put_back_entry(paths, &id, m.old.clone(), m.lists);
     let started = match &m.old {
         Some(o) if !o.stopped => Some(target.start_old(&id)),
         _ => None,
     };
-    log(paths, &format!("restore {id}: an unfinished restore was rolled back to the previous data (state.json: {put_back:?}, started again: {started:?})"));
+    let entry = match &put_back {
+        Ok(()) => "its state.json entry put back".to_string(),
+        Err(e) => format!("its state.json entry not put back: {e}"),
+    };
+    let start = match &started {
+        None => "not started (it was stopped)".to_string(),
+        Some(Ok(())) => "started again".to_string(),
+        Some(Err(e)) => format!("not started again: {e}"),
+    };
+    log(paths, &format!("restore {id}: an unfinished restore was rolled back to the previous data; {entry}; {start}"));
     // For the panel's notice (`rolled_back_app`), so the user does not take the restore as done.
-    if let Err(e) = settings::write_atomic(&rolled_back_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
-        log(paths, &format!("restore {id}: cannot save the rollback notice: {e}"));
+    if notice {
+        if let Err(e) = settings::write_atomic(&rolled_back_file(paths), &serde_json::to_vec(&serde_json::json!({ "app": id })).unwrap()) {
+            log(paths, &format!("restore {id}: cannot save the rollback notice: {e}"));
+        }
     }
     unmark(paths);
-    Some((id, Ok(())))
+    Some((id, Ok("restore_earlier_rolled_back")))
+}
+
+/// Puts app `id`'s `state.json` entry from before its restore turn back (`None`: it had none), and
+/// its place in the `rerender` and `rewind` lists (`None`: an older mark, they stay as they are).
+fn put_back_entry(paths: &Paths, id: &str, old: Option<InstalledApp>, lists: Option<Lists>) -> Result<(), String> {
+    apps::update_state(paths, |s| {
+        match (s.apps.iter().position(|a| a.id == id), old) {
+            (Some(i), Some(o)) => s.apps[i] = o,
+            (Some(i), None) => {
+                s.apps.remove(i);
+            }
+            (None, Some(o)) => s.apps.push(o),
+            (None, None) => {}
+        }
+        if let Some(l) = lists {
+            for (list, was) in [(&mut s.rerender, l.rerender), (&mut s.rewind, l.rewind)] {
+                list.retain(|r| r != id);
+                if was {
+                    list.push(id.to_string());
+                }
+            }
+        }
+    })
 }
 
 fn rolled_back_file(paths: &Paths) -> PathBuf {
@@ -701,6 +798,40 @@ pub fn rolled_back_app(paths: &Paths) -> Option<String> {
 /// The notice was read (dismissed, or the run's own failure already said it).
 pub fn clear_rolled_back(paths: &Paths) {
     let _ = std::fs::remove_file(rolled_back_file(paths));
+}
+
+fn record_not_saved_file(paths: &Paths) -> PathBuf {
+    paths.home.join("restore-record-not-saved.json")
+}
+
+/// What Konak's start did to a restore its end cut off, for the panel's notice: `kind`
+/// `rolled_back` (the app is back to its earlier data) or `record_not_saved` (the restore was
+/// completed, but the app's install record could not be saved).
+#[derive(Serialize, Debug, PartialEq)]
+pub struct RestoreNotice {
+    pub app: String,
+    pub kind: &'static str,
+}
+
+/// The restore notice the panel shows until the user dismisses it; a rollback first.
+pub fn restore_notice(paths: &Paths) -> Option<RestoreNotice> {
+    if let Some(app) = rolled_back_app(paths) {
+        return Some(RestoreNotice { app, kind: "rolled_back" });
+    }
+    let body = std::fs::read(record_not_saved_file(paths)).ok()?;
+    let app = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["app"].as_str().map(String::from))?;
+    Some(RestoreNotice { app, kind: "record_not_saved" })
+}
+
+/// The user dismissed the restore notice: the one shown (`restore_notice`) is cleared, so the
+/// other kind, when there is one, is shown next.
+pub fn clear_restore_notice(paths: &Paths) {
+    match restore_notice(paths) {
+        Some(RestoreNotice { kind: "rolled_back", .. }) => clear_rolled_back(paths),
+        _ => {
+            let _ = std::fs::remove_file(record_not_saved_file(paths));
+        }
+    }
 }
 
 // ---- Rules ---------------------------------------------------------------------------------------
@@ -735,7 +866,8 @@ pub fn component_ok(c: &str) -> bool {
     !c.is_empty()
         && c != "."
         && c != ".."
-        && c.len() <= 255
+        // Windows counts a name's length in UTF-16 units.
+        && c.encode_utf16().count() <= 255
         && !device
         && !c.ends_with('.')
         && !c.ends_with(' ')
@@ -770,13 +902,13 @@ pub struct Placed {
 
 /// The file `rel` (`/`-separated, from the format's strict parser) under `root`, with its parent
 /// folders created and held (`Placed`). Refused (`restore_path_refused`) when a component is not a
-/// plain name, or when a folder on the way is a link or junction, told from its handle. The root is
+/// plain name, when the file's name is longer than `file_name_max`, or when a folder on the way is a link or junction, told from its handle. The root is
 /// followed (the user may have made it a junction) and its real path used from there on, so the
 /// path never passes through a link again.
 pub fn safe_target(root: &Path, rel: &str) -> Result<Placed, String> {
     let refused = || format!("restore_path_refused: {rel}");
     let parts: Vec<&str> = rel.split('/').collect();
-    if !parts.iter().all(|c| component_ok(c)) {
+    if !parts.iter().all(|c| component_ok(c)) || parts[parts.len() - 1].encode_utf16().count() > file_name_max() {
         return Err(refused());
     }
     // Folders made here are marked case-sensitive, as drvfs case=dir marks those apps make.
@@ -879,10 +1011,41 @@ pub enum Merged {
     Replaced,
 }
 
+const TEMP_SUFFIX: &str = ".konak-restore.partial";
+
+/// The longest file name a restore writes, in UTF-16 units: Windows' 255 less what the temporary
+/// name adds (`temp_for`: two dots, this process's id, `TEMP_SUFFIX`), which is more than the
+/// longest copy name adds (` (before restore 1000)`).
+fn file_name_max() -> usize {
+    255 - (2 + std::process::id().to_string().len() + TEMP_SUFFIX.len())
+}
+
+/// Whether `name` is one `temp_for` makes: `.<name>.<pid>.konak-restore.partial`.
+fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix('.').and_then(|n| n.strip_suffix(TEMP_SUFFIX)).and_then(|n| n.rsplit_once('.')).is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Removes the temporary files (`temp_for`) a restore that ended in the middle left under `dir`, at
+/// any depth; links and junctions are not followed. Only one restore runs at a time, so at its
+/// start every such file is a leftover. Returns how many were removed.
+fn sweep_temps(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for e in entries.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            n += sweep_temps(&e.path());
+        } else if t.is_file() && e.file_name().to_str().is_some_and(is_temp_name) && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Temporary name next to `dest`; `.partial` at the end, so a backup running meanwhile skips it.
 fn temp_for(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    dest.with_file_name(format!(".{name}.{}.konak-restore.partial", std::process::id()))
+    dest.with_file_name(format!(".{name}.{}{TEMP_SUFFIX}", std::process::id()))
 }
 
 /// Writes one backed-up file into `root` at `rel` without ever deleting or overwriting a file:
@@ -892,18 +1055,53 @@ fn temp_for(dest: &Path) -> PathBuf {
 ///   `name (restored).ext` (or `name (restored 2).ext`, ...; one of those with the same content
 ///   counts as `Identical`).
 ///
-/// The existing file is compared while the entry is read, so an identical file costs no write.
-pub fn merge_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
+/// The existing file is compared while the entry is read, so an identical file costs no write. A
+/// file written gets `mtime` (Unix seconds; 0: unknown, the time of writing stays).
+pub fn merge_file(root: &Path, rel: &str, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
     let placed = safe_target(root, rel)?;
     let temp = temp_for(&placed.path);
-    let result = merge_into(&placed.path, &temp, data);
+    let result = merge_into(&placed.path, &temp, data, mtime);
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     result
 }
 
-fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, String> {
+#[cfg(test)]
+thread_local! {
+    /// Every backed-up time fails to be set, as on a FAT drive for a time before 1980.
+    static MTIME_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives the written file `f` the backed-up modification time `mtime` (Unix seconds; 0: unknown).
+/// A time that cannot be set (a FAT drive refuses one before 1980, a share refuses the attribute)
+/// leaves the time of writing: the time is not worth the file, so the caller goes on (`keep_going`).
+fn set_mtime(f: &std::fs::File, mtime: u64) -> io::Result<()> {
+    if mtime == 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if MTIME_FAULT.get() {
+        return Err(io::Error::from_raw_os_error(87));
+    }
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
+}
+
+/// `set_mtime` for the file at `path`, opened for its attributes only.
+fn set_mtime_at(path: &Path, mtime: u64) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// FILE_WRITE_ATTRIBUTES
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+    if mtime == 0 {
+        return Ok(());
+    }
+    set_mtime(&std::fs::OpenOptions::new().access_mode(WRITE_ATTRIBUTES).open(path)?, mtime)
+}
+
+/// A backed-up time that could not be set is dropped, not the file (`set_mtime`).
+fn keep_going(_time_set: io::Result<()>) {}
+
+fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
     let io_err = |e: io::Error| format!("{}: {e}", dest.display());
     let existing = match std::fs::symlink_metadata(dest) {
         Ok(m) => Some(m),
@@ -914,6 +1112,7 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
         None => {
             let mut out = std::fs::File::create_new(temp).map_err(io_err)?;
             io::copy(data, &mut out).map_err(io_err)?;
+            keep_going(set_mtime(&out, mtime));
             out.sync_all().map_err(io_err)?;
             drop(out);
             match move_new(temp, dest) {
@@ -927,11 +1126,13 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
             if write_if_different(dest, temp, data).map_err(io_err)? {
                 return Ok(Merged::Identical);
             }
+            keep_going(set_mtime_at(temp, mtime));
         }
         // A folder, a link: never written through; the backed-up file goes next to it.
         Some(_) => {
             let mut out = std::fs::File::create_new(temp).map_err(io_err)?;
             io::copy(data, &mut out).map_err(io_err)?;
+            keep_going(set_mtime(&out, mtime));
         }
     }
     for n in 1..=1000 {
@@ -956,12 +1157,12 @@ fn merge_into(dest: &Path, temp: &Path, data: &mut dyn Read) -> Result<Merged, S
 /// there: written; the same content: left alone; a file with other content: renamed to
 /// `name (before restore).ext` (the first free one) and the backed-up file written in its place.
 /// Never deletes or overwrites a file; a folder or link at `rel` is merged as `merge_file` does.
-pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merged, String> {
+pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
     let placed = safe_target(root, rel)?;
     let dest = &placed.path;
     let is_file = std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
     if !is_file {
-        return merge_file(root, rel, data);
+        return merge_file(root, rel, data, mtime);
     }
     let temp = temp_for(dest);
     let io_err = |e: io::Error| format!("{}: {e}", dest.display());
@@ -969,6 +1170,7 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merge
         if write_if_different(dest, &temp, data).map_err(io_err)? {
             return Ok(Merged::Identical);
         }
+        keep_going(set_mtime_at(&temp, mtime));
         for n in 1..=1000 {
             match move_new(dest, &tagged_name(dest, "before restore", n)) {
                 Ok(()) => {
@@ -998,8 +1200,8 @@ pub fn replace_file(root: &Path, rel: &str, data: &mut dyn Read) -> Result<Merge
 /// A library file Explorer acts on (`disarmed`), written as `inert`: by `replace_file` with
 /// `replace`, else by `merge_file`. When the file is here under its own name with the same content,
 /// nothing is written (`Identical`): a `.disabled` copy beside it would only be a twin.
-fn disarmed_file(root: &Path, rel: &str, inert: &str, replace: bool, data: &mut dyn Read) -> Result<Merged, String> {
-    let put = |data: &mut dyn Read| if replace { replace_file(root, inert, data) } else { merge_file(root, inert, data) };
+fn disarmed_file(root: &Path, rel: &str, inert: &str, replace: bool, data: &mut dyn Read, mtime: u64) -> Result<Merged, String> {
+    let put = |data: &mut dyn Read| if replace { replace_file(root, inert, data, mtime) } else { merge_file(root, inert, data, mtime) };
     let placed = safe_target(root, rel)?;
     let active = &placed.path;
     if !std::fs::symlink_metadata(active).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
@@ -1092,6 +1294,8 @@ struct Verified {
     /// Where things come in the file: each app's first entry, and the first entry of each
     /// library and of each app's content.
     order: Order,
+    /// The entries the backup flagged as changed while it read them (`checksums.json`'s `skipped`).
+    changed: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1118,13 +1322,28 @@ impl Order {
     /// Whether the file has chosen user files after an entry of a chosen app that uses them (its
     /// own content; a library its definition mounts), as backups write them: then the folders
     /// need a pass of their own before the apps start.
-    fn folders_late(&self, req: &Request) -> bool {
+    /// Which libraries an app mounts comes from its record in the file (`in_file`), so an app the
+    /// catalog lacks counts too; without one, from its catalog entry.
+    fn folders_late(&self, req: &Request, in_file: &[AppManifest]) -> bool {
         let app_before = |first: usize, uses: &dyn Fn(&str) -> bool| self.apps.iter().any(|(id, i)| *i < first && req.apps.contains(id) && uses(id));
-        let library = |l: &String| self.libraries.get(l).is_some_and(|&f| app_before(f, &|id| catalog::get(id).is_some_and(|m| m.uses_library(l))));
+        let library = |l: &String| self.libraries.get(l).is_some_and(|&f| app_before(f, &|id| mounts_library(in_file, id, l)));
         let content = |a: &String| self.content.get(a).is_some_and(|&f| app_before(f, &|id| id == a));
         req.libraries.iter().any(library) || req.content.iter().any(content)
     }
 }
+
+/// Whether app `id` mounts library `l`: by the storage of its record in the file (read leniently,
+/// any format), else by its catalog entry.
+fn mounts_library(in_file: &[AppManifest], id: &str, l: &str) -> bool {
+    let storage = in_file.iter().find(|a| a.id == id).and_then(|a| a.record.as_ref()).and_then(|r| r.get("definition")?.get("storage")?.as_object().cloned());
+    match storage {
+        Some(entries) => entries.values().any(|e| e.get("role").and_then(|r| r.as_str()) == Some("library") && e.get("library").and_then(|x| x.as_str()) == Some(l)),
+        None => catalog::get(id).is_some_and(|m| m.uses_library(l)),
+    }
+}
+
+/// How the backup's `skipped` names an entry that is in the file but changed while it was read.
+const CHANGED_WHILE_READ: &str = " (changed while it was read)";
 
 fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
     let manifest = backup.manifest.clone();
@@ -1164,7 +1383,8 @@ fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
             fail(VERIFY, format!("{code}: {}", e.detail))
         })?;
     let total = sums.entries.iter().skip(1).map(|e| e.size).sum();
-    Ok(Verified { manifest, total, ca: crt.zip(key), entries: sums.entries, order })
+    let changed = sums.skipped.iter().filter_map(|s| s.strip_suffix(CHANGED_WHILE_READ)).map(String::from).collect();
+    Ok(Verified { manifest, total, ca: crt.zip(key), entries: sums.entries, order, changed })
 }
 
 // ---- The run ---------------------------------------------------------------------------------------
@@ -1247,11 +1467,12 @@ pub fn precheck(paths: &Paths, req: &Request) -> Result<(), String> {
     Ok(())
 }
 
-fn password(paths: &Paths, given: &str) -> Result<SecretString, String> {
-    if given.is_empty() {
+fn password(paths: &Paths, given: &SecretString) -> Result<SecretString, String> {
+    use age::secrecy::ExposeSecret;
+    if given.expose_secret().is_empty() {
         settings::password(paths)?.ok_or_else(|| "backup_no_password".to_string())
     } else {
-        Ok(SecretString::from(given.to_string()))
+        Ok(given.clone())
     }
 }
 
@@ -1268,7 +1489,7 @@ pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, 
     let result = run_steps(&ctx, target, req, &mut summary);
     let (error, detail) = match &result {
         Err(f) => {
-            let (code, detail) = crate::redact::code_and_detail(&f.error, "backup_restore_failed");
+            let (code, detail) = crate::redact::code_and_detail(&REDACTOR.with(|c| c.borrow().apply(&f.error)), "backup_restore_failed");
             (Some(code), detail)
         }
         Ok(()) if !summary.failed.is_empty() || summary.libraries.values().chain(summary.content.values()).any(|f| f.failed > 0) => (Some("restore_some_failed".to_string()), None),
@@ -1487,14 +1708,18 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     // An earlier turn that did not finish (its rollback failed at the last start): tried again
     // now; while it stays, no restore runs, so its record is never overwritten.
     if inflight_file(paths).is_file() {
-        let left = recover_turn(paths, target);
+        let left = recover_turn(paths, target, true);
         if inflight_file(paths).is_file() {
             let why = match left {
                 Some((id, Err(e))) => format!("{id}: {e}"),
-                Some((id, Ok(()))) => format!("{id}: the record of the earlier restore could not be removed"),
+                Some((id, Ok(_))) => format!("{id}: the record of the earlier restore could not be removed"),
                 None => "the record of the earlier restore cannot be read".into(),
             };
             return Err(fail(CHECK, format!("restore_aside_exists: {why}")));
+        }
+        // Said whatever happens next: a check that fails below has not left everything as it was.
+        if let Some((_, Ok(note))) = left {
+            summary.notes.push(note);
         }
     }
     let file = Path::new(&req.path);
@@ -1565,6 +1790,15 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     let sizes: Vec<(String, u64)> = v.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
     check_space(paths, target, req, &roots, &sizes).map_err(|e| fail(CHECK, e))?;
 
+    // What an earlier restore that ended in the middle left in the folders this one writes to.
+    let folders = req.libraries.iter().filter_map(|l| paths.library(l).cloned()).chain(roots.values().filter_map(|r| r.as_ref().ok()).flat_map(|r| r.values().map(PathBuf::from)));
+    for dir in folders {
+        let n = sweep_temps(&dir);
+        if n > 0 {
+            log(paths, &format!("restore: removed {n} temporary files an earlier restore left in {}", dir.display()));
+        }
+    }
+
     ctx.step(KONAK, None, 0);
     restore_ca(paths, ctx.host, target, &v, req.ca, state.apps.is_empty(), summary);
     if v.manifest.konak_files.iter().any(|f| f == "settings.json") {
@@ -1573,7 +1807,7 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
 
     // The second read, in archive order; user files first in a pass of their own when an app that
     // uses them comes before them in the file.
-    let passes = if v.order.folders_late(req) {
+    let passes = if v.order.folders_late(req, &v.manifest.apps) {
         log(paths, "restore: user files come after the apps in this file; restoring them first in a pass of their own");
         vec![Request { apps: vec![], ca: false, ..req.clone() }, Request { libraries: vec![], content: vec![], ..req.clone() }]
     } else {
@@ -1589,11 +1823,11 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = reopen().map_err(|e| fail(VERIFY, e.code))?;
-        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
+        let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, changed: &v.changed, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
         // Each entry is checked against the verified one as it is read, before the next is handed
         // out (so before the app it ends is committed): a share that serves other bytes the
         // second time fails the run as `restore_file_changed`.
-        walked = backup.for_each_entry_again(&v.entries, |e, _, r| walk.entry(e, r)).map(|_| ());
+        walked = backup.for_each_entry_again(&v.entries, |e, _, mtime, r| walk.entry(e, mtime, r)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
             Err(e) => {
@@ -1604,6 +1838,12 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         seen.append(&mut walk.seen);
         if walked.is_err() {
             break;
+        }
+    }
+    for (app, results) in [(false, &summary.libraries), (true, &summary.content)] {
+        for (key, r) in results {
+            let label = folder_label(app.then_some(key.as_str()), key);
+            log(paths, &format!("restore {label}: {} written, {} identical, {} kept both, {} replaced, {} failed", r.written, r.identical, r.kept_both, r.replaced, r.failed));
         }
     }
     if let Some(first) = &disarmed.first {
@@ -1782,6 +2022,8 @@ struct Turn {
     chosen: BTreeMap<String, String>,
     old: Option<InstalledApp>,
     had_old: bool,
+    /// Its place in `state.json`'s lists before the turn, put back with `old`.
+    lists: Lists,
     sink: Option<(Stage, Box<dyn Sink>)>,
     next_index: u32,
     folder_done: bool,
@@ -1790,6 +2032,9 @@ struct Turn {
     ignored_volumes: Vec<String>,
     /// `bring_up` was called: a failure from here on saves the containers' logs.
     up_tried: bool,
+    /// Its old `state.json` entry could not be put back after `complete` wrote the new one: the
+    /// rollback keeps the restore-phase mark, so the next start's `recover` puts the entry back.
+    keep_mark: bool,
     /// Its user folders this run left empty, told at its folder step (`files_missing`); in the
     /// summary whether the turn commits or fails.
     files_missing: Vec<FilesMissing>,
@@ -1809,6 +2054,8 @@ struct Walk<'a> {
     /// This PC's content folders of each chosen app (`content_roots`).
     roots: &'a BTreeMap<String, Result<BTreeMap<String, String>, String>>,
     manifest: &'a Manifest,
+    /// `Verified::changed`.
+    changed: &'a [String],
     count: &'a Cell<u64>,
     current: Current,
     seen: Vec<String>,
@@ -1820,6 +2067,14 @@ struct Walk<'a> {
     rollback_failed: bool,
     /// The library files written with `.disabled` added, over every pass.
     disarmed: &'a mut Disarmed,
+}
+
+/// How install.log names a folder step: the library (`photos`), or `content of <app>`.
+fn folder_label(app: Option<&str>, key: &str) -> String {
+    match app {
+        Some(a) => format!("content of {a}"),
+        None => key.to_string(),
+    }
 }
 
 /// The library files a restore wrote under `disarmed`'s name: told once, after the walk, in the
@@ -1841,7 +2096,8 @@ impl Walk<'_> {
 
     /// One archive entry. An error is the archive's (it cannot be read further); an app's own
     /// failure is recorded and the walk goes on.
-    fn entry(&mut self, e: &Entry, r: &mut dyn Read) -> Result<(), String> {
+    /// `mtime`: the entry's modification time (Unix seconds), given to a user file written.
+    fn entry(&mut self, e: &Entry, mtime: u64, r: &mut dyn Read) -> Result<(), String> {
         let mut t = Tracked { inner: r, count: self.count, error: None };
         match e {
             Entry::AppFolder { app, index } | Entry::AppVolume { app, index, .. } => {
@@ -1866,9 +2122,9 @@ impl Walk<'_> {
                     let replace = self.req.replace_libraries.contains(library);
                     let inert = disarmed(rel);
                     let result = root.and_then(|root| match &inert {
-                        Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
-                        None if replace => replace_file(&root, rel, &mut t),
-                        None => merge_file(&root, rel, &mut t),
+                        Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t, mtime),
+                        None if replace => replace_file(&root, rel, &mut t, mtime),
+                        None => merge_file(&root, rel, &mut t, mtime),
                     });
                     if let Some(read) = t.error.take() {
                         return Err(read);
@@ -1877,7 +2133,11 @@ impl Walk<'_> {
                         self.disarmed.count += 1;
                         self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
+                    let flagged = self.flagged(&format!("{library}/{rel}"), &result);
                     self.count_file(library_step(library), None, library, result);
+                    if let Some(entry) = flagged {
+                        self.note_changed(&entry, library_step(library), library, None);
+                    }
                 }
             }
             Entry::Content { app, var, rel } => {
@@ -1897,9 +2157,9 @@ impl Walk<'_> {
                     let result = root.and_then(|root| {
                         let root = PathBuf::from(root);
                         match &inert {
-                            Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t),
-                            None if replace => replace_file(&root, rel, &mut t),
-                            None => merge_file(&root, rel, &mut t),
+                            Some(inert) => disarmed_file(&root, rel, inert, replace, &mut t, mtime),
+                            None if replace => replace_file(&root, rel, &mut t, mtime),
+                            None => merge_file(&root, rel, &mut t, mtime),
                         }
                     });
                     if let Some(read) = t.error.take() {
@@ -1909,12 +2169,32 @@ impl Walk<'_> {
                         self.disarmed.count += 1;
                         self.disarmed.first.get_or_insert_with(|| rel.clone());
                     }
+                    let flagged = self.flagged(&format!("content/{app}/{var}/{rel}"), &result);
                     self.count_file(CONTENT, Some(app), app, result);
+                    if let Some(entry) = flagged {
+                        self.note_changed(&entry, CONTENT, app, Some(app));
+                    }
                 }
             }
             _ => self.end_current(),
         }
         io::copy(&mut t, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// `entry` when it was written and the backup flagged it as changed while it read it.
+    fn flagged(&self, entry: &str, result: &Result<Merged, String>) -> Option<String> {
+        (matches!(result, Ok(Merged::Written | Merged::KeptBoth | Merged::Replaced)) && self.changed.iter().any(|c| c == entry)).then(|| entry.to_string())
+    }
+
+    /// A `flagged` file: counted in its folder's `FolderResult::incomplete`, logged, and noted once
+    /// (`restore_files_incomplete`).
+    fn note_changed(&mut self, entry: &str, step: &str, key: &str, app: Option<&str>) {
+        log(self.ctx.paths, &format!("restore {step} {key}: {entry} was changing while it was backed up; restored, but it may be incomplete"));
+        let slots = if app.is_some() { &mut self.summary.content } else { &mut self.summary.libraries };
+        slots.entry(key.to_string()).or_default().incomplete += 1;
+        if !self.summary.notes.contains(&"restore_files_incomplete") {
+            self.summary.notes.push("restore_files_incomplete");
+        }
     }
 
     /// One user file's result in its folder's `FolderResult` (`summary.content` for an app's
@@ -1934,6 +2214,13 @@ impl Walk<'_> {
         }
         let slots = if app.is_some() { &mut self.summary.content } else { &mut self.summary.libraries };
         let first = !slots.contains_key(key);
+        if first {
+            let into: Vec<String> = match app {
+                None => self.ctx.paths.library(key).map(|p| p.display().to_string()).into_iter().collect(),
+                Some(a) => self.roots.get(a).and_then(|r| r.as_ref().ok()).map(|r| r.values().cloned().collect()).unwrap_or_default(),
+            };
+            log(self.ctx.paths, &format!("restore {}: restoring files into {}", folder_label(app, key), into.join(", ")));
+        }
         let f = slots.entry(key.to_string()).or_default();
         match result {
             Ok(Merged::Written) => f.written += 1,
@@ -2024,6 +2311,7 @@ impl Walk<'_> {
         let prepared = (|| {
             let state = State::try_load(self.ctx.paths)?;
             let old = state.apps.iter().find(|a| a.id == id).cloned();
+            let lists = Lists { rerender: state.rerender.iter().any(|r| r == id), rewind: state.rewind.iter().any(|r| r == id) };
             let volumes: Vec<&str> = am.volumes.iter().map(|v| v.podman_name.as_str()).collect();
             let probe = self.target.probe(id, &volumes)?;
             if probe.aside {
@@ -2034,9 +2322,9 @@ impl Walk<'_> {
                 return Err(if old.is_some() { "restore_app_exists" } else { "restore_app_data_left" }.to_string());
             }
             let (name, reservation) = pick_name(self.ctx.paths, &state, &am, def.default_name(), old.as_ref().map(|a| a.name.as_str()), self.target)?;
-            Ok((old, had_old, name, reservation))
+            Ok((old, had_old, name, reservation, lists))
         })();
-        let (old, had_old, name, reservation) = match prepared {
+        let (old, had_old, name, reservation, lists) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.release_failed(id, &e);
@@ -2049,12 +2337,12 @@ impl Walk<'_> {
             log(self.ctx.paths, &format!("restore {id}: {from}.local is taken; restoring it as {name}.local"));
         }
         // Recorded before anything changes, so a Konak that ends mid-turn rolls it back at its next start.
-        if let Err(e) = mark(self.ctx.paths, &Inflight { app: id.to_string(), had_old, old: old.clone(), phase: "restore".into(), record: None }) {
+        if let Err(e) = mark(self.ctx.paths, &Inflight { lists: Some(lists), app: id.to_string(), had_old, old: old.clone(), phase: "restore".into(), record: None }) {
             self.release_failed(id, &e);
             self.record_failure(id, e);
             return skip;
         }
-        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, port: Some(port), chosen, old, had_old, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, files_missing: vec![] }));
+        self.current = Current::Turn(Box::new(Turn { am, def, record, name, renamed_from, _reservation: reservation, port: Some(port), chosen, old, had_old, lists, sink: None, next_index: 0, folder_done: false, volumes_done: vec![], ignored_volumes, up_tried: false, keep_mark: false, files_missing: vec![] }));
         if had_old {
             let kept: Vec<String> = missing_volumes.iter().map(|v| format!("{id}_{v}")).collect();
             if let Err(e) = self.target.set_aside(id, &kept) {
@@ -2125,35 +2413,45 @@ impl Walk<'_> {
     fn end_current(&mut self) {
         let Current::Turn(mut t) = std::mem::replace(&mut self.current, Current::None) else { return };
         let id = t.am.id.clone();
-        let result = complete(self.ctx, self.target, &mut t);
+        let paths = self.ctx.paths;
+        // The record is written only once the turn can no longer be rolled back, so a crash never
+        // leaves the backup's record next to rolled-back data. The mark that says so carries the
+        // record, so a crash from here on still ends with it (`recover`). A mark that cannot be
+        // written fails the turn: without it a crash would roll back an app whose set-aside copy the
+        // commit deleted.
+        let mut not_put_back = false;
+        let result = complete(self.ctx, self.target, &mut t).and_then(|note| {
+            let record = match serde_json::to_value(&t.record) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    log(paths, &format!("restore {id}: the install record cannot be put in the restore's mark: {e}"));
+                    None
+                }
+            };
+            // From here a crash redoes the commit instead of rolling back.
+            mark(paths, &Inflight { lists: Some(t.lists), app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }).map(|()| note).inspect_err(|_| {
+                // `complete` wrote the app's entry; the rollback below puts the old data back.
+                if let Err(s) = put_back_entry(paths, &id, t.old.clone(), Some(t.lists)) {
+                    log(paths, &format!("restore {id}: its previous state.json entry was not put back: {s}; the next start puts it back"));
+                    not_put_back = true;
+                }
+            })
+        });
         match result {
             Ok(note) => {
-                let paths = self.ctx.paths;
                 if let Some(note) = note.filter(|n| !self.summary.notes.contains(n)) {
                     self.summary.notes.push(note);
                 }
-                // The record is written only once the turn can no longer be rolled back, so a crash
-                // never leaves the backup's record next to rolled-back data. The mark that says so
-                // carries the record, so a crash from here on still ends with it (`recover`). A save
-                // that fails is logged and noted: the app runs, but no record holds its port (or the
-                // record already here keeps its own), so it is unrouted until the next start backfills
-                // the record from its `.env`; its port stays reserved until then.
-                let record = match serde_json::to_value(&t.record) {
-                    Ok(v) => Some(v),
+                // A save that fails is logged and noted: the app runs, but no record holds its port
+                // (or the record already here keeps its own), so it is unrouted until the next start
+                // backfills the record from its `.env`; its port stays reserved until then.
+                let saved = match records::save(paths, &t.record) {
+                    Ok(()) => true,
                     Err(e) => {
-                        log(paths, &format!("restore {id}: the install record cannot be put in the restore's mark: {e}"));
-                        None
+                        log(paths, &format!("restore {id}: the install record was not saved: {e}"));
+                        false
                     }
                 };
-                let mut saved = false;
-                // From here a crash redoes the commit instead of rolling back.
-                match mark(paths, &Inflight { app: id.clone(), had_old: t.had_old, old: t.old.clone(), phase: "commit".into(), record }) {
-                    Ok(()) => match records::save(paths, &t.record) {
-                        Ok(()) => saved = true,
-                        Err(e) => log(paths, &format!("restore {id}: the install record was not saved: {e}")),
-                    },
-                    Err(e) => log(paths, &format!("restore {id}: {e}; the install record is not saved")),
-                }
                 // A failed save is final for this run: the mark (and the record in it) is dropped below
                 // instead of kept for `recover`. A refusal (a newer or unreadable record file) would
                 // repeat at every start, and a mark that stays blocks every later restore.
@@ -2185,6 +2483,7 @@ impl Walk<'_> {
                 self.summary.restored.push(Restored { id, name: t.name.clone(), renamed_from: t.renamed_from.clone() });
             }
             Err(e) => {
+                t.keep_mark = not_put_back;
                 self.current = Current::Turn(t);
                 self.fail_current(e);
                 self.current = Current::None;
@@ -2213,7 +2512,13 @@ impl Walk<'_> {
             log(self.ctx.paths, &format!("restore {id}: rolling back failed, the set-aside data stays in the distro: {e}"));
             error = format!("{error}; rolling back failed: {e}");
         } else {
-            unmark(self.ctx.paths);
+            if t.keep_mark {
+                // The restore-phase mark is what puts the entry back at the next start; a later
+                // app's turn would replace it, so none begins.
+                self.rollback_failed = true;
+            } else {
+                unmark(self.ctx.paths);
+            }
             if t.old.as_ref().is_some_and(|a| !a.stopped) {
                 if let Err(e) = self.target.start_old(&id) {
                     error = format!("{error}; the previous {id} did not start again: {e}");
@@ -2315,8 +2620,11 @@ fn restore_definition_with(am: &AppManifest, own: bool, defs: &[&AppDef]) -> Res
     if value.get("definition").map_or(1, catalog::definition_format) > u64::from(catalog::FORMAT) {
         return Err("restore_update_konak_first".into());
     }
-    let rec: InstallRecord = records::decode(value.clone())
-        .map_err(|e| if e.starts_with("unknown format") { damaged("has an unknown format") } else { damaged(&format!("cannot be read: {e}")) })?;
+    // Newer and legacy formats are told above: any other than the current one is unknown.
+    if format != u64::from(records::FORMAT) {
+        return Err(damaged("has an unknown format"));
+    }
+    let rec: InstallRecord = records::decode(value.clone()).map_err(|e| damaged(&format!("cannot be read: {e}")))?;
     if rec.definition.id() != am.id {
         return Err(damaged("is of another app"));
     }
@@ -2560,6 +2868,8 @@ mod tests {
         distro_free: Option<u64>,
         windows_free: Option<u64>,
         fail_rollback: bool,
+        /// The text a failing rollback gives (default `rollback failed`).
+        rollback_error: Option<String>,
         panic_up: bool,
         /// A file whose presence `bring_up` records (`seen <name> true|false`).
         watch: Option<PathBuf>,
@@ -2590,6 +2900,9 @@ mod tests {
         commit_view: Option<(PathBuf, PathBuf)>,
         /// `bring_up` makes a directory here (a record save that then fails).
         block_record: Option<PathBuf>,
+        /// `bring_up` puts a directory in place of this file (`restore-inflight.json`): the turn's
+        /// commit mark then cannot be written.
+        block_mark: Option<PathBuf>,
         /// `after_state_rewind` fails with this text.
         rewind_error: Option<String>,
         /// `(id, dirs)` of each `folder` call: what the extract is told the state folders are.
@@ -2651,7 +2964,7 @@ mod tests {
         fn roll_back(&self, id: &str, had_old: bool) -> Result<(), String> {
             self.call(format!("rollback {id} {had_old}"));
             if self.fail_rollback {
-                return Err("rollback failed".into());
+                return Err(self.rollback_error.clone().unwrap_or_else(|| "rollback failed".into()));
             }
             Ok(())
         }
@@ -2684,6 +2997,10 @@ mod tests {
             assert!(!self.panic_up, "a bug in the middle of a restore");
             if let Some(p) = &self.block_record {
                 std::fs::create_dir_all(p).unwrap();
+            }
+            if let Some(p) = &self.block_mark {
+                std::fs::remove_file(p).unwrap();
+                std::fs::create_dir_all(p.join("held")).unwrap();
             }
             if let Some(w) = &self.watch {
                 self.call(format!("seen {} {}", w.file_name().unwrap().to_string_lossy(), w.exists()));
@@ -3575,7 +3892,7 @@ mod tests {
         let other = own_record(&|v| v["definition"]["id"] = "nextcloud".into()).unwrap_err();
         assert!(other.starts_with("backup_damaged") && other.contains("another app"), "{other}");
         let low = own_record(&|v| v["format"] = 0.into()).unwrap_err();
-        assert!(low.starts_with("backup_damaged") && low.contains("unknown format"), "{low}");
+        assert_eq!(low, "backup_damaged: the record of vaultwarden has an unknown format");
     }
 
     /// A backup of an older Konak holds records of the layout before storage roles (format 1, 2), or
@@ -3633,7 +3950,7 @@ mod tests {
             let (paths, _) = setup(&format!("crash-record-{had_old}"), &[("vaultwarden", "vault-cr", false)]);
             let rec = frozen_record("vaultwarden");
             let old = had_old.then(|| InstalledApp { id: "vaultwarden".into(), name: "vault-old".into(), installed_unix: 3, claimed: true, stopped: false, last_update: None, skipped_revision: None });
-            mark(&paths, &Inflight { app: "vaultwarden".into(), had_old, old, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+            mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old, old, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
             let target = FakeTarget::default();
             let recovered = recover(&paths, &target);
             let loaded = crate::records::load(&paths, "vaultwarden");
@@ -3658,6 +3975,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(summary.restored.len(), 1);
         assert!(saved && !marker_after);
+    }
+
+    /// A turn whose commit mark cannot be written does not commit: a crash after it would find the
+    /// mark of the `restore` phase and roll back an app whose set-aside copy is already deleted. The
+    /// turn fails and is rolled back now instead, its old data put back.
+    #[test]
+    fn a_turn_whose_commit_mark_cannot_be_written_fails_and_rolls_back() {
+        for installed in [true, false] {
+            let here: &[(&str, &str, bool)] = if installed { &[("vaultwarden", "vault-cm", true)] } else { &[] };
+            let (paths, file) = setup(&format!("commit-mark-fails-{installed}"), here);
+            write_backup(&file, &[app("vaultwarden", "vault-cm", false, &[])], None, &[]);
+            let target = FakeTarget { block_mark: Some(inflight_file(&paths)), ..Default::default() };
+            let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], installed, false)).unwrap();
+            let calls = target.calls.borrow().clone();
+            let record_saved = paths.records_dir().join("vaultwarden.json").is_file();
+            let state: Vec<(String, bool)> = State::load(&paths).apps.iter().map(|a| (a.id.clone(), a.stopped)).collect();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert!(summary.restored.is_empty(), "{summary:?}");
+            assert_eq!(summary.failed.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["vaultwarden"], "{summary:?}");
+            assert!(!calls.contains(&"commit vaultwarden".to_string()), "{calls:?}");
+            assert!(calls.contains(&format!("rollback vaultwarden {installed}")), "{calls:?}");
+            assert!(!record_saved, "no record of a turn that did not commit");
+            // The entry from before the turn: the installed app as it was (stopped), or none.
+            assert_eq!(state, if installed { vec![("vaultwarden".to_string(), true)] } else { vec![] }, "installed={installed}");
+        }
+    }
+
+    /// Audit X1: the commit mark and the put-back of the old `state.json` entry both fail (a full
+    /// drive). The rollback puts the old data back, so the restore-phase mark must stay: the next
+    /// start puts the entry back, instead of leaving `state.json` out of step with the data.
+    #[test]
+    fn a_failed_commit_mark_whose_entry_is_not_put_back_keeps_the_mark_for_the_next_start() {
+        for installed in [true, false] {
+            let here: &[(&str, &str, bool)] = if installed { &[("vaultwarden", "vault-pb", true)] } else { &[] };
+            let (paths, file) = setup(&format!("put-back-fails-{installed}"), here);
+            // A later app would replace the mark with its own: it does not begin.
+            write_backup(&file, &[app("vaultwarden", "vault-pb", false, &[]), app("nextcloud", "cloud-pb", false, &[])], None, &[]);
+            let target = FakeTarget::default();
+            COMMIT_MARK_FAULT.set(true);
+            let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden", "nextcloud"], installed, false)).unwrap();
+            COMMIT_MARK_FAULT.set(false);
+            let kept = std::fs::read(inflight_file(&paths)).ok().and_then(|b| serde_json::from_slice::<Inflight>(&b).ok());
+            let mut p = std::fs::metadata(paths.state_file()).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            std::fs::set_permissions(paths.state_file(), p).unwrap();
+            let recovered = recover(&paths, &target);
+            let state: Vec<(String, bool)> = State::load(&paths).apps.iter().map(|a| (a.id.clone(), a.stopped)).collect();
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(summary.failed.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["vaultwarden", "nextcloud"], "{summary:?}");
+            assert_eq!(summary.failed[1].error, "restore_rollback_pending", "{summary:?}");
+            assert_eq!(kept.map(|m| (m.app, m.phase)), Some(("vaultwarden".to_string(), "restore".to_string())), "installed={installed}");
+            assert_eq!(recovered.as_deref(), Some("vaultwarden"));
+            assert_eq!(state, if installed { vec![("vaultwarden".to_string(), true)] } else { vec![] }, "installed={installed}");
+        }
+    }
+
+    /// Audit X3: putting back an app's `state.json` entry also puts back whether it was waiting for
+    /// a re-render or a rewind; `complete` takes it off (or adds it to) those lists.
+    #[test]
+    fn a_rollback_puts_back_the_apps_rerender_and_rewind_entries() {
+        let lists = |p: &Paths| {
+            let s = State::load(p);
+            (s.rerender.contains(&"vaultwarden".to_string()), s.rewind.contains(&"vaultwarden".to_string()))
+        };
+        // In a run: the commit mark fails after `complete` took the app off the re-render list.
+        let (paths, file) = setup("lists-run", &[("vaultwarden", "vault-ls", true)]);
+        apps::update_state(&paths, |s| s.rerender.push("vaultwarden".into())).unwrap();
+        write_backup(&file, &[app("vaultwarden", "vault-ls", false, &[])], None, &[]);
+        let target = FakeTarget { block_mark: Some(inflight_file(&paths)), ..Default::default() };
+        let summary = restore(&paths, &FakeHost::default(), &target, &request(&file, &["vaultwarden"], true, false)).unwrap();
+        let in_run = lists(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        // At start: the turn's mark says the app was waiting for a re-render, not a rewind.
+        let (paths, _) = setup("lists-start", &[("vaultwarden", "vault-ls", true)]);
+        apps::update_state(&paths, |s| s.rewind.push("vaultwarden".into())).unwrap();
+        let old = State::load(&paths).apps[0].clone();
+        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old), phase: "restore".into(), record: None, lists: Some(Lists { rerender: true, rewind: false }) }).unwrap();
+        recover(&paths, &FakeTarget::default());
+        let at_start = lists(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(summary.failed.len(), 1, "{summary:?}");
+        assert_eq!(in_run, (true, false));
+        assert_eq!(at_start, (true, false));
     }
 
     #[test]
@@ -4096,22 +4497,22 @@ mod tests {
         let (paths, _) = setup("recover", &[("vaultwarden", "git-restored", true), ("nextcloud", "cloud-restored", false)]);
         let old = InstalledApp { id: "vaultwarden".into(), name: "git-old".into(), installed_unix: 3, claimed: true, stopped: true, last_update: None, skipped_revision: None };
         // A new app (no old data): its entry, which a crash left behind, is removed again.
-        mark(&paths, &Inflight { app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "nextcloud".into(), had_old: false, old: None, phase: "restore".into(), record: None }).unwrap();
         let t = FakeTarget::default();
         recover(&paths, &t);
         let after_new = State::load(&paths).apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         // A replaced, stopped app: its old entry comes back, it is not started.
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         let new_app_notice = rolled_back_app(&paths);
         recover(&paths, &t);
         let after_old = State::load(&paths).apps;
         let notice = rolled_back_app(&paths);
         clear_rolled_back(&paths);
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "commit".into(), record: None }).unwrap();
         recover(&paths, &t);
         let commit_marker_left = inflight_file(&paths).exists();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: Some(old.clone()), phase: "restore".into(), record: None }).unwrap();
         recover(&paths, &failing);
         let failed_marker_left = inflight_file(&paths).exists();
         let no_notice = rolled_back_app(&paths);
@@ -4131,7 +4532,7 @@ mod tests {
     fn a_leftover_turn_is_recovered_before_a_new_restore_and_blocks_it_while_it_stays() {
         let (paths, file) = setup("leftover", &[]);
         write_backup(&file, &[app("nextcloud", "git-l", false, &[])], None, &[]);
-        let leftover = Inflight { app: "vaultwarden".into(), had_old: false, old: None, phase: "restore".into(), record: None };
+        let leftover = Inflight { lists: None, app: "vaultwarden".into(), had_old: false, old: None, phase: "restore".into(), record: None };
         mark(&paths, &leftover).unwrap();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
         let blocked = restore(&paths, &FakeHost::default(), &failing, &request(&file, &["nextcloud"], false, false));
@@ -4194,6 +4595,23 @@ mod tests {
         assert_eq!(*target.calls.borrow(), ["probe nextcloud"]);
     }
 
+    /// An app the catalog lacks (its record is in the file) that mounts a library also gets that
+    /// library's pass first when the library comes after it in the file.
+    #[test]
+    fn folders_late_reads_the_library_from_the_record_in_the_file() {
+        let mut ghost = app("ghost", "ghost", false, &[]);
+        let mut rec = records::from_catalog(&catalog::get("immich").unwrap().with_port(17160));
+        rec.definition.definition_mut().id = "ghost".into();
+        ghost.record = Some(serde_json::to_value(&rec).unwrap());
+        assert!(rec.definition.uses_library("photos"), "the test needs an app that mounts Photos");
+        let plain = app("plain", "plain", false, &[]);
+        let order = Order { apps: vec![("ghost".into(), 0), ("plain".into(), 1)], libraries: [("photos".to_string(), 5)].into(), content: BTreeMap::new() };
+        let req = |apps: &[&str]| Request { apps: apps.iter().map(|a| a.to_string()).collect(), libraries: vec!["photos".into()], ..Request::default() };
+        let files = [ghost.clone(), plain.clone()];
+        assert!(order.folders_late(&req(&["ghost"]), &files));
+        assert!(!order.folders_late(&req(&["plain"]), &files), "an app the catalog lacks, without a record, mounts nothing known");
+    }
+
     #[test]
     fn photos_are_in_place_before_an_app_that_mounts_them_starts() {
         // Immich mounts Photos (and checks its folders at start); Nextcloud mounts nothing.
@@ -4237,7 +4655,20 @@ mod tests {
         assert!(log.contains("restore vaultwarden failed") && log.contains("DB_PASSWORD=[redacted]"), "{log}");
         assert!(!log.contains("hunter22") && !log.contains(FAKE_SECRET), "{log}");
         let detail = summary.failed[0].detail.clone().unwrap_or_default();
-        assert!(!detail.contains("hunter22"), "{detail}");
+        assert!(!detail.contains("hunter22") && !detail.contains(FAKE_SECRET), "{detail}");
+    }
+
+    /// An app's failure detail is masked with the secret values the restore knows, not only by the
+    /// patterns: also when its error names a missing folder.
+    #[test]
+    fn a_failure_detail_is_masked_with_the_known_secrets() {
+        load_redactor(&FakeTarget::default(), &[]);
+        let folder = app_failure("vaultwarden", &format!("{}C:\\Data\\x; rolling back failed: key {FAKE_SECRET} rejected", apps::FOLDER_MISSING), None);
+        let other = app_failure("vaultwarden", &format!("compose said {FAKE_SECRET}"), None);
+        for f in [folder, other] {
+            let detail = f.detail.clone().unwrap_or_default();
+            assert!(detail.contains(crate::redact::MASK) && !detail.contains(FAKE_SECRET), "{f:?}");
+        }
     }
 
     #[test]
@@ -4286,7 +4717,7 @@ mod tests {
     fn a_leftover_turn_that_cannot_be_undone_says_which_app_and_why() {
         let (paths, file) = setup("leftover-why", &[]);
         write_backup(&file, &[app("nextcloud", "git-w", false, &[])], None, &[]);
-        mark(&paths, &Inflight { app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
         let host = FakeHost::default();
         let failing = FakeTarget { fail_rollback: true, ..Default::default() };
         let blocked = restore(&paths, &host, &failing, &request(&file, &["nextcloud"], false, false));
@@ -4295,6 +4726,137 @@ mod tests {
         let last = host.events.borrow().last().cloned().unwrap();
         assert_eq!(last.error.as_deref(), Some("restore_aside_exists"));
         assert_eq!(last.detail.as_deref(), Some("vaultwarden: rolling back failed: rollback failed"));
+    }
+
+    /// A restore that fails its checks after it finished an earlier app's turn (rolled back, or
+    /// committed) says so: something did change.
+    #[test]
+    fn a_check_failure_after_an_earlier_turn_was_finished_says_so() {
+        for (phase, note) in [("restore", "restore_earlier_rolled_back"), ("commit", "restore_earlier_completed")] {
+            let (paths, file) = setup(&format!("earlier-{phase}"), &[("vaultwarden", "vault-e", false)]);
+            write_backup(&file, &[app("nextcloud", "cloud-e", false, &[])], None, &[]);
+            let old = State::load(&paths).apps.first().cloned();
+            mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old, phase: phase.into(), record: None }).unwrap();
+            let host = FakeHost::default();
+            let req = Request { password: "not the password".into(), ..request(&file, &["nextcloud"], false, false) };
+            let r = restore(&paths, &host, &FakeTarget::default(), &req);
+            let _ = std::fs::remove_dir_all(&paths.home);
+            assert_eq!(r.unwrap_err(), fail(CHECK, "backup_wrong_password"));
+            let last = host.events.borrow().last().cloned().unwrap();
+            assert_eq!(last.summary.map(|s| s.notes), Some(vec![note]), "{phase}");
+        }
+    }
+
+    /// An earlier turn's commit that this run finishes, whose record cannot be saved, is told in the
+    /// run's summary (the log alone said it before).
+    #[test]
+    fn an_earlier_commit_whose_record_is_not_saved_is_noted() {
+        let (paths, file) = setup("earlier-record", &[("vaultwarden", "vault-er", false)]);
+        write_backup(&file, &[app("nextcloud", "cloud-er", false, &[])], None, &[]);
+        let rec = frozen_record("vaultwarden");
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        let host = FakeHost::default();
+        let req = Request { password: "not the password".into(), ..request(&file, &["nextcloud"], false, false) };
+        let _ = restore(&paths, &host, &FakeTarget::default(), &req);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let last = host.events.borrow().last().cloned().unwrap();
+        assert_eq!(last.summary.map(|s| s.notes), Some(vec!["restore_earlier_record_not_saved"]));
+    }
+
+    /// Item 41.5 (start-up half): the start's recovery completes an earlier turn but cannot save the
+    /// app's install record: the panel gets a notice (no run summary says it then); one whose record
+    /// is saved gets none. Dismissing clears it.
+    #[test]
+    fn a_recovered_commit_whose_record_is_not_saved_leaves_a_notice() {
+        let (paths, _) = setup("recover-record-notice", &[("vaultwarden", "vault-rn", false)]);
+        let rec = frozen_record("vaultwarden");
+        let marked = |p: &Paths| mark(p, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        marked(&paths);
+        // A folder where the record file goes: the save fails.
+        std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        let recovered = recover(&paths, &FakeTarget::default());
+        let notice = restore_notice(&paths);
+        clear_restore_notice(&paths);
+        let dismissed = restore_notice(&paths);
+        std::fs::remove_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        marked(&paths);
+        recover(&paths, &FakeTarget::default());
+        let saved = restore_notice(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(recovered.as_deref(), Some("vaultwarden"));
+        assert_eq!(notice, Some(RestoreNotice { app: "vaultwarden".into(), kind: "record_not_saved" }));
+        assert_eq!(dismissed, None);
+        assert_eq!(saved, None, "a saved record needs no notice");
+    }
+
+    /// Audit X8 (R-F3 a, T-F2, T-F11): with both notices waiting, the rollback is shown first and
+    /// Dismiss clears only it; the record-not-saved notice is shown next.
+    #[test]
+    fn dismiss_clears_only_the_notice_shown() {
+        let (paths, _) = setup("notice-both", &[]);
+        settings::write_atomic(&rolled_back_file(&paths), br#"{"app":"nextcloud"}"#).unwrap();
+        settings::write_atomic(&record_not_saved_file(&paths), br#"{"app":"vaultwarden"}"#).unwrap();
+        let first = restore_notice(&paths);
+        clear_restore_notice(&paths);
+        let second = restore_notice(&paths);
+        clear_restore_notice(&paths);
+        let last = restore_notice(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(first, Some(RestoreNotice { app: "nextcloud".into(), kind: "rolled_back" }));
+        assert_eq!(second, Some(RestoreNotice { app: "vaultwarden".into(), kind: "record_not_saved" }));
+        assert_eq!(last, None);
+    }
+
+    /// Audit X8 (R-F3 b): after a restore run panicked, its cut-off turn is recovered without a
+    /// panel notice (the failed run's own message says it): no "Konak closed" record-not-saved
+    /// notice, and a notice an earlier start left for another app stays.
+    #[test]
+    fn a_recovery_after_a_panic_leaves_no_notice_of_its_own() {
+        let (paths, _) = setup("panic-notice", &[("vaultwarden", "vault-pn", false)]);
+        let rec = frozen_record("vaultwarden");
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "commit".into(), record: Some(serde_json::to_value(&rec).unwrap()) }).unwrap();
+        std::fs::create_dir_all(paths.records_dir().join("vaultwarden.json")).unwrap();
+        recover_after_panic(&paths, &FakeTarget::default());
+        let after_commit = restore_notice(&paths);
+        settings::write_atomic(&rolled_back_file(&paths), br#"{"app":"nextcloud"}"#).unwrap();
+        let old = State::load(&paths).apps.first().cloned();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old, phase: "restore".into(), record: None }).unwrap();
+        recover_after_panic(&paths, &FakeTarget::default());
+        let after_rollback = restore_notice(&paths);
+        let marked = inflight_file(&paths).exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(after_commit, None);
+        assert_eq!(after_rollback, Some(RestoreNotice { app: "nextcloud".into(), kind: "rolled_back" }), "the earlier notice stays");
+        assert!(!marked);
+    }
+
+    /// The rollback line in install.log is plain words, not Rust's `Ok(())` / `Some(..)`.
+    #[test]
+    fn the_rollback_log_line_is_plain_words() {
+        let (paths, _) = setup("rollback-line", &[("vaultwarden", "vault-rl", false)]);
+        let old = State::load(&paths).apps.first().cloned();
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old, phase: "restore".into(), record: None }).unwrap();
+        recover(&paths, &FakeTarget::default());
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let line = log.lines().find(|l| l.contains("was rolled back")).unwrap_or_default().to_string();
+        assert!(line.ends_with("rolled back to the previous data; its state.json entry put back; started again"), "{line}");
+    }
+
+    /// A run's failure detail is masked with the secret values the restore knows, not only by the
+    /// patterns.
+    #[test]
+    fn a_run_failure_detail_is_masked_with_the_known_secrets() {
+        let (paths, file) = setup("leftover-secret", &[]);
+        write_backup(&file, &[app("nextcloud", "git-s", false, &[])], None, &[]);
+        mark(&paths, &Inflight { lists: None, app: "vaultwarden".into(), had_old: true, old: None, phase: "restore".into(), record: None }).unwrap();
+        let host = FakeHost::default();
+        let failing = FakeTarget { fail_rollback: true, rollback_error: Some(format!("mv said {FAKE_SECRET}")), ..Default::default() };
+        let _ = restore(&paths, &host, &failing, &request(&file, &["nextcloud"], false, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let detail = host.events.borrow().last().cloned().unwrap().detail.unwrap_or_default();
+        assert!(detail.contains(crate::redact::MASK) && !detail.contains(FAKE_SECRET), "{detail}");
     }
 
     #[test]
@@ -4385,11 +4947,11 @@ mod tests {
         let missing = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
         std::fs::write(&file, b"not a backup").unwrap();
         let not_konak = precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]));
-        let inspect_wsl = crate::backup::inspect(&paths, r"\\wsl$\konak\b.konakbackup", "pw").err();
+        let inspect_wsl = crate::backup::inspect(&paths, r"\\wsl$\konak\b.konakbackup", &SecretString::from("pw".to_string())).err();
         // A share on a host off the local network is refused before it is opened (an address of
         // the documentation range: nothing is asked).
         let remote = precheck(&paths, &req(r"\\203.0.113.9\b\b.konakbackup", &["nextcloud"]));
-        let inspect_remote = crate::backup::inspect(&paths, "//203.0.113.9/b/b.konakbackup", "pw").err();
+        let inspect_remote = crate::backup::inspect(&paths, "//203.0.113.9/b/b.konakbackup", &SecretString::from("pw".to_string())).err();
         let running = {
             let _guard = crate::backup::tests::test_guard();
             super::precheck(&paths, &req(&file.to_string_lossy(), &["nextcloud"]))
@@ -4543,7 +5105,7 @@ mod tests {
         let root = base.join("cloud");
         let _ = crate::paths::take_private_failure();
         crate::paths::set_volume_hook(Some(crate::paths::Volume::NoAcls));
-        let r = merge_file(&root, "user/files/Report.pdf", &mut &b"x"[..]);
+        let r = merge_file(&root, "user/files/Report.pdf", &mut &b"x"[..], 0);
         crate::paths::set_volume_hook(None);
         let failure = crate::paths::take_private_failure();
         let _ = std::fs::remove_dir_all(&base);
@@ -4560,9 +5122,9 @@ mod tests {
         let base = temp_dir("case-restore");
         let root = base.join("cloud");
         let _ = crate::paths::take_case_flag_failure();
-        let upper = merge_file(&root, "user/files/Report.pdf", &mut &b"upper"[..]);
+        let upper = merge_file(&root, "user/files/Report.pdf", &mut &b"upper"[..], 0);
         let failure = crate::paths::take_case_flag_failure();
-        let lower = merge_file(&root, "user/files/report.pdf", &mut &b"lower"[..]);
+        let lower = merge_file(&root, "user/files/report.pdf", &mut &b"lower"[..], 0);
         let names = names_in(&root.join("user").join("files"));
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(upper, Ok(Merged::Written));
@@ -4589,7 +5151,7 @@ mod tests {
         let mut big_changed = big.clone();
         big_changed[200_000] ^= 1;
         std::fs::write(root.join("big.raw"), &big_changed).unwrap();
-        let m = |rel: &str, data: &[u8]| merge_file(&root, rel, &mut &data[..]).unwrap();
+        let m = |rel: &str, data: &[u8]| merge_file(&root, rel, &mut &data[..], 0).unwrap();
         assert_eq!(m("2026/same.jpg", b"same bytes"), Merged::Identical);
         assert_eq!(m("2026/new.jpg", b"new"), Merged::Written);
         assert_eq!(m("deep/er/new.png", b"png"), Merged::Written);
@@ -4627,9 +5189,9 @@ mod tests {
         // A junction inside the target pointing out of it (no admin needed).
         let out = shell::run("cmd.exe", &["/c", "mklink", "/J", &root.join("link").to_string_lossy(), &outside.to_string_lossy()]);
         assert!(out.ok, "{}", out.text);
-        let refused = |rel: &str| merge_file(&root, rel, &mut &b"x"[..]).err().unwrap_or_default();
+        let refused = |rel: &str| merge_file(&root, rel, &mut &b"x"[..], 0).err().unwrap_or_default();
         let results: Vec<String> = ["link/evil.jpg", "link/sub/evil.jpg", "NUL", "con.txt", "dir/COM1.jpg", "trailing.", "space ", "a:b", "a|b", "../x", "a/../../x"].iter().map(|r| refused(r)).collect();
-        let ok = merge_file(&root, "fine/ok.jpg", &mut &b"x"[..]);
+        let ok = merge_file(&root, "fine/ok.jpg", &mut &b"x"[..], 0);
         let leaked = names_in(&outside);
         let _ = std::fs::remove_dir(root.join("link"));
         let _ = std::fs::remove_dir_all(&base);
@@ -4675,7 +5237,7 @@ mod tests {
             }
         }
         BEFORE_HOLD.with(|h| h.set(Some(swap)));
-        let r = merge_file(&root, "a/evil.jpg", &mut &b"x"[..]);
+        let r = merge_file(&root, "a/evil.jpg", &mut &b"x"[..], 0);
         BEFORE_HOLD.with(|h| h.set(None));
         let leaked = names_in(&outside);
         let _ = std::fs::remove_dir(root.join("a"));
@@ -4696,6 +5258,41 @@ mod tests {
         }
     }
 
+    /// Windows limits a name to 255 UTF-16 units, not 255 bytes: a Turkish or accented name of 200
+    /// letters (400 bytes in UTF-8) is a valid name; one of 256 units is not.
+    #[test]
+    fn a_name_is_measured_in_utf16_units() {
+        assert!(component_ok(&"ç".repeat(200)));
+        assert!(component_ok(&"a".repeat(255)));
+        assert!(!component_ok(&"a".repeat(256)));
+        // Outside the basic plane each character is two units.
+        assert!(component_ok(&"😀".repeat(127)) && !component_ok(&"😀".repeat(128)));
+    }
+
+    /// Audit X7: a file is written under a temporary name (`.<name>.<pid>.konak-restore.partial`)
+    /// and may be kept as `name (before restore 1000).ext`, so its name must leave room for them:
+    /// a longer one is refused with the path reason instead of failing with a raw system error.
+    #[test]
+    fn a_file_name_leaves_room_for_the_temporary_name() {
+        let root = temp_dir("name-room");
+        let max = file_name_max();
+        let longest = format!("{}.txt", "ç".repeat(max - 4));
+        let written = merge_file(&root, &longest, &mut &b"a"[..], 0);
+        let replaced = replace_file(&root, &longest, &mut &b"b"[..], 0);
+        let too_long = format!("{}.txt", "ç".repeat(max - 3));
+        let refused = merge_file(&root, &too_long, &mut &b"a"[..], 0);
+        // A folder name is not written under a temporary name: up to Windows' own limit.
+        let folder = format!("{}/a.txt", "ç".repeat(255));
+        let in_folder = merge_file(&root, &folder, &mut &b"a"[..], 0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((written, replaced), (Ok(Merged::Written), Ok(Merged::Replaced)));
+        assert_eq!(refused, Err(format!("restore_path_refused: {too_long}")));
+        assert_eq!(in_folder, Ok(Merged::Written));
+        // Nothing that fits is refused: the longest name's temporary name takes all of Windows' 255 units.
+        let temp = temp_for(Path::new(&longest)).to_string_lossy().encode_utf16().count();
+        assert_eq!(temp, 255);
+    }
+
     /// A deep file whose Windows path is longer than 260 characters is restored like any other:
     /// the rename into place takes the long form too.
     #[test]
@@ -4704,8 +5301,8 @@ mod tests {
         let deep: Vec<String> = (0..12).map(|i| format!("folder-{i:02}-{}", "x".repeat(20))).collect();
         let rel = format!("{}/report.txt", deep.join("/"));
         assert!(root.join(&rel).as_os_str().len() > 300);
-        let merged = merge_file(&root, &rel, &mut &b"deep"[..]);
-        let again = replace_file(&root, &rel, &mut &b"other"[..]);
+        let merged = merge_file(&root, &rel, &mut &b"deep"[..], 0);
+        let again = replace_file(&root, &rel, &mut &b"other"[..], 0);
         let body = std::fs::read(root.join(&rel));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(merged, Ok(Merged::Written));
@@ -4727,9 +5324,148 @@ mod tests {
         let after = names_in(&paths.photos);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((skipped.libraries.get("photos"), before), (None, vec!["b.jpg".to_string()]));
-        assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None }));
+        assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0 }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
+    }
+
+    /// A restored file keeps the time it had when it was backed up (the archive's), not the time
+    /// of the restore: the photo library sorts by it. Kept-both and replaced copies too; a file
+    /// left alone keeps its own.
+    #[test]
+    fn restored_files_keep_their_backed_up_time() {
+        let (paths, file) = setup("photos-time", &[]);
+        // `write_backup` stamps every file with second 1 of 1970.
+        write_backup(&file, &[], None, &[("a.jpg", b"aaa"), ("b.jpg", b"bbb"), ("c.jpg", b"ccc")]);
+        std::fs::create_dir_all(&paths.photos).unwrap();
+        std::fs::write(paths.photos.join("b.jpg"), b"other").unwrap();
+        std::fs::write(paths.photos.join("c.jpg"), b"ccc").unwrap();
+        let today = std::fs::metadata(paths.photos.join("c.jpg")).unwrap().modified().unwrap();
+        restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let time = |n: &str| std::fs::metadata(paths.photos.join(n)).unwrap().modified().unwrap();
+        let (a, b2, b, c) = (time("a.jpg"), time("b (restored).jpg"), time("b.jpg"), time("c.jpg"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let backed_up = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        assert_eq!((a, b2), (backed_up, backed_up));
+        assert_ne!(b, backed_up, "the file that was here keeps its time");
+        assert_eq!(c, today, "an identical file is left alone");
+    }
+
+    /// Audit X6: a backed-up time that cannot be set (a FAT drive refuses one before 1980, a share
+    /// refuses the attribute) leaves the file with the time of writing; the file is still restored,
+    /// on each path that sets a time (new, kept both, replaced).
+    #[test]
+    fn a_time_that_cannot_be_set_does_not_cost_the_file() {
+        let root = std::env::temp_dir().join(format!("konak-mtime-fault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("kept.txt"), b"other").unwrap();
+        std::fs::write(root.join("replaced.txt"), b"other").unwrap();
+        MTIME_FAULT.set(true);
+        let new = merge_file(&root, "new.txt", &mut &b"new"[..], 5);
+        let kept = merge_file(&root, "kept.txt", &mut &b"kept"[..], 5);
+        let replaced = replace_file(&root, "replaced.txt", &mut &b"replaced"[..], 5);
+        MTIME_FAULT.set(false);
+        let read = |n: &str| std::fs::read(root.join(n)).ok();
+        let got = (read("new.txt"), read("kept (restored).txt"), read("replaced.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((new, kept, replaced), (Ok(Merged::Written), Ok(Merged::KeptBoth), Ok(Merged::Replaced)));
+        assert_eq!(got, (Some(b"new".to_vec()), Some(b"kept".to_vec()), Some(b"replaced".to_vec())));
+    }
+
+    /// Audit X11 (39.7 pin): the replace path gives the backed-up file its time too; the file it
+    /// set aside keeps its own.
+    #[test]
+    fn a_replaced_file_keeps_its_backed_up_time() {
+        let root = std::env::temp_dir().join(format!("konak-mtime-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"other").unwrap();
+        let before = std::fs::metadata(root.join("a.txt")).unwrap().modified().unwrap();
+        let r = replace_file(&root, "a.txt", &mut &b"backed up"[..], 1);
+        let time = |n: &str| std::fs::metadata(root.join(n)).unwrap().modified().unwrap();
+        let (a, aside) = (time("a.txt"), time("a (before restore).txt"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r, Ok(Merged::Replaced));
+        assert_eq!(a, std::time::UNIX_EPOCH + Duration::from_secs(1));
+        assert_eq!(aside, before, "the file set aside keeps its own time");
+    }
+
+    /// A file the backup flagged as changed while it was read (`checksums.json`'s `skipped`: it
+    /// shrank and was padded, or grew and only its start is in the file) is restored, but counted
+    /// and noted as possibly incomplete instead of passing for a whole file.
+    #[test]
+    fn a_file_the_backup_flagged_as_changing_is_reported_incomplete() {
+        let (paths, file) = setup("photos-changed", &[]);
+        let m = Manifest {
+            format: fmt::FORMAT,
+            konak_version: "0.1.0".into(),
+            install_id: None,
+            own_proof: None,
+            created_unix: 1,
+            apps: vec![],
+            libraries: BTreeMap::from([("photos".to_string(), 7)]),
+            content: BTreeMap::new(),
+            konak_files: vec!["state.json".into(), "settings.json".into()],
+        };
+        let out = io::BufWriter::new(std::fs::File::create(&file).unwrap());
+        let mut w = fmt::Writer::new(out, &pw("the backup password"), &m, TEST_LOG_N).unwrap();
+        w.add_bytes("konak/state.json", b"{}", 0o600, 1).unwrap();
+        w.add_bytes("konak/settings.json", b"{}", 0o600, 1).unwrap();
+        assert!(w.add_reader("photos/whole.jpg", 3, &b"abc"[..], 0o644, 1).unwrap());
+        // It shrank from 4 bytes to 2 while it was read: padded, and listed as skipped.
+        assert!(!w.add_reader("photos/2026/shrank.jpg", 4, &b"ab"[..], 0o644, 1).unwrap());
+        let (mut f, _) = w.finish(1).unwrap();
+        f.flush().unwrap();
+        drop(f);
+        let summary = restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let written = paths.photos.join("2026").join("shrank.jpg").is_file();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        let r = summary.libraries.get("photos").cloned().unwrap_or_default();
+        assert_eq!((r.written, r.incomplete), (2, 1), "{r:?}");
+        assert!(written);
+        assert!(summary.notes.contains(&"restore_files_incomplete"), "{:?}", summary.notes);
+        assert!(log.contains("2026/shrank.jpg"), "{log}");
+    }
+
+    /// The temporary files a restore that ended in the middle left in a folder it writes to are
+    /// removed by the next restore of that folder; other files are not touched.
+    #[test]
+    fn a_restore_sweeps_the_temporary_files_an_earlier_one_left() {
+        let (paths, file) = setup("photos-sweep", &[]);
+        write_backup(&file, &[], None, &[("a.jpg", b"aaa")]);
+        let sub = paths.photos.join("2026");
+        std::fs::create_dir_all(&sub).unwrap();
+        let stale = [paths.photos.join(".a.jpg.4242.konak-restore.partial"), sub.join(".b c.jpg.7.konak-restore.partial")];
+        let kept = [sub.join("b.jpg"), sub.join(".b.jpg.x7.konak-restore.partial"), sub.join("a.konak-restore.partial")];
+        for f in stale.iter().chain(&kept) {
+            std::fs::write(f, b"x").unwrap();
+        }
+        restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let (gone, left) = (stale.iter().all(|f| !f.exists()), kept.iter().all(|f| f.exists()));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(gone && left, "gone {gone}, left {left}");
+    }
+
+    /// A restore request never shows its password, in a log line or a panic message.
+    #[test]
+    fn a_request_does_not_show_its_password() {
+        let req = Request { password: "hunter22-the-password".to_string().into(), ..Request::default() };
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("hunter22"), "{shown}");
+    }
+
+    /// install.log says where a library's files go and how its step ended.
+    #[test]
+    fn a_library_step_has_its_log_lines() {
+        let (paths, file) = setup("photos-log", &[]);
+        write_backup(&file, &[], None, &[("2026/a.jpg", b"aaa"), ("b.jpg", b"bbb")]);
+        restore(&paths, &FakeHost::default(), &FakeTarget::default(), &request(&file, &[], false, true)).unwrap();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(log.contains(&format!("restore photos: restoring files into {}", paths.photos.display())), "{log}");
+        assert!(log.contains("restore photos: 2 written, 0 identical, 0 kept both, 0 replaced, 0 failed"), "{log}");
     }
 
     /// Files Explorer acts on by itself when it shows a folder (folder settings, shortcuts and
@@ -4787,7 +5523,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(names, ["other.lnk", "other.lnk.disabled", "same.lnk"]);
         assert_eq!(disabled, b"backup");
-        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None }));
+        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None, incomplete: 0 }));
     }
 
     /// The note and the log speak of the files that came back disabled, not of ones that failed.
@@ -4933,11 +5669,11 @@ mod tests {
             (summary.content.get("vaultwarden").cloned(), got)
         };
         let (merged, (names, a, restored, before, c)) = run("merge", false);
-        assert_eq!(merged, Some(FolderResult { written: 1, identical: 1, kept_both: 1, replaced: 0, failed: 0, error: None }));
+        assert_eq!(merged, Some(FolderResult { written: 1, identical: 1, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0 }));
         assert_eq!(names, ["a (restored).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("mine", "backup", "", "new"));
         let (replaced, (names, a, restored, before, c)) = run("replace", true);
-        assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None }));
+        assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None, incomplete: 0 }));
         assert_eq!(names, ["a (before restore).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("backup", "", "mine", "new"));
     }
@@ -5343,11 +6079,11 @@ mod tests {
         let (paths, file) = setup("inspect-ca", &[]);
         let pw = "the backup password";
         write_backup(&file, &[app("nextcloud", "git-i", false, &[])], Some((&root.cert_pem, &root.key_pem)), &[("p.jpg", b"p")]);
-        let good = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
+        let good = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from(pw.to_string())).unwrap();
         write_backup(&file, &[], Some((&root.cert_pem, &other.key_pem)), &[]);
-        let mismatched = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
+        let mismatched = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from(pw.to_string())).unwrap();
         write_backup(&file, &[], None, &[]);
-        let none = crate::backup::inspect(&paths, &file.to_string_lossy(), pw).unwrap();
+        let none = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from(pw.to_string())).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let fp = crate::ca::check_restored_root(&root.cert_pem, &root.key_pem).unwrap().fingerprint;
         assert_eq!((good.ca_fingerprint.as_deref(), good.ca_valid), (Some(fp.as_str()), true));
@@ -5377,7 +6113,7 @@ mod tests {
         }
         let apps = [with_record("vaultwarden", Some(1)), with_record("nextcloud", Some(1)), with_record("jellyfin", None), app("immich", "photos-io", false, &[])];
         write_backup(&file, &apps, None, &[]);
-        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
+        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         let older: Vec<(&str, bool)> = inspected.manifest.apps.iter().map(|a| (a.id.as_str(), a.older_than_installed)).collect();
         assert_eq!(older, [("vaultwarden", true), ("nextcloud", false), ("jellyfin", false), ("immich", false)]);
@@ -5473,7 +6209,7 @@ mod tests {
         let (paths, file) = setup("inspect-no-proof", &[]);
         write_own_backup(&paths, &file, &[app("nextcloud", "git-np", false, &[])]);
         let proven = fmt::open(&file, &pw("the backup password")).unwrap().manifest.own_proof.is_some();
-        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").unwrap();
+        let inspected = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).unwrap();
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(proven, "the file has a proof");
         assert_eq!(inspected.manifest.own_proof, None);
@@ -5486,9 +6222,9 @@ mod tests {
     fn inspect_tells_this_pcs_own_backup_from_one_made_elsewhere() {
         let (paths, file) = setup("inspect-own", &[]);
         write_own_backup(&paths, &file, &[app("nextcloud", "git-own", false, &[])]);
-        let own = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| i.own);
+        let own = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).map(|i| i.own);
         write_backup(&file, &[app("nextcloud", "git-own", false, &[])], None, &[]);
-        let elsewhere = crate::backup::inspect(&paths, &file.to_string_lossy(), "the backup password").map(|i| serde_json::to_value(&i).unwrap()["own"].clone());
+        let elsewhere = crate::backup::inspect(&paths, &file.to_string_lossy(), &SecretString::from("the backup password".to_string())).map(|i| serde_json::to_value(&i).unwrap()["own"].clone());
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(own, Ok(true));
         assert_eq!(elsewhere, Ok(serde_json::Value::Bool(false)));

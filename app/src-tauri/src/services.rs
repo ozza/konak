@@ -784,6 +784,12 @@ impl Supervisor {
     /// own Caddy held the port until a moment ago. The fallback pair is picked on a fresh start only,
     /// for the same reason, and then the pair in use stays while it is free.
     fn choose_ports(&self, p: &mut Procs, ip: &str) -> (WebPorts, bool) {
+        self.choose_ports_with(p, ip, &can_bind)
+    }
+
+    /// `choose_ports` with the bind test passed in (`can_bind`), so the choice can be tested without
+    /// sockets.
+    fn choose_ports_with(&self, p: &mut Procs, ip: &str, can_bind: &dyn Fn(&str, u16) -> bool) -> (WebPorts, bool) {
         let before = p.choice.ports;
         let starting = !alive(&mut p.caddy) && p.caddy_retry_at.is_none_or(|t| Instant::now() >= t);
         let mut owner = false;
@@ -1164,6 +1170,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert!(!log.contains("mdns (re)started"), "{log}");
         assert_eq!(log.matches("supervisor: mdns did not start: ").count(), 3, "tried at 0, 11 and 31 s: {log}");
+    }
+
+    /// Item 45.3 (T9): the supervisor's port choice with a fake bind test. Fresh start: 80 free is
+    /// 80/443 (443 held only logs); 80 held takes the first fallback pair whose two ports are free;
+    /// none free tries the first pair with a log line. On a fallback, the periodic re-test binds
+    /// port 80 only.
+    #[test]
+    fn the_port_choice_follows_the_bind_test() {
+        let paths = crate::settings::tests::temp_paths("choose-ports");
+        let s = Supervisor::new(paths.clone());
+        let ip = "192.168.1.5";
+        let [pair0, pair1, _] = WebPorts::FALLBACKS;
+        let tried = std::cell::RefCell::new(vec![]);
+        let fresh = |held: &[u16]| {
+            let mut p = Procs::default();
+            tried.borrow_mut().clear();
+            let r = s.choose_ports_with(&mut p, ip, &|i, port| {
+                assert_eq!(i, ip);
+                tried.borrow_mut().push(port);
+                !held.contains(&port)
+            });
+            (r, p.choice.ports)
+        };
+        let free = fresh(&[]);
+        let https_held = fresh(&[443]);
+        let log_443 = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let pair0_https_held = fresh(&[80, pair0.https]);
+        let tried_pairs = tried.borrow().clone();
+        let all_held = fresh(&[80, pair0.http, pair1.https, WebPorts::FALLBACKS[2].http]);
+        // On pair 1, Caddy running (its retry far off): only the re-test of port 80, once a minute.
+        let mut p = Procs { choice: PortChoice::fresh(pair1), caddy_retry_at: Some(Instant::now() + Duration::from_secs(3600)), ..Procs::default() };
+        tried.borrow_mut().clear();
+        let held = s.choose_ports_with(&mut p, ip, &|_, port| {
+            tried.borrow_mut().push(port);
+            false
+        });
+        let retested = tried.borrow().clone();
+        tried.borrow_mut().clear();
+        let within_a_minute = s.choose_ports_with(&mut p, ip, &|_, port| {
+            tried.borrow_mut().push(port);
+            true
+        });
+        let not_again = tried.borrow().clone();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(free, ((WebPorts::STANDARD, false), Some(WebPorts::STANDARD)));
+        assert_eq!(https_held, ((WebPorts::STANDARD, false), Some(WebPorts::STANDARD)));
+        assert!(log_443.contains(&format!("supervisor: port 443 on {ip} is held by another program")), "{log_443}");
+        assert_eq!(pair0_https_held, ((pair1, true), Some(pair1)), "both ports of a pair must be free");
+        assert!(tried_pairs.contains(&pair0.https), "{tried_pairs:?}");
+        assert_eq!(all_held, ((pair0, true), Some(pair0)));
+        assert!(log.contains("every fallback pair") && log.contains("trying the first pair anyway"), "{log}");
+        assert_eq!((held, retested), ((pair1, true), vec![80]), "a re-test binds port 80 only, and looks the owner up");
+        assert_eq!((within_a_minute, not_again), ((pair1, false), vec![]), "no second re-test within the minute");
     }
 
     /// A change of Konak's Language writes the home page again from the running config, without

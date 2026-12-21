@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
-  import { has, locale, t } from "$lib/i18n";
+  import { has, locale, t } from "#lib/i18n.ts";
   import { appName, errorText, formatBytes, type BackupEntry, type BackupProgress, type BackupStatus } from "./api";
   import Icon from "./Icon.svelte";
 
@@ -123,8 +123,10 @@
           <span class="font-medium">{when(h.created_unix)}</span>
           {#if h.file}<span class="text-muted">{formatBytes(h.size_bytes)}</span>{/if}
           <span class="text-muted">{h.apps.map(appName).join(", ")}</span>
-          <span class="sr-only">{t(`panel.backup.status_${h.status}`)}</span>
+          <!-- "Not checked" has no other visible sign than the "!" mark, so it is written out. -->
+          <span class={h.status === "unverified" ? "text-xs text-warn-text" : "sr-only"}>{t(`panel.backup.status_${h.status}`)}</span>
           {#if h.error}<span class="w-full pl-7 text-xs {h.status === 'cancelled' ? 'text-muted' : 'text-error'}">{message(h.error)}</span>{/if}
+          {#if h.detail && h.status === "failed"}<details class="w-full pl-7 text-xs"><summary class="cursor-pointer text-muted">{t("errors.details")}</summary><pre class="mt-1 font-mono break-all whitespace-pre-wrap">{h.detail}</pre></details>{/if}
           {#if h.status === "other_password"}<span class="w-full pl-7 text-xs text-muted">{t("panel.backup.other_password")}</span>{/if}
           {#if h.status === "partial"}
             <details class="w-full pl-7 text-xs text-warn-text"><summary class="cursor-pointer">{t("panel.backup.status_partial")} ({h.skipped ?? 0})</summary>

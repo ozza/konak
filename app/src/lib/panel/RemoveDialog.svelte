@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import type { AppInfo } from "./api";
   import Dialog from "./Dialog.svelte";
 

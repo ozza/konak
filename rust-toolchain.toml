@@ -1,0 +1,6 @@
+# The Rust version every build uses (dev PC, CI, release builds), so a new stable release cannot change a
+# release build or turn CI red unannounced. Raise it on purpose, in its own commit, after the checks pass.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

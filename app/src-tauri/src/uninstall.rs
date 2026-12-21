@@ -120,7 +120,9 @@ pub fn owned_processes(procs: &[Proc], me: u32, exe: &Path, paths: &Paths, wsl: 
 /// Stops the processes this install owns (see `owned_processes`). With `with_konak` false, only the
 /// children (caddy, mdns-responder, keepalive): a starting Konak clears leftovers of an earlier run
 /// that way, without touching `--mcp` servers started from the same exe.
-fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool) -> Result<String, String> {
+/// `idle`: checked once the processes are listed, right before the first is killed; false (a run
+/// started since the caller waited for one) kills nothing and is `RUN_STARTED`.
+fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool, idle: &dyn Fn() -> bool) -> Result<String, String> {
     let out = shell::run(
         "powershell.exe",
         &["-NoProfile", "-NonInteractive", "-Command", "@(Get-CimInstance Win32_Process | Select-Object ProcessId, ExecutablePath, CommandLine) | ConvertTo-Json -Compress"],
@@ -129,8 +131,19 @@ fn stop_processes_of(paths: &Paths, exe: &Path, with_konak: bool) -> Result<Stri
     let wsl = shell::system_tool("wsl.exe");
     let mut targets = owned_processes(&procs, std::process::id(), exe, paths, &wsl);
     targets.retain(|(_, what)| with_konak || !what.starts_with("konak"));
+    kill_targets(targets, idle, &kill)
+}
+
+/// What `stop_processes_of` returns when a run started before the kill (nothing was killed).
+const RUN_STARTED: &str = "a backup, restore, app install or update started just now";
+
+/// Kills `targets` (`kill`), once `idle` says no run started meanwhile.
+fn kill_targets(targets: Vec<(u32, &str)>, idle: &dyn Fn() -> bool, kill: &dyn Fn(u32) -> Result<bool, String>) -> Result<String, String> {
     if targets.is_empty() {
         return Ok("nothing running".into());
+    }
+    if !idle() {
+        return Err(RUN_STARTED.into());
     }
     let mut stopped = vec![];
     let mut gone = vec![];
@@ -171,13 +184,13 @@ fn kill(pid: u32) -> Result<bool, String> {
 }
 
 fn stop_processes(paths: &Paths, exe: &Path) -> Result<String, String> {
-    stop_processes_of(paths, exe, true)
+    stop_processes_of(paths, exe, true, &|| true)
 }
 
 /// At startup, before the supervisor runs: children of an earlier Konak run of this install that
 /// are still alive (from a build without the job object, or a run killed before it existed).
 pub fn stop_leftovers(paths: &Paths) -> Result<String, String> {
-    stop_processes_of(paths, &std::env::current_exe().map_err(|e| e.to_string())?, false)
+    stop_processes_of(paths, &std::env::current_exe().map_err(|e| e.to_string())?, false, &|| true)
 }
 
 /// `konak.exe --stop [<installed konak.exe>]`: stops that install's running Konak and its children,
@@ -242,9 +255,13 @@ fn distro_cmd(paths: &Paths, verb: &str) -> Result<String, String> {
 
 /// Run as root in Konak's distro before it is terminated. Waits for boot to finish first (a stopped
 /// distro is started by this very call, and konak-boot.service then starts the containers), so no
-/// container comes up after the stop.
-const STOP_CONTAINERS_SH: &str = r#"set -uo pipefail
+/// container comes up after the stop. konak-boot.service is disabled, so a later boot of a distro
+/// an uninstall kept starts no app; the marker tells the next Konak start (`boot-files.sh`) to
+/// enable and start it again.
+pub(crate) const STOP_CONTAINERS_SH: &str = r#"set -uo pipefail
 timeout 120 systemctl is-system-running --wait >/dev/null 2>&1 || true
+lib=${KONAK_LIB:-/usr/local/lib/konak}
+if systemctl disable konak-boot.service >/dev/null 2>&1; then mkdir -p "$lib" && : > "$lib/boot-disabled-by-uninstall"; echo 'konak-boot.service disabled'; fi
 command -v podman >/dev/null || { echo 'podman not installed, nothing to stop'; exit 0; }
 err=$(mktemp)
 # stdout has one line per stopped container; warnings (a container killed after the timeout) go to stderr.
@@ -519,10 +536,40 @@ fn refuse_while_busy(paths: &Paths, exe: &Path, max: std::time::Duration, r: &mu
     if !busy {
         return None;
     }
+    Some(refused(r))
+}
+
+/// Ends an uninstall that changed nothing: prints the summary and returns `REFUSED_EXIT`.
+fn refused(r: &mut Report) -> i32 {
     let summary = format!("Konak uninstall refused\n{}\nlog: {}", r.summary.join("\n"), r.log_path.display());
     r.log("refused");
     println!("{summary}");
-    Some(REFUSED_EXIT)
+    REFUSED_EXIT
+}
+
+/// How many times in a row the stop may find a run that started since the wait.
+const STOP_TRIES: u32 = 3;
+
+/// Waits for a running backup, restore, app install or update (`wait`: `refuse_while_busy`), then stops Konak's
+/// processes (`stop`). A run that starts between the wait and the kill is not cut: the stop finds it and the wait
+/// starts again, `STOP_TRIES` times at most; then the uninstall is refused like a run that does not end.
+/// `Err(code)`: refused, nothing was changed.
+fn stop_when_idle(r: &mut Report, wait: &mut dyn FnMut(&mut Report) -> Option<i32>, stop: &mut dyn FnMut() -> Result<String, String>) -> Result<Result<String, String>, i32> {
+    let mut tries = 0;
+    loop {
+        if let Some(code) = wait(r) {
+            return Err(code);
+        }
+        tries += 1;
+        match stop() {
+            Err(e) if e == RUN_STARTED && tries < STOP_TRIES => r.log(&format!("processes: {e}; waiting for it")),
+            Err(e) if e == RUN_STARTED => {
+                r.step("processes", Err(format!("{e}, {tries} times in a row; nothing was changed, uninstall again once it is done")));
+                return Err(refused(r));
+            }
+            o => return Ok(o),
+        }
+    }
 }
 
 /// Runs the uninstall and returns the process exit code.
@@ -534,12 +581,15 @@ pub fn run(opts: Opts) -> i32 {
     let mut r = Report { file, log_path, summary: vec![], failed: false };
     r.log(&format!("uninstall: purge={} silent={} exe={} home={} distro={}", opts.purge, opts.silent, exe.display(), paths.home.display(), paths.distro));
 
-    if let Some(code) = refuse_while_busy(&paths, &exe, BACKUP_WAIT, &mut r) {
-        return code;
-    }
     // Read before a purge deletes the home, which holds the install records.
     let kept = kept_folders(&paths);
-    let o = stop_processes(&paths, &exe);
+    let o = stop_when_idle(&mut r, &mut |r| refuse_while_busy(&paths, &exe, BACKUP_WAIT, r), &mut || {
+        stop_processes_of(&paths, &exe, true, &|| crate::backup::running_elsewhere(&paths, &exe).is_none())
+    });
+    let o = match o {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
     r.step("processes", o);
     let o = stop_containers(&paths);
     r.step("containers", o);
@@ -595,6 +645,58 @@ pub fn run(opts: Opts) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The processes are killed only if no backup, restore, install or update started since the
+    /// uninstall stopped waiting (the process list takes a while): one that did is not cut, and the
+    /// uninstall waits for it again.
+    #[test]
+    fn processes_are_not_killed_once_a_run_started() {
+        let killed = std::cell::RefCell::new(vec![]);
+        let kill = |pid: u32| {
+            killed.borrow_mut().push(pid);
+            Ok(true)
+        };
+        let targets = || vec![(7, "konak"), (8, "caddy")];
+        assert_eq!(kill_targets(targets(), &|| false, &kill), Err(RUN_STARTED.to_string()));
+        assert!(killed.borrow().is_empty());
+        assert_eq!(kill_targets(targets(), &|| true, &kill), Ok("stopped konak (7), caddy (8)".to_string()));
+        assert_eq!(*killed.borrow(), [7, 8]);
+    }
+
+    /// A run that keeps starting between the wait and the kill is never cut: when the tries run out the uninstall
+    /// is refused (the code the NSIS hook aborts on) and stops before it changes anything.
+    #[test]
+    fn an_uninstall_is_refused_when_runs_keep_starting() {
+        let report = || Report { file: None, log_path: PathBuf::from("x.log"), summary: vec![], failed: false };
+        let (waits, stops) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let mut r = report();
+        let o = stop_when_idle(&mut r, &mut |_| {
+            waits.set(waits.get() + 1);
+            None
+        }, &mut || {
+            stops.set(stops.get() + 1);
+            Err(RUN_STARTED.into())
+        });
+        assert_eq!(o, Err(REFUSED_EXIT));
+        assert_eq!((waits.get(), stops.get()), (STOP_TRIES, STOP_TRIES));
+        let last = r.summary.last().expect("the refusal is in the summary");
+        assert!(last.starts_with("processes: FAILED") && last.contains("nothing was changed"), "{last}");
+        // A run that ends in time: the next try stops the processes and the uninstall goes on.
+        stops.set(0);
+        let mut r = report();
+        let o = stop_when_idle(&mut r, &mut |_| None, &mut || {
+            stops.set(stops.get() + 1);
+            if stops.get() < STOP_TRIES { Err(RUN_STARTED.into()) } else { Ok("stopped konak (7)".into()) }
+        });
+        assert_eq!(o, Ok(Ok("stopped konak (7)".into())));
+        // A wait that refuses ends it at once, before any stop.
+        stops.set(0);
+        let o = stop_when_idle(&mut report(), &mut |_| Some(REFUSED_EXIT), &mut || {
+            stops.set(stops.get() + 1);
+            Ok(String::new())
+        });
+        assert_eq!((o, stops.get()), (Err(REFUSED_EXIT), 0));
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

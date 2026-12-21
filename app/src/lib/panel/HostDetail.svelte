@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t, has } from "$lib/i18n";
+  import { t, has } from "#lib/i18n.ts";
   import { formatBytes, hostProblems, type Check, type HostInfo } from "./api";
   import CertHelp from "./CertHelp.svelte";
   import Icon from "./Icon.svelte";

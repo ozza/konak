@@ -29,7 +29,7 @@ jobs:
         working-directory: app
         run: npm ci
 
-      # The windows-latest image ships rustup with the stable toolchain and clippy.
+      # rustup on the windows-latest image installs the version pinned in rust-toolchain.toml (with clippy).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
@@ -49,6 +49,10 @@ jobs:
         if: steps.bins.outputs.cache-hit != 'true'
         shell: powershell
         run: ./app/scripts/prepare-bins.ps1
+
+      - name: Release script self-test
+        shell: powershell
+        run: ./app/scripts/release-selftest.ps1
 
       - name: Panel type check
         working-directory: app

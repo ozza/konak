@@ -189,6 +189,7 @@ extern "system" {
     fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
     fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
+    fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
@@ -211,6 +212,23 @@ pub fn process_image(pid: u32) -> Option<String> {
         let named = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
         CloseHandle(h);
         (alive && named).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// When `pid` started (FILETIME, 100 ns since 1601), which tells a process from a later one Windows
+/// gave the same pid; `None` when it cannot be opened.
+pub fn process_started(pid: u32) -> Option<u64> {
+    const QUERY_LIMITED: u32 = 0x1000;
+    // SAFETY: plain Win32 calls on a handle we own and close; FILETIME is two u32s, laid out as a u64.
+    unsafe {
+        let h = OpenProcess(QUERY_LIMITED, 0, pid);
+        if h == 0 {
+            return None;
+        }
+        let (mut created, mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+        let ok = GetProcessTimes(h, &mut created, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(h);
+        ok.then_some(created)
     }
 }
 
@@ -350,13 +368,26 @@ pub struct NetFacts {
     pub fallback_http: Vec<Listener>,
 }
 
+/// How long the network facts' PowerShell run may take (a broken CIM provider can stall it).
+pub const NET_FACTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Adapter, firewall rules, and port 80 and fallback port listeners, through one read-only
-/// PowerShell run.
+/// PowerShell run of at most `NET_FACTS_LIMIT`.
 pub fn net_facts(paths: &Paths, ip: Option<&str>) -> Result<NetFacts, String> {
+    let powershell = |cmd: String| {
+        let mut c = shell::hidden("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd]);
+        c
+    };
+    net_facts_within(paths, ip, &powershell, NET_FACTS_LIMIT)
+}
+
+/// `net_facts` with the command that runs the PowerShell text and the time limit passed in.
+fn net_facts_within(paths: &Paths, ip: Option<&str>, command: &dyn Fn(String) -> std::process::Command, limit: std::time::Duration) -> Result<NetFacts, String> {
     let progs = [paths.caddy(), paths.mdns()].map(|p| shell::ps_quote(&p.to_string_lossy())).join(",");
     let fallback = heartbeat(paths).map(|h| h.web_ports).filter(|p| p.is_fallback()).map_or(0, |p| p.http);
     let cmd = format!("& {{\n{NET_PS1}\n}} -Ip {} -Programs {progs} -FallbackPort {fallback}", shell::ps_quote(ip.unwrap_or("")));
-    let out = shell::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &cmd]);
+    let out = shell::collect(shell::output_within(&mut command(cmd), limit).ok_or_else(|| format!("network facts: PowerShell did not answer within {} s", limit.as_secs()))?);
     let json = out.text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
     let mut facts: NetFacts = serde_json::from_str(json).map_err(|e| format!("network facts unreadable: {e}: {}", tail(&out.text, 3)))?;
     for l in facts.port80.iter_mut().chain(facts.fallback_http.iter_mut()) {
@@ -417,9 +448,9 @@ pub fn port80_owner(net: &NetFacts, ip: &str, konak: KonakCaddy) -> Option<Strin
     Some(format!("{image} (pid {})", other.pid))
 }
 
-/// Whether Konak's Caddy listens on port 80 of the LAN IP or on all addresses.
+/// Whether Konak's Caddy listens on port 80 of the LAN IP or on all addresses (IPv4 or IPv6).
 pub fn konak_owns_port80(net: &NetFacts, ip: Option<&str>, konak: KonakCaddy) -> bool {
-    ip.is_some_and(|ip| net.port80.iter().any(|l| (l.address == ip || l.address == "0.0.0.0") && konak.is(l)))
+    ip.is_some_and(|ip| net.port80.iter().any(|l| konak_listener(l, ip, konak)))
 }
 
 /// LAN networking: the MCP `network_check` tool and the panel's host view.
@@ -473,9 +504,15 @@ if ids=$(podman ps -aq 2>/dev/null); then
 fi
 "#;
 
+/// Whether `port` is one of Konak's app ports: the block (`catalog::PORT_RANGE`) or the old block an
+/// install made before 2026-11-27 keeps (`catalog::OLD_PORT_RANGE`).
+fn konak_port(port: &u16) -> bool {
+    crate::catalog::PORT_RANGE.contains(port) || crate::catalog::OLD_PORT_RANGE.contains(port)
+}
+
 /// The `port <name> <host port>` lines of `NETAVARK_SH` output, before its first `## ` section, for
-/// Konak's own app ports only (`catalog::PORT_RANGE`): another port a container publishes is not
-/// one Caddy uses, and on 127.0.0.1 it may well be another program's.
+/// Konak's own app ports only (`konak_port`): another port a container publishes is not one Caddy
+/// uses, and on 127.0.0.1 it may well be another program's.
 pub fn published_ports(out: &str) -> Vec<(String, u16)> {
     out.lines()
         .take_while(|l| !l.starts_with("## "))
@@ -483,7 +520,7 @@ pub fn published_ports(out: &str) -> Vec<(String, u16)> {
             let mut w = l.strip_prefix("port ")?.split_whitespace();
             Some((w.next()?.to_string(), w.next()?.parse().ok()?))
         })
-        .filter(|(_, p)| crate::catalog::PORT_RANGE.contains(p))
+        .filter(|(_, p)| konak_port(p))
         .collect()
 }
 
@@ -624,7 +661,7 @@ pub fn foreign_konak_dnat(t: &NftTable, known: &[&str]) -> Vec<ForeignNetwork> {
     let mut found: Vec<ForeignNetwork> = vec![];
     for r in t.rules.iter().filter(|r| r.chain == "NETAVARK-HOSTPORT-DNAT") {
         let Some(id) = r.jump.as_deref().and_then(nv_id) else { continue };
-        let ports: Vec<u16> = r.dports.iter().copied().filter(|p| crate::catalog::PORT_RANGE.contains(p)).collect();
+        let ports: Vec<u16> = r.dports.iter().copied().filter(konak_port).collect();
         if ports.is_empty() || known.iter().any(|k| k.starts_with(id)) {
             continue;
         }
@@ -671,7 +708,7 @@ pub fn stale_forwards(t: &NftTable, current: &[&str]) -> Vec<StaleForward> {
         .iter()
         .filter_map(|r| {
             let addr = r.dnat.as_deref().filter(|a| in_pool(a) && !current.contains(a))?;
-            let port = r.dports.iter().copied().find(|p| crate::catalog::PORT_RANGE.contains(p))?;
+            let port = r.dports.iter().copied().find(konak_port)?;
             Some(StaleForward { chain: r.chain.clone(), handle: r.handle, port, addr: addr.to_string() })
         })
         .collect()
@@ -1699,6 +1736,8 @@ port nextcloud-app-1 17103
         assert!(!konak_owns_port80(&net("192.168.1.5", 4, Some(r"C:\Windows\System32\httpd.exe")), ip, pid));
         assert!(!konak_owns_port80(&net("10.0.0.2", 22, None), ip, pid), "another address");
         assert!(!konak_owns_port80(&net("192.168.1.5", 22, None), None, pid), "no LAN IP");
+        // Item 45.2: all addresses of IPv6 (dual-stack) too, as `konak_listener` and `port80_owner` count it.
+        assert!(konak_owns_port80(&net("::", 22, None), ip, pid), "::");
     }
 
     #[test]
@@ -1742,6 +1781,10 @@ port nextcloud-app-1 17103
         assert!(c.fix.contains("returns to port 80 by itself"), "{c:?}");
         assert_eq!(port80_owner(f.net.as_ref().unwrap(), "192.168.1.5", KonakCaddy::new(f.heartbeat.as_ref(), f.now, &f.caddy)).as_deref(), Some("httpd.exe (pid 4242)"));
 
+        // Item 45.2 (T8): Konak's Caddy on the fallback port of another address (an old LAN IP) does
+        // not serve this LAN IP: a failure.
+        f.net.as_mut().unwrap().fallback_http = vec![Listener { address: "10.0.0.9".into(), pid: 22, image: Some(r"C:\Konak\bin\caddy.exe".into()) }];
+        assert_eq!(port80(&f).status, "fail");
         // Caddy runs on neither port: still a failure.
         f.net.as_mut().unwrap().fallback_http.clear();
         assert_eq!(port80(&f).status, "fail");
@@ -1764,6 +1807,50 @@ port nextcloud-app-1 17103
         h.port80_bindable = Some(true);
         let c = port80(&h);
         assert!(c.status == "warn" && c.evidence.contains("free again"), "{c:?}");
+    }
+
+    /// Item 42.16: an install made before 2026-11-27 keeps its port of the old 47100-47199 block
+    /// (`catalog::OLD_PORT_RANGE`), so the published-port probe and the stale and foreign forward
+    /// checks know that block too.
+    /// Item 48.1: the network facts (also the supervisor's port 80 owner lookup) end within their
+    /// limit when PowerShell stalls; the stand-in runs for a minute and is killed.
+    #[test]
+    fn network_facts_have_a_time_limit() {
+        let paths = crate::settings::tests::temp_paths("net-facts-limit");
+        let address = shell::fake::hang_address("net-facts");
+        let stalls = move |_: String| {
+            let mut c = std::process::Command::new("ping.exe");
+            c.args(["-n", "61", &address]);
+            c
+        };
+        let started = std::time::Instant::now();
+        let p = paths.clone();
+        let facts = std::thread::spawn(move || net_facts_within(&p, None, &stalls, std::time::Duration::from_secs(1)));
+        while !facts.is_finished() && started.elapsed() < std::time::Duration::from_secs(15) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let finished = facts.is_finished();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert!(finished, "still runs after {:?}", started.elapsed());
+        let e = facts.join().unwrap().unwrap_err();
+        assert!(e.contains("did not answer"), "{e}");
+    }
+
+    #[test]
+    fn diagnose_knows_the_old_port_block() {
+        assert_eq!(published_ports("port cloud 47103\nport web 8080\n"), vec![("cloud".to_string(), 47103)]);
+        let rule = |chain: &str, jump: Option<&str>, dnat: Option<&str>| NftRule { chain: chain.into(), handle: Some(7), dports: vec![47103], jump: jump.map(String::from), dnat: dnat.map(String::from) };
+        let t = NftTable {
+            chains: vec!["nv_872ecb86_10_234_9_0_nm24_dnat".into()],
+            rules: vec![
+                rule("NETAVARK-HOSTPORT-DNAT", Some("nv_872ecb86_10_234_9_0_nm24_dnat"), None),
+                rule("nv_872ecb86_10_234_9_0_nm24_dnat", None, Some("10.234.9.5")),
+            ],
+        };
+        let stale = stale_forwards(&t, &[]);
+        assert_eq!(stale.iter().map(|s| s.port).collect::<Vec<_>>(), [47103], "{stale:?}");
+        let foreign = foreign_konak_dnat(&t, &[]);
+        assert_eq!(foreign.iter().map(|n| n.ports.clone()).collect::<Vec<_>>(), [vec![47103]], "{foreign:?}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, type AppInfo, type Settings } from "./api";
   import Icon from "./Icon.svelte";
   import { backupCoverage, backupMode, libraryName } from "./wizard/pages";
@@ -58,7 +58,7 @@
     {/each}
 
     {#each libraries as f (f.var)}
-      {@const folder = libraryName(f.library ?? undefined)}
+      {const folder = $derived(libraryName(f.library ?? undefined))}
       <div class="flex flex-col gap-1.5">
         <h3 class="text-sm font-medium">{t("panel.wizard.summary.library", { folder })}</h3>
         <div class="flex flex-wrap items-center gap-2">

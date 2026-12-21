@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { locale, t } from "$lib/i18n";
+  import { locale, t } from "#lib/i18n.ts";
   import { errorText, type KonakUpdate } from "./api";
 
   // Konak's own version and update (`konak_update_status`, kept current by the panel through the

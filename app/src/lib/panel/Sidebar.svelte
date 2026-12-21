@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { locale, t } from "$lib/i18n";
+  import { locale, t } from "#lib/i18n.ts";
   import { appName, formatBytes, hostOf, hostProblems, matchesQuery, pendingInstalls, type AppInfo, type Check, type HostInfo, type Op } from "./api";
   import AppTile from "./AppTile.svelte";
   import Icon from "./Icon.svelte";

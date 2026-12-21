@@ -1,8 +1,8 @@
 <script lang="ts">
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { invoke } from "@tauri-apps/api/core";
-  import { appName, appsAfterToggle, contentApps, contentLeftOut, folderUsers, folderWriters, formatBytes, LIBRARIES, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings, type UserFileSizes } from "./api";
+  import { appName, appsAfterToggle, contentApps, contentLeftOut, folderStorage, folderUsers, folderWriters, formatBytes, LIBRARIES, withStorage, type AppInfo, type FolderKind, type Manifest, type Schedule, type Settings, type UserFileSizes } from "./api";
   import BackupPassword from "./BackupPassword.svelte";
   import BackupRun from "./BackupRun.svelte";
 
@@ -21,22 +21,24 @@
   } = $props();
 
   let b = $derived(settings.backup);
-  // Which installed apps use each shared folder, from the catalog (no app owns a folder).
+  // Which installed apps use each shared folder (no app owns a folder): from each app's own record
+  // (its folders), so an app the catalog no longer has counts too; else from the catalog.
   let catalog = $state<Manifest[]>([]);
   $effect(() => {
     invoke<Manifest[]>("list_catalog").then((c) => (catalog = c), () => {});
   });
+  let known = $derived(withStorage(catalog, apps.map((a) => ({ id: a.id, storage: folderStorage(a.folders) }))));
   const users = (kind: FolderKind) => {
-    const ids = folderUsers(kind, apps.map((a) => a.id), catalog);
+    const ids = folderUsers(kind, apps.map((a) => a.id), known);
     return ids.length ? t("panel.settings.folder_used_by", { apps: ids.map(appName).join(", ") }) : t("panel.settings.folder_unused");
   };
   let chosenApps = $derived(b.include.apps.length > 0);
   let inBackup = $derived(apps.map((a) => a.id).filter((a) => !chosenApps || b.include.apps.includes(a)));
   // Per unticked library, the apps in the backup that write their own files there (those usually
   // cannot be had again; a read-only library such as films can).
-  let leftOut = $derived(LIBRARIES.filter((l) => !b.include.libraries.includes(l)).map((l) => [l, folderWriters(l, inBackup, catalog)] as const).filter(([, w]) => w.length));
+  let leftOut = $derived(LIBRARIES.filter((l) => !b.include.libraries.includes(l)).map((l) => [l, folderWriters(l, inBackup, known)] as const).filter(([, w]) => w.length));
   // Only apps in the backup: an app's files go in with the app.
-  let withContent = $derived(contentApps(inBackup, catalog));
+  let withContent = $derived(contentApps(inBackup, known));
   // Those whose own files are not ticked: their files are not in the backups.
   let contentOut = $derived(contentLeftOut(withContent, b.include.content));
   // What each user-file choice would add now; measured once per visit (large folders take a moment).

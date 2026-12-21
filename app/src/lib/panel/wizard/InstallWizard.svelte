@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { onMount, tick } from "svelte";
-  import { t } from "$lib/i18n";
+  import { t } from "#lib/i18n.ts";
   import { appName, errorText, nameError, type AppInfo, type ErrorText, type Failure, type FolderCheck, type HostInfo, type InstallChoices, type Manifest, type Op, type Settings } from "../api";
   import Dialog from "../Dialog.svelte";
   import { backupContent, libraryName, memoryFits, pages } from "./pages";
@@ -203,7 +203,7 @@
     {#if page.kind === "intro"}
       <IntroPage {entry} {host} {hostFailed} />
     {:else if page.kind === "folder"}
-      {@const v = page.storage.var}
+      {const v = $derived(page.storage.var)}
       <FolderPage {entry} storage={page.storage} path={folders[v] ?? null} isDefault={folders[v] === defaults[v]} {kept} check={checks[v]?.path === folders[v] ? checks[v] : null} {loadError} onafresh={() => onafresh(Object.entries(defaults).filter(([dv]) => list.some((p) => p.kind === "folder" && p.storage.var === dv)).map(([, f]) => f))} onchoose={() => chooseFolder(v)} onreset={() => resetFolder(v)} onrecheck={() => checkFolder(v)} />
     {:else if page.kind === "library"}
       <LibraryPage {entry} storage={page.storage} path={defaults[page.storage.var] ?? null} {loaded} {loadError} />

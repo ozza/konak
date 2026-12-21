@@ -39,6 +39,7 @@ case "$1" in
   enable) [ "$*" != 'enable --now var-lib-konak-apps.mount' ] || [ -n "${FAKE_NO_MOUNT:-}" ] || : > "$FAKE_STATE/mounted" ;;
   start) for u in "${@:2}"; do case " ${FAKE_FAIL_UNITS:-} " in *" $u "*) exit 1 ;; esac; done ;;
   is-active) case " ${FAKE_ACTIVE:-} " in *" ${@: -1} "*) exit 0 ;; *) exit 3 ;; esac ;;
+  is-enabled) [ -z "${FAKE_BOOT_DISABLED:-}" ] || exit 1 ;;
   disable) for u in "${@:2}"; do case " ${FAKE_FAIL_STOP:-} " in *" $u "*) exit 1 ;; esac; done; [ "$*" != 'disable --now var-lib-konak-apps.mount' ] || rm -f "$FAKE_STATE/mounted" ;;
 esac
 exit 0
@@ -1613,9 +1614,14 @@ const NFT_AFTER_TERMINATE: &str = include_str!("testdata/nft-after-terminate.txt
 /// konak-boot with `NFT_AFTER_TERMINATE` in the kernel and 10.234.0.5 and 10.234.1.3 as the
 /// addresses of the running containers: exit code, output, fake log.
 fn boot_with_rules(tag: &str, extra: &[(&'static str, &str)]) -> (i32, String, String) {
+    boot_with_these_rules(tag, NFT_AFTER_TERMINATE, extra)
+}
+
+/// `boot_with_rules` with `rules` as the kernel's netavark table.
+fn boot_with_these_rules(tag: &str, rules: &str, extra: &[(&'static str, &str)]) -> (i32, String, String) {
     let bash = git_bash().unwrap();
     let (base, mut env) = setup(&bash, tag);
-    std::fs::write(base.join("fake").join("nft"), NFT_AFTER_TERMINATE).unwrap();
+    std::fs::write(base.join("fake").join("nft"), rules).unwrap();
     std::fs::write(base.join("fake").join("inspect"), "10.234.0.5 \n10.234.1.3 \n").unwrap();
     std::fs::write(base.join("fake").join("ps"), "c1 nextcloud\nc2 immich\n").unwrap();
     env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
@@ -1669,6 +1675,32 @@ fn boot_keeps_every_forward_when_the_addresses_are_unknown() {
     assert!(!log.contains("podman inspect"), "{log}");
 }
 
+/// Item 45.23: the ports konak-boot prunes are the app port block (`catalog::PORT_RANGE`) and the old
+/// 47100-47199 block (`catalog::OLD_PORT_RANGE`) an install made before 2026-11-27 keeps, so a PC
+/// upgraded from then still loses its stale forwards; the ports just outside each block are never
+/// touched. The rules are built from the two ranges, so a changed range fails here until the
+/// script's pattern follows it.
+#[test]
+fn boot_prunes_stale_forwards_of_both_port_blocks_only() {
+    if git_bash().is_none() {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    }
+    let blocks = [crate::catalog::PORT_RANGE, crate::catalog::OLD_PORT_RANGE];
+    let inside: Vec<u16> = blocks.iter().flat_map(|r| [*r.start(), *r.end()]).collect();
+    let outside: Vec<u16> = blocks.iter().flat_map(|r| [r.start() - 1, r.end() + 1]).collect();
+    let mut rules = String::from("table inet netavark { # handle 7\n\tchain nv_a3e980c3_10_234_0_0_nm24_dnat { # handle 30\n");
+    for (i, port) in inside.iter().chain(&outside).enumerate() {
+        rules.push_str(&format!("\t\ttcp dport {port} dnat ip to 10.234.0.9:80 # handle {}\n", 100 + i));
+    }
+    rules.push_str("\t}\n}\n");
+    let (code, text, log) = boot_with_these_rules("boot-stale-dnat-blocks", &rules, &[]);
+    assert_eq!(code, 0, "{text}");
+    let chain = "nft delete rule inet netavark nv_a3e980c3_10_234_0_0_nm24_dnat handle";
+    let want: Vec<String> = (0..inside.len()).map(|i| format!("{chain} {}", 100 + i)).collect();
+    assert_eq!(deleted(&log), want, "inside {inside:?}, outside {outside:?}: {log}");
+}
+
 /// VM16 review I-2: the boot script and its unit are written again at every Konak start, each only
 /// when it differs, with a daemon-reload only then; nothing else is touched.
 #[test]
@@ -1706,6 +1738,59 @@ fn boot_files_are_refreshed_only_when_they_differ() {
     assert!(!again_log.contains("daemon-reload"), "{again_log}");
     // Setup writes the same files: engine.sh runs this script too.
     assert!(ENGINE_SH.contains(BOOT_FILES_SH));
+}
+
+/// Item 40.3: an uninstall (also one that keeps the data) disables konak-boot.service before it
+/// stops the containers, so a later boot of the kept distro starts no app; it leaves a marker.
+#[test]
+fn an_uninstall_disables_the_boot_unit() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "uninstall-boot-off");
+    env.push(("KONAK_LIB", slash(&base.join("lib"))));
+    let (code, text) = run(&bash, &base, crate::uninstall::STOP_CONTAINERS_SH, &[], &env, &[]);
+    let log = log(&base);
+    let marked = base.join("lib").join("boot-disabled-by-uninstall").exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(code, 0, "{text}");
+    let disable = log.find("systemctl disable konak-boot.service").unwrap_or_else(|| panic!("{log}"));
+    assert!(disable < log.find("podman stop --all").unwrap_or_else(|| panic!("{log}")), "{log}");
+    assert!(marked, "{text}");
+}
+
+/// Item 40.3: the next Konak start (a reinstall that kept the data) enables konak-boot.service
+/// again and, when an uninstall had disabled it, starts it now: this boot of the distro ran without
+/// it. Without the marker nothing is started.
+#[test]
+fn a_start_after_a_keep_data_uninstall_starts_the_boot_unit() {
+    let Some(bash) = git_bash() else {
+        eprintln!("Git for Windows' bash not found: skipped");
+        return;
+    };
+    let (base, mut env) = setup(&bash, "boot-files-after-uninstall");
+    env.push(("KONAK_LIB", slash(&base.join("lib"))));
+    env.push(("FAKE_BOOT_DISABLED", "1".into()));
+    let b64 = |s: &str| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(s)
+    };
+    let marker = base.join("lib").join("boot-disabled-by-uninstall");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "").unwrap();
+    let (code, text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let after_uninstall = log(&base);
+    let marker_left = marker.exists();
+    let _ = std::fs::remove_file(base.join("fake.log"));
+    let (again, again_text) = run(&bash, &base, BOOT_FILES_SH, &[&b64(BOOT_SH)], &env, &[]);
+    let plain = log(&base);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!((code, again), (0, 0), "{text}\n{again_text}");
+    assert!(after_uninstall.contains("systemctl enable konak-boot.service"), "{after_uninstall}");
+    assert!(after_uninstall.contains("systemctl start --no-block konak-boot.service"), "{after_uninstall}");
+    assert!(!marker_left, "the marker goes once used");
+    assert!(plain.contains("systemctl enable konak-boot.service") && !plain.contains("systemctl start"), "{plain}");
 }
 
 /// VM16 review M-2: `mounts-write ... check` tells whether a write would change the app's units

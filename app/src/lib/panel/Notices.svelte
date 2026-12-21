@@ -1,13 +1,13 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { t } from "$lib/i18n";
-  import { errorText, formatBytes, type Drive, type ScheduledRun, type WebPorts } from "./api";
+  import { t } from "#lib/i18n.ts";
+  import { errorText, formatBytes, type Drive, type RestoreNotice, type ScheduledRun, type WebPorts } from "./api";
   import Icon from "./Icon.svelte";
 
   let {
     backupChoiceLost,
-    restoreRolledBack,
-    ondismissrollback,
+    restoreNotice,
+    ondismissrestore,
     lowDrive,
     networkCategory,
     firewallMissing,
@@ -21,9 +21,9 @@
   }: {
     /** The name of an app just installed whose backup choice could not be saved; `null` otherwise. */
     backupChoiceLost: string | null;
-    /** The name of an app whose cut-off restore was rolled back at start; `null` otherwise. */
-    restoreRolledBack: string | null;
-    ondismissrollback: () => void;
+    /** A restore Konak's end cut off, as Konak's start left it (`app` is the app's name); `null` otherwise. */
+    restoreNotice: RestoreNotice | null;
+    ondismissrestore: () => void;
     /** Konak's drive while it has little free space left; `null` otherwise. */
     lowDrive: Drive | null;
     networkCategory: string | null;
@@ -160,11 +160,13 @@
   </section>
 {/if}
 
-{#if restoreRolledBack}
-  <section class="flex flex-wrap items-start gap-4 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-4" aria-labelledby="restore-rolled-back-title">
+{#if restoreNotice}
+  <section class="flex flex-wrap items-start gap-4 rounded-xl border border-warn-border bg-warn-bg px-[18px] py-4" aria-labelledby="restore-notice-title">
     <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-warn-icon text-warn-title"><Icon name="warn" size={18} /></span>
-    <p id="restore-rolled-back-title" class="min-w-0 flex-[1_1_320px] text-[13px] text-warn-text">{t("panel.notice.restore_rolled_back", { app: restoreRolledBack })}</p>
-    <button type="button" class="btn" onclick={ondismissrollback}>{t("panel.dismiss")}</button>
+    <p id="restore-notice-title" class="min-w-0 flex-[1_1_320px] text-[13px] text-warn-text">
+      {restoreNotice.kind === "record_not_saved" ? t("panel.notice.restore_record_not_saved", { app: restoreNotice.app }) : t("panel.notice.restore_rolled_back", { app: restoreNotice.app })}
+    </p>
+    <button type="button" class="btn" onclick={ondismissrestore}>{t("panel.dismiss")}</button>
   </section>
 {/if}
 

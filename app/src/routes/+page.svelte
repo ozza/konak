@@ -2,10 +2,10 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
-  import { t, has } from "$lib/i18n";
-  import StepList from "$lib/StepList.svelte";
-  import Panel from "$lib/panel/Panel.svelte";
-  import { DEFAULT_HOME_URL, type WebPorts } from "$lib/panel/api";
+  import { t, has } from "#lib/i18n.ts";
+  import StepList from "#lib/StepList.svelte";
+  import Panel from "#lib/panel/Panel.svelte";
+  import { DEFAULT_HOME_URL, type WebPorts } from "#lib/panel/api.ts";
 
   type Step = { id: string; state: "pending" | "running" | "done" | "skipped" | "failed" };
   type Status = {

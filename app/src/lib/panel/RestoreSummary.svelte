@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { has, t } from "$lib/i18n";
+  import { has, t } from "#lib/i18n.ts";
   import { appName, errorText, type BackupProgress, type FolderResult } from "./api";
 
   // What a finished restore brought back, renamed, skipped or could not restore.
@@ -40,8 +40,8 @@
       {/each}
     </ul>
   {/if}
-  {#each Object.entries(summary.libraries) as [l, r] (l)}<p>{has(`panel.restore.${l}_done`) ? t(`panel.restore.${l}_done`) : l}: {folder(r)}</p>{/each}
-  {#each Object.entries(summary.content) as [a, r] (a)}<p>{t("panel.restore.content_done", { app: appName(a) })}: {folder(r)}</p>{/each}
+  {#each Object.entries(summary.libraries) as [l, r] (l)}<p>{has(`panel.restore.${l}_done`) ? t(`panel.restore.${l}_done`) : l}: {folder(r)}{#if r.error} <span class="block text-xs text-error">{message(r.error)}</span>{/if}</p>{/each}
+  {#each Object.entries(summary.content) as [a, r] (a)}<p>{t("panel.restore.content_done", { app: appName(a) })}: {folder(r)}{#if r.error} <span class="block text-xs text-error">{message(r.error)}</span>{/if}</p>{/each}
   {#each missing.filter((m) => !failedIds.includes(m.id)) as m (m.id + m.folder)}<p class="text-xs">{t("panel.restore.files_missing", { app: appName(m.id) })} <span class="font-mono break-all select-all">{m.folder}</span></p>{/each}
   {#each summary.notes as n (n)}<p class="text-xs text-muted">{note(n)}</p>{/each}
 </div>

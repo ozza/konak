@@ -556,20 +556,21 @@ impl Backup {
     /// checksums once every entry matched them; any mismatch, a missing or misplaced
     /// `checksums.json`, an unknown entry path, a non-file entry or more than `MAX_ENTRIES` entries
     /// is `backup_damaged`.
-    pub fn for_each_entry(self, f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
-        self.entries(None, MAX_ENTRIES, f)
+    pub fn for_each_entry(self, mut f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
+        self.entries(None, MAX_ENTRIES, |e, p, _, r| f(e, p, r))
     }
 
     /// `for_each_entry` for a second read of a file whose first read gave `verified` (its
     /// checksums' entries): each entry must be the one verified at its place, checked as it is
     /// read (`Hashing`), so an entry that differs fails (`restore_file_changed`) before its end is
     /// handed out and before the next entry is. A server that does not keep the file still between
-    /// the reads cannot get other bytes used.
-    pub fn for_each_entry_again(self, verified: &[EntrySum], f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
+    /// the reads cannot get other bytes used. `f` also gets each entry's modification time (Unix
+    /// seconds, 0 when the backup did not know it).
+    pub fn for_each_entry_again(self, verified: &[EntrySum], f: impl FnMut(&Entry, &str, u64, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
         self.entries(Some(verified), MAX_ENTRIES, f)
     }
 
-    pub(crate) fn entries(mut self, expected: Option<&[EntrySum]>, max_entries: usize, mut f: impl FnMut(&Entry, &str, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
+    pub(crate) fn entries(mut self, expected: Option<&[EntrySum]>, max_entries: usize, mut f: impl FnMut(&Entry, &str, u64, &mut dyn Read) -> Result<(), String>) -> Result<Checksums, ReadError> {
         let mut seen = vec![self.manifest_sum.clone()];
         if expected.is_some_and(|x| x.first() != seen.first()) {
             return Err(changed("the manifest changed since it was verified"));
@@ -603,8 +604,9 @@ impl Backup {
                         Some(x) => Some(x.get(seen.len()).filter(|e| e.path == path).ok_or_else(|| changed(format!("{path} was not there when the file was verified")))?),
                         None => None,
                     };
+                    let mtime = entry.header().mtime().unwrap_or(0);
                     let mut h = Hashing { inner: &mut entry, hash: Sha256::new(), count: 0, expect, changed: false };
-                    let handed = f(&kind, &path, &mut h);
+                    let handed = f(&kind, &path, mtime, &mut h);
                     if h.changed {
                         return Err(changed(format!("{path} changed since it was verified")));
                     }
@@ -694,6 +696,41 @@ pub(crate) mod tests {
         d
     }
 
+    /// A backup written by Konak 0.1.2 (age 0.11), kept so an encryption library update cannot stop old
+    /// backups from opening. Rewrite it only on purpose: `KONAK_WRITE_FIXTURE=1 cargo test --lib write_old_backup_fixture -- --ignored`.
+    const OLD_BACKUP: &str = "src/testdata/backups/v0.1.2.konakbackup";
+
+    #[test]
+    #[ignore = "writes the fixture"]
+    fn write_old_backup_fixture() {
+        if std::env::var("KONAK_WRITE_FIXTURE").as_deref() == Ok("1") {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(OLD_BACKUP);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_sample(&path, "an old backup password", &manifest(42), b"volume bytes");
+        }
+    }
+
+    #[test]
+    fn a_backup_written_by_an_earlier_konak_opens() {
+        let dir = temp("old");
+        let expected = write_sample(&dir.join("now.konakbackup"), "x", &manifest(42), b"volume bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = open(&Path::new(env!("CARGO_MANIFEST_DIR")).join(OLD_BACKUP), &pw("an old backup password")).unwrap();
+        assert_eq!(b.manifest, manifest(42));
+        let mut volume = vec![];
+        let sums = b
+            .for_each_entry(|e, _, r| {
+                if let Entry::AppVolume { .. } = e {
+                    r.read_to_end(&mut volume).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(volume, b"volume bytes");
+        assert_eq!(sums, expected);
+        assert!(matches!(open(&Path::new(env!("CARGO_MANIFEST_DIR")).join(OLD_BACKUP), &pw("wrong")), Err(e) if e.code == "backup_wrong_password"));
+    }
+
     #[test]
     fn round_trip() {
         let dir = temp("round");
@@ -746,7 +783,7 @@ pub(crate) mod tests {
         let run = |stream: &[u8], m: Manifest| {
             write_sample(&path, "the backup password", &m, stream);
             let mut seen = vec![];
-            let r = open(&path, &pw("the backup password")).unwrap().for_each_entry_again(&verified.entries, |_, p, r| {
+            let r = open(&path, &pw("the backup password")).unwrap().for_each_entry_again(&verified.entries, |_, p, _, r| {
                 let read = io::copy(r, &mut io::sink()).map_err(|e| e.to_string());
                 seen.push((p.to_string(), read.is_ok()));
                 read.map(|_| ())
@@ -773,7 +810,7 @@ pub(crate) mod tests {
         let path = dir.join("b.konakbackup");
         write_sample(&path, "the backup password", &manifest(1), b"v");
         let mut handed = 0;
-        let r = open(&path, &pw("the backup password")).unwrap().entries(None, 3, |_, _, _| {
+        let r = open(&path, &pw("the backup password")).unwrap().entries(None, 3, |_, _, _, _| {
             handed += 1;
             Ok(())
         });

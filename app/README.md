@@ -177,7 +177,7 @@ How the confirmation works (`src-tauri/src/pipe.rs`, `confirm.rs`, `src/lib/pane
 An app is one folder, `src-tauri/catalog/<id>/`, plus the lock line below (and a new category's key, see
 `meta.json`): `build.rs` embeds every folder it finds, and the panel, the installer and the MCP tools read the
 catalog. Three cases also touch code outside the folder; the tests name the first and the third:
-- A database image Konak has no entry for (one `catalog::DB_IMAGES` matches, such as a new `postgres`,
+- A database image Konak has no entry for (its repository's last part is one of `catalog::DB_IMAGES`, such as a new `postgres`,
   `mariadb` or `mongo` repository): add it to `MIGRATION_LIMITS` in `src-tauri/src/restore.rs`, with how many
   majors it can step up by itself (0 for a database that refuses data of another major). A restore of an older
   backup is refused by that limit; without an entry it would bring old data under the new image.
@@ -256,7 +256,8 @@ after a restore) is written in its folder with the building blocks every app has
 - `app.json` `storage`: each folder the app writes, by role. `state` is in snapshots and backups, `cache` is
   never (rebuildable), `content` is the user's own Windows folder, `library` a shared one (Photos, Media), with
   access, owner and mode. Konak makes each folder and hands its path to the compose file as the entry's variable
-  (`${NAME}` in `compose.yml`).
+  (`${NAME}` in `compose.yml`). `content` and `library` folders are mounted `noexec,nosuid,nodev`: a file
+  there cannot be started as a program (a plugin binary, an executable script), so an app keeps those in `state`.
 - `app.json` `env`, and `compose.yml` itself: settings the app reads from its environment or command line,
   extra mounts, the image's own options. Konak's `${KONAK_HOST}`, `${KONAK_URL}`, `${KONAK_PORT}` and friends are
   filled in at render. An `env` or `claimed_env` value may name only the variables Konak writes above it

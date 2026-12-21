@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Light/dark comes from data-theme on <html> ("light" | "dark"), set by $lib/theme. Without it
+/* Light/dark comes from data-theme on <html> ("light" | "dark"), set by #lib/theme. Without it
    the theme follows Windows. */
 
 /* Semantic tokens; components use these names, never raw colors. Light theme here, dark below. */
@@ -120,6 +120,14 @@
   }
   :root[data-theme="light"] {
     color-scheme: light;
+  }
+}
+
+/* Every form control shows where the keyboard is, like the buttons do; a control's own classes still win. */
+@layer base {
+  :where(input, select, textarea):focus-visible {
+    outline: 2px solid var(--color-link);
+    outline-offset: 2px;
   }
 }
 

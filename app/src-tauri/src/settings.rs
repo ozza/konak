@@ -188,8 +188,10 @@ pub fn inside(inner: &Path, outer: &Path) -> bool {
     i == o || i.starts_with(&format!("{o}\\"))
 }
 
-/// A drive path (`D:\...`) or a UNC share (`\\server\share\...`).
+/// A drive path (`D:\...`) or a UNC share (`\\server\share\...`, also written `//server/share/...`,
+/// which Windows opens the same way).
 fn absolute_windows_path(p: &str) -> bool {
+    let p = &p.replace('/', "\\");
     let b = p.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
     let unc = p.starts_with(r"\\") && !p.starts_with(r"\\?\") && !p.starts_with(r"\\.\") && p[2..].split('\\').filter(|s| !s.is_empty()).count() >= 2;
@@ -442,7 +444,7 @@ pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Setti
         check_new_location(paths, loc)?;
     }
     if old.autostart != new.autostart {
-        apply_autostart(new.autostart)?;
+        apply_autostart(paths, new.autostart)?;
     }
     new.backup.password_set = false;
     write_atomic(&file(paths), serde_json::to_string_pretty(&new).unwrap().as_bytes()).map_err(|e| format!("cannot save settings.json: {e}"))?;
@@ -454,15 +456,29 @@ pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Setti
 
 /// Adds or removes Konak's Run value. Dev runs (`KONAK_SKIP_ELEVATION=1`) never touch it, as
 /// `installer::register_autostart`.
-fn apply_autostart(on: bool) -> Result<(), String> {
-    if skip_elevation() {
-        return Ok(());
-    }
+fn apply_autostart(paths: &Paths, on: bool) -> Result<(), String> {
+    let outcome = if skip_elevation() {
+        Ok("skipped (KONAK_SKIP_ELEVATION=1)".to_string())
+    } else if on {
+        crate::installer::register_autostart().map(|()| "Run value written".to_string())
+    } else {
+        std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::uninstall::remove_run_value(&exe))
+    };
+    autostart_result(paths, on, outcome)
+}
+
+/// The settings' answer to a change of "start with Windows", whose outcome (with its details, which
+/// the answer's code drops) goes to Konak's log.
+fn autostart_result(paths: &Paths, on: bool, outcome: Result<String, String>) -> Result<(), String> {
+    let detail = match &outcome {
+        Ok(s) => s.clone(),
+        Err(e) => format!("failed: {e}"),
+    };
+    crate::log(paths, &format!("autostart {}: {detail}", if on { "on" } else { "off" }));
     if on {
-        return crate::installer::register_autostart().map_err(|_| "autostart_failed".to_string());
+        return outcome.map(|_| ()).map_err(|_| "autostart_failed".to_string());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    autostart_off_result(crate::uninstall::remove_run_value(&exe))
+    autostart_off_result(outcome)
 }
 
 /// Turning autostart off succeeded only when no Run value starts Konak any more: one that points at
@@ -475,8 +491,16 @@ fn autostart_off_result(removed: Result<String, String>) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The files `write_atomic` was asked for on this thread and the temp files it wrote.
+    pub(crate) static WRITTEN: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(vec![]) };
+}
+
 /// Writes a temporary file, flushes it and renames it over `path`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    WRITTEN.with(|w| w.borrow_mut().push(path.to_path_buf()));
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -486,6 +510,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
+    #[cfg(test)]
+    WRITTEN.with(|w| w.borrow_mut().push(tmp.clone()));
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -819,6 +845,7 @@ pub(crate) mod tests {
         let out = std::env::temp_dir().join(format!("konak-settings-out-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();
         std::fs::create_dir_all(paths.photos.join("sub")).unwrap();
+        std::fs::create_dir_all(paths.media.join("sub")).unwrap();
         let ok = Settings::default();
         let with = |f: &dyn Fn(&mut Settings)| {
             let mut s = ok.clone();
@@ -845,10 +872,12 @@ pub(crate) mod tests {
             (with(&|s| s.backup.location = Some(r"\\wsl.localhost\konak\var\lib\konak\apps\jellyfin\config".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(r"\\WSL$\konak\tmp".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(r"\\203.0.113.9\backups".into())), Some("settings_location_not_lan")),
-            (with(&|s| s.backup.location = Some("//wsl.localhost/konak/tmp".into())), Some("settings_location_relative")),
+            (with(&|s| s.backup.location = Some("//wsl.localhost/konak/tmp".into())), Some("settings_location_wsl")),
             (with(&|s| s.backup.location = Some(out.join("missing").to_string_lossy().into())), Some("settings_location_missing")),
             (with(&|s| s.backup.location = Some(paths.home.to_string_lossy().into())), Some("settings_location_in_konak")),
             (with(&|s| s.backup.location = Some(paths.photos.join("sub").to_string_lossy().into())), Some("settings_location_in_library")),
+            // Item 45.13 (S1c): the Media folder too, not only Photos.
+            (with(&|s| s.backup.location = Some(paths.media.join("sub").to_string_lossy().into())), Some("settings_location_in_library")),
             (with(&|s| s.backup.location = Some(out.to_string_lossy().into())), None),
         ];
         let leftovers = std::fs::read_dir(&out).unwrap().count();
@@ -859,6 +888,9 @@ pub(crate) mod tests {
         }
         assert_eq!(leftovers, 0, "the write probe is removed");
         assert!(absolute_windows_path(r"\\nas\share\konak") && !absolute_windows_path(r"\\nas"));
+        // Item 44.12: a share written with forward slashes is a share, and the LAN rule applies to it.
+        assert!(absolute_windows_path("//nas/share/konak") && !absolute_windows_path("//nas"));
+        assert_eq!(check_location(&paths, "//8.8.8.8/share/konak").unwrap_err(), "settings_location_not_lan");
         assert!(wsl_path(r"\\wsl$\konak\x") && wsl_path("//wsl.localhost/konak/x") && wsl_path(r"\\wsl.localhost"));
         // Local paths only here: resolving a UNC path would ask that host.
         assert!(!wsl_path(r"C:\wsl.localhost\x") && !wsl_path(r"D:\wsl$\x"));
@@ -1065,6 +1097,21 @@ pub(crate) mod tests {
         assert_eq!(log.matches("settings.json unreadable").count(), 1, "{log}");
     }
 
+    /// Item 42.12: each change of "start with Windows" is logged with its outcome and details.
+    #[test]
+    fn autostart_changes_are_logged() {
+        let paths = temp_paths("autostart-log");
+        let on = autostart_result(&paths, true, Ok("Run value written".into()));
+        let on_failed = autostart_result(&paths, true, Err("reg add failed: access denied".into()));
+        let off = autostart_result(&paths, false, Ok("removed".into()));
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!((on, on_failed.unwrap_err().as_str(), off), (Ok(()), "autostart_failed", Ok(())));
+        assert!(log.contains("autostart on: Run value written"), "{log}");
+        assert!(log.contains("autostart on: failed: reg add failed: access denied"), "{log}");
+        assert!(log.contains("autostart off: removed"), "{log}");
+    }
+
     #[test]
     fn autostart_off_reports_a_value_that_stays() {
         assert_eq!(autostart_off_result(Ok("removed".into())), Ok(()));
@@ -1072,6 +1119,52 @@ pub(crate) mod tests {
         let other = format!("{}: Konak REG_SZ \"D:\\Other\\konak.exe\" --autostart", crate::uninstall::KEPT_ELSEWHERE);
         assert_eq!(autostart_off_result(Ok(other)).unwrap_err(), "autostart_other_value");
         assert_eq!(autostart_off_result(Err("access denied".into())).unwrap_err(), "autostart_failed");
+    }
+
+    /// Item 45.13 (S5): the password's blob carries Konak's own entropy: a blob of the same user's
+    /// data without it (another program's) is not taken for the password, and the install key's
+    /// entropy does not open the password's blob.
+    #[test]
+    fn dpapi_needs_konaks_entropy() {
+        let foreign = dpapi::protect_with(b"another program's secret", b"").unwrap();
+        assert!(dpapi::unprotect(&foreign).is_err());
+        let ours = dpapi::protect(b"a long enough secret").unwrap();
+        assert!(dpapi::unprotect_bytes(&ours, dpapi::KEY_ENTROPY).is_err());
+        assert!(dpapi::unprotect_bytes(&ours, b"").is_err());
+    }
+
+    /// Item 45.13 (S4): the length limits are counted in characters, and both ends are inclusive.
+    #[test]
+    fn the_password_length_limits_are_inclusive_characters() {
+        let set = |tag: &str, pw: &str| {
+            let paths = temp_paths(tag);
+            let r = set_password(&paths, None, pw);
+            let _ = std::fs::remove_dir_all(&paths.home);
+            r
+        };
+        assert_eq!(set("pw-11", &"a".repeat(MIN_PASSWORD_CHARS - 1)).unwrap_err(), "password_too_short");
+        assert_eq!(set("pw-12", &"a".repeat(MIN_PASSWORD_CHARS)), Ok(()));
+        // 12 Turkish letters are 24 bytes: still 12 characters.
+        assert_eq!(set("pw-12-tr", &"ş".repeat(MIN_PASSWORD_CHARS)), Ok(()));
+        assert_eq!(set("pw-11-tr", &"ş".repeat(MIN_PASSWORD_CHARS - 1)).unwrap_err(), "password_too_short");
+        assert_eq!(set("pw-max", &"a".repeat(MAX_PASSWORD_CHARS)), Ok(()));
+        assert_eq!(set("pw-max-1", &"a".repeat(MAX_PASSWORD_CHARS + 1)).unwrap_err(), "password_too_long");
+    }
+
+    /// Item 45.13 (S6): a change of the schedule makes it count from now (a slot passed under the
+    /// old schedule does not start a backup at once); any other change leaves its starting point.
+    #[test]
+    fn a_schedule_change_resets_the_schedules_starting_point() {
+        let paths = temp_paths("schedule-reset");
+        let baseline = |p: &Paths| std::fs::read_to_string(p.home.join("backup-schedule.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["baseline_unix"].as_u64());
+        std::fs::write(paths.home.join("backup-schedule.json"), r#"{"baseline_unix":1000}"#).unwrap();
+        update(&paths, |s| s.backup.keep = 3).unwrap();
+        let other_change = baseline(&paths);
+        update(&paths, |s| s.backup.schedule.time = "04:30".into()).unwrap();
+        let schedule_change = baseline(&paths);
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(other_change, Some(1000));
+        assert!(schedule_change.is_some_and(|b| b + 60 > crate::installer::now()), "{schedule_change:?}");
     }
 
     #[test]
