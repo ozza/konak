@@ -2004,6 +2004,24 @@ mod tests {
         assert!(dropped.borrow().is_empty());
     }
 
+    /// Audit T-F1 (item 32 at the adapter): the real target's `open_route` opens the route without
+    /// the postponed re-render, which would render the record on disk (the old revision's) over the
+    /// migrated state; `resume_route` does it. The fake target cannot tell them apart.
+    #[test]
+    fn the_distro_targets_open_route_does_not_rerender() {
+        let src = include_str!("update.rs");
+        let adapter = &src[src.find("impl UpdateTarget for DistroUpdateTarget<'_> {").unwrap()..];
+        let body = |f: &str| -> Vec<String> {
+            let start = &adapter[adapter.find(f).unwrap_or_else(|| panic!("{f} missing"))..];
+            let end = start.find("\n    }\n").unwrap();
+            start[..end].lines().skip(1).map(str::trim).filter(|l| !l.starts_with("//")).map(String::from).collect()
+        };
+        let (open, resume) = (body("fn open_route(&self, id: &str) {"), body("fn resume_route(&self, id: &str) {"));
+        assert!(!open.iter().any(|l| l.contains("rerender_postponed")), "{open:?}");
+        assert!(resume.iter().any(|l| l == "crate::apps::rerender_postponed(self.0, id);"), "{resume:?}");
+        assert!(open.iter().any(|l| l == "self.1.resume_route(id);"), "{open:?}");
+    }
+
     /// Konak ended after the snapshot (or mid-render): the next start rewinds the app to it, with
     /// the record from before the update, then resumes the route and drops the snapshot.
     #[test]
