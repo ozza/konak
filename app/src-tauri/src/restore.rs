@@ -902,13 +902,13 @@ pub struct Placed {
 
 /// The file `rel` (`/`-separated, from the format's strict parser) under `root`, with its parent
 /// folders created and held (`Placed`). Refused (`restore_path_refused`) when a component is not a
-/// plain name, when the file's name is longer than `FILE_NAME_MAX`, or when a folder on the way is a link or junction, told from its handle. The root is
+/// plain name, when the file's name is longer than `file_name_max`, or when a folder on the way is a link or junction, told from its handle. The root is
 /// followed (the user may have made it a junction) and its real path used from there on, so the
 /// path never passes through a link again.
 pub fn safe_target(root: &Path, rel: &str) -> Result<Placed, String> {
     let refused = || format!("restore_path_refused: {rel}");
     let parts: Vec<&str> = rel.split('/').collect();
-    if !parts.iter().all(|c| component_ok(c)) || parts[parts.len() - 1].encode_utf16().count() > FILE_NAME_MAX {
+    if !parts.iter().all(|c| component_ok(c)) || parts[parts.len() - 1].encode_utf16().count() > file_name_max() {
         return Err(refused());
     }
     // Folders made here are marked case-sensitive, as drvfs case=dir marks those apps make.
@@ -1014,9 +1014,11 @@ pub enum Merged {
 const TEMP_SUFFIX: &str = ".konak-restore.partial";
 
 /// The longest file name a restore writes, in UTF-16 units: Windows' 255 less what the temporary
-/// name adds (`temp_for`: two dots, a process id of up to 10 digits, `TEMP_SUFFIX`), which is more
-/// than the longest copy name adds (` (before restore 1000)`).
-const FILE_NAME_MAX: usize = 255 - (2 + 10 + TEMP_SUFFIX.len());
+/// name adds (`temp_for`: two dots, this process's id, `TEMP_SUFFIX`), which is more than the
+/// longest copy name adds (` (before restore 1000)`).
+fn file_name_max() -> usize {
+    255 - (2 + std::process::id().to_string().len() + TEMP_SUFFIX.len())
+}
 
 /// Whether `name` is one `temp_for` makes: `.<name>.<pid>.konak-restore.partial`.
 fn is_temp_name(name: &str) -> bool {
@@ -5273,10 +5275,11 @@ mod tests {
     #[test]
     fn a_file_name_leaves_room_for_the_temporary_name() {
         let root = temp_dir("name-room");
-        let longest = format!("{}.txt", "ç".repeat(FILE_NAME_MAX - 4));
+        let max = file_name_max();
+        let longest = format!("{}.txt", "ç".repeat(max - 4));
         let written = merge_file(&root, &longest, &mut &b"a"[..], 0);
         let replaced = replace_file(&root, &longest, &mut &b"b"[..], 0);
-        let too_long = format!("{}.txt", "ç".repeat(FILE_NAME_MAX - 3));
+        let too_long = format!("{}.txt", "ç".repeat(max - 3));
         let refused = merge_file(&root, &too_long, &mut &b"a"[..], 0);
         // A folder name is not written under a temporary name: up to Windows' own limit.
         let folder = format!("{}/a.txt", "ç".repeat(255));
@@ -5285,9 +5288,9 @@ mod tests {
         assert_eq!((written, replaced), (Ok(Merged::Written), Ok(Merged::Replaced)));
         assert_eq!(refused, Err(format!("restore_path_refused: {too_long}")));
         assert_eq!(in_folder, Ok(Merged::Written));
-        // With the longest process id the temporary name still fits Windows' 255 units.
-        let temp = format!(".{longest}.{}{TEMP_SUFFIX}", u32::MAX);
-        assert_eq!(temp.encode_utf16().count(), 255);
+        // Nothing that fits is refused: the longest name's temporary name takes all of Windows' 255 units.
+        let temp = temp_for(Path::new(&longest)).to_string_lossy().encode_utf16().count();
+        assert_eq!(temp, 255);
     }
 
     /// A deep file whose Windows path is longer than 260 characters is restored like any other:
