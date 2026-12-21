@@ -1830,7 +1830,7 @@ pub fn forget_kept(paths: &Paths, id: &str) -> Result<(), String> {
 /// Why Start afresh is refused while `op` holds the run guard: Konak's own upkeep
 /// (`backup_housekeeping`), else a backup, restore or update (`forget_run_running`).
 fn forget_refusal(op: Option<&str>) -> &'static str {
-    if op == Some("recover") {
+    if op == Some(crate::backup::RECOVER_OP) {
         "backup_housekeeping"
     } else {
         "forget_run_running"

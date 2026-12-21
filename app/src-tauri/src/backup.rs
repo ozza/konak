@@ -50,6 +50,10 @@ const HISTORY_MAX: usize = settings::MAX_KEEP as usize + 30;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// The op of Konak's own upkeep: the start-up recovery of an unfinished run, the records' backfill
+/// and the snapshot prune.
+pub const RECOVER_OP: &str = "recover";
+
 /// Held for a backup's (and later a restore's) whole run; never two at once.
 pub struct Guard(());
 
@@ -91,7 +95,7 @@ pub fn busy_code_for(op: Option<&str>) -> &'static str {
     match op {
         Some("restore") => "restore_running",
         Some("update") => "update_running",
-        Some("recover") => "backup_housekeeping",
+        Some(RECOVER_OP) => "backup_housekeeping",
         Some("forget") => "forget_running",
         Some("konak-update") => "konak_update_running",
         _ => "backup_running",
@@ -104,7 +108,12 @@ pub fn running_op() -> Option<String> {
     if !running() {
         return None;
     }
-    Some(CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "recover".into()))
+    Some(CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| RECOVER_OP.into()))
+}
+
+/// Whether Konak's own upkeep (`RECOVER_OP`) holds the run guard.
+pub fn recovering() -> bool {
+    running_op().as_deref() == Some(RECOVER_OP)
 }
 
 /// While a backup or restore runs, `op-running.json` in the Konak home names this process, so an
@@ -3477,14 +3486,19 @@ pub(crate) mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let g = take("recover");
-        let upkeep = precheck(&paths);
+        let g = take(RECOVER_OP);
+        // Audit T-F4: what the panel's busy list asks (`busy_apps`).
+        let (upkeep, recovers) = (precheck(&paths), recovering());
+        drop(g);
+        let g = take("restore");
+        let restore_recovers = recovering();
         drop(g);
         let g = take("update");
         let other = precheck(&paths);
         drop(g);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((upkeep.unwrap_err().as_str(), other.unwrap_err().as_str()), ("backup_housekeeping", "update_running"));
+        assert!(recovers && !restore_recovers, "only the upkeep reads as recovering");
     }
 
     /// An app from an older install record with named volumes (a database volume) has them
