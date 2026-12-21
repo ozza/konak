@@ -3870,7 +3870,8 @@ pub(crate) mod tests {
     #[test]
     fn a_marker_whose_pid_was_reused_is_not_a_run() {
         let paths = crate::settings::tests::temp_paths("marker-reused");
-        let exe = Path::new(r"C:\Windows\System32\PING.EXE");
+        // Wherever this Windows is installed (audit T-F9).
+        let exe = &crate::shell::system_dir().join("PING.EXE");
         let mut child = std::process::Command::new(exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let pid = child.id();
         let started = crate::diag::process_started(pid).unwrap();
