@@ -1746,6 +1746,28 @@ mod tests {
         }
     }
 
+    /// Audit T-F3: the real target's pull masks with the installed apps' own secret values (read
+    /// from the distro), not only with the generic patterns.
+    #[test]
+    fn the_distro_targets_pull_masks_the_apps_secrets() {
+        let paths = konak("pull-redact-wired");
+        let name = crate::redact::secret_names(&paths).remove(0);
+        // The shape Konak generates (`redact::env_values`).
+        let secret = "a0b1c2d3".repeat(8);
+        let (env, said) = (format!("{name}={secret}\n"), format!("Error: denied for {secret}\n"));
+        let _fake = shell::fake::distro(move |script, _| match script == PULL_SH {
+            true => shell::Out { ok: false, code: Some(125), text: said.clone() },
+            false => shell::Out { ok: true, code: Some(0), text: env.clone() },
+        });
+        let target = DistroUpdateTarget(&paths, Supervisor::new(paths.clone()));
+        let err = target.pull(&chain()[1]).unwrap_err();
+        let log = std::fs::read_to_string(paths.install_log()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        for text in [log.as_str(), err.as_str()] {
+            assert!(text.contains("Error: denied") && !text.contains(&secret), "{text}");
+        }
+    }
+
     /// An app with no state needs room for the images only: `images + MARGIN` and the distro's
     /// margin free is enough in the distro, one byte less is not.
     #[test]
