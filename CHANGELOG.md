@@ -8,6 +8,8 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-21
+
 ### Fixed
 - **An interrupted backup no longer blocks an uninstall.** When Konak ended in the middle of a backup or
   restore and Windows later gave its process number to another Konak process, the uninstall could wait
