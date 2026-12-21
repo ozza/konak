@@ -755,8 +755,10 @@ fn inflight_offline_with(paths: &Paths, known: &dyn Fn(&str, u32) -> bool) -> Op
 /// While Konak runs, before an operation on app `id` is refused with `update_unfinished`: an update
 /// of it that reached its commit, but whose record could not be saved at start, saves it now and is
 /// finished. Its route is open already (`open_route`); a re-render a web-port change postponed
-/// stays listed for the next start. Any other phase waits for the next start. Whether it finished.
+/// stays listed for the next start. Any other phase waits for the next start. Not while a run holds
+/// the run guard: another app's update may be finishing this one. Whether it finished.
 pub fn retry_commit(paths: &Paths, id: &str) -> bool {
+    let Ok(_guard) = crate::backup::Guard::acquire(crate::backup::RECOVER_OP) else { return false };
     let drop = |i: &str, name: &str| {
         if let Err(e) = crate::apps::snapshot_delete(paths, i, name) {
             crate::log(paths, &format!("update {i}: snapshot {name} not deleted: {e}"));

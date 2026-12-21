@@ -2696,9 +2696,30 @@ pub(crate) mod tests {
         let old = serde_json::to_value(crate::records::from_catalog(def)).unwrap();
         let body = serde_json::json!({"id": "jellyfin", "from": def.revision(), "to": def.revision(), "steps_done": [], "phase": "commit", "snapshot": null, "old_record": old});
         std::fs::write(paths.home.join("update-inflight.json"), serde_json::to_vec(&body).unwrap()).unwrap();
-        let allowed = refuse_unfinished(&paths, "jellyfin");
+        // The run guard is the whole process's: other tests take it for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let guard = loop {
+            match crate::backup::Guard::acquire("update") {
+                Ok(g) => break g,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+            assert!(std::time::Instant::now() < deadline, "the run guard stays held");
+        };
+        // Another app's update may be finishing this one right now (item 33): still refused.
+        let during_a_run = refuse_unfinished(&paths, "jellyfin");
+        let kept = paths.home.join("update-inflight.json").exists();
+        drop(guard);
+        let allowed = loop {
+            let r = refuse_unfinished(&paths, "jellyfin");
+            if r.is_ok() || std::time::Instant::now() >= deadline {
+                break r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         let left = paths.home.join("update-inflight.json").exists();
         let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(during_a_run, Err("update_unfinished".into()));
+        assert!(kept);
         assert_eq!(allowed, Ok(()));
         assert!(!left);
     }
