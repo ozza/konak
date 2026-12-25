@@ -37,10 +37,10 @@
     other = (await invoke<BackupStatus>("backup_status").catch(() => ({ running: null }))).running;
   }
 
-  async function cancel() {
+  async function cancel(command: "cancel_backup" | "cancel_restore") {
     cancelling = true;
     try {
-      await invoke("cancel_backup");
+      await invoke(command);
     } catch (e) {
       cancelling = false;
       startError = message(String(e));
@@ -63,10 +63,14 @@
       if (payload.state !== "running") (refresh(), status(), (cancelling = false));
     });
     // A restore elsewhere (its dialog) or the startup recovery: checked while this page is open.
+    const offRestore = listen<BackupProgress>("restore-progress", ({ payload }) => {
+      if (payload.state !== "running") (status(), (cancelling = false));
+    });
     const timer = setInterval(() => !progress || progress.state !== "running" ? status() : undefined, 5000);
     return () => {
       clearInterval(timer);
       void off.then((f) => f());
+      void offRestore.then((f) => f());
     };
   });
 </script>
@@ -76,7 +80,9 @@
     <button type="button" class="btn-primary" disabled={!ready || blocked} onclick={start}>
       <Icon name="restart" />{running ? t("panel.backup.running") : t("panel.backup.now")}
     </button>
-    {#if running}<button type="button" class="btn" disabled={cancelling} onclick={cancel}>{t("panel.backup.cancel")}</button>{/if}
+    {#if running}<button type="button" class="btn" disabled={cancelling} onclick={() => cancel("cancel_backup")}>{t("panel.backup.cancel")}</button>{/if}
+    <!-- The restore window may be gone (the window was reloaded), so it can be cancelled here too. -->
+    {#if other === "restore"}<button type="button" class="btn" disabled={cancelling} onclick={() => cancel("cancel_restore")}>{t("panel.restore.cancel")}</button>{/if}
     <button type="button" class="btn" disabled={blocked} onclick={onrestore}>{t("panel.backup.restore")}</button>
   </div>
   {#if other === "restore"}<p class="text-xs text-muted">{t("panel.backup.busy_restore")}</p>

@@ -8,6 +8,21 @@ Every change goes under **Unreleased** until the release that ships it.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-25
+
+### Added
+- **A running restore can be cancelled.** The restore window has a "Cancel restore" button. The app being
+  restored goes back to how it was, apps and files that were already restored stay, and the apps after it are
+  not touched. The summary names the folders whose files are not all back, and the restore can be started
+  again for the rest. The Settings page can cancel it too.
+
+### Fixed
+- **A failed restore no longer says the app is back to how it was when it is not.** When Konak could not finish
+  putting the earlier app back, the message still said it had; it now says so and what to do. An earlier app
+  that is back but did not start again is named as well.
+- **Quit says what it waits for at start.** While Konak finishes an interrupted backup, restore or update, a
+  refused Quit no longer speaks of a running restore.
+
 ## [0.1.3] - 2026-12-21
 
 ### Fixed

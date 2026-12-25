@@ -4,7 +4,7 @@
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { tick } from "svelte";
   import { has, locale, t } from "#lib/i18n.ts";
-  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, libraryWarning, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
+  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, libraryWarning, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type FolderResult, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreFolder from "./RestoreFolder.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
@@ -54,6 +54,7 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
   let starting = $state(false);
+  let cancelling = $state(false);
   let progress = $state<BackupProgress | null>(null);
   const id = $props.id();
   let catalog = $state<Manifest[]>([]);
@@ -74,9 +75,9 @@
   let dataClashes = $derived(chosen.filter((a) => leftData.includes(a) && !installedClashes.includes(a)));
   let clashes = $derived([...installedClashes, ...dataClashes]);
   let replace = $derived(!!replaceFor && replaceFor.length === clashes.length && clashes.every((a) => replaceFor!.includes(a)));
-  // After a failed run it can be started again: with the same choices when nothing changed, else
-  // with the failed apps only (see the restore-progress listener).
-  let canStart = $derived(!progress || progress.state === "failed");
+  // After a failed or cancelled run it can be started again: with the same choices when nothing
+  // changed, else with the apps not restored only (see the restore-progress listener).
+  let canStart = $derived(!progress || progress.state === "failed" || progress.state === "cancelled");
   let running = $derived(starting || progress?.state === "running");
   // The backup's certificate is put back only into a Konak with no apps yet (restore.rs `ca_action`).
   let caOffered = $derived(!!manifest?.ca_fingerprint && manifest.ca_valid);
@@ -91,7 +92,7 @@
     if (!open) return;
     file = manifest = progress = error = null;
     password = "";
-    ca = starting = false;
+    ca = starting = cancelling = false;
     libraries = [];
     content = [];
     replaceLibraries = [];
@@ -103,16 +104,22 @@
     const off = listen<BackupProgress>("restore-progress", ({ payload }) => {
       progress = payload;
       starting = false;
+      if (payload.state !== "running") cancelling = false;
       // A run that restored some apps before it failed: a new start covers only the failed ones, so
       // the restored apps are not replaced again and Photos and Media are not merged twice.
-      if (payload.state === "failed" && payload.summary?.restored.length) {
+      if ((payload.state === "failed" || payload.state === "cancelled") && payload.summary?.restored.length) {
         const failedIds = payload.summary.failed.map((f) => f.id);
         chosen = chosen.filter((a) => failedIds.includes(a));
         ca = false;
-        libraries = [];
-        content = [];
-        replaceLibraries = [];
-        replaceContent = [];
+      }
+      // Files the run finished are not merged again (what changed since would be replaced); those it
+      // did not come to the end of stay chosen.
+      if (payload.state === "cancelled" || (payload.state === "failed" && payload.summary?.restored.length)) {
+        const unfinished = (of?: Record<string, FolderResult>) => (k: string) => !!of?.[k]?.unfinished;
+        libraries = libraries.filter(unfinished(payload.summary?.libraries));
+        content = content.filter(unfinished(payload.summary?.content));
+        replaceLibraries = replaceLibraries.filter((l) => libraries.includes(l));
+        replaceContent = replaceContent.filter((a) => content.includes(a));
       }
       const left = payload.summary?.failed.filter((f) => f.error === "restore_app_data_left").map((f) => f.id) ?? [];
       if (left.length) leftData = [...new Set([...leftData, ...left])];
@@ -168,6 +175,17 @@
   async function chooseFolder(a: string, v: string) {
     const dir = await pickFile({ directory: true, multiple: false, title: t("panel.wizard.folder.pick_title", { app: appName(a) }) });
     if (typeof dir === "string") folders[a] = { ...folders[a], [v]: dir };
+  }
+
+  async function cancel() {
+    cancelling = true;
+    try {
+      await invoke("cancel_restore");
+    } catch (err) {
+      cancelling = false;
+      // The run ended just before the click: its result is what to show.
+      if (String(err) !== "restore_not_running") error = message(err);
+    }
   }
 
   async function restore() {
@@ -315,8 +333,10 @@
     {/if}
     <div class="flex flex-col gap-1.5 text-sm" role="status">
       {#if starting && !progress}{t("panel.restore.starting")}
+      {:else if progress?.state === "running" && cancelling}{t("panel.restore.cancelling")}
       {:else if progress?.state === "running"}{stepText(progress.step)}{#if progress.app} · {appName(progress.app)}{/if}
       {:else if progress?.state === "done"}<span class="text-ok">{t("panel.restore.done")}</span>
+      {:else if progress?.state === "cancelled"}<span class="text-muted">{t("panel.restore.cancelled")}</span>
       {:else if progress}<span class="text-error">{t("panel.restore.failed")} {progress.error && !inSummary(progress.error) ? message(progress.error) : ""}</span>
         {#if progress.detail}<details class="mt-1 text-xs"><summary class="cursor-pointer text-muted">{t("errors.details")}</summary><pre class="mt-1 font-mono break-all whitespace-pre-wrap">{progress.detail}</pre></details>{/if}{/if}
       {#if progress?.state === "running"}
@@ -330,7 +350,9 @@
     {#if error}<p class="text-sm text-error" role="alert">{error}</p>{/if}
   {/if}
   {#snippet actions()}
-    <button type="button" class="btn" disabled={running} onclick={onclose}>{progress && progress.state !== "running" ? t("panel.logs.close") : t("panel.rename.cancel")}</button>
+    <button type="button" class="btn" disabled={running && (cancelling || !progress)} onclick={running ? cancel : onclose}>
+      {running ? t("panel.restore.cancel") : progress ? t("panel.logs.close") : t("panel.rename.cancel")}
+    </button>
     {#if manifest && (canStart || running)}
       <button type="button" class={clashes.length ? "btn-danger" : "btn-primary"} disabled={running || chosen.length + libraries.length + content.length === 0 || (clashes.length > 0 && !replace) || !foldersReady} onclick={restore}>
         {t("panel.restore.start")}

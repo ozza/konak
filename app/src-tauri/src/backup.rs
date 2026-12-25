@@ -61,9 +61,11 @@ impl Guard {
     /// `op` is what `running_op` reports while the guard is held: `backup`, `restore` or `recover`.
     pub fn acquire(op: &str) -> Result<Guard, String> {
         RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).map_err(|_| "backup_running".to_string())?;
-        // A cancel counts from here: one sent before the run's first step is not lost.
+        // A cancel counts from here: one sent before the run's first step is not lost. Under the op's
+        // lock, as `cancel` is: one meant for the run before never reaches this one.
+        let mut current = CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner());
         CANCEL.store(false, Ordering::SeqCst);
-        *CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner()) = Some(op.to_string());
+        *current = Some(op.to_string());
         Ok(Guard(()))
     }
 }
@@ -207,18 +209,20 @@ pub const CANCELLED: &str = "backup_cancelled";
 /// The history's error code of a run that never ended (Konak was closed or the PC went off).
 pub const INTERRUPTED: &str = "backup_interrupted";
 
-/// Asks the running backup to stop: it ends at the next file or chunk, the app being archived is
-/// started again, and the partial file is deleted. `backup_not_running` when no backup runs (a
-/// restore cannot be cancelled).
-pub fn cancel() -> Result<(), String> {
-    if running_op().as_deref() != Some("backup") {
-        return Err("backup_not_running".into());
+/// Asks the running `op` (`backup` or `restore`) to stop; `<op>_not_running` when it does not run.
+/// A backup ends at the next file or chunk, the app being archived is started again, and the partial
+/// file is deleted. A restore ends there too: the app being restored goes back to how it was, those
+/// restored before it stay (`restore::Ctx::cancelled`).
+pub fn cancel(op: &str) -> Result<(), String> {
+    let current = CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner());
+    if current.as_deref() != Some(op) {
+        return Err(format!("{op}_not_running"));
     }
     CANCEL.store(true, Ordering::SeqCst);
     Ok(())
 }
 
-fn cancelled() -> bool {
+pub fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
@@ -4041,7 +4045,7 @@ pub(crate) mod tests {
         apps.sizes = vec![size("nextcloud", &[]), size("jellyfin", &[])];
         apps.on_read = Some(Box::new(|what| {
             if what.starts_with("folder jellyfin") {
-                cancel().unwrap();
+                cancel("backup").unwrap();
             }
         }));
         let guard = test_guard();
@@ -4064,7 +4068,7 @@ pub(crate) mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
-            assert_eq!(cancel().unwrap_err(), "backup_not_running", "nothing to cancel while no backup runs");
+            assert_eq!(cancel("backup").unwrap_err(), "backup_not_running", "nothing to cancel while no backup runs");
         }
         let (paths, out) = konak_with_apps("run-cancel", &["nextcloud"]);
         let mut apps = FakeApps::new(true);
@@ -4072,7 +4076,7 @@ pub(crate) mod tests {
         apps.on_read = Some(Box::new(|what| {
             if what.starts_with("folder") {
                 assert_eq!(running_op().as_deref(), Some("backup"));
-                cancel().unwrap();
+                cancel("backup").unwrap();
             }
         }));
         let host = fake_host();

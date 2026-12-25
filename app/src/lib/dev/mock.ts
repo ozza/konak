@@ -247,11 +247,16 @@ let backups = q.has("showcase")
   ];
 
 function progress(event: string, steps: [string, string | null][], ms = 600) {
-  steps.forEach(([step, app], i) =>
-    setTimeout(() => emit(event, { state: "running", step, app, done_bytes: i, total_bytes: steps.length, error: null }), i * ms),
-  );
-  setTimeout(() => emit(event, { state: "done", step: "done", app: null, done_bytes: null, total_bytes: null, error: null }), steps.length * ms);
+  return [
+    ...steps.map(([step, app], i) =>
+      setTimeout(() => emit(event, { state: "running", step, app, done_bytes: i, total_bytes: steps.length, error: null }), i * ms),
+    ),
+    setTimeout(() => emit(event, { state: "done", step: "done", app: null, done_bytes: null, total_bytes: null, error: null }), steps.length * ms),
+  ];
 }
+
+// The running mock restore, for `cancel_restore`.
+let restoreRun: { ids: string[]; timers: ReturnType<typeof setTimeout>[] } | null = null;
 
 function op(id: string, name: Op, work: () => string | null, ms = 1500) {
   emit("app-progress", { id, op: name, state: "running", error: null });
@@ -504,6 +509,17 @@ export function installMock() {
             folders: apps.some((x) => x.id === "nextcloud") ? {} : { nextcloud: { NC_FILES: `${DATA}cloud` } },
             own: true,
           };
+        case "cancel_restore": {
+          if (!restoreRun) throw "restore_not_running";
+          const { ids, timers } = restoreRun;
+          restoreRun = null;
+          timers.forEach(clearTimeout);
+          // As the backend: the first app is restored by then, the others are as they were.
+          const [first, ...rest] = ids;
+          const failed = rest.map((id) => ({ id, error: "restore_cancelled", detail: null, log: null }));
+          setTimeout(() => emit("restore-progress", { state: "cancelled", step: "restore_app", app: null, done_bytes: null, total_bytes: null, error: "restore_cancelled", summary: { restored: [{ id: first, name: first, renamed_from: null }], failed, libraries: { photos: { written: 4000, identical: 12, kept_both: 0, replaced: 0, failed: 0, error: null, incomplete: 0, unfinished: true } }, content: { nextcloud: { written: 0, identical: 0, kept_both: 0, replaced: 0, failed: 0, error: null, incomplete: 0, unfinished: true } }, notes: [], files_missing: [] } }), 2000);
+          return null;
+        }
         case "restore_backup":
           console.info("[mock] restore", a.apps, "replace", a.replace, "folders", a.contentFolders);
           // ?restorerefuse: Vaultwarden has data a removal kept; refused unless Replace names it.
@@ -512,7 +528,7 @@ export function installMock() {
             setTimeout(() => emit("restore-progress", { state: "failed", step: "check", app: null, done_bytes: null, total_bytes: null, error: "restore_app_data_left", summary: { restored: [], failed, libraries: {}, content: {}, notes: [], files_missing: [] } }), 300);
             return null;
           }
-          progress("restore-progress", (a.apps as string[]).map((id) => ["restore_app", id] as [string, string | null]), 3000);
+          restoreRun = { ids: a.apps, timers: progress("restore-progress", (a.apps as string[]).map((id) => ["restore_app", id] as [string, string | null]), 3000) };
           return null;
         case "plugin:dialog|open":
           // The install wizard's picker title names the app ("... for Nextcloud" / "... için ...").

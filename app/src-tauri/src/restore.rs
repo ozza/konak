@@ -81,6 +81,16 @@ const CONTENT: &str = "restore_content";
 const LIBRARY_STEPS: [(&str, &str); 2] = [("media", "restore_media"), ("photos", "restore_photos")];
 const DONE: &str = "restore_done";
 
+/// The error of a restore the user cancelled, and of each chosen app it did not bring back: that
+/// app's data is as it was before the run (its user files restored by then stay: `Summary::content`).
+const CANCELLED: &str = "restore_cancelled";
+/// The error of an app that was not restored and whose earlier state is not fully back either; the
+/// next start tries again.
+const PUT_BACK_FAILED: &str = "restore_put_back_failed";
+/// The error of an app that was not restored and whose earlier data is back, but which did not start
+/// again.
+const OLD_NOT_STARTED: &str = "restore_old_not_started";
+
 fn library_step(library: &str) -> &'static str {
     LIBRARY_STEPS.iter().find(|(l, _)| *l == library).map_or("restore_library", |(_, s)| s)
 }
@@ -150,7 +160,7 @@ impl Default for Request {
 /// `restore-progress` event payload: the contract's fields, plus `summary` on the final event.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Progress {
-    /// running | done | failed
+    /// running | done | failed | cancelled
     pub state: &'static str,
     /// restore_check | restore_verify | restore_konak | restore_app | restore_content (with
     /// `app`) | restore_photos | restore_media | restore_done
@@ -274,7 +284,10 @@ pub struct AppFailure {
     /// checks), `storage_folder_missing: <folder>` (a Windows folder of the app is missing; the
     /// folder is part of the error, which the panel words with it), `install_folder_invalid`,
     /// `install_folder_sensitive`, `install_folder_conflict` (each `: <folder>`, a folder chosen for
-    /// it, `chosen_folders`), `restore_app_failed` (anything else).
+    /// it, `chosen_folders`), `restore_cancelled` (the user cancelled before it was restored),
+    /// `restore_put_back_failed` (failed or cancelled, and what was there before is not fully back:
+    /// the next start tries again), `restore_old_not_started` (what was there before is back, but did
+    /// not start again), `restore_app_failed` (anything else).
     pub error: String,
     /// The technical text behind `error`, redacted; for details on demand.
     pub detail: Option<String>,
@@ -316,6 +329,8 @@ pub struct FolderResult {
     /// Of the files written: those the backup flagged as changed while it read them (`checksums.json`'s
     /// `skipped`), which may be incomplete.
     pub incomplete: u64,
+    /// The run ended (cancelled, or the file could not be read on) before it came to all of its files.
+    pub unfinished: bool,
 }
 
 /// Where a run failed as a whole (an app's failure is in `Summary::failed` instead).
@@ -341,6 +356,8 @@ pub trait Host {
     fn apps_changed(&self);
     /// The root CA files were replaced: restart Caddy so it loads them.
     fn ca_changed(&self);
+    /// Whether the user asked to cancel this run (`backup::cancel`).
+    fn cancelled(&self) -> bool;
 }
 
 #[derive(Debug, PartialEq, Default, Clone)]
@@ -444,6 +461,27 @@ pub trait Target {
 
 pub struct DistroTarget<'a>(pub &'a Paths);
 
+/// Runs `work` and, from the moment `cancelled` says so, `stop` every two seconds until it returns
+/// (one `stop` may come before the step it ends has begun).
+fn stop_when<T>(cancelled: impl Fn() -> bool + Sync, stop: impl Fn() + Sync, work: impl FnOnce() -> T) -> T {
+    let (working, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let ended = ended;
+            let mut every = Duration::from_millis(250);
+            while ended.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if cancelled() {
+                    stop();
+                    every = Duration::from_secs(2);
+                }
+            }
+        });
+        // Dropped when `work` returns or panics, which ends the thread.
+        let _working = working;
+        work()
+    })
+}
+
 /// app-restore.sh's exit 8 with its marker: the state store is not mounted (the distro restarted
 /// under Konak, or the store failed to mount), which the panel words as `storage_not_ready`, or it
 /// is mounted read-only (`storage_read_only`).
@@ -544,7 +582,8 @@ impl Target for DistroTarget<'_> {
         self.sink(id, &["import", id, &v.name, &v.podman_name])
     }
     fn bring_up(&self, def: &AppDef, name: &str, claimed: bool, up: bool, folders: &BTreeMap<String, String>) -> Result<(), String> {
-        apps::render_restored(self.0, def, name, claimed, up, folders)
+        // The start waits for the app's health checks: a cancel ends the script that waits.
+        stop_when(crate::backup::cancelled, || drop(shell::distro_script(&self.0.distro, RESTORE_SH, &["stop", def.id()])), || apps::render_restored(self.0, def, name, claimed, up, folders))
     }
     fn start_old(&self, id: &str) -> Result<(), String> {
         crate::apps::compose_start(self.0, id, "up -d --remove-orphans", "start")
@@ -553,7 +592,8 @@ impl Target for DistroTarget<'_> {
         apps::port_free(port)
     }
     fn after_state_rewind(&self, def: &AppDef, hook: &str) -> Result<String, String> {
-        apps::run_hook(self.0, def, hook)
+        // The hook works inside the app's containers: a cancel ends them (the rollback removes them).
+        stop_when(crate::backup::cancelled, || drop(apps::compose(self.0, def.id(), "kill")), || apps::run_hook(self.0, def, hook))
     }
     fn app_logs(&self, id: &str) -> Result<String, String> {
         let out = apps::compose(self.0, id, &format!("logs --no-color --timestamps --tail {LOG_LINES}"));
@@ -1250,17 +1290,28 @@ fn write_if_different(dest: &Path, temp: &Path, data: &mut dyn Read) -> io::Resu
 // ---- Reading the file ------------------------------------------------------------------------------
 
 /// Counts what is read through it, and remembers a read error, so a failed copy tells the
-/// archive's errors (the file is damaged) from the target's.
+/// archive's errors (the file is damaged) from the target's. A cancelled run's reads fail.
 struct Tracked<'a> {
+    ctx: &'a Ctx<'a>,
     inner: &'a mut dyn Read,
     count: &'a Cell<u64>,
     error: Option<String>,
+    /// Read to its end: a cancel after that does not make a finished entry a failed one.
+    ended: bool,
 }
 
 impl Read for Tracked<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.ended {
+            return Ok(0);
+        }
+        if self.ctx.cancelled() {
+            self.error = Some(CANCELLED.into());
+            return Err(io::Error::other(CANCELLED));
+        }
         match self.inner.read(buf) {
             Ok(n) => {
+                self.ended = n == 0 && !buf.is_empty();
                 self.count.set(self.count.get() + n as u64);
                 Ok(n)
             }
@@ -1359,7 +1410,7 @@ fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
             order.note(e, index);
             index += 1;
             let mut body = vec![];
-            let mut t = Tracked { inner: r, count: &count, error: None };
+            let mut t = Tracked { ctx, inner: r, count: &count, error: None, ended: false };
             match e {
                 Entry::Konak(p) if p == "ca/root.crt" || p == "ca/root.key" => {
                     (&mut t).take(1 << 20).read_to_end(&mut body).map_err(|e| e.to_string())?;
@@ -1377,6 +1428,9 @@ fn verify(backup: fmt::Backup, ctx: &Ctx) -> Result<Verified, Failed> {
             Ok(())
         })
         .map_err(|e| {
+            if ctx.stopped.get() {
+                return fail(VERIFY, CANCELLED);
+            }
             // A read error inside the callback is the archive's: report it as damaged.
             let code = if e.code == "backup_restore_failed" { "backup_damaged" } else { e.code };
             log(ctx.paths, &format!("restore: {code}: {}", e.detail));
@@ -1395,9 +1449,18 @@ struct Ctx<'a> {
     host: &'a dyn Host,
     total: Cell<u64>,
     last: Cell<Option<Instant>>,
+    /// The run saw the user's cancel and ends because of it. One that comes when nothing is left to
+    /// stop is never seen: the run ends as done.
+    stopped: Cell<bool>,
 }
 
 impl Ctx<'_> {
+    fn cancelled(&self) -> bool {
+        if self.host.cancelled() {
+            self.stopped.set(true);
+        }
+        self.stopped.get()
+    }
     fn step(&self, step: &'static str, app: Option<&str>, done: u64) {
         self.last.set(Some(Instant::now()));
         let total = self.total.get();
@@ -1484,9 +1547,26 @@ pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, 
     let _marker = crate::backup::RunMarker::new(paths, "restore");
     let _restoring = Restoring::new(paths, &req.apps.iter().chain(&req.content).cloned().collect::<Vec<_>>());
     load_redactor(target, &[]);
-    let ctx = Ctx { paths, host, total: Cell::new(0), last: Cell::new(None) };
+    let ctx = Ctx { paths, host, total: Cell::new(0), last: Cell::new(None), stopped: Cell::new(false) };
     let mut summary = Summary::default();
     let result = run_steps(&ctx, target, req, &mut summary);
+    let was_cancelled = result.as_ref().is_err_and(|f| f.error == CANCELLED);
+    if was_cancelled {
+        for id in &req.apps {
+            if !summary.restored.iter().any(|r| &r.id == id) && !summary.failed.iter().any(|f| &f.id == id) {
+                summary.failed.push(app_failure(id, CANCELLED, None));
+            }
+        }
+        // Cancelled before the first file: nothing of the chosen folders is back.
+        if result.as_ref().is_err_and(|f| f.step == VERIFY) {
+            for l in &req.libraries {
+                summary.libraries.entry(l.clone()).or_default().unfinished = true;
+            }
+            for a in &req.content {
+                summary.content.entry(a.clone()).or_default().unfinished = true;
+            }
+        }
+    }
     let (error, detail) = match &result {
         Err(f) => {
             let (code, detail) = crate::redact::code_and_detail(&REDACTOR.with(|c| c.borrow().apply(&f.error)), "backup_restore_failed");
@@ -1497,17 +1577,28 @@ pub fn run(paths: &Paths, host: &dyn Host, target: &dyn Target, _guard: &Guard, 
     };
     log(paths, &format!("restore finished in {:.0} s: {}", t0.elapsed().as_secs_f64(), serde_json::to_string(&summary).unwrap_or_default()));
     let (state, step) = match (&result, &error) {
+        (Err(f), _) if was_cancelled => ("cancelled", f.step),
         (Err(f), _) => ("failed", f.step),
         (Ok(()), Some(_)) => ("failed", DONE),
         (Ok(()), None) => ("done", DONE),
     };
     if let Some(e) = &error {
-        log(paths, &format!("restore failed at {step}: {e}{}", detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()));
+        log(paths, &format!("restore {state} at {step}: {e}{}", detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()));
     }
     host.progress(&Progress { state, step, app: None, done_bytes: Some(ctx.total.get()), total_bytes: Some(ctx.total.get()), error: error.clone(), detail, summary: Some(summary.clone()) });
     match result {
         Ok(()) => Ok(summary),
         Err(f) => Err(Failed { step: f.step, error: error.unwrap_or_default() }),
+    }
+}
+
+/// Whether the backup's entry at `path` is something `req` brings back.
+fn chosen_entry(req: &Request, path: &str) -> bool {
+    match fmt::parse_entry(path) {
+        Some(Entry::AppFolder { app, .. } | Entry::AppVolume { app, .. }) => req.apps.contains(&app),
+        Some(Entry::Library { library, .. }) => req.libraries.contains(&library),
+        Some(Entry::Content { app, .. }) => req.content.contains(&app),
+        _ => false,
     }
 }
 
@@ -1799,6 +1890,9 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
         }
     }
 
+    if ctx.cancelled() {
+        return Err(fail(VERIFY, CANCELLED));
+    }
     ctx.step(KONAK, None, 0);
     restore_ca(paths, ctx.host, target, &v, req.ca, state.apps.is_empty(), summary);
     if v.manifest.konak_files.iter().any(|f| f == "settings.json") {
@@ -1818,25 +1912,41 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     let mut seen = vec![];
     let mut walked = Ok(());
     let mut disarmed = Disarmed::default();
-    for pass in &passes {
+    for (i, pass) in passes.iter().enumerate() {
         if stamp(file) != before {
             return Err(fail(VERIFY, "restore_file_changed"));
         }
         let backup = reopen().map_err(|e| fail(VERIFY, e.code))?;
         let mut walk = Walk { ctx, target, req: pass, roots: &roots, manifest: &v.manifest, changed: &v.changed, count: &count, current: Current::None, seen: vec![], summary, case_flag_logged: false, rollback_failed: false, disarmed: &mut disarmed };
+        let mut read = 0;
         // Each entry is checked against the verified one as it is read, before the next is handed
         // out (so before the app it ends is committed): a share that serves other bytes the
         // second time fails the run as `restore_file_changed`.
-        walked = backup.for_each_entry_again(&v.entries, |e, _, mtime, r| walk.entry(e, mtime, r)).map(|_| ());
+        walked = backup.for_each_entry_again(&v.entries, |e, _, mtime, r| walk.entry(e, mtime, r).inspect(|()| read += 1)).map(|_| ());
         match &walked {
             Ok(()) => walk.end_current(),
             Err(e) => {
-                walk.fail_current(if e.code == "restore_file_changed" { e.code } else { "backup_damaged" }.into());
-                log(paths, &format!("restore: the second read failed: {e}"));
+                walk.fail_current(if e.code == "restore_file_changed" { e.code } else if ctx.stopped.get() { CANCELLED } else { "backup_damaged" }.into());
+                log(paths, &format!("restore: the second read ended: {e}"));
             }
         }
         seen.append(&mut walk.seen);
-        if walked.is_err() {
+        // A cancel that found only what was not chosen left to read stopped nothing. (The first
+        // verified entry is the manifest, which the walk is not given.)
+        let left = |req: &Request, from: usize| v.entries.iter().skip(from).any(|e| chosen_entry(req, &e.path));
+        if ctx.stopped.get() && !summary.failed.iter().any(|f| [CANCELLED, PUT_BACK_FAILED, OLD_NOT_STARTED].contains(&f.error.as_str())) && !left(pass, 1 + read) && !passes[i + 1..].iter().any(|p| left(p, 1)) {
+            ctx.stopped.set(false);
+            walked = Ok(());
+            break;
+        }
+        if walked.is_err() || ctx.stopped.get() {
+            for e in v.entries.iter().skip(1 + read).filter(|e| chosen_entry(pass, &e.path)) {
+                match fmt::parse_entry(&e.path) {
+                    Some(Entry::Library { library, .. }) => summary.libraries.entry(library).or_default().unfinished = true,
+                    Some(Entry::Content { app, .. }) => summary.content.entry(app).or_default().unfinished = true,
+                    _ => {}
+                }
+            }
             break;
         }
     }
@@ -1849,6 +1959,9 @@ fn run_steps(ctx: &Ctx, target: &dyn Target, req: &Request, summary: &mut Summar
     if let Some(first) = &disarmed.first {
         log(paths, &format!("restore: {} files Explorer would act on by itself are restored with .disabled added (the first: {first})", disarmed.count));
         summary.notes.push("restore_shell_files_disabled");
+    }
+    if ctx.stopped.get() && !walked.as_ref().is_err_and(|e| e.code == "restore_file_changed") {
+        return Err(fail(APP, CANCELLED));
     }
     for id in &req.apps {
         if !seen.contains(id) && !summary.failed.iter().any(|f| &f.id == id) {
@@ -2098,11 +2211,18 @@ impl Walk<'_> {
     /// failure is recorded and the walk goes on.
     /// `mtime`: the entry's modification time (Unix seconds), given to a user file written.
     fn entry(&mut self, e: &Entry, mtime: u64, r: &mut dyn Read) -> Result<(), String> {
-        let mut t = Tracked { inner: r, count: self.count, error: None };
+        if self.ctx.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let mut t = Tracked { ctx: self.ctx, inner: r, count: self.count, error: None, ended: false };
         match e {
             Entry::AppFolder { app, index } | Entry::AppVolume { app, index, .. } => {
                 if self.current_id() != Some(app.as_str()) {
                     self.end_current();
+                    // Seen while that app was completed: no other begins.
+                    if self.ctx.cancelled() {
+                        return Err(CANCELLED.into());
+                    }
                     self.current = self.begin(app);
                 }
                 if matches!(self.current, Current::Turn(_)) {
@@ -2510,18 +2630,23 @@ impl Walk<'_> {
             // The marker stays: the next start tries the rollback again, and no later app begins.
             self.rollback_failed = true;
             log(self.ctx.paths, &format!("restore {id}: rolling back failed, the set-aside data stays in the distro: {e}"));
-            error = format!("{error}; rolling back failed: {e}");
+            error = format!("{PUT_BACK_FAILED}: {error}; rolling back failed: {e}");
         } else {
             if t.keep_mark {
                 // The restore-phase mark is what puts the entry back at the next start; a later
                 // app's turn would replace it, so none begins.
                 self.rollback_failed = true;
+                error = format!("{PUT_BACK_FAILED}: {error}");
             } else {
                 unmark(self.ctx.paths);
             }
             if t.old.as_ref().is_some_and(|a| !a.stopped) {
                 if let Err(e) = self.target.start_old(&id) {
                     error = format!("{error}; the previous {id} did not start again: {e}");
+                    // A missing Windows folder keeps its own code: the panel names the folder to bring back.
+                    if !t.keep_mark && !error.starts_with(apps::FOLDER_MISSING) {
+                        error = format!("{OLD_NOT_STARTED}: {error}");
+                    }
                 }
             }
         }
@@ -2536,9 +2661,11 @@ impl Walk<'_> {
         self.summary.failed.push(app_failure(id, &error, None));
     }
 
-    /// Ends the app's busy mark with the failure's code (the summary has the detail).
+    /// Ends the app's busy mark with the failure's code (the summary has the detail). An app a cancel
+    /// put back whole did not fail.
     fn release_failed(&self, id: &str, error: &str) {
-        self.ctx.host.release(id, &Err(app_failure(id, error, None).error));
+        let code = app_failure(id, error, None).error;
+        self.ctx.host.release(id, &if code == CANCELLED { Ok(()) } else { Err(code) });
     }
 }
 
@@ -2733,6 +2860,9 @@ fn image_versions(cm: &catalog::Manifest, am: &AppManifest) -> ImageVersions {
 /// `rewind` for its next start), and record it. A note for the summary about that hook.
 fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'static str>, String> {
     let id = t.am.id.clone();
+    if ctx.cancelled() {
+        return Err(CANCELLED.into());
+    }
     if let Some((s, sink)) = t.sink.take() {
         sink.finish().map_err(|e| format!("{} of {id}: {e}", stage_name(&s)))?;
         match s {
@@ -2751,7 +2881,12 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
     // backup's definition names too (its record is not on disk yet).
     load_redactor(target, t.def.secrets());
     // A missing Windows folder keeps its own code, so the panel names the folder to bring back.
-    target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped, &t.chosen).map_err(|e| match () {
+    let up = target.bring_up(&t.def, &t.name, t.am.claimed, !t.am.stopped, &t.chosen);
+    // Before the hook, which may run for hours. A start the cancel ended is no failure of the app.
+    if ctx.cancelled() {
+        return Err(CANCELLED.into());
+    }
+    up.map_err(|e| match () {
         _ if e.starts_with(apps::FOLDER_MISSING) => e,
         _ if apps::health_failed(&e) => format!("restore_app_unhealthy: {e}"),
         _ => format!("restore_app_failed: {e}"),
@@ -2775,6 +2910,10 @@ fn complete(ctx: &Ctx, target: &dyn Target, t: &mut Turn) -> Result<Option<&'sta
             }
         },
     };
+    // The last moment a cancel counts for this app: from here it is recorded as restored.
+    if ctx.cancelled() {
+        return Err(CANCELLED.into());
+    }
     let (name, claimed, stopped) = (t.name.clone(), t.am.claimed, t.am.stopped);
     apps::update_state(ctx.paths, |s| {
         s.rerender.retain(|r| *r != id);
@@ -2868,6 +3007,7 @@ mod tests {
         distro_free: Option<u64>,
         windows_free: Option<u64>,
         fail_rollback: bool,
+        fail_start_old: bool,
         /// The text a failing rollback gives (default `rollback failed`).
         rollback_error: Option<String>,
         panic_up: bool,
@@ -2915,6 +3055,8 @@ mod tests {
         fail_snapshots: bool,
         /// `snapshot_delete` fails.
         fail_snapshot_delete: bool,
+        /// The user cancels the run while this call runs (`up <id>`, `commit <id>`).
+        cancel_at: Option<(&'static str, std::rc::Rc<Cell<bool>>)>,
     }
 
     struct FakeSink {
@@ -2945,6 +3087,11 @@ mod tests {
 
     impl FakeTarget {
         fn call(&self, c: String) {
+            if let Some((at, cancel)) = &self.cancel_at {
+                if c == *at || c.starts_with(&format!("{at} ")) {
+                    cancel.set(true);
+                }
+            }
             self.calls.borrow_mut().push(c);
         }
         fn sink(&self, key: String) -> Box<dyn Sink> {
@@ -3015,7 +3162,7 @@ mod tests {
         }
         fn start_old(&self, id: &str) -> Result<(), String> {
             self.call(format!("start_old {id}"));
-            Ok(())
+            if self.fail_start_old { Err("compose failed".into()) } else { Ok(()) }
         }
         fn port_free(&self, port: u16) -> bool {
             !self.busy_ports.contains(&port)
@@ -3100,6 +3247,7 @@ mod tests {
         ca_changes: Cell<u32>,
         /// Runs at every progress event (a test looks at the world during the run).
         on_progress: Option<OnProgress>,
+        cancel: std::rc::Rc<Cell<bool>>,
     }
 
     impl Host for FakeHost {
@@ -3118,6 +3266,9 @@ mod tests {
         fn apps_changed(&self) {}
         fn ca_changed(&self) {
             self.ca_changes.set(self.ca_changes.get() + 1);
+        }
+        fn cancelled(&self) -> bool {
+            self.cancel.get()
         }
     }
 
@@ -4032,6 +4183,205 @@ mod tests {
         }
     }
 
+    /// A host whose user cancels the run at the first progress event `at` accepts.
+    fn cancelling_host(at: impl Fn(&Progress) -> bool + 'static) -> FakeHost {
+        let cancel = std::rc::Rc::new(Cell::new(false));
+        let flag = cancel.clone();
+        let on_progress: OnProgress = Box::new(move |p| if at(p) { flag.set(true) });
+        FakeHost { cancel, on_progress: Some(on_progress), ..Default::default() }
+    }
+
+    fn failures(s: &Summary) -> Vec<(&str, &str)> {
+        s.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect()
+    }
+
+    /// Cancel while the file is checked: the run ends before it changes anything.
+    #[test]
+    fn a_cancel_while_the_file_is_checked_changes_nothing() {
+        let (paths, file) = setup("cancel-verify", &[("vaultwarden", "vault-cv", false)]);
+        write_backup(&file, &[app("vaultwarden", "vault-cv", false, &[])], None, &[]);
+        let host = cancelling_host(|p| p.step == VERIFY);
+        let target = FakeTarget::default();
+        let r = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], true, false));
+        let calls = target.calls.borrow().clone();
+        let left = inflight_file(&paths).exists();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r, Err(Failed { step: VERIFY, error: "restore_cancelled".into() }));
+        assert!(!calls.iter().any(|c| c.starts_with("aside") || c.starts_with("folder") || c.starts_with("up")), "{calls:?}");
+        assert!(!left);
+        let last = host.events.borrow().last().cloned().unwrap();
+        assert_eq!((last.state, last.error.as_deref()), ("cancelled", Some("restore_cancelled")));
+        assert_eq!(failures(last.summary.as_ref().unwrap()), [("vaultwarden", "restore_cancelled")]);
+    }
+
+    /// Cancel in the second of three apps: the first stays restored, the second goes back to its
+    /// earlier data and runs again, the third is never touched.
+    #[test]
+    fn a_cancel_keeps_the_restored_apps_puts_the_current_one_back_and_starts_no_other() {
+        let here = [("vaultwarden", "vault-c3", false), ("nextcloud", "cloud-c3", false), ("jellyfin", "films-c3", false)];
+        let (paths, file) = setup("cancel-second", &here);
+        write_backup(&file, &[app("vaultwarden", "vault-c3", true, &[]), app("nextcloud", "cloud-c3", true, &[]), app("jellyfin", "films-c3", true, &[])], None, &[]);
+        let host = cancelling_host(|p| p.step == APP && p.app.as_deref() == Some("nextcloud"));
+        let target = FakeTarget::default();
+        let r = restore(&paths, &host, &target, &request(&file, &["vaultwarden", "nextcloud", "jellyfin"], true, false));
+        let calls = target.calls.borrow().clone();
+        let left = inflight_file(&paths).exists();
+        let stopped: Vec<(String, bool)> = State::load(&paths).apps.iter().map(|a| (a.id.clone(), a.stopped)).collect();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err().error, "restore_cancelled");
+        let last = host.events.borrow().last().cloned().unwrap();
+        let s = last.summary.unwrap();
+        assert_eq!(last.state, "cancelled");
+        assert_eq!(s.restored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["vaultwarden"]);
+        assert_eq!(failures(&s), [("nextcloud", "restore_cancelled"), ("jellyfin", "restore_cancelled")]);
+        assert!(calls.contains(&"commit vaultwarden".to_string()) && !calls.contains(&"commit nextcloud".to_string()), "{calls:?}");
+        assert!(calls.contains(&"rollback nextcloud true".to_string()) && calls.contains(&"start_old nextcloud".to_string()), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("jellyfin") && !c.starts_with("probe")), "{calls:?}");
+        assert_eq!(stopped, [("vaultwarden".to_string(), true), ("nextcloud".to_string(), false), ("jellyfin".to_string(), false)]);
+        assert!(!left);
+        // An app a cancel put back whole did not fail.
+        assert_eq!(*host.released.borrow(), [("vaultwarden".to_string(), true), ("nextcloud".to_string(), true)]);
+    }
+
+    /// The earlier data is back but the app did not start again: never told as "as it was before".
+    #[test]
+    fn an_old_app_that_does_not_start_again_is_told() {
+        for cancel in [false, true] {
+            let (paths, file) = setup(&format!("old-down-{cancel}"), &[("vaultwarden", "vault-od", false)]);
+            write_backup(&file, &[app("vaultwarden", "vault-od", false, &[])], None, &[]);
+            let host = FakeHost::default();
+            let mut target = FakeTarget { fail_start_old: true, ..Default::default() };
+            if cancel {
+                target.cancel_at = Some(("up vaultwarden", host.cancel.clone()));
+            } else {
+                target.fail_up = vec!["vaultwarden".into()];
+            }
+            let _ = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], true, false));
+            let _ = std::fs::remove_dir_all(&paths.home);
+            let s = host.events.borrow().last().unwrap().summary.clone().unwrap();
+            assert_eq!(failures(&s), [("vaultwarden", "restore_old_not_started")], "cancel={cancel}");
+            assert!(s.failed[0].detail.as_deref().unwrap().contains("compose failed"), "{s:?}");
+            assert_eq!(*host.released.borrow(), [("vaultwarden".to_string(), false)]);
+        }
+    }
+
+    /// A cancel while the app starts ends before its `after_state_rewind`, which may run for hours.
+    #[test]
+    fn a_cancel_while_the_app_starts_skips_its_hook() {
+        let (paths, file) = setup("cancel-hook", &[("nextcloud", "cloud-ch", false)]);
+        write_backup(&file, &[app("nextcloud", "cloud-ch", false, &[])], None, &[]);
+        let host = FakeHost::default();
+        let target = FakeTarget { cancel_at: Some(("up nextcloud", host.cancel.clone())), ..Default::default() };
+        let r = restore(&paths, &host, &target, &request(&file, &["nextcloud"], true, false));
+        let calls = target.calls.borrow().clone();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err().error, "restore_cancelled");
+        assert!(calls.iter().any(|c| c.starts_with("up nextcloud")) && !calls.iter().any(|c| c.starts_with("rewind ")), "{calls:?}");
+    }
+
+    /// `stop_when` stops a step that waits once the cancel comes, and leaves any other alone.
+    #[test]
+    fn a_cancel_stops_a_waiting_step() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let waited = stop_when(|| true, || { let _ = tx.lock().unwrap().send(()); }, || rx.recv_timeout(Duration::from_secs(20)).is_ok());
+        let stops = std::sync::atomic::AtomicU32::new(0);
+        let count = || { stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst); };
+        stop_when(|| false, count, || std::thread::sleep(Duration::from_millis(600)));
+        assert!(waited);
+        assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Cancel while the restored app starts: it is rolled back, never committed, and its
+    /// `state.json` entry stays the old one.
+    #[test]
+    fn a_cancel_while_the_app_starts_rolls_it_back() {
+        let (paths, file) = setup("cancel-up", &[("vaultwarden", "vault-cu", false)]);
+        write_backup(&file, &[app("vaultwarden", "vault-cu", true, &[])], None, &[]);
+        let host = FakeHost::default();
+        let target = FakeTarget { cancel_at: Some(("up vaultwarden", host.cancel.clone())), ..Default::default() };
+        let r = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], true, false));
+        let calls = target.calls.borrow().clone();
+        let stopped = State::load(&paths).apps[0].stopped;
+        let record = paths.records_dir().join("vaultwarden.json").is_file();
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err().error, "restore_cancelled");
+        assert!(calls.contains(&"rollback vaultwarden true".to_string()) && !calls.contains(&"commit vaultwarden".to_string()), "{calls:?}");
+        assert!(!stopped && !record);
+    }
+
+    /// Cancel once the last app is committed: everything chosen is restored, so the run is done.
+    #[test]
+    fn a_cancel_after_the_last_app_is_committed_ends_as_done() {
+        let (paths, file) = setup("cancel-late", &[("vaultwarden", "vault-cl", false)]);
+        write_backup(&file, &[app("vaultwarden", "vault-cl", true, &[])], None, &[]);
+        let host = FakeHost::default();
+        let target = FakeTarget { cancel_at: Some(("commit vaultwarden", host.cancel.clone())), ..Default::default() };
+        let r = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], true, false));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap().restored.len(), 1);
+        assert_eq!(host.events.borrow().last().unwrap().state, "done");
+    }
+
+    /// Cancel among the user files: those already written stay whole, no other is begun and no
+    /// temporary file is left.
+    #[test]
+    fn a_cancel_among_the_photos_keeps_the_written_ones() {
+        let (paths, file) = setup("cancel-photos", &[]);
+        write_backup(&file, &[], None, &[("a.jpg", b"first"), ("b.jpg", b"second"), ("c.jpg", b"third")]);
+        let host = cancelling_host(|p| p.step == library_step("photos"));
+        let req = Request { apps: vec![], ..request(&file, &[], false, true) };
+        let r = restore(&paths, &host, &FakeTarget::default(), &req);
+        let mut names: Vec<String> = std::fs::read_dir(&paths.photos).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        let first = std::fs::read(paths.photos.join("a.jpg"));
+        let _ = std::fs::remove_dir_all(&paths.home);
+        assert_eq!(r.unwrap_err().error, "restore_cancelled");
+        assert_eq!(names, ["a.jpg"]);
+        assert_eq!(first.unwrap(), b"first");
+        assert_eq!(host.events.borrow().last().unwrap().summary.as_ref().unwrap().libraries["photos"].written, 1);
+        assert!(host.events.borrow().last().unwrap().summary.as_ref().unwrap().libraries["photos"].unfinished);
+    }
+
+    /// A cancel that comes as the last file is finished stopped nothing; one before the first file
+    /// says that nothing of the folder is back.
+    #[test]
+    fn a_cancel_tells_whether_all_of_the_photos_are_back() {
+        for (tag, at_step, unfinished) in [("last", library_step("photos"), false), ("before", VERIFY, true)] {
+            let (paths, file) = setup(&format!("cancel-photos-{tag}"), &[]);
+            write_backup(&file, &[], None, &[("a.jpg", b"only")]);
+            let host = cancelling_host(move |p| p.step == at_step);
+            let req = Request { apps: vec![], ..request(&file, &[], false, true) };
+            let r = restore(&paths, &host, &FakeTarget::default(), &req);
+            let _ = std::fs::remove_dir_all(&paths.home);
+            let last = host.events.borrow().last().cloned().unwrap();
+            assert_eq!((r.is_err(), last.state), (unfinished, if unfinished { "cancelled" } else { "done" }), "{tag}");
+            assert_eq!(last.summary.unwrap().libraries["photos"].unfinished, unfinished, "{tag}");
+        }
+    }
+
+    /// An app whose earlier data could not be put back is never told as put back, whether it failed
+    /// or the run was cancelled.
+    #[test]
+    fn a_failed_rollback_is_told_as_one() {
+        for cancel in [false, true] {
+            let (paths, file) = setup(&format!("rollback-told-{cancel}"), &[("vaultwarden", "vault-rt", false)]);
+            write_backup(&file, &[app("vaultwarden", "vault-rt", false, &[])], None, &[]);
+            let host = FakeHost::default();
+            let mut target = FakeTarget { fail_rollback: true, ..Default::default() };
+            if cancel {
+                target.cancel_at = Some(("up vaultwarden", host.cancel.clone()));
+            } else {
+                target.fail_up = vec!["vaultwarden".into()];
+            }
+            let _ = restore(&paths, &host, &target, &request(&file, &["vaultwarden"], true, false));
+            let _ = std::fs::remove_dir_all(&paths.home);
+            let s = host.events.borrow().last().unwrap().summary.clone().unwrap();
+            assert_eq!(failures(&s), [("vaultwarden", "restore_put_back_failed")], "cancel={cancel}");
+            assert!(s.failed[0].detail.as_deref().unwrap().contains("rolling back failed"), "{s:?}");
+        }
+    }
+
     /// Audit X3: putting back an app's `state.json` entry also puts back whether it was waiting for
     /// a re-render or a rewind; `complete` takes it off (or adds it to) those lists.
     #[test]
@@ -4559,7 +4909,7 @@ mod tests {
         assert_eq!(marker.map(|m| m.app), Some("nextcloud".to_string()));
         assert!(summary.restored.is_empty(), "{summary:?}");
         let errors: Vec<(&str, &str)> = summary.failed.iter().map(|f| (f.id.as_str(), f.error.as_str())).collect();
-        assert_eq!(errors, [("nextcloud", "restore_app_unhealthy"), ("vaultwarden", "restore_rollback_pending")]);
+        assert_eq!(errors, [("nextcloud", "restore_put_back_failed"), ("vaultwarden", "restore_rollback_pending")]);
         assert!(!target.calls.borrow().iter().any(|c| c.contains("vaultwarden")), "{:?}", target.calls.borrow());
     }
 
@@ -5324,7 +5674,7 @@ mod tests {
         let after = names_in(&paths.photos);
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!((skipped.libraries.get("photos"), before), (None, vec!["b.jpg".to_string()]));
-        assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0 }));
+        assert_eq!(done.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 0, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0, unfinished: false }));
         assert_eq!(a, b"aaa");
         assert_eq!(after, ["2026", "b (restored).jpg", "b.jpg"]);
     }
@@ -5523,7 +5873,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(names, ["other.lnk", "other.lnk.disabled", "same.lnk"]);
         assert_eq!(disabled, b"backup");
-        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None, incomplete: 0 }));
+        assert_eq!(first.libraries.get("photos"), Some(&FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 0, failed: 0, error: None, incomplete: 0, unfinished: false }));
     }
 
     /// The note and the log speak of the files that came back disabled, not of ones that failed.
@@ -5669,11 +6019,11 @@ mod tests {
             (summary.content.get("vaultwarden").cloned(), got)
         };
         let (merged, (names, a, restored, before, c)) = run("merge", false);
-        assert_eq!(merged, Some(FolderResult { written: 1, identical: 1, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0 }));
+        assert_eq!(merged, Some(FolderResult { written: 1, identical: 1, kept_both: 1, replaced: 0, failed: 0, error: None, incomplete: 0, unfinished: false }));
         assert_eq!(names, ["a (restored).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("mine", "backup", "", "new"));
         let (replaced, (names, a, restored, before, c)) = run("replace", true);
-        assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None, incomplete: 0 }));
+        assert_eq!(replaced, Some(FolderResult { written: 1, identical: 1, kept_both: 0, replaced: 1, failed: 0, error: None, incomplete: 0, unfinished: false }));
         assert_eq!(names, ["a (before restore).txt", "a.txt", "b.txt", "only-here.txt", "sub"]);
         assert_eq!((a.as_str(), restored.as_str(), before.as_str(), c.as_str()), ("backup", "", "mine", "new"));
     }

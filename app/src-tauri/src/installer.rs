@@ -750,7 +750,7 @@ fn ensure_in(cell: &std::sync::Mutex<Option<Result<(), String>>>, retry: bool, t
 fn ensure_run(paths: &Paths, retry: bool) -> Result<(), String> {
     let args: &[&str] = if retry { &["ensure", "--retry"] } else { &["ensure"] };
     let out = shell::distro_script(&paths.distro, STORAGE_SH, args);
-    let logged = ["stray files hidden under the state store:", "removed stale ", "could not remove stale "];
+    let logged = ["stray files hidden under the state store:", "removed stale ", "could not remove stale ", "kept restore staging"];
     for line in out.text.lines().filter(|l| logged.iter().any(|p| l.starts_with(p))) {
         crate::log(paths, &format!("storage: {line}"));
     }
@@ -1106,6 +1106,7 @@ mod tests {
         let paths = crate::settings::tests::temp_paths("ensure-housekeeping");
         let text = "removed stale backup snapshot: a@backup-2
 could not remove stale restore staging: .staging-b
+kept restore staging, its restore still runs: .staging-c
 some other line";
         let _fake = shell::fake::distro(move |_, _| shell::Out { ok: true, code: Some(0), text: text.into() });
         let r = ensure_run(&paths, false);
@@ -1113,6 +1114,7 @@ some other line";
         let _ = std::fs::remove_dir_all(&paths.home);
         assert_eq!(r, Ok(()));
         assert!(log.contains("removed stale backup snapshot: a@backup-2") && log.contains("could not remove stale restore staging: .staging-b"), "{log}");
+        assert!(log.contains("kept restore staging, its restore still runs: .staging-c"), "{log}");
         assert!(!log.contains("some other line"), "{log}");
     }
 
