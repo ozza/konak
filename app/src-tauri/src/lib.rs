@@ -1231,10 +1231,17 @@ fn start_backup(app: AppHandle, why: &'static str, include: Option<settings::Inc
 }
 
 /// Asks the running backup to stop; it ends with a `backup-progress` event of state `cancelled`.
-/// `backup_not_running` when no backup runs (a restore cannot be cancelled).
+/// `backup_not_running` when no backup runs.
 #[tauri::command]
 fn cancel_backup() -> Result<(), String> {
-    backup::cancel()
+    backup::cancel("backup")
+}
+
+/// Asks the running restore to stop; it ends with a `restore-progress` event of state `cancelled`
+/// (`done` when everything was restored already). `restore_not_running` when no restore runs.
+#[tauri::command]
+fn cancel_restore() -> Result<(), String> {
+    backup::cancel("restore")
 }
 
 /// What runs now, for the panel after a reload and for the tray's Quit.
@@ -1617,6 +1624,9 @@ impl restore::Host for RestoreHost {
     }
     fn ca_changed(&self) {
         self.app.state::<Konak>().sup.restart_web();
+    }
+    fn cancelled(&self) -> bool {
+        backup::cancelled()
     }
 }
 
@@ -2152,6 +2162,7 @@ pub fn run() {
             set_backup_password,
             backup_now,
             cancel_backup,
+            cancel_restore,
             backup_status,
             last_scheduled_backup,
             restore_notice,

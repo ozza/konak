@@ -27,7 +27,9 @@
     <ul class="flex flex-col gap-1">
       {#each summary.failed as f (f.id)}
         <li>
-          <span class="text-error" aria-hidden="true">✕ </span>{appName(f.id)}: <span class="text-error">{message(f.error)}</span>
+          <!-- An app a cancel left as it was is not an error. -->
+          {const tone = $derived(f.error === "restore_cancelled" ? "text-muted" : "text-error")}
+          <span class={tone} aria-hidden="true">{f.error === "restore_cancelled" ? "–" : "✕"} </span>{appName(f.id)}: <span class={tone}>{message(f.error)}</span>
           {#each missing.filter((m) => m.id === f.id) as m (m.folder)}<span class="block pl-4 text-xs">{t("panel.restore.files_missing", { app: appName(m.id) })} <span class="font-mono break-all select-all">{m.folder}</span></span>{/each}
           {#if f.detail || f.log}
             <details class="mt-1 pl-4 text-xs">
