@@ -68,6 +68,13 @@ function Get-Token([string]$challenge) {
     return $t
 }
 
+# A header of an error response. PowerShell 7 answers with HttpResponseHeaders, which has no indexer.
+function Get-ErrorHeader($headers, [string]$name) {
+    $v = $headers[$name]
+    if (-not $v) { try { $v = @($headers.GetValues($name))[0] } catch { $v = $null } }
+    return $v
+}
+
 # Sends a request to a registry, answering one 401 challenge with an anonymous token.
 function Invoke-Registry([string]$method, [string]$uri, [string]$acceptHeader, [string]$challenge) {
     $headers = @{}
@@ -83,10 +90,12 @@ function Invoke-Registry([string]$method, [string]$uri, [string]$acceptHeader, [
         if ($null -eq $resp) { throw }
         $status = [int]$resp.StatusCode
         if ($status -eq 401 -and -not $challenge) {
-            return Invoke-Registry $method $uri $acceptHeader ($resp.Headers['WWW-Authenticate'])
+            $asked = Get-ErrorHeader $resp.Headers 'WWW-Authenticate'
+            if (-not $asked) { throw "401 without a WWW-Authenticate header: $uri" }
+            return Invoke-Registry $method $uri $acceptHeader $asked
         }
         if ($status -ge 300 -and $status -lt 400) {
-            return [pscustomobject]@{ Status = $status; Body = $null; Challenge = $challenge; Location = @($resp.Headers['Location'])[0] }
+            return [pscustomobject]@{ Status = $status; Body = $null; Challenge = $challenge; Location = Get-ErrorHeader $resp.Headers 'Location' }
         }
         return [pscustomobject]@{ Status = $status; Body = $null; Challenge = $challenge }
     }

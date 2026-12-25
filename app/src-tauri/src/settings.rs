@@ -734,6 +734,17 @@ pub(crate) mod tests {
         Paths { home: home.clone(), distro: "konak-nonexistent".into(), bin: home.join("bin"), media: home.join("Media"), photos: home.join("Photos"), data: home.join("Data") }
     }
 
+    /// An 8.3 short name compares as the long one, also with a missing folder below it. A drive
+    /// without short names has nothing to check.
+    #[test]
+    fn a_short_name_is_the_long_one() {
+        let short = Path::new(r"C:\PROGRA~1");
+        if short.exists() {
+            assert_eq!(norm(short), r"c:\program files");
+            assert!(inside(&short.join("not-yet"), Path::new(r"C:\Program Files")));
+        }
+    }
+
     /// A folder not made yet behind a junction is inside the junction's target, so the overlap check
     /// and the purge guard see a content folder that would land in the Konak home.
     #[test]
