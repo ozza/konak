@@ -301,7 +301,7 @@ export function restoreFolderChoices(placed: string[], folders: Record<string, R
   return out;
 }
 
-export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null; incomplete: number };
+export type FolderResult = { written: number; identical: number; kept_both: number; replaced: number; failed: number; error: string | null; incomplete: number; unfinished?: boolean };
 export type BackupProgress = {
   state: "running" | "done" | "failed" | "cancelled";
   step: string;

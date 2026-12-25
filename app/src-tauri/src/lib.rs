@@ -1293,6 +1293,7 @@ fn quit_refused_key(op: &str) -> &'static str {
         "update" => "tray.quit_refused_update",
         "forget" => "tray.quit_refused_forget",
         "konak-update" => "tray.quit_refused_konak_update",
+        backup::RECOVER_OP => "tray.quit_refused_recover",
         _ => "tray.quit_refused_restore",
     }
 }
@@ -2655,11 +2656,11 @@ mod tests {
         assert_eq!(quit_refused_key("backup"), "tray.quit_refused_backup");
         assert_eq!(quit_refused_key("update"), "tray.quit_refused_update");
         assert_eq!(quit_refused_key("restore"), "tray.quit_refused_restore");
-        assert_eq!(quit_refused_key("recover"), "tray.quit_refused_restore");
+        assert_eq!(quit_refused_key("recover"), "tray.quit_refused_recover");
         assert_eq!(quit_refused_key("forget"), "tray.quit_refused_forget");
         assert_eq!(quit_refused_key("konak-update"), "tray.quit_refused_konak_update");
         let konak_update = ["tray.quit_refused_konak_update", "panel.backup.busy_konak_update", "errors.konak_update_running", "errors.konak_update_setup", "errors.konak_update_wait", "errors.konak_update_apps_busy", "errors.konak_update_elevated", "errors.konak_update_changed", "errors.konak_update_check", "errors.konak_update_download", "errors.konak_update_signature", "errors.konak_update_install", "errors.konak_update_none"];
-        for key in ["tray.shutdown_restore", "tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"].into_iter().chain(konak_update) {
+        for key in ["tray.shutdown_restore", "tray.quit_refused_recover", "tray.quit_refused_forget", "panel.backup.busy_forget", "errors.forget_running", "tray.quit_refused_update", "panel.backup.busy_update", "errors.update_running", "panel.mcp.title.update", "panel.mcp.effect.update"].into_iter().chain(konak_update) {
             for l in [LOCALE_EN, LOCALE_TR] {
                 let v: serde_json::Value = serde_json::from_str(l).unwrap();
                 assert!(key.split('.').try_fold(&v, |v, p| v.get(p)).is_some_and(|v| v.is_string()), "{key}");

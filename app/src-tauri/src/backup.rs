@@ -61,9 +61,11 @@ impl Guard {
     /// `op` is what `running_op` reports while the guard is held: `backup`, `restore` or `recover`.
     pub fn acquire(op: &str) -> Result<Guard, String> {
         RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).map_err(|_| "backup_running".to_string())?;
-        // A cancel counts from here: one sent before the run's first step is not lost.
+        // A cancel counts from here: one sent before the run's first step is not lost. Under the op's
+        // lock, as `cancel` is: one meant for the run before never reaches this one.
+        let mut current = CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner());
         CANCEL.store(false, Ordering::SeqCst);
-        *CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner()) = Some(op.to_string());
+        *current = Some(op.to_string());
         Ok(Guard(()))
     }
 }
@@ -212,7 +214,8 @@ pub const INTERRUPTED: &str = "backup_interrupted";
 /// file is deleted. A restore ends there too: the app being restored goes back to how it was, those
 /// restored before it stay (`restore::Ctx::cancelled`).
 pub fn cancel(op: &str) -> Result<(), String> {
-    if running_op().as_deref() != Some(op) {
+    let current = CURRENT_OP.lock().unwrap_or_else(|e| e.into_inner());
+    if current.as_deref() != Some(op) {
         return Err(format!("{op}_not_running"));
     }
     CANCEL.store(true, Ordering::SeqCst);

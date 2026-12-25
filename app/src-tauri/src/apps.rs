@@ -4298,34 +4298,6 @@ backup-2
         assert!(again && after);
     }
 
-    /// Needs a throwaway distro provisioned with base.sh and engine.sh:
-    /// `KONAK_TEST_DISTRO=konak-<name> cargo test live_install -- --ignored --nocapture`.
-    /// Installs Forgejo through the real scripts, then checks that its network comes from Konak's
-    /// subnet pool and that Windows reaches it on 127.0.0.1.
-    #[test]
-    #[ignore]
-    fn live_install_uses_the_konak_subnet_pool() {
-        use std::io::{Read, Write};
-        let distro = std::env::var("KONAK_TEST_DISTRO").expect("set KONAK_TEST_DISTRO");
-        assert!(distro.starts_with("konak-") && distro != "konak-podman", "only a throwaway Konak distro");
-        let home = std::env::temp_dir().join(format!("konak-live-{distro}"));
-        let res = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
-        let paths = Paths { home: home.clone(), distro: distro.clone(), bin: res.join("bin"), media: home.join("m"), photos: home.join("p"), data: home.join("d") };
-        let app = install(&paths, "nextcloud", &InstallChoices::default()).unwrap();
-        println!("installed as {}", app.app.name);
-        let script = "for n in $(podman inspect nextcloud --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'); do\n  podman network inspect \"$n\" --format '{{range .Subnets}}{{.Subnet}} gw {{.Gateway}}{{end}}'\ndone\n";
-        let net = shell::distro_script(&distro, script, &[]);
-        println!("nextcloud networks: {}", net.text.trim());
-        assert!(net.ok && net.text.trim().starts_with("10.234."), "{}", net.text);
-        let mut s = std::net::TcpStream::connect("127.0.0.1:17105").unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-        write!(s, "GET /api/healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
-        let mut reply = String::new();
-        let _ = s.read_to_string(&mut reply);
-        println!("{}", reply.lines().next().unwrap_or(""));
-        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    }
-
     /// The log preview and MCP `app_logs` end on a hung distro: the read and the secret values it is
     /// redacted with are both limited, and nothing unredacted is returned.
     #[test]

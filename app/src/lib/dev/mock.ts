@@ -517,7 +517,7 @@ export function installMock() {
           // As the backend: the first app is restored by then, the others are as they were.
           const [first, ...rest] = ids;
           const failed = rest.map((id) => ({ id, error: "restore_cancelled", detail: null, log: null }));
-          setTimeout(() => emit("restore-progress", { state: "cancelled", step: "restore_app", app: null, done_bytes: null, total_bytes: null, error: "restore_cancelled", summary: { restored: [{ id: first, name: first, renamed_from: null }], failed, libraries: {}, content: {}, notes: [], files_missing: [] } }), 2000);
+          setTimeout(() => emit("restore-progress", { state: "cancelled", step: "restore_app", app: null, done_bytes: null, total_bytes: null, error: "restore_cancelled", summary: { restored: [{ id: first, name: first, renamed_from: null }], failed, libraries: { photos: { written: 4000, identical: 12, kept_both: 0, replaced: 0, failed: 0, error: null, incomplete: 0, unfinished: true } }, content: { nextcloud: { written: 0, identical: 0, kept_both: 0, replaced: 0, failed: 0, error: null, incomplete: 0, unfinished: true } }, notes: [], files_missing: [] } }), 2000);
           return null;
         }
         case "restore_backup":

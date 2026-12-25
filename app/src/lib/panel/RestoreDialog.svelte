@@ -4,7 +4,7 @@
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { tick } from "svelte";
   import { has, locale, t } from "#lib/i18n.ts";
-  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, libraryWarning, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type Manifest } from "./api";
+  import { appName, contentApps, errorText, folderUsers, formatBytes, LIBRARIES, libraryWarning, recordStorage, restoreFolderChoices, sharedFolderOwner, withStorage, type AppInfo, type BackupManifest, type BackupProgress, type ErrorText, type FolderCheck, type FolderKind, type FolderResult, type Manifest } from "./api";
   import Dialog from "./Dialog.svelte";
   import RestoreFolder from "./RestoreFolder.svelte";
   import RestoreSummary from "./RestoreSummary.svelte";
@@ -112,13 +112,14 @@
         chosen = chosen.filter((a) => failedIds.includes(a));
         ca = false;
       }
-      // A cancelled run may not have come to all of the files, so they stay chosen (those already
-      // there are found identical).
-      if (payload.state === "failed" && payload.summary?.restored.length) {
-        libraries = [];
-        content = [];
-        replaceLibraries = [];
-        replaceContent = [];
+      // Files the run finished are not merged again (what changed since would be replaced); those it
+      // did not come to the end of stay chosen.
+      if (payload.state === "cancelled" || (payload.state === "failed" && payload.summary?.restored.length)) {
+        const unfinished = (of?: Record<string, FolderResult>) => (k: string) => !!of?.[k]?.unfinished;
+        libraries = libraries.filter(unfinished(payload.summary?.libraries));
+        content = content.filter(unfinished(payload.summary?.content));
+        replaceLibraries = replaceLibraries.filter((l) => libraries.includes(l));
+        replaceContent = replaceContent.filter((a) => content.includes(a));
       }
       const left = payload.summary?.failed.filter((f) => f.error === "restore_app_data_left").map((f) => f.id) ?? [];
       if (left.length) leftData = [...new Set([...leftData, ...left])];
